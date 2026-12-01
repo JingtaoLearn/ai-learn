@@ -110,7 +110,7 @@ def _inst(symbol: str) -> dict:
 @app.get("/api/overview")
 def overview():
     items = svc.overview()
-    return {"items": items, "summary": svc.summary(items), "events": svc.store.events(limit=30)}
+    return {"items": items, "summary": svc.summary(items), "events": svc.store.events(limit=400)}  # UI shows real signals only
 
 
 class SettingsIn(BaseModel):
