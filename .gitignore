@@ -45,6 +45,8 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+.pytest_cache/
+.ruff_cache/
 
 # Node
 node_modules/
@@ -64,3 +66,6 @@ node_modules/
 
 # Test projects
 vm/docker-services/web-apps/universe-viz/
+
+# Browser automation output (Playwright MCP screenshots, snapshots, console logs)
+.playwright-mcp/
