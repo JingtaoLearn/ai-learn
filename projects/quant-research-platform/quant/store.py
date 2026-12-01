@@ -15,7 +15,10 @@ CREATE TABLE IF NOT EXISTS instruments (
   window INTEGER NOT NULL, ema INTEGER NOT NULL, buy REAL NOT NULL, sell REAL NOT NULL,
   start_date TEXT NOT NULL, buy_bps REAL NOT NULL, sell_bps REAL NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0,
-  refreshed_at TEXT, refresh_error TEXT
+  refreshed_at TEXT, refresh_error TEXT,
+  hold_code TEXT, hold_unit TEXT NOT NULL DEFAULT '股', lot REAL NOT NULL DEFAULT 1,
+  full_mode TEXT NOT NULL DEFAULT 'amount', full_value REAL, hold_price REAL, hold_price_at TEXT,
+  params_origin TEXT NOT NULL DEFAULT 'seed', advice TEXT
 );
 CREATE TABLE IF NOT EXISTS bars (
   symbol TEXT NOT NULL, date TEXT NOT NULL, open REAL, high REAL, low REAL, close REAL,
@@ -42,23 +45,27 @@ CREATE TABLE IF NOT EXISTS optimizations (
 );
 """
 
-# Seed watchlist; gold/BOCOM keep the parameters that were live in production.
+# hold_code: the traded vehicle (an ETF for an index; NULL = the instrument itself).
+# full_mode/full_value define 100% (amount | qty | weight of total capital).
+# params_origin: seed (untuned default) | fitted (optimizer pick) | manual (hand-picked, unvalidated).
+# advice: NULL = follow the out-of-sample verdict, 'on' / 'off' = user override.
+START = "2010-01-04"
 SEED = [
-    ("AU9999", "黄金 Au99.99", "sina_gold", "AU9999", "sge", "CNY", "元/克", 55, 1, 0.175, -0.275, "2021-05-10", 30, 30),
-    ("601328", "交通银行", "yahoo", "601328.SS", "cn", "CNY", "元", 20, 5, 0.20, -0.20, "2020-01-02", 8, 13),
-    ("000300", "沪深300", "sina_index", "sh000300", "cn", "CNY", "点", 20, 5, 0.20, -0.20, "2015-01-05", 3, 3),
-    ("000905", "中证500", "sina_index", "sh000905", "cn", "CNY", "点", 20, 5, 0.20, -0.20, "2015-01-05", 3, 3),
-    ("MSFT", "微软 MSFT", "yahoo", "MSFT", "us", "USD", "$", 20, 5, 0.20, -0.20, "2015-01-02", 2, 2),
+    {"symbol": "AU9999", "name": "黄金 Au99.99", "provider": "sina_gold", "code": "AU9999", "market": "sge",
+     "currency": "CNY", "unit": "元/克", "window": 55, "ema": 1, "buy": 0.175, "sell": -0.275, "buy_bps": 30,
+     "sell_bps": 30, "hold_unit": "克", "params_origin": "manual", "advice": "on"},
+    {"symbol": "601328", "name": "交通银行", "provider": "yahoo", "code": "601328.SS", "market": "cn",
+     "currency": "CNY", "unit": "元", "buy_bps": 8, "sell_bps": 13, "lot": 100},
+    {"symbol": "000300", "name": "沪深300", "provider": "sina_index", "code": "sh000300", "market": "cn",
+     "currency": "CNY", "unit": "点", "hold_code": "sh510300", "hold_unit": "份", "lot": 100},
+    {"symbol": "000510", "name": "中证A500", "provider": "sina_index", "code": "sh000510", "market": "cn",
+     "currency": "CNY", "unit": "点", "hold_code": "sh560610", "hold_unit": "份", "lot": 100},
+    {"symbol": "MSFT", "name": "微软 MSFT", "provider": "yahoo", "code": "MSFT", "market": "us",
+     "currency": "USD", "unit": "$", "buy_bps": 2, "sell_bps": 2},
 ]
+SEED_DEFAULTS = {"window": 20, "ema": 5, "buy": 0.2, "sell": -0.2, "start_date": START, "buy_bps": 3, "sell_bps": 3}
 COLUMNS = ("symbol", "name", "provider", "code", "market", "currency", "unit", "window", "ema",
            "buy", "sell", "start_date", "buy_bps", "sell_bps")
-# What the user actually holds: hold_code is the traded vehicle (an ETF for an index; NULL = the
-# signal instrument itself); full_mode/full_value define 100% (amount | qty | weight of total capital).
-HOLDING_COLUMNS = {"hold_code": "TEXT", "hold_unit": "TEXT NOT NULL DEFAULT '股'", "lot": "REAL NOT NULL DEFAULT 1",
-                   "full_mode": "TEXT NOT NULL DEFAULT 'amount'", "full_value": "REAL",
-                   "hold_price": "REAL", "hold_price_at": "TEXT"}
-HOLDING_DEFAULTS = {"AU9999": (None, "克", 1), "601328": (None, "股", 100), "000300": ("sh510300", "份", 100),
-                    "000905": ("sh510500", "份", 100), "MSFT": (None, "股", 1)}
 
 
 def now_iso() -> str:
@@ -73,21 +80,11 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.Lock()
         self._db.executescript(SCHEMA)
-        have = {r["name"] for r in self._db.execute("PRAGMA table_info(instruments)")}
-        for col, decl in HOLDING_COLUMNS.items():
-            if col not in have:
-                self._db.execute(f"ALTER TABLE instruments ADD COLUMN {col} {decl}")
-                if col == "hold_code":  # first migration: seed vehicles for the default watchlist
-                    for sym, (code, unit, lot) in HOLDING_DEFAULTS.items():
-                        self._db.execute("UPDATE instruments SET hold_code=? WHERE symbol=?", (code, sym))
         if not self._db.execute("SELECT 1 FROM instruments LIMIT 1").fetchone():
             for i, row in enumerate(SEED):
-                self.upsert_instrument(dict(zip(COLUMNS, row)), sort=i)
-                code, unit, lot = HOLDING_DEFAULTS[row[0]]
-                self.update_instrument(row[0], hold_code=code, hold_unit=unit, lot=lot)
-        if "hold_unit" not in have:
-            for sym, (code, unit, lot) in HOLDING_DEFAULTS.items():
-                self._db.execute("UPDATE instruments SET hold_unit=?, lot=? WHERE symbol=?", (unit, lot, sym))
+                inst = {**SEED_DEFAULTS, **row, "sort": i}
+                self._db.execute(f"INSERT INTO instruments ({','.join(inst)}) VALUES ({','.join('?' * len(inst))})",
+                                 list(inst.values()))
         # Runs interrupted by a restart can never finish.
         self._db.execute("UPDATE optimizations SET status='failed', error='interrupted' "
                          "WHERE status IN ('queued','running')")
@@ -228,6 +225,29 @@ class Store:
     def set_optimization_status(self, run_id: int, status: str, runner: str) -> None:
         with self.tx() as db:
             db.execute("UPDATE optimizations SET status=?, runner=? WHERE id=?", (status, runner, run_id))
+
+    def verdict_runs(self, symbol: str, limit: int = 10) -> list[dict]:
+        """Newest finished runs: only the small fields the verdict needs (results are large)."""
+        # Only the fixed objective counts: re-running under other objectives must not shop for a better verdict.
+        rows = self.q("SELECT id, json_extract(result, '$.data_end') AS data_end, "
+                      "json_extract(result, '$.current_params') AS current_params, "
+                      "json_extract(result, '$.recommended') AS recommended, json_extract(result, '$.verdict') AS verdict "
+                      "FROM optimizations WHERE symbol=? AND status='done' AND objective='sharpe' "
+                      "ORDER BY id DESC LIMIT ?", (symbol, limit))
+        for r in rows:
+            for k in ("current_params", "recommended", "verdict"):
+                r[k] = json.loads(r[k]) if r[k] else None
+        return [r for r in rows if r["verdict"]]
+
+    def backup(self, path: str | Path) -> None:
+        """Consistent snapshot of the live DB (WAL included)."""
+        dst = sqlite3.connect(str(path))
+        try:
+            with self._lock:
+                self._db.backup(dst)
+            dst.execute("PRAGMA journal_mode=DELETE")  # a single self-contained file, readable read-only
+        finally:
+            dst.close()
 
     def optimizations(self, symbol: str, limit: int = 10) -> list[dict]:
         rows = self.q("SELECT * FROM optimizations WHERE symbol=? ORDER BY id DESC LIMIT ?", (symbol, limit))

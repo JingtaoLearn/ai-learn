@@ -78,7 +78,12 @@ def _sina_gold(code: str) -> list[dict]:
 
 def history(provider: str, code: str) -> list[dict]:
     fetch = {"yahoo": _yahoo, "sina_index": _sina_index, "sina_gold": _sina_gold}[provider]
-    bars = fetch(code)
+    raw = fetch(code)
+    # A bar identical to the previous one is a copy (Sina gold on holidays, Yahoo duplicated rows), not a session.
+    bars = raw[:1]
+    for b in raw[1:]:
+        if any(b[k] != bars[-1][k] for k in ("open", "high", "low", "close")):
+            bars.append(b)
     if len(bars) < 60:
         raise ValueError(f"{provider}:{code} returned only {len(bars)} bars")
     return bars
@@ -129,29 +134,17 @@ def quotes(codes: list[str]) -> dict[str, dict]:
     return out
 
 
-def market_now(market: str, now: datetime | None = None) -> tuple[bool, str]:
-    """(is a live trading session, session date it belongs to) for cn / us / sge."""
-    now = now or datetime.now(UTC)
-    if market == "us":
-        t = now.astimezone(NY)
-        live = t.weekday() < 5 and time(9, 30) <= t.time() <= time(16, 0)
-        return live, t.date().isoformat()
-    t = now.astimezone(CN)
-    wd, tm = t.weekday(), t.time()
-    day = t.weekday() < 5 and (time(9, 30) <= tm <= time(11, 30) or time(13, 0) <= tm <= time(15, 0))
-    if market == "cn":
-        return day, t.date().isoformat()
-    # SGE: day 09:00-15:30; night 20:00-02:30 belongs to the next trading day.
-    if wd < 5 and time(9, 0) <= tm <= time(15, 30):
-        return True, t.date().isoformat()
-    if (wd < 4 and tm >= time(20, 0)) or (0 < wd < 5 and tm <= time(2, 30)):
-        nxt = t.date() + timedelta(days=1) if tm >= time(20, 0) else t.date()
-        return True, nxt.isoformat()
-    if wd == 4 and tm >= time(20, 0):
-        return True, (t.date() + timedelta(days=3)).isoformat()
-    if wd == 5 and tm <= time(2, 30):
-        return True, (t.date() + timedelta(days=2)).isoformat()
-    return False, t.date().isoformat()
+# Last minutes before the decision close: the only time an intraday price says something about the close.
+CLOSING = {"cn": (time(14, 40), time(15, 0)), "sge": (time(15, 10), time(15, 30))}
+
+
+def closing_session(market: str, now: datetime | None = None) -> str | None:
+    """Today's date while that market is in its pre-close window (weekdays; holidays are checked by the caller)."""
+    if market not in CLOSING:
+        return None
+    t = (now or datetime.now(UTC)).astimezone(CN)
+    start, end = CLOSING[market]
+    return t.date().isoformat() if t.weekday() < 5 and start <= t.time() <= end else None
 
 
 def unfinished_session(market: str, now: datetime | None = None) -> str | None:
