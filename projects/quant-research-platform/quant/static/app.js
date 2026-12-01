@@ -180,6 +180,7 @@ function todos(items) {
 /* the rule's report card: timing value against luck, and what it did in the deepest falls (never vs buy & hold) */
 const tv = (x) => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(1)}%/年`;
 function judge(t) {  /* rank among 100 time-shifted copies of the rule's own positions */
+  if (t.luck_sd < 1e-6) return ["看不出差别", "dim"];  /* never switched in this window: nothing to rank */
   return t.beat >= 0.95 ? ["高于运气范围", "up"] : t.beat <= 0.05 ? ["低于运气范围", "down"] : ["看不出差别", "dim"];
 }
 const PANEL = "71 个品种（指数、ETF、黄金、A 股和美股个股）的研究：这条默认规则 2010 年以来平均择时贡献约 +0.9%/年，" +

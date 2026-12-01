@@ -100,7 +100,8 @@ class Store:
                                     "WHERE params_origin='seed'").fetchall():
                     old = {k: r[k] for k in DEFAULT_RULE}
                     if old != DEFAULT_RULE:
-                        db.execute("UPDATE instruments SET window=?, ema=?, buy=?, sell=? WHERE symbol=?",
+                        # a new rule must not start giving instructions unconfirmed: advice goes back to the owner
+                        db.execute("UPDATE instruments SET window=?, ema=?, buy=?, sell=?, advice=0 WHERE symbol=?",
                                    (*DEFAULT_RULE.values(), r["symbol"]))
                         db.execute("INSERT OR IGNORE INTO events (symbol, kind, date, action, detail, created_at) "
                                    "VALUES (?, 'params', ?, 'UPDATE', ?, ?)",

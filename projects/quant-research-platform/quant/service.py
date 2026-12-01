@@ -144,8 +144,10 @@ class Service:
         Heavy (100 shifted paths), so cached per data day, parameters and costs; never used by jobs."""
         _, dates, o, c = self._arrays(inst["symbol"])
         p = params_of(inst)
-        key = (inst["symbol"], dates[-1] if dates else None, *p.as_dict().values(), inst["buy_bps"], inst["sell_bps"])
-        if key not in self._evals:
+        key = (inst["symbol"], len(c), dates[-1] if dates else None, float(c[-1]) if len(c) else None,
+               *p.as_dict().values(), inst["buy_bps"], inst["sell_bps"])
+        ev = self._evals.get(key)
+        if ev is None:
             if len(c) < p.window + 3:
                 return None
             slope, pos = engine.single_positions(c, p, 0)
@@ -154,10 +156,10 @@ class Service:
             since = start_index(dates, RECENT)
             if len(self._evals) > 50:  # trial parameters from the what-if panel
                 self._evals.clear()
-            self._evals[key] = {"timing": evaluate.timing(*args), "declines": evaluate.declines(*args),
-                                "recent": evaluate.timing(*args[:-1], since) if since > t0 else None,
-                                "default_rule": p.as_dict() == DEFAULT_RULE}
-        return self._evals[key]
+            ev = self._evals[key] = {"timing": evaluate.timing(*args), "declines": evaluate.declines(*args),
+                                     "recent": evaluate.timing(*args[:-1], since) if since > t0 else None,
+                                     "default_rule": p.as_dict() == DEFAULT_RULE}
+        return ev
 
     def declare_state(self, symbol: str, qty: float, cost: float | None, position_pct: float | None,
                       date: str | None) -> None:

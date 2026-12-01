@@ -21,7 +21,7 @@ def timing(dates: list[str], o: np.ndarray, c: np.ndarray, pos: np.ndarray, buy_
     in time (same exposure, holding runs and trade count)."""
     start = max(start, 2)
     n = len(c) - start
-    if n < 2 * YEAR:
+    if n <= 2 * YEAR:  # shifts need a year of room on both sides
         return None
     asset = _asset(c)[start:]
     base = slice(start - 2, None)  # two warm-up days so the position held at start carries in (no entry, no lost gap)
@@ -36,7 +36,7 @@ def timing(dates: list[str], o: np.ndarray, c: np.ndarray, pos: np.ndarray, buy_
     held = p[1:-1].astype(float)
     v = float(value(p[:, None])[0])
     return {"from": dates[start], "value": v, "luck_mean": float(luck.mean()), "luck_sd": float(luck.std()),
-            "beat": float((luck < v).mean()), "exposure": float(held.mean()),
+            "beat": float((luck < v).mean() + 0.5 * np.isclose(luck, v).mean()), "exposure": float(held.mean()),
             "trades_per_year": float(np.abs(np.diff(held)).sum() / 2 / (n / YEAR))}
 
 

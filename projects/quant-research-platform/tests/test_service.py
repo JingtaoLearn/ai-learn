@@ -96,7 +96,9 @@ def test_pre_close_alert_fires_once_when_price_is_beyond_trigger(tmp_path, monke
 def test_timing_value_is_zero_without_timing_and_large_with_foresight():
     dates, open_, close = synthetic(1500)
     t = lambda pos, bps=0: evaluate.timing(dates, open_, close, pos, bps, bps, 50)
-    assert abs(t(np.ones(len(close), bool))["value"]) < 1e-12            # always in: nothing gained by timing
+    always = t(np.ones(len(close), bool))
+    assert abs(always["value"]) < 1e-12 and always["beat"] == 0.5          # always in: nothing gained, a tie with luck
+    assert evaluate.timing(dates[:554], open_[:554], close[:554], np.ones(554, bool), 0, 0, 50) is None  # exactly two years
     up = np.zeros(len(close), bool)
     up[:-1] = open_[1:] < close[1:]                                       # knows tomorrow's open-to-close move
     seen = t(up, 5)
@@ -131,7 +133,7 @@ def test_migration_moves_v2_databases_to_the_current_schema(tmp_path):
     row = "INSERT INTO instruments (symbol, name, provider, code, market, currency, window, ema, buy, sell, start_date," \
           " buy_bps, sell_bps, params_origin, advice) VALUES (?, 'x', 'yahoo', 'x', 'cn', 'CNY', ?, ?, ?, ?, '2010-01-04', 3, 3, ?, ?)"
     db.execute(row, ("AU9999", 55, 1, 0.175, -0.275, "manual", "on"))
-    db.execute(row, ("601328", 20, 5, 0.2, -0.2, "seed", None))
+    db.execute(row, ("601328", 20, 5, 0.2, -0.2, "seed", "on"))           # advised, but its rule is about to change
     db.execute(row, ("MSFT", 30, 3, 0.1, -0.1, "fitted", "off"))
     db.execute("INSERT INTO optimizations (symbol, result) VALUES ('601328', '{}')")
     db.commit()
