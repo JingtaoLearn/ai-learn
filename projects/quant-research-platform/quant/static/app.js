@@ -399,13 +399,15 @@ const chartBase = (el, h) => LightweightCharts.createChart(el, {
 
 let D = null; // current detail state
 
-function markers(dates, pos) {
+/* the model's trades, on the execution day (next open) with the fill price; few with a slow rule, so make them loud */
+function markers(bars, pos) {
   const out = [];
   for (let t = 1; t < pos.length; t++) {
     if (pos[t] === pos[t - 1]) continue;
     const buy = pos[t] === 1, pending = t === pos.length - 1;
-    out.push({ time: pending ? dates[t] : dates[t + 1], position: buy ? "belowBar" : "aboveBar", color: buy ? UP : DOWN,
-      shape: pending ? "circle" : buy ? "arrowUp" : "arrowDown", text: pending ? `明日${buy ? "买" : "卖"}` : buy ? "买" : "卖" });
+    out.push({ time: bars[pending ? t : t + 1][0], position: buy ? "belowBar" : "aboveBar", color: buy ? UP : DOWN, size: 2,
+      shape: pending ? "circle" : buy ? "arrowUp" : "arrowDown",
+      text: pending ? `明日开盘${buy ? "买入" : "卖出"}` : `${buy ? "买入" : "卖出"} ${px(bars[t + 1][1])}` });
   }
   return out;
 }
@@ -418,8 +420,8 @@ function drawCharts(v, p) {
   s.hold.setData(dates.map((t, i) => ({ time: t, value: i >= v.start_index && v.position[i - 1] ? 1 : 0 })));
   const known = new Set(dates);
   const mine = (D.v.me ? D.v.me.trades : []).filter((t) => known.has(t.date)).map((t) => ({ time: t.date, position: t.side === "SELL" ? "aboveBar" : "belowBar",
-    color: GOLD, shape: t.side === "INIT" ? "circle" : "square", text: { BUY: "我买", SELL: "我卖", INIT: "现状" }[t.side] }));
-  s.candle.setMarkers([...markers(dates, v.position).filter((m) => m.time >= dates[v.start_index]), ...mine]
+    color: GOLD, size: 1.5, shape: t.side === "INIT" ? "circle" : "square", text: { BUY: "我买", SELL: "我卖", INIT: "登记" }[t.side] }));
+  s.candle.setMarkers([...markers(v.bars, v.position).filter((m) => m.time >= dates[v.start_index]), ...mine]
     .sort((a, b) => a.time.localeCompare(b.time)));
   s.slope.setData(dates.map((t, i) => v.slope[i] == null ? { time: t } : { time: t, value: v.slope[i], color: v.slope[i] >= 0 ? "rgba(240,82,79,.6)" : "rgba(31,181,127,.6)" }));
   (D.lines || []).forEach((l) => s.slope.removePriceLine(l));
@@ -602,7 +604,7 @@ async function detail(sym) {
       </div>
     </section>
     ${myPanel(v)}
-    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线＝平滑趋势　浅红底＝模型持仓　金点/方块＝你的登记与交易</span></h4>
+    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线＝平滑趋势　红箭头/绿箭头＝模型买入/卖出（次日开盘价）　红底＝模型持仓期　金点/方块＝你的登记与交易</span></h4>
       <div id="c-price" class="chart"></div><div id="c-slope" class="chart slope"></div></section>
     <div class="section-title" id="sec-evidence"><h3>证据</h3><span class="small faint">有疑问时看这里：信号靠不靠谱</span></div>
     ${inst.advice ? sincePanel(v) : ""}
@@ -628,7 +630,7 @@ async function detail(sym) {
   const pc = chartBase($("#c-price"), 420), sc = chartBase($("#c-slope"), 150), eq = chartBase($("#c-eq"), 240);
   pc.applyOptions({ timeScale: { visible: false } });
   D.series = {
-    hold: pc.addAreaSeries({ priceScaleId: "hold", lineType: 1, lineColor: "rgba(0,0,0,0)", topColor: "rgba(240,82,79,.08)", bottomColor: "rgba(240,82,79,.08)",
+    hold: pc.addAreaSeries({ priceScaleId: "hold", lineType: 1, lineColor: "rgba(0,0,0,0)", topColor: "rgba(240,82,79,.16)", bottomColor: "rgba(240,82,79,.16)",
       priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }),
     candle: pc.addCandlestickSeries({ upColor: UP, downColor: DOWN, borderVisible: false, wickUpColor: UP, wickDownColor: DOWN }),
     trend: pc.addLineSeries({ color: GOLD, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }),
@@ -641,7 +643,7 @@ async function detail(sym) {
   sync(pc, sc); sync(sc, pc);
   drawCharts(v, inst);
   const n = v.bars.length;
-  pc.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 260), to: n + 3 });
+  pc.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 750), to: n + 5 });  // ~3 years: a slow rule trades about once a year
   renderBacktest(v);
   renderEval(v.evaluation);
   drawSince(v);
