@@ -187,7 +187,8 @@ function gateNote(g) {
 function verdictText(v) {
   if (v.verdict !== "SAFER") return VERDICT[v.verdict];
   const dc = (v.bh.cagr - v.s.cagr) * 100, dd = (v.s.max_drawdown - v.bh.max_drawdown) * 100;
-  return ["🛡️", `降回撤：年化${dc >= 0 ? "少" : "多"} ${Math.abs(dc).toFixed(1)} 点，最大回撤少 ${dd.toFixed(0)} 点（是保险，不是增收）`];
+  const ret = Math.abs(dc) < 0.05 ? "年化持平" : `年化${dc > 0 ? "少" : "多"} ${Math.abs(dc).toFixed(1)} 点`;
+  return ["🛡️", `降回撤：${ret}，最大回撤少 ${dd.toFixed(0)} 点（是保险，不是增收）`];
 }
 function scorecard(items) {
   const rows = items.filter((x) => x.ready && x.score);
