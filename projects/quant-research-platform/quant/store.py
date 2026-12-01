@@ -1,4 +1,4 @@
-"""SQLite persistence: watchlist, bars, signal/alert events, optimization runs."""
+"""SQLite persistence: watchlist, bars, signal/alert events, trades, settings."""
 from __future__ import annotations
 
 import json
@@ -8,8 +8,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS instruments (
+INSTRUMENTS = """CREATE TABLE IF NOT EXISTS instruments (
   symbol TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, code TEXT NOT NULL,
   market TEXT NOT NULL, currency TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '',
   window INTEGER NOT NULL, ema INTEGER NOT NULL, buy REAL NOT NULL, sell REAL NOT NULL,
@@ -18,42 +17,33 @@ CREATE TABLE IF NOT EXISTS instruments (
   refreshed_at TEXT, refresh_error TEXT,
   hold_code TEXT, hold_unit TEXT NOT NULL DEFAULT '股', lot REAL NOT NULL DEFAULT 1,
   full_mode TEXT NOT NULL DEFAULT 'amount', full_value REAL, hold_price REAL, hold_price_at TEXT,
-  params_origin TEXT NOT NULL DEFAULT 'seed', advice TEXT
-);
-CREATE TABLE IF NOT EXISTS bars (
+  params_origin TEXT NOT NULL DEFAULT 'seed', advice INTEGER NOT NULL DEFAULT 0 CHECK (advice IN (0, 1))
+)"""
+SCHEMA = [INSTRUMENTS, """CREATE TABLE IF NOT EXISTS bars (
   symbol TEXT NOT NULL, date TEXT NOT NULL, open REAL, high REAL, low REAL, close REAL,
   volume REAL, provisional INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (symbol, date)
-);
-CREATE TABLE IF NOT EXISTS events (
+)""", """CREATE TABLE IF NOT EXISTS events (
   id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, kind TEXT NOT NULL,
   date TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL,
   UNIQUE (symbol, kind, date, action)
-);
-CREATE TABLE IF NOT EXISTS trades (
+)""", """CREATE TABLE IF NOT EXISTS trades (
   id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, date TEXT NOT NULL, side TEXT NOT NULL,
   price REAL NOT NULL, qty REAL, note TEXT, signal_date TEXT, created_at TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS feedback (
+)""", """CREATE TABLE IF NOT EXISTS feedback (
   symbol TEXT NOT NULL, signal_date TEXT NOT NULL, action TEXT NOT NULL, response TEXT NOT NULL,
   trade_id INTEGER, created_at TEXT NOT NULL, PRIMARY KEY (symbol, signal_date, action)
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS optimizations (
-  id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, status TEXT NOT NULL,
-  runner TEXT, objective TEXT NOT NULL, created_at TEXT NOT NULL, finished_at TEXT,
-  result TEXT, error TEXT
-);
-"""
+)""", "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"]
+VERSION = 1
 
 # hold_code: the traded vehicle (an ETF for an index; NULL = the instrument itself).
 # full_mode/full_value define 100% (amount | qty | weight of total capital).
-# params_origin: seed (untuned default) | fitted (optimizer pick) | manual (hand-picked, unvalidated).
-# advice: NULL = follow the out-of-sample verdict, 'on' / 'off' = user override.
+# params_origin: seed (the default rule) | manual (hand-picked).
+# advice: 1 = buy/sell instructions, 0 = reference only (the owner decides; evidence per instrument is too noisy to automate).
 START = "2010-01-04"
 SEED = [
     {"symbol": "AU9999", "name": "黄金 Au99.99", "provider": "sina_gold", "code": "AU9999", "market": "sge",
      "currency": "CNY", "unit": "元/克", "window": 55, "ema": 1, "buy": 0.175, "sell": -0.275, "buy_bps": 30,
-     "sell_bps": 30, "hold_unit": "克", "params_origin": "manual", "advice": "on"},
+     "sell_bps": 30, "hold_unit": "克", "params_origin": "manual", "advice": 1},
     {"symbol": "601328", "name": "交通银行", "provider": "yahoo", "code": "601328.SS", "market": "cn",
      "currency": "CNY", "unit": "元", "buy_bps": 8, "sell_bps": 13, "lot": 100},
     {"symbol": "000300", "name": "沪深300", "provider": "sina_index", "code": "sh000300", "market": "cn",
@@ -63,7 +53,10 @@ SEED = [
     {"symbol": "MSFT", "name": "微软 MSFT", "provider": "yahoo", "code": "MSFT", "market": "us",
      "currency": "USD", "unit": "$", "buy_bps": 2, "sell_bps": 2},
 ]
-SEED_DEFAULTS = {"window": 20, "ema": 5, "buy": 0.2, "sell": -0.2, "start_date": START, "buy_bps": 3, "sell_bps": 3}
+# The one-year trend, smoothed: picked inside the flat region of a 71-instrument panel study by lowest turnover
+# (about one round trip a year), not fitted per instrument. See README "Evaluation".
+DEFAULT_RULE = {"window": 250, "ema": 21, "buy": 0.02, "sell": 0.0}
+SEED_DEFAULTS = {**DEFAULT_RULE, "start_date": START, "buy_bps": 3, "sell_bps": 3}
 COLUMNS = ("symbol", "name", "provider", "code", "market", "currency", "unit", "window", "ema",
            "buy", "sell", "start_date", "buy_bps", "sell_bps")
 
@@ -79,15 +72,48 @@ class Store:
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA journal_mode=WAL")
         self._lock = threading.Lock()
-        self._db.executescript(SCHEMA)
+        for ddl in SCHEMA:
+            self._db.execute(ddl)
+        if self._db.execute("PRAGMA user_version").fetchone()[0] < VERSION:
+            self._migrate_v1()
         if not self._db.execute("SELECT 1 FROM instruments LIMIT 1").fetchone():
             for i, row in enumerate(SEED):
                 inst = {**SEED_DEFAULTS, **row, "sort": i}
                 self._db.execute(f"INSERT INTO instruments ({','.join(inst)}) VALUES ({','.join('?' * len(inst))})",
                                  list(inst.values()))
-        # Runs interrupted by a restart can never finish.
-        self._db.execute("UPDATE optimizations SET status='failed', error='interrupted' "
-                         "WHERE status IN ('queued','running')")
+
+    def _migrate_v1(self) -> None:
+        """One-off (remove once live): advice TEXT -> 0/1, drop optimization runs, default rule for seed instruments."""
+        db = self._db
+        cols = {r["name"]: r["type"] for r in db.execute("PRAGMA table_info(instruments)")}
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if cols.get("advice") == "TEXT":
+                names = [c for c in cols if c != "advice"]
+                db.execute("ALTER TABLE instruments RENAME TO instruments_old")
+                db.execute(INSTRUMENTS)
+                db.execute(f"INSERT INTO instruments ({','.join(names)}, advice) SELECT {','.join(names)}, "
+                           "CASE advice WHEN 'on' THEN 1 ELSE 0 END FROM instruments_old")
+                db.execute("DROP TABLE instruments_old")
+                db.execute("UPDATE instruments SET params_origin='manual' WHERE params_origin='fitted'")
+                for r in db.execute("SELECT symbol, window, ema, buy, sell FROM instruments "
+                                    "WHERE params_origin='seed'").fetchall():
+                    old = {k: r[k] for k in DEFAULT_RULE}
+                    if old != DEFAULT_RULE:
+                        # a new rule must not start giving instructions unconfirmed: advice goes back to the owner
+                        db.execute("UPDATE instruments SET window=?, ema=?, buy=?, sell=?, advice=0 WHERE symbol=?",
+                                   (*DEFAULT_RULE.values(), r["symbol"]))
+                        db.execute("INSERT OR IGNORE INTO events (symbol, kind, date, action, detail, created_at) "
+                                   "VALUES (?, 'params', ?, 'UPDATE', ?, ?)",
+                                   (r["symbol"], now_iso(), json.dumps({"from": old, "to": DEFAULT_RULE, "origin": "seed"}),
+                                    now_iso()))
+            db.execute("DROP TABLE IF EXISTS optimizations")
+            db.execute(f"PRAGMA user_version={VERSION}")
+            db.execute("COMMIT")
+        except BaseException:
+            db.execute("ROLLBACK")
+            raise
+        db.execute("VACUUM")
 
     @contextmanager
     def tx(self):
@@ -131,7 +157,7 @@ class Store:
 
     def delete_instrument(self, symbol: str) -> None:
         with self.tx() as db:
-            for table in ("instruments", "bars", "events", "optimizations", "trades", "feedback"):
+            for table in ("instruments", "bars", "events", "trades", "feedback"):
                 db.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
 
     # bars
@@ -210,35 +236,6 @@ class Store:
     def feedback(self, symbol: str) -> list[dict]:
         return self.q("SELECT * FROM feedback WHERE symbol=?", (symbol,))
 
-    # optimizations
-    def create_optimization(self, symbol: str, objective: str) -> int:
-        with self.tx() as db:
-            return db.execute("INSERT INTO optimizations (symbol, status, objective, created_at) "
-                              "VALUES (?, 'queued', ?, ?)", (symbol, objective, now_iso())).lastrowid
-
-    def finish_optimization(self, run_id: int, runner: str, result: dict | None, error: str | None) -> None:
-        with self.tx() as db:
-            db.execute("UPDATE optimizations SET status=?, runner=?, finished_at=?, result=?, error=? WHERE id=?",
-                       ("done" if result else "failed", runner, now_iso(),
-                        json.dumps(result) if result else None, error, run_id))
-
-    def set_optimization_status(self, run_id: int, status: str, runner: str) -> None:
-        with self.tx() as db:
-            db.execute("UPDATE optimizations SET status=?, runner=? WHERE id=?", (status, runner, run_id))
-
-    def verdict_runs(self, symbol: str, limit: int = 10) -> list[dict]:
-        """Newest finished runs: only the small fields the verdict needs (results are large)."""
-        # Only the fixed objective counts: re-running under other objectives must not shop for a better verdict.
-        rows = self.q("SELECT id, json_extract(result, '$.data_end') AS data_end, "
-                      "json_extract(result, '$.current_params') AS current_params, "
-                      "json_extract(result, '$.recommended') AS recommended, json_extract(result, '$.verdict') AS verdict "
-                      "FROM optimizations WHERE symbol=? AND status='done' AND objective='sharpe' "
-                      "ORDER BY id DESC LIMIT ?", (symbol, limit))
-        for r in rows:
-            for k in ("current_params", "recommended", "verdict"):
-                r[k] = json.loads(r[k]) if r[k] else None
-        return [r for r in rows if r["verdict"]]
-
     def backup(self, path: str | Path) -> None:
         """Consistent snapshot of the live DB (WAL included)."""
         dst = sqlite3.connect(str(path))
@@ -248,9 +245,3 @@ class Store:
             dst.execute("PRAGMA journal_mode=DELETE")  # a single self-contained file, readable read-only
         finally:
             dst.close()
-
-    def optimizations(self, symbol: str, limit: int = 10) -> list[dict]:
-        rows = self.q("SELECT * FROM optimizations WHERE symbol=? ORDER BY id DESC LIMIT ?", (symbol, limit))
-        for r in rows:
-            r["result"] = json.loads(r["result"]) if r["result"] else None
-        return rows

@@ -101,7 +101,6 @@ input:focus, select:focus { border-color: var(--gold); }
 .badge.SELL { background: var(--down); color: #fff; animation: pulse 1.8s infinite; }
 .badge.HOLD { background: var(--up-soft); color: var(--up); }
 .badge.WAIT, .badge.INFO { background: rgba(138, 143, 152, .12); color: var(--dim); }
-.badge.WARN { background: var(--gold-soft); color: var(--gold); }
 .d-head h1 .badge { vertical-align: middle; font-size: 14px; }
 @keyframes pulse { 50% { box-shadow: 0 0 0 6px transparent; } 0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, .25); } }
 
@@ -149,8 +148,9 @@ input:focus, select:focus { border-color: var(--gold); }
 .sc-n { font-weight: 700; white-space: nowrap; min-width: 6.5em; } .sc-n:hover { color: var(--gold); }
 .sc-v { font-size: 13px; color: var(--dim); white-space: nowrap; }
 .sc-row summary .chip { margin-left: auto; white-space: nowrap; }
+#eval > .chip { display: inline-block; margin: 0 0 10px; }
 .sc-row > p { margin: 0 2px 8px; }
-.sc-cols { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; font: 13px var(--mono); padding: 0 2px 8px; }
+.sc-cols { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; font: 13px var(--mono); padding: 0 2px 8px; }
 .sc-cols b, .sc-cols span { white-space: nowrap; }
 .sc-cols label { display: block; font: 11px var(--sans); color: var(--faint); margin-bottom: 2px; }
 .since { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; align-items: end; padding: 12px; margin-bottom: 14px; border-radius: 10px; background: var(--gold-soft); }
@@ -199,25 +199,14 @@ input:focus, select:focus { border-color: var(--gold); }
 .metrics th:first-child, .metrics td:first-child { text-align: left; color: var(--dim); font-weight: 400; }
 .metrics thead th { font: 600 11.5px var(--sans); color: var(--faint); letter-spacing: .08em; }
 .metrics td { font-family: var(--mono); }
-.metrics tr.win td { color: var(--gold); }
-.metrics td.win { background: var(--gold-soft); }
-.periods td { white-space: nowrap; }
 .xscroll { overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--line-2) transparent; }
 .xscroll::-webkit-scrollbar { height: 4px; } .xscroll::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 2px; }
-.bar { display: inline-block; width: 54px; height: 6px; margin-right: 8px; vertical-align: middle; background: rgba(255, 255, 255, .04); border-radius: 3px; overflow: hidden; }
-.bar i { display: block; height: 100%; border-radius: 3px; }
-.bar i.pos { background: var(--up); } .bar i.neg { background: var(--down); }
 .params { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
 .params label { font-size: 11.5px; color: var(--faint); display: block; margin-bottom: 4px; }
 .param-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
 .chip { font: 12px var(--mono); padding: 3px 8px; border: 1px solid var(--line-2); border-radius: 999px; color: var(--dim); }
 .chip.dirty { border-color: var(--gold); color: var(--gold); }
-.heat { display: grid; gap: 2px; font: 11px var(--mono); }
-.heat div { padding: 6px 2px; text-align: center; border-radius: 3px; }
-.heat .hd { color: var(--faint); background: none; }
 .tbl-wrap { max-height: 560px; overflow: auto; }
-.rec { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 12px; border-radius: 10px; background: var(--gold-soft); margin-bottom: 12px; }
-.rec b { font-family: var(--mono); }
 .spinner { width: 14px; height: 14px; border: 2px solid var(--line-2); border-top-color: var(--gold); border-radius: 50%; display: inline-block; animation: spin .8s linear infinite; vertical-align: -2px; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .note { font-size: 12.5px; color: var(--dim); line-height: 1.7; max-width: 62em; }  /* em: CJK glyphs are ~2ch wide */
@@ -277,7 +266,7 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); }
   .hold .h-cost { grid-area: cost; }
   .hold.nosize tbody tr { grid-template-columns: repeat(3, 1fr); grid-template-areas: "name name pnl" "qty val cost"; }
   .sc-cols { grid-template-columns: 1fr 1fr; font-size: 12px; gap: 8px; } .since b { font-size: 15px; }
-  .sc-row summary { gap: 8px; } .sc-n { min-width: 0; }
+  .sc-row summary { gap: 8px; } .sc-n { min-width: 0; } .sc-row summary > .small { display: none; }
   .setrow > label { width: 100%; } .setval { flex: 1 1 100%; } .tbl-wrap { max-height: 320px; }
   .seg button { min-height: 34px; }
 
@@ -285,7 +274,6 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); }
   .metrics { font-size: 12.5px; } .metrics th, .metrics td { padding: 7px 5px; }
   .xscroll table { min-width: max-content; }
   .xscroll td:first-child, .xscroll th:first-child { position: sticky; left: 0; background: var(--ink-2); z-index: 1; }
-  .bar { width: 28px; margin-right: 5px; }
 
   .d-head h1 { font-size: 26px; }
   .d-head .price { font-size: 28px; }
@@ -293,7 +281,6 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); }
   .stat b { font-size: 15px; }
   .chart { height: 280px; } .chart.slope { height: 110px; } .chart.eq { height: 200px; }
   .panel h4 { flex-wrap: wrap; letter-spacing: .08em; }
-  .heat { font-size: 10px; } .heat div { padding: 5px 0; }
   .feed-row { padding: 10px 12px; font-size: 13px; }
 
   .dock {

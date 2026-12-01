@@ -1,6 +1,6 @@
 # Trend Sentinel (趋势哨兵)
 
-Private trend-following signal system: tells you **when to buy and sell** stocks, indices and gold — but only where the timing has earned it out of sample — and pushes the signal to Feishu after the close and shortly before it when the price is already past a trigger. Signals only — no broker, no orders.
+Private trend-following signal system: fits the trend of stocks, indices and gold, tells you **when to buy and sell** where you have switched advice on (reference only elsewhere), and pushes the signal to Feishu after the close and shortly before it when the price is already past a trigger. Every instrument carries an honest report card of what the trend timing has been worth. Signals only — no broker, no orders.
 
 Live at `https://quant.ai.jingtao.fun` (ms-login SSO).
 
@@ -17,28 +17,39 @@ Because the slope is monotonic in the next close, the app solves in closed form 
 
 `tests/test_engine.py` proves the engine is bit-for-bit equivalent to the retired production implementation (`tests/reference_v1.py`).
 
-## Does the timing help? (verdict and advice gating)
+## Evaluation: does the timing help, and how the rule is chosen
 
-Every optimization run is a 5-fold expanding walk-forward over the last 60% of the history (start 2010-01-04).
-Each run stores two out-of-sample verdicts against buy & hold: one for the **selection procedure** (parameters re-picked
-on past data only) and one for the **live parameters**. Calmar = CAGR / |max drawdown|.
+**Timing value** (`quant/evaluate.py`) = mean net daily return − average exposure × mean asset return, annualised and net
+of costs: what being in on the rule's days earned compared with any other days at the same average exposure. It is
+start-independent (every day counts once; nothing is "bought on day X") and is never a buy-and-hold comparison. A
+constant exposure scores 0; luck is measured by shifting the rule's own position path in time (same exposure, holding
+runs and trade count). The report card per instrument shows the value against that luck band, plus the deepest falls
+(≥ 25%, high → low) with what the rule did over the fall and over the rebound to the next high, so a late re-entry
+counts too. It runs over all history after the trend warm-up; the backtest panel keeps its own start date.
 
-| Verdict | Rule (all out of sample) |
-|---|---|
-| `EDGE` | Calmar ≥ B&H, CAGR ≥ B&H − 1pp, and Sharpe ≥ B&H in a majority of folds |
-| `SAFER` | Max drawdown ≥ 5pp shallower, Calmar ≥ 0.9 × B&H (≥ B&H when B&H Calmar ≤ 0), and shallower in a majority of folds |
-| `NONE` | otherwise |
+**Panel study** (`research/study.py`, 71 instruments: 12 indices/ETFs incl. gold and bonds, 59 large CN/US stocks,
+costs per side CN stock 8/13 bps, index 3/3, US 2/2). Findings that set the design:
 
-Which verdict counts depends on where the live parameters came from (`instruments.params_origin`): `seed` defaults are
-judged on themselves; `fitted` (optimizer pick) and `manual` (hand-picked) parameters are judged by the procedure,
-because judging a choice on the data it was chosen from is hindsight.
+- Per-instrument fitting selects noise: one instrument's luck band is ±2–4%/yr even over 20 years, larger than any
+  trend edge, and walk-forward picks jump between folds.
+- The value is regime-dependent. In prolonged falls (2005–10, 2015–19) slower rules win clearly (rank correlation of
+  panel timing value with turnover −0.89 and −0.86); in calm years the ranking is noise. So turnover is the selection
+  axis, not the best cell of a grid.
+- Default rule `window 250, ema 21, buy +0.02, sell 0` (the smoothed one-year trend), taken from the flat region by
+  lowest turnover: about one round trip a year, timing value 2010–2026 about +0.9%/yr on indices and on stocks
+  (2005–10 about +10%/yr); the old 20/5/±0.2 lost about 1%/yr after costs at six trades a year.
+- What this is: risk control for long, deep declines, not a return engine. The evidence is weak and rests on a few
+  episodes (2008 above all). Caveats: survivors-only universe (biases against trend exits), Sina CN indices are price
+  indices (ETF dividends missed while out), exits on suspended or limit-down days are slightly optimistic.
 
-Only runs with the fixed objective (Sharpe) count, and a run must match the live configuration (parameters, start
-date, costs) — changing any of them starts a new run. Advice (to-dos, buy/sell lines in messages, pre-close alerts)
-follows the verdicts of runs on distinct data (a rerun on the same closes is not a new confirmation): the first run
-decides alone, after that the state only flips when two runs in a row agree, so one dissent changes nothing. Everything else is shown as **reference
-only**: the model's state and its next turn, never an instruction. `instruments.advice` overrides this per instrument
-(`on` / `off`); an override that advises without evidence is labelled「手动开启·未经验证」everywhere.
+When a line is more than 10% from the close it cannot fire on the next close; the app and messages then show how far
+the slope is from the line instead of a price.
+
+**Advice** is the owner's switch per instrument (`instruments.advice` 1/0): to-dos, buy/sell lines in messages and
+pre-close alerts for 1; everything else is **reference only** (the model's state and its next turn, never an
+instruction). Per-instrument evidence is too noisy to switch this automatically. Turning it on while your holding and
+the model disagree first states the instruction it will give (e.g. sell, flat since date X at price Y).
+`params_origin` is `seed` for the default rule and `manual` otherwise; the panel conclusions apply only to `seed`.
 
 ## Features
 
@@ -47,13 +58,12 @@ only**: the model's state and its next turn, never an instruction. `instruments.
 | Overview | Written from your real position: to-do list (signals to execute or confirm, model/you divergences), your holdings with cost, P&L, days held and sell trigger, watchlist cards (slope gauge, distance to trigger), your realized trades, signal log |
 | Advice | Signals are about **your** holdings: your state (latest declared state + later trades) is compared with the model's target. Holding while the model is flat → sell; flat or under-weight while it is long → buy / top up (lot-rounded). "Didn't do it" is respected: no nagging until the slope crosses that line again or your holdings change; undoable. Intraday alerts watch the line on your side (holders: sell line, flat: buy line). Instruments without a declared state just relay the model's signal |
 | Current state | "登记现状" declares what you hold right now (quantity, optional cost, what % of a full position it is) without inventing buy/sell history; later trades build on it, a new declaration replaces it |
-| Results | Strategy report card per instrument: the live parameters' out-of-sample verdict with its own numbers and basis, last year, whole backtest (labelled optimistic), last year in your money. Since your declared start (advised instruments): your actual P&L vs following the strategy (current parameters) vs holding still |
+| Results | Report card per instrument (timing value vs luck, deepest falls with their rebound, time in market, trades/yr). Since your declared start (advised instruments): your actual P&L vs following the strategy (current parameters) vs doing nothing from that date |
 | Position size | Trades are recorded by quantity in the vehicle you actually hold (e.g. 510300 for CSI 300, grams for CMB gold), with partial sells and average cost. Each instrument defines 100% by amount, quantity, or % of total capital; the app shows your real position % against the model target (0% or 100%) and suggests lot-rounded top-up/sell quantities once the gap exceeds 10%. Portfolio totals are in CNY (USD via the live USD/CNY rate) |
-| Detail | Candles + trend curve + buy/sell markers + holding shading, slope pane with threshold lines, strategy-vs-buy&hold equity and metrics, trade list |
-| What-if | Edit parameters → charts and backtest re-run live; save to make them the signal parameters |
-| Optimization | ~9.5k-combo grid on the Feng training VM, neighbour-smoothed scores (stable region, not a lucky peak), 5-fold expanding walk-forward vs current params vs buy&hold, window×EMA heatmap, one-click apply |
+| Detail | Candles + trend curve + buy/sell markers + holding shading, slope pane with threshold lines, report card, the strategy's own equity, metrics and trade list |
+| What-if | Edit parameters → charts, backtest and report card re-run live; save (PATCH, all four together) to make them the signal parameters |
 | Alerts | Close signal per market; pre-close alert once per day per side when the live price is already past tomorrow's trigger (checks at 14:40/14:50 for A-shares, 15:10/15:20 for SGE gold); advised instruments only; none for US |
-| Watchlist | Add A-shares (`600519`), indices (`sh000300`, `sh000510`), SGE gold (`AU9999`), US stocks (`AAPL`) from the UI; a new instrument gets an optimization run right away and gives no advice until it has a verdict |
+| Watchlist | Add A-shares (`600519`), indices (`sh000300`, `sh000510`), SGE gold (`AU9999`), US stocks (`AAPL`) from the UI; a new instrument starts on the default rule, reference only |
 
 Data: Yahoo (stocks, dividend/split adjusted), Sina K-line (CN indices), Sina SGE history (gold), Sina hq (live quotes). A bar identical to the previous one (holiday copies, duplicated rows) is dropped at the source. Costs are bps per side per instrument.
 
@@ -63,15 +73,10 @@ Data: Yahoo (stocks, dividend/split adjusted), Sina K-line (CN indices), Sina SG
           Feishu ◄── Hermes cron (no-agent scripts) ──┐
                                                        │ POST /api/jobs/* (bearer token)
 browser ─► nginx-proxy ─► quant-research-ui-proxy ──── ailearn ── ssh -L ──► zhlearn 127.0.0.1:18090
-                                                       │                    quant-signal (FastAPI + SQLite)
-                                                       │                         │ POST /optimize
-                                            quant-train-tunnel (-L feng, -R zhlearn) :18095
-                                                       └────────────────► Feng 127.0.0.1:18095
-                                                                            quant-train-worker
+                                                                            quant-signal (FastAPI + SQLite)
 ```
 
-- **zhlearn** (serving): `compose.yaml`, container `quant-signal`, SQLite in volume `quant-data`. Falls back to local optimization when Feng is unreachable.
-- **Feng** (training, 8 cores): `compose.worker.yaml`, container `quant-train-worker`, stateless.
+- **zhlearn** (serving): `compose.yaml`, container `quant-signal`, SQLite in volume `quant-data`.
 - **ailearn** (hub): public proxy (`vm/docker-services/quant-research-ui-proxy`), tunnels, Hermes jobs.
 
 | Hermes job | Schedule (Asia/Shanghai) | Script |
@@ -79,7 +84,6 @@ browser ─► nginx-proxy ─► quant-research-ui-proxy ──── ailearn �
 | `quant-signal-cn-daily` | 15:42 and 16:42 Mon–Fri | `quant_daily_cn.py` — A-shares, CN indices, SGE gold; then an off-host DB backup |
 | `quant-signal-us-daily` | 06:30 Tue–Sat | `quant_daily_us.py` — US stocks |
 | `quant-signal-intraday-alerts` | every 10 min 14:00–15:59 Mon–Fri | `quant_alerts.py` — silent unless a pre-close trigger is hit |
-| `quant-signal-revalidate` | 09:17 on the 1st of each month | `quant_revalidate.py` — fresh walk-forward for every instrument; reports only advice switching on/off |
 
 Each session is reported once; a repeated run prints nothing, and Hermes stays silent on empty output. If a CN trading
 day's close is missing at 15:42 the message says so and the 16:42 run reports it. `POST /api/jobs/daily?dry=1` renders
@@ -88,13 +92,14 @@ message and then cleared. `/api/jobs/*` is reachable only through the tunnel (th
 
 ## Deploy
 
-Secrets live only in `~/quant-signal/.env` on zhlearn and Feng and in `~/.config/quant-signal/env` on ailearn (see `.env.example`).
+Secrets live only in `~/quant-signal/.env` on zhlearn and in `~/.config/quant-signal/env` on ailearn (see `.env.example`).
 
 ```bash
-deploy/deploy.sh all      # or: serve | train | hermes
+deploy/deploy.sh all      # or: serve | hermes
 ```
 
-The script ships the tree through `ailearn`, builds on zhlearn (`sudo docker compose`) and Feng, installs the Hermes scripts and the training tunnel unit.
+The script ships the tree through `ailearn`, builds on zhlearn (`sudo docker compose`) and installs the Hermes scripts.
+The database schema carries `PRAGMA user_version`; the app migrates an older database when it starts.
 
 ### Backup and restore
 
@@ -120,9 +125,10 @@ QUANT_AUTH=none QUANT_DB=/tmp/quant.db uvicorn quant.app:app --port 8000
 |---|---|
 | `quant/engine.py` | slope, hysteresis positions (vectorised across thresholds), trigger price |
 | `quant/backtest.py` | next-open execution, costs, metrics, trades |
-| `quant/optimize.py` | grid + smoothing + walk-forward + out-of-sample verdict |
+| `quant/evaluate.py` | timing value with its luck band, deepest falls with their rebound |
 | `quant/data.py` | history providers, live quotes, market sessions |
-| `quant/service.py` | refresh, views, verdict gating, daily signals, pre-close alerts, optimization and revalidation |
+| `quant/service.py` | refresh, views, report cards, parameters, daily signals, pre-close alerts |
 | `quant/portfolio.py` | quantity ledger (average cost), position % vs model target, sizing suggestions, pending confirmations |
-| `quant/app.py` / `quant/worker.py` | serving app / training worker |
+| `quant/app.py` | serving app |
+| `research/study.py` | the panel study behind the default rule (network; not part of the image or tests) |
 | `quant/static/` | dashboard (vanilla JS + vendored TradingView Lightweight Charts) |

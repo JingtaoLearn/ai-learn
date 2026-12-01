@@ -1,5 +1,5 @@
-# Serving app on zhlearn. Host networking so it can reach the training worker
-# through the loopback SSH tunnel (127.0.0.1:18095); bound to loopback only.
+# Serving app on zhlearn. Host networking, bound to loopback only: reached through the ailearn SSH tunnel
+# (127.0.0.1:18090), and builds/refreshes use the host's network.
 services:
   quant:
     build: {context: ., network: host}

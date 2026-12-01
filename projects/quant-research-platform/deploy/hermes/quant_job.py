@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Hermes no-agent cron script. Hermes passes no arguments, so the job comes from the installed file name:
-quant_daily_cn.py, quant_daily_us.py, quant_alerts.py, quant_revalidate.py.
+quant_daily_cn.py, quant_daily_us.py, quant_alerts.py.
 
 Calls the serving app through the ailearn->zhlearn tunnel and prints the Feishu text; empty stdout means
 Hermes stays silent. The CN daily run also keeps an off-host copy of the database.
@@ -22,7 +22,6 @@ JOBS = {
     "quant_daily_cn": ("daily", "?markets=cn,sge", 300),
     "quant_daily_us": ("daily", "?markets=us", 300),
     "quant_alerts": ("alerts", "", 60),
-    "quant_revalidate": ("revalidate", "", 1800),
 }
 
 

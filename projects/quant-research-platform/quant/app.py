@@ -19,6 +19,7 @@ from starlette.background import BackgroundTask
 from . import data, messages
 from .auth import COOKIE, SESSION_TTL, Auth
 from .service import from_env
+from .store import SEED_DEFAULTS
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 STATIC = Path(__file__).parent / "static"
@@ -128,7 +129,7 @@ def detail(symbol: str):
     inst = _inst(symbol)
     v = svc.view(inst)
     v["events"] = svc.store.events(symbol, 50)
-    v["optimizations"] = svc.store.optimizations(symbol, 5)
+    v["evaluation"] = svc.evaluation(inst)
     return v
 
 
@@ -142,10 +143,11 @@ class PreviewIn(BaseModel):
 
 @app.post("/api/instruments/{symbol}/preview")
 def preview(symbol: str, body: PreviewIn):
-    """What-if backtest for unsaved parameters."""
+    """What-if backtest and evaluation for unsaved parameters."""
     inst = {**_inst(symbol), **body.model_dump(exclude_none=True)}
     v = svc.view(inst)
-    return {k: v[k] for k in ("signal", "trend", "slope", "position", "start_index", "backtest") if k in v}
+    out = {k: v[k] for k in ("signal", "trend", "slope", "position", "start_index", "backtest") if k in v}
+    return {**out, "evaluation": svc.evaluation(inst)}
 
 
 class InstrumentIn(BaseModel):
@@ -156,11 +158,11 @@ class InstrumentIn(BaseModel):
     market: str
     currency: str = "CNY"
     unit: str = ""
-    window: int = Field(20, ge=2, le=500)
-    ema: int = Field(5, ge=1, le=100)
-    buy: float = 0.2
-    sell: float = -0.2
-    start_date: str = Field("2010-01-04", pattern=r"^\d{4}-\d{2}-\d{2}$")
+    window: int = Field(SEED_DEFAULTS["window"], ge=2, le=500)
+    ema: int = Field(SEED_DEFAULTS["ema"], ge=1, le=100)
+    buy: float = SEED_DEFAULTS["buy"]
+    sell: float = SEED_DEFAULTS["sell"]
+    start_date: str = Field(SEED_DEFAULTS["start_date"], pattern=r"^\d{4}-\d{2}-\d{2}$")
     buy_bps: float = Field(5, ge=0, le=500)
     sell_bps: float = Field(5, ge=0, le=500)
 
@@ -190,15 +192,16 @@ def add(body: InstrumentIn):
     if body.provider not in data.PROVIDERS or body.market not in ("cn", "sge", "us"):
         raise HTTPException(400, "unsupported provider/market")
     inst = body.model_dump()
+    if inst["buy"] <= inst["sell"]:
+        raise HTTPException(400, "买入线必须高于卖出线")
     try:
         bars = data.history(inst["provider"], inst["code"])
     except Exception as exc:
         raise HTTPException(400, f"无法获取行情：{exc}")
     svc.store.upsert_instrument(inst, sort=len(svc.store.instruments()))
-    seed = (body.window, body.ema, body.buy, body.sell) == (20, 5, 0.2, -0.2)
+    seed = all(inst[k] == SEED_DEFAULTS[k] for k in ("window", "ema", "buy", "sell"))
     svc.store.update_instrument(inst["symbol"], params_origin="seed" if seed else "manual")
     svc.store.replace_bars(inst["symbol"], bars)
-    svc.start_optimization(inst["symbol"])  # no advice until there is out-of-sample evidence
     return {"ok": True, "bars": len(bars)}
 
 
@@ -213,23 +216,32 @@ class PatchIn(BaseModel):
     buy_bps: float | None = Field(None, ge=0, le=500)
     sell_bps: float | None = Field(None, ge=0, le=500)
     enabled: bool | None = None
-    advice: str | None = Field(None, pattern="^(|on|off)$")  # "" = follow the verdict
+    advice: bool | None = None  # True = buy/sell instructions, False = reference only
+    window: int | None = Field(None, ge=2, le=500)  # the four rule parameters change together
+    ema: int | None = Field(None, ge=1, le=100)
+    buy: float | None = None
+    sell: float | None = None
 
 
 @app.patch("/api/instruments/{symbol}")
 def patch(symbol: str, body: PatchIn):
-    old = _inst(symbol)
+    _inst(symbol)
     fields = body.model_dump(exclude_none=True)
-    evidence = {k for k in ("start_date", "buy_bps", "sell_bps") if k in fields and fields[k] != old[k]}
+    rule = {k: fields.pop(k) for k in ("window", "ema", "buy", "sell") if k in fields}
+    if rule:
+        if len(rule) < 4:
+            raise HTTPException(400, "window, ema, buy and sell change together")
+        try:
+            svc.set_params(symbol, rule)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc))
     if "hold_code" in fields:  # "" = hold the signal instrument itself
         fields["hold_code"] = fields["hold_code"].lower() or None
         fields["hold_price"] = None
     if "advice" in fields:
-        fields["advice"] = fields["advice"] or None
+        fields["advice"] = int(fields["advice"])
     if fields:
         svc.store.update_instrument(symbol, **fields)
-    if evidence:
-        svc.start_optimization(symbol)  # the verdict depends on the sample and the costs too
     if "hold_code" in fields:
         svc.update_vehicle_prices(force=True)
     return {"ok": True}
@@ -250,29 +262,6 @@ def refresh(symbol: str):
         raise
     except Exception as exc:
         raise HTTPException(502, f"刷新失败：{exc}")
-
-
-@app.post("/api/instruments/{symbol}/optimize")
-def run_optimize(symbol: str):
-    _inst(symbol)
-    return {"id": svc.start_optimization(symbol)}
-
-
-class ApplyIn(BaseModel):
-    window: int
-    ema: int
-    buy: float
-    sell: float
-
-
-@app.post("/api/instruments/{symbol}/apply")
-def apply(symbol: str, body: ApplyIn):
-    _inst(symbol)
-    try:
-        svc.apply_params(symbol, body.model_dump())
-    except ValueError as exc:
-        raise HTTPException(400, str(exc))
-    return {"ok": True}
 
 
 class TradeIn(BaseModel):
@@ -357,11 +346,6 @@ def job_alerts():
 @app.post("/api/jobs/refresh")
 def job_refresh():
     return svc.refresh_all()
-
-
-@app.post("/api/jobs/revalidate")
-def job_revalidate():
-    return {"text": messages.revalidate(svc.revalidate())}
 
 
 @app.get("/api/jobs/backup")

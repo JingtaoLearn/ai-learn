@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 URL = "https://quant.ai.jingtao.fun"
-MANUAL = "（手动开启·未经验证）"
 INFO_HEAD = "【仅参考｜不提醒买卖】"
 
 
@@ -55,11 +54,17 @@ def _whipsaw(a: dict) -> str:
     return f"\n   ⚠️ 下个收盘{cond}模型就会{back}，两边都付成本；按规则仍是{'卖出' if sell else '买入'}"
 
 
+def _far(s: dict, side: str) -> str:
+    line = s.get(f"far_{side}")
+    return "" if line is None else (f"斜率 {s['slope']:+.3f}%/日，{'买' if side == 'buy' else '卖'}线 {line:+.3f}%/日，"
+                                    f"还差 {abs(line - s['slope']):.3f}（慢速趋势，通常要几周以上）")
+
+
 def _todo(r: dict) -> list[str]:
     """What to do now, written from the user's real holdings (advised instruments only)."""
     i, s, me = r["instrument"], r["signal"], r.get("me") or {}
     a = me.get("advice") or {}
-    name, unit, cur = i["name"] + (MANUAL if a.get("manual") else ""), i.get("hold_unit") or "", i["currency"]
+    name, unit, cur = i["name"], i.get("hold_unit") or "", i["currency"]
     new = "🆕" if a.get("new") else ""
     if a.get("basis") == "model":
         if a["action"] in ("BUY", "SELL"):
@@ -86,37 +91,29 @@ def _held_size(r: dict) -> str:
 def _skipped(a: dict) -> str:
     sell = a["side"] == "SELL"
     return (f"你 {a['skipped_on'][5:]} 选择不{'卖' if sell else '买'}；之后再{'跌' if sell else '涨'}也不会重复提醒，"
-            f"要等模型下一次重新发出{'卖出' if sell else '买入'}信号")
+            f"要等斜率先回到{'卖' if sell else '买'}线{'以上' if sell else '以下'}、再次{'下穿' if sell else '上穿'}时才再提醒")
 
 
 def _line(r: dict) -> str:
     """An advised instrument in the holdings / watchlist sections."""
     i, s, me = r["instrument"], r["signal"], r.get("me") or {}
     a = me.get("advice") or {}
-    head = f"{i['name']}{MANUAL if a.get('manual') else ''} {_px(s['close'])}（{s['change']:+.2%}）"
+    head = f"{i['name']} {_px(s['close'])}（{s['change']:+.2%}）"
     if not me.get("tracked"):
         trig = s["sell_trigger"] or s["buy_trigger"]
         side = "卖出" if s["sell_trigger"] else "买入"
+        far = _far(s, "sell" if s["position"] else "buy")
         return f"  {head}｜未登记持仓，模型{'持有' if s['position'] else '空仓'}" + (
-            f"，收盘{'≤' if s['sell_trigger'] else '≥'} {_px(trig)} {side}" if trig else "")
+            f"，收盘{'≤' if s['sell_trigger'] else '≥'} {_px(trig)} {side}" if trig else f"，{far}" if far else "")
     tail = ""
     t = a.get("trigger")
     if a.get("dismissed"):
         tail = f"｜{_skipped(a)}"
     elif t and a["action"] not in ("BUY", "SELL"):
         tail = f"｜收盘 {'≤' if t['side'] == 'SELL' else '≥'} {_px(t['price'])}（{t['price'] / s['close'] - 1:+.1%}）{'卖出' if t['side'] == 'SELL' else '买入'}"
+    elif a["action"] not in ("BUY", "SELL") and _far(s, "sell" if me.get("held") else "buy"):
+        tail = f"｜{_far(s, 'sell' if me.get('held') else 'buy')}"
     return f"  {head} {_held_size(r)}{tail}" if me.get("held") else f"  {head}{tail}"
-
-
-def _why_info(r: dict) -> str:
-    g = r.get("gate") or {}
-    if g.get("advice") == "off":
-        return "（你关闭了提醒）"
-    if not g.get("verdict"):
-        return "（待样本外检验）"
-    if g.get("stale"):
-        return "（参数已改，验证中）"
-    return "（样本外择时无优势）" if g["verdict"]["verdict"] == "NONE" else "（检验结论尚未连续确认）"
 
 
 def _info_line(r: dict) -> str:
@@ -127,9 +124,10 @@ def _info_line(r: dict) -> str:
         mine = " " + " ".join(x for x in (_qty(me["qty"], i.get("hold_unit") or ""), _pnl(me.get("pnl"))) if x)
     level = "指数" if i.get("unit") == "点" else "收盘"
     t = s["buy_trigger"] or s["sell_trigger"]
+    far = _far(s, "sell" if s["position"] else "buy")
     turn = (f"；下个收盘 {'≥' if s['buy_trigger'] else '≤'} {_px(t)}（{t / s['close'] - 1:+.2%}）"
-            f"模型转为{'持有' if s['buy_trigger'] else '空仓'}") if t else ""
-    return (f"  {i['name']}{_why_info(r)}{mine}｜{level} {_px(s['close'])}（{s['change']:+.2%}），"
+            f"模型转为{'持有' if s['buy_trigger'] else '空仓'}") if t else f"；{far}" if far else ""
+    return (f"  {i['name']}{mine}｜{level} {_px(s['close'])}（{s['change']:+.2%}），"
             f"模型{'持有' if s['position'] else '空仓'}{turn}")
 
 
@@ -179,7 +177,7 @@ def alerts(items: list[dict]) -> str:
         mine = f"（你持有 {_qty(a['held_qty'], unit)}）" if sell and a.get("held_qty") else (
             "（你空仓）" if not sell and a.get("held_qty") is not None else "")
         lines.append(
-            f"\n{i['name']}{MANUAL if a.get('manual') else ''}{mine} 现价 {_px(a['price'])}"
+            f"\n{i['name']}{mine} 现价 {_px(a['price'])}"
             f"（{a['price'] / a['prev_close'] - 1:+.2%}）仍{'低于卖出' if sell else '高于买入'}触发价 {_px(a['trigger'])}\n"
             f"  若按此收盘 → {'卖出' if sell else '买入'}信号（斜率 {a['slope_if_close']:+.3f}%/日），"
             f"{_exec(i)}。无需现在操作，以收盘提醒为准。"
@@ -187,22 +185,3 @@ def alerts(items: list[dict]) -> str:
     lines.append(f"\n{URL}")
     return "\n".join(lines)
 
-
-def revalidate(changes: list[dict]) -> str:
-    """Monthly re-check: only instruments whose automatic advice switched on/off (or whose run failed)."""
-    lines = []
-    for c in changes:
-        name = c["instrument"]["name"]
-        if c.get("error"):
-            lines.append(f"❗{name} 样本外复核失败：{c['error'][:120]}")
-            continue
-        basis = "复核结论连续两次一致" if c["runs"] > 1 else "首次样本外检验"
-        if c["auto_active"] and not c["active"]:
-            lines.append(f"🔁 {name} 自动检验转为支持提醒（{basis}，弱证据）；你设置了「不提醒」，仍不提醒")
-        elif not c["auto_active"] and c["active"]:
-            lines.append(f"🔁 {name} 自动检验转为仅参考（{basis}）；你设置了「始终提醒」，继续提醒（手动开启·未经验证）")
-        elif c["auto_active"]:
-            lines.append(f"🔁 {name} 买卖提醒已开启：{basis}，择时有优势或明显降低回撤（弱证据）")
-        else:
-            lines.append(f"🔁 {name} 买卖提醒已关闭：{basis}，择时不如一直持有，今后仅供参考")
-    return "\n".join(lines + [f"\n{URL}"]) if lines else ""
