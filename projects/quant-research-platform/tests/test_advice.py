@@ -45,7 +45,7 @@ def test_a_new_declared_state_overrides_an_old_skip():
     assert a["action"] == "SELL" and not a["dismissed"]
 
 
-def test_since_start_compares_actual_follow_and_hold():
+def test_since_start_compares_actual_and_follow():
     import numpy as np
     from quant.compare import since_start
     dates = ["d0", "d1", "d2", "d3", "d4"]
@@ -55,7 +55,7 @@ def test_since_start_compares_actual_follow_and_hold():
     init = {"id": 1, "date": "d0", "side": "INIT", "qty": 10, "price": 100.0}
     res = since_start(dates, open_, close, model, [init], 1.0, 0, 0, None)
     assert res["capital"] == 1000 and res["days"] == 4 and res["model_switches"] == ["d2"]
-    assert res["hold"]["pnl"] == -50 and res["actual"]["pnl"] == -50     # you held through the drop
+    assert res["actual"]["pnl"] == -50 and "hold" not in res            # you held through the drop
     assert abs(res["follow"]["pnl"]) < 1e-9                            # following sold at 100 on d3
 
     sold = {"id": 2, "date": "d3", "side": "SELL", "qty": None, "price": 100.0}

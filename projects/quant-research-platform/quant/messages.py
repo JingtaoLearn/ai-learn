@@ -56,8 +56,8 @@ def _whipsaw(a: dict) -> str:
 
 def _far(s: dict, side: str) -> str:
     line = s.get(f"far_{side}")
-    return "" if line is None else (f"斜率 {s['slope']:+.3f}%/日，离{'买' if side == 'buy' else '卖'}线 {line:+.2f} 还远"
-                                    f"（慢速趋势，单日收盘到不了）")
+    return "" if line is None else (f"斜率 {s['slope']:+.3f}%/日，{'买' if side == 'buy' else '卖'}线 {line:+.3f}%/日，"
+                                    f"还差 {abs(line - s['slope']):.3f}（慢速趋势，通常要几周以上）")
 
 
 def _todo(r: dict) -> list[str]:
@@ -91,7 +91,7 @@ def _held_size(r: dict) -> str:
 def _skipped(a: dict) -> str:
     sell = a["side"] == "SELL"
     return (f"你 {a['skipped_on'][5:]} 选择不{'卖' if sell else '买'}；之后再{'跌' if sell else '涨'}也不会重复提醒，"
-            f"要等模型下一次重新发出{'卖出' if sell else '买入'}信号")
+            f"要等斜率先回到{'卖' if sell else '买'}线{'以上' if sell else '以下'}、再次{'下穿' if sell else '上穿'}时才再提醒")
 
 
 def _line(r: dict) -> str:

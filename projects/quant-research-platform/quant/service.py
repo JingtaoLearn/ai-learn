@@ -15,6 +15,7 @@ from .store import DEFAULT_RULE, Store
 
 log = logging.getLogger("quant")
 FAR = 0.10  # a line further than this from the close is not a next-day price: show how far the slope is instead
+RECENT = "2010-01-04"  # report cards also show the timing value without the 2008 crash
 ACTION_CN = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有", "WAIT": "观望"}
 
 
@@ -150,9 +151,11 @@ class Service:
             slope, pos = engine.single_positions(c, p, 0)
             t0 = engine.first_eligible(slope, 0) + 1
             args = (dates, o, c, pos, inst["buy_bps"], inst["sell_bps"], t0)
+            since = start_index(dates, RECENT)
             if len(self._evals) > 50:  # trial parameters from the what-if panel
                 self._evals.clear()
             self._evals[key] = {"timing": evaluate.timing(*args), "declines": evaluate.declines(*args),
+                                "recent": evaluate.timing(*args[:-1], since) if since > t0 else None,
                                 "default_rule": p.as_dict() == DEFAULT_RULE}
         return self._evals[key]
 

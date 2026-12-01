@@ -1,4 +1,4 @@
-"""Since the user started tracking: your actual result vs following the strategy vs holding still."""
+"""Since the user started tracking: your actual result vs following the strategy."""
 from __future__ import annotations
 
 import numpy as np
@@ -13,7 +13,7 @@ def _index_on_or_after(dates: list[str], day: str) -> int | None:
 def since_start(dates: list[str], open_: np.ndarray, close: np.ndarray, model_pos: np.ndarray,
                 trades: list[dict], k: float, buy_bps: float, sell_bps: float,
                 full_amount: float | None) -> dict | None:
-    """Three equity paths in the traded vehicle's money, all starting from the same capital N.
+    """Two equity paths in the traded vehicle's money, both starting from the same capital N.
 
     k converts signal prices (index points) to the vehicle (ETF); trades are in vehicle prices.
     Start = the latest declared state, or the first trade if nothing was declared.
@@ -55,9 +55,6 @@ def since_start(dates: list[str], open_: np.ndarray, close: np.ndarray, model_po
             j += 1
         actual.append(cash + qty * px[i])
 
-    # hold still: the starting holding, untouched
-    hold = [n - v0 + q0 * px[i] for i in span]
-
     # follow: start at your exposure, then the model's target from the next open
     x = v0 / n
     eq, follow = n, [n]
@@ -74,8 +71,8 @@ def since_start(dates: list[str], open_: np.ndarray, close: np.ndarray, model_po
 
     switches = [dates[i] for i in list(span)[1:] if model_pos[i] != model_pos[i - 1]]
     return {"start": dates[s], "days": len(span) - 1, "capital": n,
-            "actual": res(actual), "follow": res(follow), "hold": res(hold),
+            "actual": res(actual), "follow": res(follow),
             "dates": [dates[i] for i in span],
             "paths": {"actual": [round(v, 2) for v in actual], "follow": [round(v, 2) for v in follow],
-                      "hold": [round(v, 2) for v in hold]},
+},
             "model_switches": switches}

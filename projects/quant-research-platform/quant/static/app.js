@@ -38,7 +38,7 @@ function gauge(sig, inst) {
 }
 
 /* a slow trend cannot turn on one close: past this distance say how far the slope is instead of a price */
-const farTxt = (s, side) => s[`far_${side}`] == null ? "" : `斜率 ${sgn(s.slope)}%/日，离${side === "buy" ? "买" : "卖"}线 ${sgn(s[`far_${side}`], 2)} 还远（慢速趋势，单日收盘到不了）`;
+const farTxt = (s, side) => s[`far_${side}`] == null ? "" : `斜率 ${sgn(s.slope)}%/日，${side === "buy" ? "买" : "卖"}线 ${sgn(s[`far_${side}`])}%/日，还差 ${Math.abs(s[`far_${side}`] - s.slope).toFixed(3)}（慢速趋势，通常要几周以上）`;
 function myTrigger(it) {
   const { signal: s, me } = it, a = me.advice || {}, t = a.trigger;
   if (a.side && !a.dismissed) return `<div class="trigger"><span class="${a.action === "SELL" ? "down" : "up"}">建议${ADV[a.action]}：${why(it.instrument, s, a.action)}</span></div>`;
@@ -158,7 +158,7 @@ function adviceView(it) {
   const sell0 = a.side === "SELL";
   if (a.dismissed) {
     return { badge: `未跟随${sell0 ? "卖出" : "买入"}`, cls: "",
-      status: `你 ${a.skipped_on.slice(5)} 选择不${sell0 ? "卖" : "买"}；之后再${sell0 ? "跌" : "涨"}也不会重复提醒，要等模型下一次重新发出${sell0 ? "卖出" : "买入"}信号`,
+      status: `你 ${a.skipped_on.slice(5)} 选择不${sell0 ? "卖" : "买"}；之后再${sell0 ? "跌" : "涨"}也不会重复提醒，要等斜率先回到${sell0 ? "卖线以上、再次下穿" : "买线以下、再次上穿"}时才再提醒`,
       undo: { sym: i.symbol, signal_date: a.skipped_on, action: a.side } };
   }
   if (a.action !== "BUY" && a.action !== "SELL") return { badge: ADV[a.action], cls: "" };
@@ -179,44 +179,47 @@ function todos(items) {
 
 /* the rule's report card: timing value against luck, and what it did in the deepest falls (never vs buy & hold) */
 const tv = (x) => `${x >= 0 ? "+" : ""}${(x * 100).toFixed(1)}%/年`;
-function judge(t) {
-  const z = (t.value - t.luck_mean) / (t.luck_sd || 1);
-  return z >= 1.5 ? ["明显帮忙", "up"] : z <= -1.5 ? ["明显拖累", "down"] : ["看不出差别", "dim"];
+function judge(t) {  /* rank among 100 time-shifted copies of the rule's own positions */
+  return t.beat >= 0.95 ? ["高于运气范围", "up"] : t.beat <= 0.05 ? ["低于运气范围", "down"] : ["看不出差别", "dim"];
 }
 const PANEL = "71 个品种（指数、ETF、黄金、A 股和美股个股）的研究：这条默认规则 2010 年以来平均择时贡献约 +0.9%/年，" +
-  "2005–2010 年大熊市里约 +10%/年；平时作用小，价值在于躲开持续的深跌。";
+  "2005–2010 年（含 2008 大跌）约 +10%/年；平时作用小，价值在于躲开持续的深跌。证据偏弱，主要来自几次大跌（尤其 2008）。";
+const PRICE_INDEX = "指数为价格指数、发布前的历史是回溯计算的；大跌表里不含 ETF 分红（空仓期的现金利息也未计入）。";
 function declineRows(ds) {
   if (!ds?.length) return '<p class="note">数据期内没有 25% 以上的下跌。</p>';
-  return `<div class="xscroll"><table class="metrics"><thead><tr><th>大跌（高点 → 低点）</th><th>市场跌幅</th><th>规则同期</th><th>连同反弹到下一个高点：市场 / 规则</th></tr></thead><tbody>
-    ${ds.map((d) => `<tr><td>${d.peak} → ${d.trough}</td><td class="down">${pct(d.fall, 0)}</td><td class="${cls(d.rule_fall)}">${pct(d.rule_fall, 0)}</td>
-      <td>${pct(d.cycle, 0)} / <b class="${cls(d.rule_cycle - d.cycle)}">${pct(d.rule_cycle, 0)}</b> <span class="faint small">${d.rebound ? `至 ${d.rebound.slice(0, 7)}` : "反弹进行中"}</span></td></tr>`).join("")}</tbody></table></div>`;
+  return `<p class="small dim">最深的几次下跌里规则做了什么（看行为，不是收益证据）：</p>
+    <div class="xscroll"><table class="metrics"><thead><tr><th>大跌（高点 → 低点）</th><th>市场跌幅</th><th>按规则进出</th><th>连同反弹到下一个高点：市场 / 规则</th></tr></thead><tbody>
+    ${ds.map((d) => `<tr><td>${d.peak} → ${d.trough}</td><td class="down">${pct(d.fall, 0)}</td><td class="${cls(d.rule_fall)}">${d.rule_fall === 0 ? "全程空仓" : pct(d.rule_fall, 0)}</td>
+      <td>${pct(d.cycle, 0)} / <b class="${cls(d.rule_cycle - d.cycle)}">${pct(d.rule_cycle, 0)}</b> <span class="faint small">${d.rebound ? `至 ${d.rebound.slice(0, 7)}` : "高点未确认，算至今"}</span></td></tr>`).join("")}</tbody></table></div>`;
 }
-const EXPLAIN = "择时贡献＝在规则持有的那些日子里多赚（或少亏）的部分：对照是「同样的平均仓位、但不择时」，已扣成本，与从哪天开始算无关。" +
-  "「靠运气也常见」＝把规则自己的持仓节奏随机平移后的结果，单个标的的数字落在这个范围内就说明不了什么。";
+const EXPLAIN = "择时贡献＝在规则持有的那些日子里多赚（或少亏）的部分：对照是「同样的平均仓位、但不择时」，已扣成本；不依赖某个买入日，但取决于样本里有哪些年份（例如是否包含 2008）。" +
+  "运气范围＝把规则自己的持仓节奏在时间上平移 100 次的结果；胜过 95 次以上才算高于运气。";
 function evalBody(ev, i, note = true) {
   const t = ev?.timing;
   if (!t) return '<p class="note">历史数据不足两年，暂不评估。</p>';
   const [word, c] = judge(t);
   return `<div class="sc-cols">
-      <div><label>择时贡献（${t.from.slice(0, 4)} 起）</label><b class="${cls(t.value)}">${tv(t.value)}</b> <span class="${c}">${word}</span></div>
-      <div><label>靠运气也常见</label><span>${tv(t.luck_mean)}，上下约 ${(t.luck_sd * 100).toFixed(1)} 个点</span></div>
+      <div><label>择时贡献（${t.from.slice(0, 4)} 起）</label><b class="${cls(t.value)}">${tv(t.value)}</b> <span class="${c}">${word}</span>
+        <div class="small faint">胜过 ${Math.round(t.beat * 100)}/100 次运气平移</div></div>
+      <div><label>${ev.recent ? `${ev.recent.from.slice(0, 4)} 年起（不含 2008）` : "运气范围"}</label>${ev.recent
+        ? `<b class="${cls(ev.recent.value)}">${tv(ev.recent.value)}</b> <span class="${judge(ev.recent)[1]}">${judge(ev.recent)[0]}</span>`
+        : `<span>${tv(t.luck_mean)}，上下约 ${(t.luck_sd * 100).toFixed(1)} 个点</span>`}</div>
       <div><label>持仓时间 · 交易</label><span>${pct(t.exposure, 0).replace("+", "")} · ${t.trades_per_year.toFixed(1)} 次/年</span></div></div>
     ${declineRows(ev.declines)}
-    ${note ? `<p class="note">${EXPLAIN}${ev.default_rule ? PANEL : "这是你改过的参数，研究结论不适用于它。"}
-      ${i.unit === "点" ? "指数为价格指数，不含分红（你持有的 ETF 有分红，空仓期少拿的分红未计入）；指数发布前的历史是回溯计算的。" : ""}</p>` : ""}`;
+    ${note ? `<p class="note">${EXPLAIN}${ev.default_rule ? PANEL : "这是你改过的参数，研究结论不适用于它。"}${i.unit === "点" ? PRICE_INDEX : ""}</p>` : ""}`;
 }
 function scorecard(items) {
   const rows = items.filter((x) => x.ready && x.evaluation);
   return rows.map(({ instrument: i, evaluation: ev }) => {
-    const t = ev.timing, worst = (ev.declines || []).slice().sort((a, b) => a.fall - b.fall)[0];
+    const t = ev.timing, r = ev.recent, worst = (ev.declines || []).slice().sort((a, b) => a.fall - b.fall)[0];
     return `<details class="sc-row"><summary>
         <span class="sc-n">${esc(i.name)}</span>
-        <span class="sc-v">${t ? `${tv(t.value)} <span class="${judge(t)[1]}">${judge(t)[0]}</span>` : "—"}</span>
-        <span class="small dim">${worst ? `最深 ${pct(worst.fall, 0)} → 规则 ${pct(worst.rule_fall, 0)}` : ""}</span>
+        <span class="sc-v">${t ? `${tv(t.value)} <span class="${judge(t)[1]}">${judge(t)[0]}</span>${r ? ` · 2010 起 ${tv(r.value)}` : ""}` : "—"}</span>
+        <span class="small dim">${worst ? `最深 ${pct(worst.fall, 0)}，含反弹：市场 ${pct(worst.cycle, 0)} / 规则 ${pct(worst.rule_cycle, 0)}` : ""}</span>
         <span class="chip">${i.advice ? "提醒买卖" : "仅参考"}</span></summary>
       ${evalBody(ev, i, false)}
       <p class="small faint">${ev.default_rule ? "默认规则" : "你改过的参数"} · <a class="gold" href="#/s/${encodeURIComponent(i.symbol)}">看详情 →</a></p></details>`;
-  }).join("") + `<p class="note">点一行展开。${EXPLAIN}${PANEL}是否提醒买卖由你在每个标的的设置里决定。</p>`;
+  }).join("") + `<p class="note">点一行展开。${EXPLAIN}${PANEL}${PRICE_INDEX}是否提醒买卖由你在每个标的的设置里决定。</p>`;
 }
 
 /* since you started tracking: your real result vs following the signals vs holding still */
@@ -224,11 +227,10 @@ function sinceTotals(items) {
   const rows = items.filter((x) => x.ready && x.instrument.advice && x.me.since && x.me.since.days > 0);
   if (!rows.length) return "";
   const sum = (k) => rows.reduce((a, x) => a + x.me.since[k].pnl * x.me.fx, 0);
-  const act = sum("actual"), fol = sum("follow"), hold = sum("hold");
+  const act = sum("actual"), fol = sum("follow");
   return `<div class="since"><label>自登记以来（提醒买卖的 ${rows.length} 个标的）</label>
     <div><span>你的实际</span><b class="${cls(act)}">${smoney(act)}</b></div>
-    <div><span>完全跟随策略（按当前参数回算）</span><b class="${cls(fol)}">${smoney(fol)}</b></div>
-    <div><span>如果什么都不做（自你登记日起）</span><b class="${cls(hold)}">${smoney(hold)}</b></div></div>`;
+    <div><span>完全跟随策略（按当前参数回算）</span><b class="${cls(fol)}">${smoney(fol)}</b></div></div>`;
 }
 
 /* whole portfolio in CNY, then one row per position */
@@ -495,7 +497,8 @@ function adviceOnText(v) {
   if (me.tracked && me.held && !s.position) {
     const d = s.sell_cross;
     return `开启后会立即建议你卖出 ${fq(me.qty, i.hold_unit)}：模型${d ? ` ${d}（${lvl} ${px(at(d))}）起` : ""}已空仓，现在${lvl} ${px(s.close)}。`
-      + `${s.buy_trigger ? `之后收盘 ≥ ${px(s.buy_trigger)} 会再提示买回。` : ""}\n慢速趋势规则一年约交易一次，它的价值是躲开持续深跌，不是每次都对。确定开启？`;
+      + `${s.buy_trigger ? `之后收盘 ≥ ${px(s.buy_trigger)} 会再提示买回。` : `买回要等斜率回到买线 ${sgn(i.buy)}%/日以上，可能要几个月。`}`
+      + `\n规则卖出时通常已从高点跌了一段；这是按规则执行，不是预测还会跌。慢速趋势一年约交易一次，价值在躲开持续深跌，不是每次都对。确定开启？`;
   }
   if (me.tracked && !me.held && s.position) {
     const d = s.buy_cross;
@@ -507,14 +510,14 @@ function adviceOnText(v) {
 function sincePanel(v) {
   const { instrument: i, me } = v, x = me.since;
   if (!x) return "";
-  if (!x.days) return `<section class="panel"><h4>你的实际 vs 跟随策略 vs 什么都不做</h4><p class="note">从 ${x.start} 开始对比。登记后每过一个交易日更新一次。</p></section>`;
+  if (!x.days) return `<section class="panel"><h4>你的实际 vs 跟随策略</h4><p class="note">从 ${x.start} 开始对比。登记后每过一个交易日更新一次。</p></section>`;
   const cell = (label, r) => `<div class="pstat"><label>${label}</label><b class="${cls(r.pnl)}">${smoney(r.pnl, i.currency)}</b> <small class="${cls(r.pct)}">${pct(r.pct)}</small></div>`;
   const diff = x.actual.pnl - x.follow.pnl;
   const verdict = Math.abs(diff) < x.capital * 0.002 ? "你的操作和策略基本一致。"
     : diff > 0 ? `你没完全跟随策略，结果比跟随<b class="up">多赚 ${money(diff, i.currency)}</b>。`
     : `如果完全跟随策略，会比你现在<b class="up">多赚 ${money(-diff, i.currency)}</b>。`;
-  return `<section class="panel" id="sec-since"><h4>你的实际 vs 跟随策略 vs 什么都不做</h4>
-    <div class="pstats">${cell("你的实际", x.actual)}${cell("完全跟随策略（按当前参数回算）", x.follow)}${cell("什么都不做（自你登记日起）", x.hold)}</div>
+  return `<section class="panel" id="sec-since"><h4>你的实际 vs 跟随策略</h4>
+    <div class="pstats">${cell("你的实际", x.actual)}${cell("完全跟随策略（按当前参数回算）", x.follow)}</div>
     <p class="note">自 <b>${x.start}</b> 起 ${x.days} 个交易日，起始资金按 ${money(x.capital, i.currency)} 计。${verdict}${x.model_switches.length ? ` 期间模型切换 ${x.model_switches.length} 次（${x.model_switches.map((d) => d.slice(5)).join("、")}）。` : ""}</p>
     <div id="c-since" class="chart eq"></div></section>`;
 }
@@ -525,7 +528,6 @@ function drawSince(v) {
   const line = (vals, opts) => ch.addLineSeries({ priceLineVisible: false, ...opts }).setData(x.dates.map((t, k) => ({ time: t, value: vals[k] })));
   line(x.paths.actual, { color: UP, lineWidth: 2, title: "实际" });
   line(x.paths.follow, { color: GOLD, lineWidth: 2, title: "跟随" });
-  line(x.paths.hold, { color: DIM, lineWidth: 1, lineStyle: 2, title: "不动" });
   ch.timeScale().fitContent();
 }
 

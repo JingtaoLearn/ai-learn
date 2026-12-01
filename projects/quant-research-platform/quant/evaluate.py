@@ -34,8 +34,9 @@ def timing(dates: list[str], o: np.ndarray, c: np.ndarray, pos: np.ndarray, buy_
     k = np.random.default_rng(seed).integers(YEAR, n - YEAR, shifts)
     luck = value(np.stack([np.roll(p, s) for s in k], 1))
     held = p[1:-1].astype(float)
-    return {"from": dates[start], "value": float(value(p[:, None])[0]), "luck_mean": float(luck.mean()),
-            "luck_sd": float(luck.std()), "exposure": float(held.mean()),
+    v = float(value(p[:, None])[0])
+    return {"from": dates[start], "value": v, "luck_mean": float(luck.mean()), "luck_sd": float(luck.std()),
+            "beat": float((luck < v).mean()), "exposure": float(held.mean()),
             "trades_per_year": float(np.abs(np.diff(held)).sum() / 2 / (n / YEAR))}
 
 
