@@ -86,7 +86,7 @@ def latest_skips(store: Store, symbol: str) -> dict:
 def me(store: Store, inst: dict, signal: dict | None, fx: float = 1.0,
        total_capital: float | None = None, active: bool = True) -> dict:
     """User-facing state and advice for one instrument; prices are in the traded vehicle's units.
-    Inactive = timing has no out-of-sample support here: the model is shown, nothing is advised."""
+    Inactive = the owner keeps this instrument reference-only: the model is shown, nothing is advised."""
     trades = store.trades(inst["symbol"])
     led = ledger(trades)
     close = (signal or {}).get("close")

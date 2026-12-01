@@ -2,16 +2,17 @@ import importlib
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
 
+import numpy as np
 import pytest
 
-from quant import data, engine, messages, optimize
-from quant.service import Service, config_of, params_of, start_index
-from quant.store import Store
+from quant import data, engine, evaluate, messages
+from quant.service import Service, params_of, start_index
+from quant.store import DEFAULT_RULE, INSTRUMENTS, Store
 
 from .test_engine import synthetic
 
 
-def setup(tmp_path, monkeypatch, advice="on"):
+def setup(tmp_path, monkeypatch, advice=1):
     store = Store(tmp_path / "q.db")
     dates, open_, close = synthetic(600)
     bars = [{"date": d, "open": o, "high": max(o, c), "low": min(o, c), "close": c}
@@ -21,17 +22,6 @@ def setup(tmp_path, monkeypatch, advice="on"):
         store.update_instrument(inst["symbol"], start_date=dates[100], advice=advice)
     monkeypatch.setattr(data, "history", lambda provider, code: bars)
     return Service(store), dates, close
-
-
-def verdict_run(store, symbol, current, procedure="NONE", data_end="2026-11-30", objective="sharpe", recommended=None):
-    """A finished optimization on the instrument's live configuration, carrying only what gate() reads."""
-    v = lambda x: {"verdict": x, "s": {}, "bh": {}, "from": "2020-01-01"}
-    inst = store.instrument(symbol)
-    run = store.create_optimization(symbol, objective)
-    store.finish_optimization(run, "local", {
-        "current_params": config_of(inst), "data_end": data_end,
-        "recommended": recommended or params_of(inst).as_dict(),
-        "verdict": {"current": v(current), "procedure": v(procedure)}}, None)
 
 
 def test_daily_reports_each_session_once(tmp_path, monkeypatch):
@@ -51,69 +41,21 @@ def test_notice_comes_first_even_without_a_new_session(tmp_path, monkeypatch):
     assert "🔧 更正" in text
 
 
-def test_verdict_needs_the_aggregate_and_a_majority_of_folds():
-    m = lambda cagr, sh, mdd: {"cagr": cagr, "sharpe": sh, "max_drawdown": mdd}
-    fold = lambda s, b: {"strategy": s, "current": s, "buy_hold": b}
-    bh = m(0.10, 0.6, -0.40)
-    wf = lambda s, folds: {"strategy": s, "current": s, "buy_hold": bh, "folds": folds, "dates": ["2019-01-02"]}
-    good, bad = fold(m(0.1, 1.0, -0.1), m(0.1, 0.5, -0.3)), fold(m(0.0, 0.1, -0.4), m(0.1, 0.5, -0.3))
-    assert optimize.verdict(wf(m(0.12, 0.8, -0.20), [good] * 3 + [bad] * 2), "strategy")["verdict"] == "EDGE"
-    safe = fold(m(0.05, 0.3, -0.1), m(0.1, 0.5, -0.3))      # lower Sharpe, shallower drawdown
-    assert optimize.verdict(wf(m(0.12, 0.8, -0.20), [safe] * 3 + [bad] * 2), "strategy")["verdict"] == "SAFER"
-    assert optimize.verdict(wf(m(0.12, 0.8, -0.20), [good] * 2 + [bad] * 3), "strategy")["verdict"] == "NONE"
-    assert optimize.verdict(wf(m(0.07, 0.5, -0.20), [good] * 3 + [bad] * 2), "current")["verdict"] == "SAFER"
-    assert optimize.verdict(wf(m(0.03, 0.2, -0.38), [good] * 5), "strategy")["verdict"] == "NONE"
-
-
-def test_gate_flips_only_when_two_runs_on_new_data_agree(tmp_path, monkeypatch):
-    svc, _, _ = setup(tmp_path, monkeypatch, advice=None)
-    sym = "MSFT"
-    inst = lambda: svc.store.instrument(sym)
-    assert not svc.gate(inst())["active"]                                   # no evidence yet
-    verdict_run(svc.store, sym, "SAFER", data_end="2026-09-30")
-    g = svc.gate(inst())
-    assert g["active"] and g["basis"] == "current" and g["runs"] == 1        # first run decides alone
-    verdict_run(svc.store, sym, "NONE", data_end="2026-10-30")
-    assert svc.gate(inst())["active"] and svc.gate(inst())["pending"]       # one dissent changes nothing
-    verdict_run(svc.store, sym, "SAFER", data_end="2026-11-30")
-    assert svc.gate(inst())["active"] and not svc.gate(inst())["pending"]   # S, N, S: still on
-    verdict_run(svc.store, sym, "NONE", data_end="2026-12-30")
-    verdict_run(svc.store, sym, "NONE", data_end="2026-12-30")              # rerun on the same data
-    assert svc.gate(inst())["active"]                                       # ...is not a second confirmation
-    verdict_run(svc.store, sym, "NONE", data_end="2027-01-30")
-    assert not svc.gate(inst())["active"]                                   # two in a row on new data: off
-    verdict_run(svc.store, sym, "EDGE", data_end="2027-02-28", objective="calmar")
-    verdict_run(svc.store, sym, "EDGE", data_end="2027-03-30", objective="calmar")
-    assert not svc.gate(inst())["active"]                                   # other objectives never count
-
-
-def test_gate_judges_hand_picked_params_by_the_procedure_and_shows_overrides(tmp_path, monkeypatch):
-    svc, _, _ = setup(tmp_path, monkeypatch, advice=None)
-    sym = "MSFT"
-    inst = lambda: svc.store.instrument(sym)
-    svc.store.update_instrument(sym, params_origin="manual")
-    verdict_run(svc.store, sym, "EDGE", procedure="NONE")
-    assert svc.gate(inst())["basis"] == "procedure" and not svc.gate(inst())["active"]
-    svc.store.update_instrument(sym, advice="on")
-    g = svc.gate(inst())
-    assert g["active"] and not g["auto_active"]                             # override, shown as unvalidated
-    svc.store.update_instrument(sym, sell_bps=50)
-    assert svc.gate(inst())["stale"]                                        # costs are part of the evidence
-
-
-def test_saving_unchanged_parameters_changes_nothing(tmp_path, monkeypatch):
+def test_parameter_changes_are_logged_and_labelled(tmp_path, monkeypatch):
     svc, _, _ = setup(tmp_path, monkeypatch)
-    started = []
-    monkeypatch.setattr(svc, "start_optimization", lambda symbol: started.append(symbol))
-    svc.apply_params("601328", params_of(svc.store.instrument("601328")).as_dict())
-    assert svc.store.instrument("601328")["params_origin"] == "seed" and not started
-    assert not [e for e in svc.store.events("601328") if e["kind"] == "params"]
-    svc.apply_params("601328", {"window": 30, "ema": 5, "buy": 0.2, "sell": -0.2})
-    assert svc.store.instrument("601328")["params_origin"] == "manual" and started == ["601328"]
+    params = lambda: [e for e in svc.store.events("601328") if e["kind"] == "params"]
+    svc.set_params("601328", params_of(svc.store.instrument("601328")).as_dict())
+    assert svc.store.instrument("601328")["params_origin"] == "seed" and not params()
+    svc.set_params("601328", {"window": 30, "ema": 5, "buy": 0.2, "sell": -0.2})
+    assert svc.store.instrument("601328")["params_origin"] == "manual" and len(params()) == 1
+    svc.set_params("601328", DEFAULT_RULE)
+    assert svc.store.instrument("601328")["params_origin"] == "seed"
+    with pytest.raises(ValueError):
+        svc.set_params("601328", {"window": 30, "ema": 5, "buy": 0.0, "sell": 0.0})
 
 
 def test_reference_only_instruments_get_no_todo_and_no_alert(tmp_path, monkeypatch):
-    svc, _, _ = setup(tmp_path, monkeypatch, advice="off")
+    svc, _, _ = setup(tmp_path, monkeypatch, advice=0)
     monkeypatch.setattr(svc, "update_vehicle_prices", lambda force=False: None)
     sig = svc.view(svc.store.instrument("601328"), with_backtest=False)["signal"]
     against = "SELL" if not sig["position"] else "BUY"
@@ -130,8 +72,8 @@ def test_reference_only_instruments_get_no_todo_and_no_alert(tmp_path, monkeypat
 
 
 def test_pre_close_alert_fires_once_when_price_is_beyond_trigger(tmp_path, monkeypatch):
-    svc, dates, close = setup(tmp_path, monkeypatch, advice="off")
-    svc.store.update_instrument("AU9999", advice="on")
+    svc, dates, close = setup(tmp_path, monkeypatch, advice=0)
+    svc.store.update_instrument("AU9999", advice=1)
     inst = svc.store.instrument("AU9999")
     snap = engine.snapshot(close, params_of(inst), start_index(dates, inst["start_date"]))
     side, trigger = ("BUY", snap["buy_trigger"]) if snap["buy_trigger"] else ("SELL", snap["sell_trigger"])
@@ -144,11 +86,70 @@ def test_pre_close_alert_fires_once_when_price_is_beyond_trigger(tmp_path, monke
     alerts = svc.check_alerts(datetime.now(UTC))
     assert [(a["instrument"]["symbol"], a["side"]) for a in alerts] == [("AU9999", side)]
     text = messages.alerts(alerts)
-    assert "临近收盘" in text and "手动开启·未经验证" in text and "下一交易时段开盘" in text
+    assert "临近收盘" in text and "下一交易时段开盘" in text
     assert svc.check_alerts(datetime.now(UTC)) == []
     quote["prev_close"] = float(close[-2])                       # our last close is not the market's previous close
     svc.store.q("DELETE FROM events WHERE kind='close_alert'")
     assert svc.check_alerts(datetime.now(UTC)) == []
+
+
+def test_timing_value_is_zero_without_timing_and_large_with_foresight():
+    dates, open_, close = synthetic(1500)
+    t = lambda pos, bps=0: evaluate.timing(dates, open_, close, pos, bps, bps, 50)
+    assert abs(t(np.ones(len(close), bool))["value"]) < 1e-12            # always in: nothing gained by timing
+    up = np.zeros(len(close), bool)
+    up[:-1] = open_[1:] < close[1:]                                       # knows tomorrow's open-to-close move
+    seen = t(up, 5)
+    assert seen["value"] > 0.2 and seen["value"] > seen["luck_mean"] + 3 * seen["luck_sd"]
+    assert seen["trades_per_year"] > 50 and 0.3 < seen["exposure"] < 0.7
+    rng = np.random.default_rng(3)
+    coin = np.repeat(rng.random(len(close) // 50 + 1) < 0.5, 50)[:len(close)]
+    luck = t(coin, 5)
+    assert abs(luck["value"] - luck["luck_mean"]) < 3 * luck["luck_sd"]   # a coin is within its own luck band
+
+
+def test_declines_report_each_fall_with_its_rebound():
+    path = np.r_[np.linspace(100, 60, 50), np.linspace(60, 100, 50), np.linspace(100, 130, 50)]
+    dates = [(date(2020, 1, 1) + timedelta(days=i)).isoformat() for i in range(len(path))]
+    out_in_the_fall = (np.arange(len(path)) >= 60)                         # flat until the rebound is under way
+    [d] = evaluate.declines(dates, path, path, out_in_the_fall, 0, 0, 0)
+    assert d["peak"] == dates[0] and d["trough"] == dates[49] and d["rebound"] is None   # still rising: no new high yet
+    assert abs(d["fall"] + 0.4) < 1e-9 and d["rule_fall"] == 0
+    assert abs(d["cycle"] - 0.3) < 1e-9 and 0 < d["rule_cycle"] < 130 / 64 - 1            # missed part of the rebound
+    nested = np.r_[np.linspace(100, 70, 20), np.linspace(70, 90, 20), np.linspace(90, 60, 20), np.linspace(60, 80, 20)]
+    falls = evaluate.declines(dates[:80], nested, nested, np.zeros(80, bool), 0, 0, 0)
+    assert [round(d["fall"], 2) for d in falls] == [-0.3, -0.33]                          # falls inside an unrecovered one count
+
+
+def test_migration_moves_v2_databases_to_the_current_schema(tmp_path):
+    db = sqlite3.connect(tmp_path / "old.db")
+    db.executescript(INSTRUMENTS.replace("advice INTEGER NOT NULL DEFAULT 0 CHECK (advice IN (0, 1))", "advice TEXT") + ";"
+                     "CREATE TABLE optimizations (id INTEGER PRIMARY KEY, symbol TEXT, result TEXT);"
+                     "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, kind TEXT NOT NULL,"
+                     " date TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL,"
+                     " UNIQUE (symbol, kind, date, action));")
+    row = "INSERT INTO instruments (symbol, name, provider, code, market, currency, window, ema, buy, sell, start_date," \
+          " buy_bps, sell_bps, params_origin, advice) VALUES (?, 'x', 'yahoo', 'x', 'cn', 'CNY', ?, ?, ?, ?, '2010-01-04', 3, 3, ?, ?)"
+    db.execute(row, ("AU9999", 55, 1, 0.175, -0.275, "manual", "on"))
+    db.execute(row, ("601328", 20, 5, 0.2, -0.2, "seed", None))
+    db.execute(row, ("MSFT", 30, 3, 0.1, -0.1, "fitted", "off"))
+    db.execute("INSERT INTO optimizations (symbol, result) VALUES ('601328', '{}')")
+    db.commit()
+    db.close()
+    store = Store(tmp_path / "old.db")
+    inst = {i["symbol"]: i for i in store.instruments()}
+    assert {s: i["advice"] for s, i in inst.items()} == {"AU9999": 1, "601328": 0, "MSFT": 0}
+    assert params_of(inst["601328"]).as_dict() == DEFAULT_RULE and inst["601328"]["params_origin"] == "seed"
+    assert params_of(inst["AU9999"]).as_dict() == {"window": 55, "ema": 1, "buy": 0.175, "sell": -0.275}
+    assert inst["MSFT"]["params_origin"] == "manual" and inst["MSFT"]["window"] == 30
+    assert [e["symbol"] for e in store.events() if e["kind"] == "params"] == ["601328"]
+    assert not store.q("SELECT name FROM sqlite_master WHERE name IN ('optimizations', 'instruments_old')")
+    fresh = Store(tmp_path / "fresh.db")
+    shape = lambda s: [(c["name"], c["type"], c["notnull"], c["dflt_value"]) for c in s.q("PRAGMA table_info(instruments)")]
+    assert shape(store) == shape(fresh)
+    assert store.q("PRAGMA user_version") == fresh.q("PRAGMA user_version") == [{"user_version": 1}]
+    Store(tmp_path / "old.db")                                              # reopening is a no-op
+    assert len([e for e in store.events() if e["kind"] == "params"]) == 1
 
 
 def test_closing_window_is_the_last_twenty_minutes():
@@ -281,3 +282,17 @@ def test_jobs_are_tunnel_only_and_backup_is_a_database(client, tmp_path):
     (tmp_path / "copy.db").write_bytes(r.content)
     names = {n for (n,) in sqlite3.connect(tmp_path / "copy.db").execute("SELECT symbol FROM instruments")}
     assert "000510" in names and "000905" not in names
+
+
+def test_rule_and_advice_are_set_through_patch(client):
+    r = client.patch("/api/instruments/601328", json={"window": 120, "ema": 5, "buy": 0.05, "sell": -0.05},
+                     headers={"x-quant": "1"})
+    assert r.status_code == 200
+    detail = client.patch("/api/instruments/601328", json={"window": 120}, headers={"x-quant": "1"})
+    assert detail.status_code == 400
+    assert client.patch("/api/instruments/601328", json={"advice": True}, headers={"x-quant": "1"}).status_code == 200
+    import quant.app
+    inst = quant.app.svc.store.instrument("601328")
+    assert (inst["window"], inst["params_origin"], inst["advice"]) == (120, "manual", 1)
+    for path in ("/api/instruments/601328/optimize", "/api/instruments/601328/apply", "/api/jobs/revalidate"):
+        assert client.post(path, json={}, headers={"x-quant": "1"}).status_code in (404, 405)

@@ -1,22 +1,20 @@
-"""Orchestration: refresh data, views, verdict gating, daily signals, pre-close alerts, optimization."""
+"""Orchestration: refresh data, views, rule evaluation, daily signals, pre-close alerts."""
 from __future__ import annotations
 
-import itertools
 import logging
 import math
 import os
-import threading
 import time
 from datetime import UTC, datetime
 
-import httpx
 import numpy as np
 
-from . import backtest, compare, data, engine, optimize, portfolio
+from . import backtest, compare, data, engine, evaluate, portfolio
 from .engine import Params
-from .store import Store
+from .store import DEFAULT_RULE, Store
 
 log = logging.getLogger("quant")
+FAR = 0.10  # a line further than this from the close is not a next-day price: show how far the slope is instead
 ACTION_CN = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有", "WAIT": "观望"}
 
 
@@ -24,22 +22,15 @@ def params_of(inst: dict) -> Params:
     return Params(int(inst["window"]), int(inst["ema"]), float(inst["buy"]), float(inst["sell"]))
 
 
-def config_of(inst: dict) -> dict:
-    """Everything an out-of-sample verdict depends on: parameters, sample start, costs."""
-    return {**params_of(inst).as_dict(), "start_date": inst["start_date"],
-            "buy_bps": float(inst["buy_bps"]), "sell_bps": float(inst["sell_bps"])}
-
-
 def start_index(dates: list[str], start: str) -> int:
     return next((i for i, d in enumerate(dates) if d >= start), len(dates))
 
 
 class Service:
-    def __init__(self, store: Store, worker_url: str | None = None, worker_token: str | None = None):
+    def __init__(self, store: Store):
         self.store = store
-        self.worker_url = worker_url
-        self.worker_token = worker_token
         self._prices_at = 0.0
+        self._evals: dict = {}
 
     # live prices of what the user actually holds (ETFs etc.) and USD/CNY, throttled
     def update_vehicle_prices(self, force: bool = False) -> None:
@@ -108,10 +99,13 @@ class Service:
                     provisional=bool(bars[-1]["provisional"]),
                     buy_cross=dates[snap["buy_cross_index"]] if snap["buy_cross_index"] is not None else None,
                     sell_cross=dates[snap["sell_cross_index"]] if snap["sell_cross_index"] is not None else None)
-        gate = self.gate(inst)
-        out = {"instrument": inst, "ready": True, "signal": snap, "gate": gate, "me": self.me(inst, snap, c, gate)}
+        for side, line in (("buy", p.buy), ("sell", p.sell)):
+            far = snap[f"{side}_line_price"] and abs(snap[f"{side}_line_price"] / c[-1] - 1) > FAR
+            snap[f"far_{side}"] = line if far else None
+            if far:
+                snap[f"{side}_line_price"] = snap[f"{side}_trigger"] = None
+        out = {"instrument": inst, "ready": True, "signal": snap, "me": self.me(inst, snap, c)}
         _, model_pos = engine.single_positions(c, p, si)
-        out["score"] = self.score(inst, o, c, model_pos, si, out["me"])
         out["me"]["since"] = compare.since_start(
             dates, o, c, model_pos, out["me"]["trades"], out["me"]["vehicle_ratio"],
             inst["buy_bps"], inst["sell_bps"], out["me"]["full_amount"])
@@ -130,13 +124,12 @@ class Service:
             )
         return out
 
-    def me(self, inst: dict, snap: dict, close: np.ndarray, gate: dict) -> dict:
-        m = portfolio.me(self.store, inst, snap, self.fx(inst), self.total_capital(), gate["active"])
+    def me(self, inst: dict, snap: dict, close: np.ndarray) -> dict:
+        m = portfolio.me(self.store, inst, snap, self.fx(inst), self.total_capital(), bool(inst["advice"]))
         # Scale signal-instrument prices (index points) to the traded vehicle (ETF price).
         k = inst["hold_price"] / snap["close"] if inst["hold_code"] and inst["hold_price"] else 1.0
         m["vehicle_ratio"] = k
         adv = m.get("advice") or {}
-        adv["manual"] = gate["active"] and not gate["auto_active"]  # advising only because the user switched it on
         # Whipsaw: the model's opposite line is within one typical daily move of today's close.
         other = {"SELL": snap["buy_line_price"], "BUY": snap["sell_line_price"]}.get(adv.get("action"))
         if other and len(close) > 21:
@@ -145,44 +138,23 @@ class Service:
                 adv["whipsaw"] = {"price": other, "dist": other / snap["close"] - 1}
         return m
 
-    # out-of-sample evidence for the live parameters
-    def gate(self, inst: dict) -> dict:
-        """Out-of-sample verdict for the live configuration. Advice switches only when two runs on different data
-        in a row agree (the first run decides alone); a single dissent keeps the current state."""
-        live = config_of(inst)
-        same = lambda c: c and c.get("start_date") == live["start_date"] and all(
-            abs(float(c[k]) - float(live[k])) < 1e-9 for k in live if k != "start_date")
-        runs = self.store.verdict_runs(inst["symbol"], 12)  # about a year of monthly runs
-        match = [r for r in runs if same(r["current_params"])]
-        seen, use = set(), []
-        for r in match or runs:  # newest first; a rerun on the same data is not a new confirmation
-            if r["data_end"] not in seen:
-                seen.add(r["data_end"])
-                use.append(r)
-        key = "current" if inst["params_origin"] == "seed" else "procedure"
-        helps = [r["verdict"][key]["verdict"] in ("EDGE", "SAFER") for r in reversed(use)]  # oldest first
-        state = bool(helps) and helps[0]
-        for a, b in itertools.pairwise(helps):
-            if a == b:
-                state = b
-        advice = inst.get("advice")
-        return {"verdict": use[0]["verdict"][key] if use else None, "basis": key, "runs": len(helps),
-                "stale": bool(runs) and not match, "pending": bool(helps) and helps[-1] != state,
-                "auto_active": state, "active": advice == "on" or (advice is None and state), "advice": advice}
-
-    def score(self, inst: dict, o, c, pos, si: int, me: dict) -> dict:
-        """Strategy report card: last year and whole backtest vs buy & hold (the verdict lives in gate())."""
-        r = backtest.daily_returns(o[si:], c[si:], pos[si:], inst["buy_bps"], inst["sell_bps"])
-        bh = np.zeros(len(r))
-        bh[1:] = c[si + 1:] / c[si:-1] - 1
-        y = slice(max(len(r) - 252, 0), None)
-        out = {"y1": {"strategy": float(np.prod(1 + r[y]) - 1), "hold": float(np.prod(1 + bh[y]) - 1),
-                      "strategy_mdd": backtest._mdd(r[y]), "hold_mdd": backtest._mdd(bh[y])},
-               "all": {"strategy": backtest.metrics(r), "hold": backtest.metrics(bh), "since": inst["start_date"]}}
-        if me.get("full_amount"):  # the same percentages in your money
-            out["y1"]["strategy_amount"] = out["y1"]["strategy"] * me["full_amount"]
-            out["y1"]["hold_amount"] = out["y1"]["hold"] * me["full_amount"]
-        return out
+    def evaluation(self, inst: dict) -> dict | None:
+        """Timing value with its luck band and the deepest falls, over all history after the trend warm-up.
+        Heavy (100 shifted paths), so cached per data day, parameters and costs; never used by jobs."""
+        _, dates, o, c = self._arrays(inst["symbol"])
+        p = params_of(inst)
+        key = (inst["symbol"], dates[-1] if dates else None, *p.as_dict().values(), inst["buy_bps"], inst["sell_bps"])
+        if key not in self._evals:
+            if len(c) < p.window + 3:
+                return None
+            slope, pos = engine.single_positions(c, p, 0)
+            t0 = engine.first_eligible(slope, 0) + 1
+            args = (dates, o, c, pos, inst["buy_bps"], inst["sell_bps"], t0)
+            if len(self._evals) > 50:  # trial parameters from the what-if panel
+                self._evals.clear()
+            self._evals[key] = {"timing": evaluate.timing(*args), "declines": evaluate.declines(*args),
+                                "default_rule": p.as_dict() == DEFAULT_RULE}
+        return self._evals[key]
 
     def declare_state(self, symbol: str, qty: float, cost: float | None, position_pct: float | None,
                       date: str | None) -> None:
@@ -227,6 +199,7 @@ class Service:
             if v["ready"]:
                 _, dates, _, c = self._arrays(inst["symbol"])
                 v["spark"] = [round(float(x), 4) for x in c[-120:]]
+                v["evaluation"] = self.evaluation(inst)
             out.append(v)
         return out
 
@@ -287,14 +260,13 @@ class Service:
         due = []
         for inst in self.store.instruments(enabled_only=True):
             session = data.closing_session(inst["market"], now)
-            gate = self.gate(inst) if session else None
-            if gate and gate["active"]:
-                due.append((inst, session, gate))
+            if session and inst["advice"]:
+                due.append((inst, session))
         if not due or not data.is_cn_trading_day(due[0][1]):
             return []
-        quotes = data.quotes([data.sina_code(i["provider"], i["code"]) for i, _, _ in due])
+        quotes = data.quotes([data.sina_code(i["provider"], i["code"]) for i, _ in due])
         alerts = []
-        for inst, session, gate in due:
+        for inst, session in due:
             q = quotes.get(data.sina_code(inst["provider"], inst["code"]))
             _, dates, _, c = self._arrays(inst["symbol"], upto=session)
             p = params_of(inst)
@@ -317,80 +289,21 @@ class Service:
                               "threshold": p.buy if side == "BUY" else p.sell,
                               "held_qty": led["qty"] if tracked else None}
                     if self.store.add_event(inst["symbol"], "close_alert", session, side, detail):
-                        alerts.append({"instrument": inst, "side": side, "manual": not gate["auto_active"], **detail})
+                        alerts.append({"instrument": inst, "side": side, **detail})
         return alerts
 
-    # optimization (training VM first, local fallback)
-    def start_optimization(self, symbol: str) -> int:
-        run_id = self.store.create_optimization(symbol, "sharpe")
-        threading.Thread(target=self._optimize, args=(run_id, symbol), daemon=True).start()
-        return run_id
-
-    def _optimize(self, run_id: int, symbol: str, worker_timeout: float = 120) -> None:
-        inst = self.store.instrument(symbol)
-        _, dates, o, c = self._arrays(symbol)
-        job = {"dates": dates, "open_": o.tolist(), "close": c.tolist(),
-               "start_index": start_index(dates, inst["start_date"]),
-               "buy_bps": inst["buy_bps"], "sell_bps": inst["sell_bps"],
-               "objective": "sharpe", "current": params_of(inst).as_dict()}
-        config = config_of(inst)
-        runner = "local"
-        try:
-            if self.worker_url:
-                try:
-                    self.store.set_optimization_status(run_id, "running", "feng")
-                    r = httpx.post(f"{self.worker_url}/optimize", json=job, timeout=worker_timeout,
-                                   headers={"Authorization": f"Bearer {self.worker_token}"})
-                    r.raise_for_status()
-                    self.store.finish_optimization(run_id, "feng", self._with_verdict(r.json(), dates, config), None)
-                    return
-                except httpx.HTTPError as exc:
-                    log.warning("training worker unavailable, running locally: %s", exc)
-            self.store.set_optimization_status(run_id, "running", runner)
-            self.store.finish_optimization(run_id, runner, self._with_verdict(optimize.run(**job), dates, config), None)
-        except Exception as exc:
-            log.exception("optimization %s failed", run_id)
-            self.store.finish_optimization(run_id, runner, None, str(exc)[:500])
-
-    @staticmethod
-    def _with_verdict(result: dict, dates: list[str], config: dict) -> dict:
-        wf = result["walk_forward"]
-        return {**result, "current_params": config, "data_end": dates[-1],
-                "verdict": {"current": optimize.verdict(wf, "current"), "procedure": optimize.verdict(wf, "strategy")}}
-
-    def revalidate(self) -> list[dict]:
-        """Fresh walk-forward for every enabled instrument; returns those whose advice switched on/off or failed."""
-        self.refresh_all()
-        changes = []
-        for inst in self.store.instruments(enabled_only=True):
-            before = self.gate(inst)
-            run_id = self.store.create_optimization(inst["symbol"], "sharpe")
-            self._optimize(run_id, inst["symbol"], worker_timeout=60)  # 5 instruments must fit the cron timeout
-            run = self.store.q("SELECT status, error FROM optimizations WHERE id=?", (run_id,))[0]
-            after = self.gate(inst)
-            if run["status"] != "done":
-                changes.append({"instrument": inst, "error": run["error"]})
-            elif after["auto_active"] != before["auto_active"]:
-                changes.append({"instrument": inst, "auto_active": after["auto_active"], "active": after["active"],
-                                "verdict": after["verdict"], "runs": after["runs"]})
-        return changes
-
-    def apply_params(self, symbol: str, params: dict) -> None:
+    def set_params(self, symbol: str, params: dict) -> None:
         p = Params(int(params["window"]), int(params["ema"]), float(params["buy"]), float(params["sell"]))
         if not (2 <= p.window <= 500 and 1 <= p.ema <= 100 and p.buy > p.sell):
             raise ValueError("invalid parameters")
         old = params_of(self.store.instrument(symbol)).as_dict()
         if old == p.as_dict():
             return
-        runs = self.store.verdict_runs(symbol, 1)
-        origin = "fitted" if runs and runs[0]["recommended"] == p.as_dict() else "manual"
+        origin = "seed" if p.as_dict() == DEFAULT_RULE else "manual"
         self.store.update_instrument(symbol, **p.as_dict(), params_origin=origin)
         self.store.add_event(symbol, "params", datetime.now(UTC).isoformat(timespec="seconds"),
                              "UPDATE", {"from": old, "to": p.as_dict(), "origin": origin})
-        self.start_optimization(symbol)  # evidence for the new parameters
 
 
 def from_env() -> Service:
-    store = Store(os.environ.get("QUANT_DB", "/data/quant.db"))
-    return Service(store, os.environ.get("QUANT_WORKER_URL") or None,
-                   os.environ.get("QUANT_WORKER_TOKEN") or None)
+    return Service(Store(os.environ.get("QUANT_DB", "/data/quant.db")))

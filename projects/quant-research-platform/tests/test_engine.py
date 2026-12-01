@@ -3,7 +3,7 @@ from datetime import date, timedelta
 import numpy as np
 import pytest
 
-from quant import backtest, engine, optimize
+from quant import backtest, engine
 from quant.engine import Params
 
 from . import reference_v1 as v1
@@ -67,12 +67,3 @@ def test_vectorised_positions_equal_single_runs():
         _, one = engine.single_positions(close, Params(25, 3, buys[k], sells[k]), 50)
         assert (many[:, k] == one).all()
 
-
-def test_optimizer_walk_forward_shape():
-    dates, open_, close = synthetic(1200)
-    grid = {"window": [15, 30], "ema": [1, 3], "buy": [0.05, 0.15], "sell": [-0.05, -0.15]}
-    res = optimize.run(dates, open_.tolist(), close.tolist(), 100, 5, 5, grid, "sharpe", 4,
-                       {"window": 20, "ema": 5, "buy": 0.2, "sell": -0.2})
-    assert res["combos"] == 16 and len(res["walk_forward"]["folds"]) == 4
-    assert len(res["walk_forward"]["equity"]) == len(res["walk_forward"]["dates"])
-    assert res["recommended"]["window"] in (15, 30)

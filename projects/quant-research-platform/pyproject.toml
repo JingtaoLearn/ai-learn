@@ -1,7 +1,7 @@
 [project]
 name = "quant-signal"
-version = "2.0.0"
-description = "Trend-following buy/sell signals with backtest, walk-forward optimization and Feishu alerts"
+version = "3.0.0"
+description = "Trend-following buy/sell signals with an honest timing evaluation and Feishu alerts"
 requires-python = ">=3.12"
 dependencies = [
   "numpy>=2.1",
