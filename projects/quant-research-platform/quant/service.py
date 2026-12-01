@@ -1,6 +1,7 @@
-"""Orchestration: refresh data, compute views, daily signals, intraday alerts, optimization."""
+"""Orchestration: refresh data, views, verdict gating, daily signals, pre-close alerts, optimization."""
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import os
@@ -21,6 +22,12 @@ ACTION_CN = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有", "WAIT": "观�
 
 def params_of(inst: dict) -> Params:
     return Params(int(inst["window"]), int(inst["ema"]), float(inst["buy"]), float(inst["sell"]))
+
+
+def config_of(inst: dict) -> dict:
+    """Everything an out-of-sample verdict depends on: parameters, sample start, costs."""
+    return {**params_of(inst).as_dict(), "start_date": inst["start_date"],
+            "buy_bps": float(inst["buy_bps"]), "sell_bps": float(inst["sell_bps"])}
 
 
 def start_index(dates: list[str], start: str) -> int:
@@ -101,7 +108,8 @@ class Service:
                     provisional=bool(bars[-1]["provisional"]),
                     buy_cross=dates[snap["buy_cross_index"]] if snap["buy_cross_index"] is not None else None,
                     sell_cross=dates[snap["sell_cross_index"]] if snap["sell_cross_index"] is not None else None)
-        out = {"instrument": inst, "ready": True, "signal": snap, "me": self.me(inst, snap, bars)}
+        gate = self.gate(inst)
+        out = {"instrument": inst, "ready": True, "signal": snap, "gate": gate, "me": self.me(inst, snap, c, gate)}
         _, model_pos = engine.single_positions(c, p, si)
         out["score"] = self.score(inst, o, c, model_pos, si, out["me"])
         out["me"]["since"] = compare.since_start(
@@ -122,15 +130,48 @@ class Service:
             )
         return out
 
-    def me(self, inst: dict, snap: dict, bars: list[dict]) -> dict:
-        m = portfolio.me(self.store, inst, snap, self.fx(inst), self.total_capital())
+    def me(self, inst: dict, snap: dict, close: np.ndarray, gate: dict) -> dict:
+        m = portfolio.me(self.store, inst, snap, self.fx(inst), self.total_capital(), gate["active"])
         # Scale signal-instrument prices (index points) to the traded vehicle (ETF price).
         k = inst["hold_price"] / snap["close"] if inst["hold_code"] and inst["hold_price"] else 1.0
         m["vehicle_ratio"] = k
+        adv = m.get("advice") or {}
+        adv["manual"] = gate["active"] and not gate["auto_active"]  # advising only because the user switched it on
+        # Whipsaw: the model's opposite line is within one typical daily move of today's close.
+        other = {"SELL": snap["buy_line_price"], "BUY": snap["sell_line_price"]}.get(adv.get("action"))
+        if other and len(close) > 21:
+            sigma = float(np.std(np.diff(np.log(close[-21:]))))
+            if abs(math.log(other / snap["close"])) <= sigma:
+                adv["whipsaw"] = {"price": other, "dist": other / snap["close"] - 1}
         return m
 
+    # out-of-sample evidence for the live parameters
+    def gate(self, inst: dict) -> dict:
+        """Out-of-sample verdict for the live configuration. Advice switches only when two runs on different data
+        in a row agree (the first run decides alone); a single dissent keeps the current state."""
+        live = config_of(inst)
+        same = lambda c: c and c.get("start_date") == live["start_date"] and all(
+            abs(float(c[k]) - float(live[k])) < 1e-9 for k in live if k != "start_date")
+        runs = self.store.verdict_runs(inst["symbol"], 12)  # about a year of monthly runs
+        match = [r for r in runs if same(r["current_params"])]
+        seen, use = set(), []
+        for r in match or runs:  # newest first; a rerun on the same data is not a new confirmation
+            if r["data_end"] not in seen:
+                seen.add(r["data_end"])
+                use.append(r)
+        key = "current" if inst["params_origin"] == "seed" else "procedure"
+        helps = [r["verdict"][key]["verdict"] in ("EDGE", "SAFER") for r in reversed(use)]  # oldest first
+        state = bool(helps) and helps[0]
+        for a, b in itertools.pairwise(helps):
+            if a == b:
+                state = b
+        advice = inst.get("advice")
+        return {"verdict": use[0]["verdict"][key] if use else None, "basis": key, "runs": len(helps),
+                "stale": bool(runs) and not match, "pending": bool(helps) and helps[-1] != state,
+                "auto_active": state, "active": advice == "on" or (advice is None and state), "advice": advice}
+
     def score(self, inst: dict, o, c, pos, si: int, me: dict) -> dict:
-        """Strategy report card: last year and whole backtest vs buy & hold, plus the OOS verdict."""
+        """Strategy report card: last year and whole backtest vs buy & hold (the verdict lives in gate())."""
         r = backtest.daily_returns(o[si:], c[si:], pos[si:], inst["buy_bps"], inst["sell_bps"])
         bh = np.zeros(len(r))
         bh[1:] = c[si + 1:] / c[si:-1] - 1
@@ -141,13 +182,6 @@ class Service:
         if me.get("full_amount"):  # the same percentages in your money
             out["y1"]["strategy_amount"] = out["y1"]["strategy"] * me["full_amount"]
             out["y1"]["hold_amount"] = out["y1"]["hold"] * me["full_amount"]
-        done = next((x for x in self.store.optimizations(inst["symbol"], 5) if x["status"] == "done"), None)
-        if done:
-            wf = done["result"]["walk_forward"]
-            st, bhm = wf["strategy"], wf["buy_hold"]
-            verdict = ("EDGE" if st["sharpe"] > bhm["sharpe"]
-                       else "SAFER" if st["max_drawdown"] > bhm["max_drawdown"] else "NONE")
-            out["oos"] = {"verdict": verdict, "strategy": st, "hold": bhm, "from": wf["dates"][0]}
         return out
 
     def declare_state(self, symbol: str, qty: float, cost: float | None, position_pct: float | None,
@@ -197,10 +231,18 @@ class Service:
         return out
 
     # daily signal after the close
-    def daily(self, markets: list[str], refresh: bool = True) -> list[dict]:
-        today_cn = datetime.now(data.CN).date().isoformat()
+    def daily(self, markets: list[str], refresh: bool = True, dry: bool = False) -> list[dict]:
+        """One result per enabled instrument; `new` marks sessions not reported before (dry: all, nothing written)."""
+        now_cn = datetime.now(data.CN)
+        today = now_cn.date().isoformat()
+        trading = None  # unknown unless checked: a failed calendar lookup never marks anything stale
         if refresh:
             self.update_vehicle_prices(force=True)
+            if {"cn", "sge"} & set(markets):
+                try:
+                    trading = data.is_cn_trading_day(today)
+                except Exception as exc:
+                    log.warning("trading-day check failed: %s", exc)
         results = []
         for inst in self.store.instruments(enabled_only=True):
             if inst["market"] not in markets:
@@ -208,7 +250,8 @@ class Service:
             if refresh:
                 try:
                     self.refresh(inst)
-                    self._append_live_close(inst, today_cn)
+                    if trading and not dry:
+                        self._append_live_close(inst, today)
                 except Exception as exc:
                     results.append({"instrument": inst, "error": str(exc)})
                     continue
@@ -216,7 +259,10 @@ class Service:
             if not v["ready"]:
                 continue
             s = v["signal"]
-            new = self.store.add_event(inst["symbol"], "signal", s["date"], s["action"], s)
+            if trading and not dry and inst["market"] in ("cn", "sge") and s["date"] < today:
+                results.append({**v, "stale": True, "retry": now_cn.hour < 16})
+                continue
+            new = True if dry else self.store.add_event(inst["symbol"], "signal", s["date"], s["action"], s)
             results.append({**v, "new": new})
         return results
 
@@ -225,7 +271,7 @@ class Service:
         if inst["provider"] != "sina_gold":
             return
         bars = self.store.bars(inst["symbol"])
-        if bars and bars[-1]["date"] >= today or not data.is_cn_trading_day(today):
+        if bars and bars[-1]["date"] >= today:
             return
         q = data.quotes([data.sina_code(inst["provider"], inst["code"])])
         q = next(iter(q.values()), None)
@@ -234,24 +280,28 @@ class Service:
                          "low": q["low"], "close": q["price"], "volume": 0, "provisional": 1})
             self.store.replace_bars(inst["symbol"], bars)
 
-    # intraday alerts
+    # pre-close alerts
     def check_alerts(self, now: datetime | None = None) -> list[dict]:
+        """In the last minutes before the close: is the live price already beyond tomorrow's trigger?"""
         now = now or datetime.now(UTC)
-        live = []
+        due = []
         for inst in self.store.instruments(enabled_only=True):
-            is_live, session = data.market_now(inst["market"], now)
-            if is_live:
-                live.append((inst, session))
-        if not live:
+            session = data.closing_session(inst["market"], now)
+            gate = self.gate(inst) if session else None
+            if gate and gate["active"]:
+                due.append((inst, session, gate))
+        if not due or not data.is_cn_trading_day(due[0][1]):
             return []
-        quotes = data.quotes([data.sina_code(i["provider"], i["code"]) for i, _ in live])
+        quotes = data.quotes([data.sina_code(i["provider"], i["code"]) for i, _, _ in due])
         alerts = []
-        for inst, session in live:
+        for inst, session, gate in due:
             q = quotes.get(data.sina_code(inst["provider"], inst["code"]))
             _, dates, _, c = self._arrays(inst["symbol"], upto=session)
             p = params_of(inst)
             if not q or q["price"] <= 0 or len(c) < p.window + 3:
                 continue
+            if not q.get("prev_close") or abs(c[-1] / q["prev_close"] - 1) > 0.003:
+                continue  # stored last close is not the market's previous close: the trigger would be stale
             snap = engine.snapshot(c, p, start_index(dates, inst["start_date"]))
             price = q["price"]
             # Known holdings: watch only the line on your side (holders: sell line, flat: buy line).
@@ -260,56 +310,84 @@ class Service:
             held = led["qty"] > 0
             buy_t = (snap["buy_line_price"] if not held else None) if tracked else snap["buy_trigger"]
             sell_t = (snap["sell_line_price"] if held else None) if tracked else snap["sell_trigger"]
-            for side, trigger, hit in (("BUY", buy_t, lambda t: price >= t),
-                                       ("SELL", sell_t, lambda t: price <= t)):
-                if trigger and hit(trigger):
+            for side, trigger in (("BUY", buy_t), ("SELL", sell_t)):
+                if trigger and (price >= trigger if side == "BUY" else price <= trigger):
                     detail = {"price": price, "trigger": trigger, "prev_close": float(c[-1]),
                               "slope_if_close": engine.projected_slope(c, p, price),
                               "threshold": p.buy if side == "BUY" else p.sell,
                               "held_qty": led["qty"] if tracked else None}
-                    if self.store.add_event(inst["symbol"], "alert", session, side, detail):
-                        alerts.append({"instrument": inst, "side": side, **detail})
+                    if self.store.add_event(inst["symbol"], "close_alert", session, side, detail):
+                        alerts.append({"instrument": inst, "side": side, "manual": not gate["auto_active"], **detail})
         return alerts
 
     # optimization (training VM first, local fallback)
-    def start_optimization(self, symbol: str, objective: str = "sharpe") -> int:
-        run_id = self.store.create_optimization(symbol, objective)
-        threading.Thread(target=self._optimize, args=(run_id, symbol, objective), daemon=True).start()
+    def start_optimization(self, symbol: str) -> int:
+        run_id = self.store.create_optimization(symbol, "sharpe")
+        threading.Thread(target=self._optimize, args=(run_id, symbol), daemon=True).start()
         return run_id
 
-    def _optimize(self, run_id: int, symbol: str, objective: str) -> None:
+    def _optimize(self, run_id: int, symbol: str, worker_timeout: float = 120) -> None:
         inst = self.store.instrument(symbol)
         _, dates, o, c = self._arrays(symbol)
         job = {"dates": dates, "open_": o.tolist(), "close": c.tolist(),
                "start_index": start_index(dates, inst["start_date"]),
                "buy_bps": inst["buy_bps"], "sell_bps": inst["sell_bps"],
-               "objective": objective, "current": params_of(inst).as_dict()}
+               "objective": "sharpe", "current": params_of(inst).as_dict()}
+        config = config_of(inst)
         runner = "local"
         try:
             if self.worker_url:
                 try:
                     self.store.set_optimization_status(run_id, "running", "feng")
-                    r = httpx.post(f"{self.worker_url}/optimize", json=job, timeout=900,
+                    r = httpx.post(f"{self.worker_url}/optimize", json=job, timeout=worker_timeout,
                                    headers={"Authorization": f"Bearer {self.worker_token}"})
                     r.raise_for_status()
-                    self.store.finish_optimization(run_id, "feng", r.json(), None)
+                    self.store.finish_optimization(run_id, "feng", self._with_verdict(r.json(), dates, config), None)
                     return
                 except httpx.HTTPError as exc:
                     log.warning("training worker unavailable, running locally: %s", exc)
             self.store.set_optimization_status(run_id, "running", runner)
-            self.store.finish_optimization(run_id, runner, optimize.run(**job), None)
+            self.store.finish_optimization(run_id, runner, self._with_verdict(optimize.run(**job), dates, config), None)
         except Exception as exc:
             log.exception("optimization %s failed", run_id)
             self.store.finish_optimization(run_id, runner, None, str(exc)[:500])
+
+    @staticmethod
+    def _with_verdict(result: dict, dates: list[str], config: dict) -> dict:
+        wf = result["walk_forward"]
+        return {**result, "current_params": config, "data_end": dates[-1],
+                "verdict": {"current": optimize.verdict(wf, "current"), "procedure": optimize.verdict(wf, "strategy")}}
+
+    def revalidate(self) -> list[dict]:
+        """Fresh walk-forward for every enabled instrument; returns those whose advice switched on/off or failed."""
+        self.refresh_all()
+        changes = []
+        for inst in self.store.instruments(enabled_only=True):
+            before = self.gate(inst)
+            run_id = self.store.create_optimization(inst["symbol"], "sharpe")
+            self._optimize(run_id, inst["symbol"], worker_timeout=60)  # 5 instruments must fit the cron timeout
+            run = self.store.q("SELECT status, error FROM optimizations WHERE id=?", (run_id,))[0]
+            after = self.gate(inst)
+            if run["status"] != "done":
+                changes.append({"instrument": inst, "error": run["error"]})
+            elif after["auto_active"] != before["auto_active"]:
+                changes.append({"instrument": inst, "auto_active": after["auto_active"], "active": after["active"],
+                                "verdict": after["verdict"], "runs": after["runs"]})
+        return changes
 
     def apply_params(self, symbol: str, params: dict) -> None:
         p = Params(int(params["window"]), int(params["ema"]), float(params["buy"]), float(params["sell"]))
         if not (2 <= p.window <= 500 and 1 <= p.ema <= 100 and p.buy > p.sell):
             raise ValueError("invalid parameters")
         old = params_of(self.store.instrument(symbol)).as_dict()
-        self.store.update_instrument(symbol, **p.as_dict())
+        if old == p.as_dict():
+            return
+        runs = self.store.verdict_runs(symbol, 1)
+        origin = "fitted" if runs and runs[0]["recommended"] == p.as_dict() else "manual"
+        self.store.update_instrument(symbol, **p.as_dict(), params_origin=origin)
         self.store.add_event(symbol, "params", datetime.now(UTC).isoformat(timespec="seconds"),
-                             "UPDATE", {"from": old, "to": p.as_dict()})
+                             "UPDATE", {"from": old, "to": p.as_dict(), "origin": origin})
+        self.start_optimization(symbol)  # evidence for the new parameters
 
 
 def from_env() -> Service:

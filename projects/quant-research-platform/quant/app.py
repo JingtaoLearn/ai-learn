@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
+import tempfile
 import threading
 from pathlib import Path
 
 import jwt
 from fastapi import FastAPI, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from starlette.background import BackgroundTask
 
 from . import data, messages
 from .auth import COOKIE, SESSION_TTL, Auth
@@ -32,6 +35,9 @@ async def guard(request: Request, call_next):
     if path in ("/health", "/auth/login", "/auth/callback") or path.startswith("/static/"):
         return await call_next(request)
     if path.startswith("/api/jobs/"):
+        # Jobs come only through the SSH tunnel; the public proxy always sets X-Real-IP.
+        if request.headers.get("x-real-ip"):
+            return JSONResponse({"detail": "not found"}, 404)
         if not auth.token_ok(request.headers.get("authorization")):
             return JSONResponse({"detail": "unauthorized"}, 401)
         return await call_next(request)
@@ -154,7 +160,7 @@ class InstrumentIn(BaseModel):
     ema: int = Field(5, ge=1, le=100)
     buy: float = 0.2
     sell: float = -0.2
-    start_date: str = Field("2018-01-02", pattern=r"^\d{4}-\d{2}-\d{2}$")
+    start_date: str = Field("2010-01-04", pattern=r"^\d{4}-\d{2}-\d{2}$")
     buy_bps: float = Field(5, ge=0, le=500)
     sell_bps: float = Field(5, ge=0, le=500)
 
@@ -189,7 +195,10 @@ def add(body: InstrumentIn):
     except Exception as exc:
         raise HTTPException(400, f"无法获取行情：{exc}")
     svc.store.upsert_instrument(inst, sort=len(svc.store.instruments()))
+    seed = (body.window, body.ema, body.buy, body.sell) == (20, 5, 0.2, -0.2)
+    svc.store.update_instrument(inst["symbol"], params_origin="seed" if seed else "manual")
     svc.store.replace_bars(inst["symbol"], bars)
+    svc.start_optimization(inst["symbol"])  # no advice until there is out-of-sample evidence
     return {"ok": True, "bars": len(bars)}
 
 
@@ -204,17 +213,23 @@ class PatchIn(BaseModel):
     buy_bps: float | None = Field(None, ge=0, le=500)
     sell_bps: float | None = Field(None, ge=0, le=500)
     enabled: bool | None = None
+    advice: str | None = Field(None, pattern="^(|on|off)$")  # "" = follow the verdict
 
 
 @app.patch("/api/instruments/{symbol}")
 def patch(symbol: str, body: PatchIn):
-    _inst(symbol)
+    old = _inst(symbol)
     fields = body.model_dump(exclude_none=True)
+    evidence = {k for k in ("start_date", "buy_bps", "sell_bps") if k in fields and fields[k] != old[k]}
     if "hold_code" in fields:  # "" = hold the signal instrument itself
         fields["hold_code"] = fields["hold_code"].lower() or None
         fields["hold_price"] = None
+    if "advice" in fields:
+        fields["advice"] = fields["advice"] or None
     if fields:
         svc.store.update_instrument(symbol, **fields)
+    if evidence:
+        svc.start_optimization(symbol)  # the verdict depends on the sample and the costs too
     if "hold_code" in fields:
         svc.update_vehicle_prices(force=True)
     return {"ok": True}
@@ -237,14 +252,10 @@ def refresh(symbol: str):
         raise HTTPException(502, f"刷新失败：{exc}")
 
 
-class OptimizeIn(BaseModel):
-    objective: str = Field("sharpe", pattern="^(sharpe|calmar|cagr)$")
-
-
 @app.post("/api/instruments/{symbol}/optimize")
-def run_optimize(symbol: str, body: OptimizeIn):
+def run_optimize(symbol: str):
     _inst(symbol)
-    return {"id": svc.start_optimization(symbol, body.objective)}
+    return {"id": svc.start_optimization(symbol)}
 
 
 class ApplyIn(BaseModel):
@@ -329,9 +340,13 @@ def unskip(symbol: str, signal_date: str, action: str):
 
 # ---- automation (Hermes cron on ailearn, bearer token)
 @app.post("/api/jobs/daily")
-def job_daily(markets: str = "cn,sge"):
-    results = svc.daily(markets.split(","))
-    return {"text": messages.daily(results)}
+def job_daily(markets: str = "cn,sge", dry: bool = False):
+    """dry: the latest session as if unreported, nothing written (for checks)."""
+    notice = svc.store.setting("notice")
+    text = messages.daily(svc.daily(markets.split(","), dry=dry), notice)
+    if notice and text and not dry:
+        svc.store.set_setting("notice", None)
+    return {"text": text}
 
 
 @app.post("/api/jobs/alerts")
@@ -342,3 +357,21 @@ def job_alerts():
 @app.post("/api/jobs/refresh")
 def job_refresh():
     return svc.refresh_all()
+
+
+@app.post("/api/jobs/revalidate")
+def job_revalidate():
+    return {"text": messages.revalidate(svc.revalidate())}
+
+
+@app.get("/api/jobs/backup")
+def job_backup():
+    fd, path = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    try:
+        svc.store.backup(path)
+    except Exception:
+        os.unlink(path)
+        raise
+    return FileResponse(path, media_type="application/vnd.sqlite3", filename="quant.db",
+                        background=BackgroundTask(os.unlink, path))

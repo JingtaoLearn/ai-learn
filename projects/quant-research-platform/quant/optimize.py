@@ -144,3 +144,27 @@ def run(dates: list[str], open_: list[float], close: list[float], start_index: i
                               for row in heat]},
         "top": top,
     }
+
+
+def calmar(m: dict) -> float:
+    return m["cagr"] / max(-m["max_drawdown"], 0.01)
+
+
+def verdict(wf: dict, key: str) -> dict:
+    """Out-of-sample verdict for one return path of a walk-forward ("strategy" = the selection procedure,
+    "current" = the parameters that were live) against buy & hold. Weak evidence by construction:
+    the aggregate rule must also hold in a majority of folds."""
+    s, bh, folds = wf[key], wf["buy_hold"], wf["folds"]
+    sharpe_ok = sum(f[key]["sharpe"] >= f["buy_hold"]["sharpe"] for f in folds)
+    dd_ok = sum(f[key]["max_drawdown"] > f["buy_hold"]["max_drawdown"] for f in folds)
+    cs, cb = calmar(s), calmar(bh)
+    if cs >= cb and s["cagr"] >= bh["cagr"] - 0.01 and 2 * sharpe_ok > len(folds):
+        v = "EDGE"
+    elif (s["max_drawdown"] >= bh["max_drawdown"] + 0.05 and (cs >= 0.9 * cb if cb > 0 else cs >= cb)
+          and 2 * dd_ok > len(folds)):
+        v = "SAFER"
+    else:
+        v = "NONE"
+    pick = lambda m: {k: m[k] for k in ("cagr", "sharpe", "max_drawdown")} | {"calmar": calmar(m)}
+    return {"verdict": v, "s": pick(s), "bh": pick(bh), "from": wf["dates"][0],
+            "folds": len(folds), "sharpe_ok": sharpe_ok, "dd_ok": dd_ok}

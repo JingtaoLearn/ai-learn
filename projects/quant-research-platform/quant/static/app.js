@@ -53,6 +53,13 @@ function trigger(sig, unit) {
   return `<div class="trigger"><span class="faint">${sig.position ? "斜率已低于卖线，等待回升后再下穿" : "斜率已高于买线，等待回落后再上穿"}</span></div>`;
 }
 
+function turn(sig, plain) {
+  const t = sig.buy_trigger || sig.sell_trigger, up = !!sig.buy_trigger;
+  if (!t) return plain ? "" : `<div class="trigger"><span class="faint">模型${sig.position ? "持有" : "空仓"}</span></div>`;
+  const txt = `下个收盘 ${up ? "≥" : "≤"} ${px(t)}（${pct(t / sig.close - 1, 2)}）模型转为${up ? "持有" : "空仓"}`;
+  return plain ? txt : `<div class="trigger"><span class="dim">${txt}</span></div>`;
+}
+
 function spark(values, held) {
   if (!values || values.length < 2) return "";
   const w = 300, h = 54, lo = Math.min(...values), hi = Math.max(...values);
@@ -86,17 +93,17 @@ function card(item, i) {
       <span class="badge ${av.cls || (me.held ? "HOLD" : "WAIT")}">${av.badge}</span>
     </div>
     <div class="price-row"><span class="price">${px(s.close)}</span><span class="chg ${cls(s.change)}">${pct(s.change, 2)}</span>
-      <span class="small" style="margin-left:auto">${mine}${me.held && me.pnl != null ? ` <span class="${cls(me.pnl)}">${pct(me.pnl)}</span>` : ""}</span></div>
+      <span class="small" style="margin-left:auto">${mine}${me.held && me.pnl != null ? ` <span class="${cls(me.pnl)}">${pnlTxt(me.pnl)}</span>` : ""}</span></div>
     ${spark(item.spark, s.position)}
     ${gauge(s, inst)}
-    ${me.tracked ? myTrigger(item) : trigger(s, inst.unit)}
+    ${av.info ? turn(s) : me.tracked ? myTrigger(item) : trigger(s, inst.unit)}
   </article>`;
 }
 
 function feedRow(e, names) {
   const d = e.detail;
   let what;
-  if (e.kind === "alert") what = `⚡ 盘中 ${e.action === "BUY" ? '<span class="up">突破买入价</span>' : '<span class="down">跌破卖出价</span>'} 现价 ${px(d.price)} / 触发 ${px(d.trigger)}`;
+  if (e.kind === "close_alert") what = `⏰ 临近收盘 ${e.action === "BUY" ? '<span class="up">高于买入价</span>' : '<span class="down">低于卖出价</span>'} 现价 ${px(d.price)} / 触发 ${px(d.trigger)}`;
   else if (e.kind === "params") what = `参数更新 ${d.from.window}/${d.from.ema}/${d.from.buy}/${d.from.sell} → <span class="gold">${d.to.window}/${d.to.ema}/${d.to.buy}/${d.to.sell}</span>`;
   else what = `<span class="badge ${e.action}">${ACT[e.action]}</span> 收盘 ${px(d.close)}，斜率 ${sgn(d.slope)}%/日`;
   return `<div class="feed-row"><span class="mono faint small">${e.date.slice(0, 10)}</span><span>${esc(names[e.symbol] || e.symbol)}</span><span>${what}</span></div>`;
@@ -108,6 +115,8 @@ const tradeBtn = (i, side, date, price, label, signal_date, ghost, qty) =>
 const fq = (q, unit) => q == null ? "" : `${Number.isInteger(+q) ? (+q).toLocaleString() : (+q).toFixed(2)} ${unit || ""}`.trim();
 const money = (v, cur) => v == null ? "—" : `${v < 0 ? "-" : ""}${cur === "USD" ? "$" : "¥"}${Math.abs(Math.round(v)).toLocaleString()}`;
 const posTxt = (me) => me.ratio != null ? `仓位 ${(me.ratio * 100).toFixed(0)}%` : "";
+const pnlTxt = (p) => p == null ? "" : p >= 0 ? `浮盈 ${pct(p)}` : `浮亏 ${pct(-p).replace("+", "")}`;
+const MANUAL = "（手动开启·未经验证）";
 
 /* advice -> what the page says; the same text drives to-dos, cards and the detail panel */
 const ADV = { BUY: "买入", SELL: "卖出", HOLD: "持有", WAIT: "观望" };
@@ -116,8 +125,17 @@ function why(i, s, side) {
   if (side === "SELL" ? s.slope <= line : s.slope >= line) return `斜率 ${sgn(s.slope)}%/日 ${side === "SELL" ? "低于卖线" : "高于买线"} ${sgn(line)}`;
   return side === "SELL" ? "模型空仓中" : "模型满仓中";
 }
+function whipsaw(a) {
+  const w = a.whipsaw;
+  if (!w) return "";
+  const sell = a.action === "SELL", d = w.dist;
+  const cond = sell ? (d <= 0 ? `只要不低于 ${px(w.price)}（跌幅 ${pct(-d, 2).replace("+", "")} 以内）` : `≥ ${px(w.price)}（再涨 ${pct(d, 2)}）`)
+    : (d >= 0 ? `只要不高于 ${px(w.price)}（涨幅 ${pct(d, 2).replace("+", "")} 以内）` : `≤ ${px(w.price)}（再跌 ${pct(-d, 2).replace("+", "")}）`);
+  return `⚠️ 下个收盘${cond}模型就会${sell ? "买回——可能卖完又买回" : "卖出——可能买完又卖出"}，两边都付成本；按规则仍是${sell ? "卖出" : "买入"}`;
+}
 function adviceView(it) {
   const { instrument: i, signal: s, me } = it, a = me.advice || {}, u = i.hold_unit;
+  if (a.basis === "info") return { badge: "仅参考", cls: "", info: true };
   if (a.basis === "model") {
     const act = a.action === "BUY" || a.action === "SELL";
     return { badge: `模型${ACT[s.action]}`, cls: act ? s.action : "", todo: act && {
@@ -125,17 +143,20 @@ function adviceView(it) {
       sub: "还没登记你的持仓。登记后，系统按你的实际情况给建议",
       btns: `<button class="sm" data-state='${esc(JSON.stringify({ sym: i.symbol, name: i.name, unit: u, qty: 0, price: me.price }))}'>登记现状</button>` } };
   }
+  const sell0 = a.side === "SELL";
   if (a.dismissed) {
-    return { badge: `${ADV[a.action]}·未跟随`, cls: "", status: `你 ${a.skipped_on.slice(5)} 选择不${a.side === "SELL" ? "卖" : "买"}；斜率重新${a.side === "SELL" ? "下穿卖线" : "上穿买线"}时再提醒`,
+    return { badge: `未跟随${sell0 ? "卖出" : "买入"}${a.manual ? "·手动开启" : ""}`, cls: "",
+      status: `你 ${a.skipped_on.slice(5)} 选择不${sell0 ? "卖" : "买"}；之后再${sell0 ? "跌" : "涨"}也不会重复提醒，要等模型下一次重新发出${sell0 ? "卖出" : "买入"}信号`,
       undo: { sym: i.symbol, signal_date: a.skipped_on, action: a.side } };
   }
-  if (a.action !== "BUY" && a.action !== "SELL") return { badge: ADV[a.action], cls: "" };
+  if (a.action !== "BUY" && a.action !== "SELL") return { badge: ADV[a.action] + (a.manual ? "·手动开启" : ""), cls: "" };
   const sell = a.action === "SELL", verb = sell ? "卖出" : a.topup ? "补仓" : "买入";
   const size = a.qty ? ` ${fq(a.qty, u)}` : "";
-  const ctx = sell ? `你持有${me.pnl != null ? "，浮盈 " + pct(me.pnl) : ""}` : a.topup ? posTxt(me) : "你空仓";
+  const loss = sell && me.pnl != null && me.pnl < 0 ? "按趋势止损，与成本价无关" : "";
+  const ctx = sell ? `你持有${me.pnl != null ? "，" + pnlTxt(me.pnl) : ""}` : a.topup ? posTxt(me) : "你空仓";
   return { badge: verb, cls: a.action, todo: {
-    tone: sell ? "down" : "up", title: `${a.new ? "🆕 " : ""}${i.name}：${verb}${size}${a.amount ? `（${money(a.amount, i.currency)}）` : ""}`,
-    sub: [ctx, why(i, s, a.action), "下一交易日开盘执行", a.qty ? "" : (sell ? "" : "设置满仓额度后给出数量")].filter(Boolean).join(" · "),
+    tone: sell ? "down" : "up", title: `${a.new ? "🆕 " : ""}${i.name}${a.manual ? MANUAL : ""}：${verb}${size}${a.amount ? `（${money(a.amount, i.currency)}）` : ""}`,
+    sub: [ctx, loss, why(i, s, a.action), i.market === "sge" ? "下一交易时段开盘执行" : "下一交易日开盘执行", a.qty ? "" : (sell ? "" : "设置满仓额度后给出数量"), whipsaw(a)].filter(Boolean).join(" · "),
     btns: tradeBtn(i, a.action, null, me.price, sell ? "我已卖出" : "我已买入", s.date, false, a.qty) +
       `<button class="sm ghost" data-skip='${esc(JSON.stringify({ sym: i.symbol, signal_date: s.date, action: a.action }))}'>${sell ? "没卖" : "没买"}</button>` } };
 }
@@ -144,32 +165,58 @@ function todos(items) {
   return items.filter((x) => x.ready).map((it) => ({ ...adviceView(it).todo, sym: it.instrument.symbol })).filter((t) => t.title);
 }
 
-/* strategy report card: does the signal earn its keep on each instrument? */
-const VERDICT = { EDGE: ["✅", "样本外跑赢持有"], SAFER: ["➖", "样本外收益不占优，但回撤更小"], NONE: ["⚠️", "样本外不如持有"] };
+/* strategy report card: does timing earn its keep on each instrument? (verdict of the live parameters) */
+const VERDICT = { EDGE: ["✅", "择时有效：样本外收益与收益回撤比均不输一直持有"], SAFER: ["🛡️", "降回撤：样本外收益更低、回撤更小（是保险，不是增收）"],
+  NONE: ["⚪", "择时无优势：样本外不如一直持有"] };
+const BASIS = { current: "依据：现参数（默认值，未按历史挑选）在后 60% 历史上的表现", procedure: "依据：同一选参方法在未见过的数据上滚动检验；你现在的参数是看过历史后挑的，不能拿它自己的历史成绩当证据" };
+function infoWhy(g) {
+  if (g.advice === "off") return "你关闭了提醒";
+  if (!g.verdict) return "待样本外检验";
+  if (g.stale) return "参数已改，验证中";
+  return g.verdict.verdict === "NONE" ? "样本外择时无优势" : "检验结论尚未连续确认";
+}
+function gateNote(g) {
+  const parts = [];
+  if (g.advice === "on" && !g.auto_active) parts.push("你手动开启了买卖提醒：该参数未经独立样本外验证");
+  if (g.advice === "off") parts.push("你关闭了买卖提醒");
+  if (!g.verdict) parts.push("还没有样本外检验");
+  else parts.push(g.stale ? "参数或成本已改，验证中（暂按上次结论）" : BASIS[g.basis]);
+  if (g.pending) parts.push("最近一次复核结论不同，需再确认一次才会改变提醒开关");
+  return parts.join("；");
+}
+function verdictText(v) {
+  if (v.verdict !== "SAFER") return VERDICT[v.verdict];
+  const dc = (v.bh.cagr - v.s.cagr) * 100, dd = (v.s.max_drawdown - v.bh.max_drawdown) * 100;
+  return ["🛡️", `降回撤：年化${dc >= 0 ? "少" : "多"} ${Math.abs(dc).toFixed(1)} 点，最大回撤少 ${dd.toFixed(0)} 点（是保险，不是增收）`];
+}
 function scorecard(items) {
   const rows = items.filter((x) => x.ready && x.score);
-  return rows.map(({ instrument: i, score: sc }) => {
-    const y = sc.y1, a = sc.all, v = sc.oos ? VERDICT[sc.oos.verdict] : ["…", "还没跑过参数优化"];
-    const amt = y.strategy_amount != null ? `<div class="small faint">按你的满仓额度：策略 ${money(y.strategy_amount, i.currency)} · 持有 ${money(y.hold_amount, i.currency)}</div>` : "";
+  return rows.map(({ instrument: i, score: sc, gate: g }) => {
+    const y = sc.y1, a = sc.all, v = g.verdict, vv = v ? verdictText(v) : ["…", "待检验"];
+    const who = g.basis === "procedure" ? "选参方法" : "当前参数";
+    const oos = v ? `<div><label>${who} 样本外 ${v.from.slice(0, 4)} 起 年化</label><b class="${cls(v.s.cagr)}">${pct(v.s.cagr)}</b> / <span>${pct(v.bh.cagr)}</span></div>
+        <div><label>样本外 最大回撤</label><b>${pct(v.s.max_drawdown, 0)}</b> / <span>${pct(v.bh.max_drawdown, 0)}</span></div>
+        <div><label>收益回撤比</label><b>${v.s.calmar.toFixed(2)}</b> / <span>${v.bh.calmar.toFixed(2)}</span></div>` : "";
+    const amt = y.strategy_amount != null ? `<div class="small faint">近一年按你的满仓额度：策略 ${money(y.strategy_amount, i.currency)} · 持有 ${money(y.hold_amount, i.currency)}</div>` : "";
     return `<div class="sc-row" data-href="#/s/${encodeURIComponent(i.symbol)}">
-      <div class="sc-name"><b>${esc(i.name)}</b><span class="sc-v" title="${v[1]}">${v[0]} ${v[1]}</span></div>
-      <div class="sc-cols">
+      <div class="sc-name"><b>${esc(i.name)}</b><span class="sc-v" title="${vv[1]}">${vv[0]} ${vv[1]}${v ? "（弱证据）" : ""}</span>
+        <span class="chip">${!g.active ? "仅参考" : g.auto_active ? "提醒买卖" : "提醒买卖（手动·未验证）"}</span></div>
+      <div class="sc-cols">${oos}
         <div><label>近一年 策略 / 持有</label><b class="${cls(y.strategy)}">${pct(y.strategy)}</b> / <span class="${cls(y.hold)}">${pct(y.hold)}</span></div>
-        <div><label>全程年化</label><b class="${cls(a.strategy.cagr)}">${pct(a.strategy.cagr)}</b> / <span>${pct(a.hold.cagr)}</span></div>
-        <div><label>最大回撤</label><b>${pct(a.strategy.max_drawdown, 0)}</b> / <span>${pct(a.hold.max_drawdown, 0)}</span></div>
-      </div>${amt}</div>`;
-  }).join("") + `<p class="note">"策略"＝完全按信号操作（含交易成本），"持有"＝一直拿着不动。全程从各标的回测起点算起。样本外结论来自最近一次参数优化。</p>`;
+        <div><label>全程（含选参期，偏乐观）</label><b class="${cls(a.strategy.cagr)}">${pct(a.strategy.cagr)}</b> / <span>${pct(a.hold.cagr)}</span></div>
+      </div><div class="small faint">${esc(gateNote(g))}</div>${amt}</div>`;
+  }).join("") + `<p class="note">每格「策略 / 持有」：策略＝完全按信号操作（含交易成本），持有＝一直拿着不动。样本外＝每次只用之前的数据，在后 60% 历史上滚动检验；收益回撤比＝年化 ÷ 最大回撤。样本外检验每月复核一次，连续两次结论一致才会开关买卖提醒。</p>`;
 }
 
 /* since you started tracking: your real result vs following the signals vs holding still */
 function sinceTotals(items) {
-  const rows = items.filter((x) => x.ready && x.me.since && x.me.since.days > 0);
+  const rows = items.filter((x) => x.ready && x.gate.active && x.me.since && x.me.since.days > 0);
   if (!rows.length) return "";
   const sum = (k) => rows.reduce((a, x) => a + x.me.since[k].pnl * x.me.fx, 0);
   const act = sum("actual"), fol = sum("follow"), hold = sum("hold");
-  return `<div class="since"><label>自登记以来（${rows.length} 个标的）</label>
+  return `<div class="since"><label>自登记以来（提醒买卖的 ${rows.length} 个标的）</label>
     <div><span>你的实际</span><b class="${cls(act)}">${money(act)}</b></div>
-    <div><span>完全跟随策略</span><b class="${cls(fol)}">${money(fol)}</b></div>
+    <div><span>完全跟随策略（按当前参数回算）</span><b class="${cls(fol)}">${money(fol)}</b></div>
     <div><span>一直持有不动</span><b class="${cls(hold)}">${money(hold)}</b></div></div>`;
 }
 
@@ -199,7 +246,7 @@ function portfolioPanel(sum, items) {
 function holdingsTable(items) {
   const rows = items.filter((x) => x.ready && myHeld(x));
   if (!rows.length) return '<div class="empty">当前没有持仓</div>';
-  return `<table class="metrics hold"><thead><tr><th>标的</th><th>数量</th><th>仓位</th><th>市值</th><th>成本价</th><th>浮盈</th><th>模型</th><th>卖出触发</th></tr></thead><tbody>
+  return `<table class="metrics hold"><thead><tr><th>标的</th><th>数量</th><th>仓位</th><th>市值</th><th>成本价</th><th>盈亏</th><th>模型</th><th>卖出触发</th></tr></thead><tbody>
     ${rows.map(({ instrument: i, signal: s, me }) => {
       const t = me.advice?.trigger, trig = t?.side === "SELL" ? t.price : null, k = me.vehicle_ratio || 1;
       return `<tr data-href="#/s/${encodeURIComponent(i.symbol)}"><td class="h-name">${esc(i.name)}${me.tracked ? "" : ' <span class="chip">按模型</span>'}</td>
@@ -208,7 +255,7 @@ function holdingsTable(items) {
         <td class="h-val" data-label="市值">${me.value ? money(me.value, i.currency) : "—"}</td>
         <td class="h-cost" data-label="成本价">${me.avg_cost ? px(me.avg_cost) : "—"}</td>
         <td class="h-pnl ${cls(me.pnl)}">${me.pnl != null ? pct(me.pnl) : "—"}</td>
-        <td class="h-model" data-label="模型">${s.position ? '<span class="up">持有</span>' : '<span class="down">已离场</span>'}</td>
+        <td class="h-model" data-label="模型">${s.position ? '<span class="up">持有</span>' : '<span class="down">空仓</span>'}</td>
         <td class="h-trig" data-label="卖出触发">${trig ? `${px(trig * k)} <span class="faint">${pct(trig / s.close - 1)}</span>` : "—"}</td></tr>`;
     }).join("")}</tbody></table>`;
 }
@@ -285,8 +332,8 @@ function stateDialog(o) {
   $("#st-title").textContent = `${o.name} · 登记现状`;
   $("#st-unit").textContent = o.unit ? `（${o.unit}）` : "";
   $("#st-qty").value = o.qty ? +o.qty : ""; $("#st-cost").value = ""; $("#st-pct").value = 100;
-  $("#st-date").value = new Date().toISOString().slice(0, 10);
-  $("#st-hint").textContent = `成本价不填则按现价 ${px(o.price)} 计，浮盈从今天开始算。仓位填 100 表示这些就是满仓，系统会据此设定满仓额度；留空则不改满仓定义。`;
+  $("#st-date").value = "";
+  $("#st-hint").textContent = `成本价不填则按现价 ${px(o.price)} 计；日期不填＝该市场最近一个收盘，对比从那里开始算。仓位填 100 表示这些就是满仓，系统会据此设定满仓额度；留空则不改满仓定义。`;
   d.showModal();
 }
 async function saveState() {
@@ -443,8 +490,8 @@ function onParamInput() {
 }
 
 async function saveParams() {
-  const p = paramValues();
-  await api(`/api/instruments/${D.sym}/apply`, { method: "POST", body: p });
+  const p = paramValues(), i = D.inst;
+  if (["window", "ema", "buy", "sell"].some((k) => +p[k] !== +i[k])) await api(`/api/instruments/${D.sym}/apply`, { method: "POST", body: p });
   if (p.start_date !== D.inst.start_date) await api(`/api/instruments/${D.sym}`, { method: "PATCH", body: { start_date: p.start_date } });
   toast("参数已保存，之后的信号按新参数计算");
   route();
@@ -495,18 +542,16 @@ function renderOpt(runs) {
   }
   if (run.status === "failed") { el.innerHTML = `<p class="down">优化失败：${esc(run.error)}</p>`; return; }
   const r = run.result, wf = r.walk_forward, rec = r.recommended;
-  const verdict = wf.strategy.sharpe > wf.buy_hold.sharpe
-    ? "✅ 滚动优化在样本外的风险调整收益（夏普比率）<b>高于</b>买入持有。"
-    : wf.strategy.max_drawdown > wf.buy_hold.max_drawdown
-      ? "➖ 滚动优化在样本外的夏普比率没有超过买入持有，但<b>回撤更小</b>，它的价值主要在控制风险。"
-      : "⚠️ 滚动优化在样本外<b>不如</b>买入持有，这个标的上择时的优势没有被验证，信号只宜作参考。";
+  const vp = r.verdict?.procedure, vc = r.verdict?.current;
+  const mine = D.inst.params_origin === "seed" ? "当前参数（默认值，未按历史挑选）" : "你现在的参数（看过历史后挑的，偏乐观）";
+  const verdict = vp ? `自动选参：${verdictText(vp).join(" ")}；${mine}：${verdictText(vc).join(" ")}（弱证据）。` : "";
   el.innerHTML = `
     <div class="rec"><span>推荐参数</span><b>窗口 ${rec.window} · EMA ${rec.ema} · 买 ${sgn(rec.buy)} · 卖 ${sgn(rec.sell)}</b>
       <button class="sm ghost" id="opt-try">载入预览</button><button class="sm" id="opt-apply">采用</button>
       <span class="small faint" style="margin-left:auto">${run.runner === "feng" ? "训练机 Feng" : "本机"} · ${r.combos} 组 · ${r.seconds}s · ${OBJ[r.objective]}</span></div>
     <h4>样本外检验（滚动前推，${wf.dates[0]} 起）</h4>
     ${metricsTable([["滚动优化", wf.strategy], ["当前参数", wf.current], ["买入持有", wf.buy_hold]])}
-    <p class="note">${verdict}「当前参数」通常是用全部历史数据挑出来的，含事后偏差，样本外表现可能被高估。</p>
+    <p class="note">${verdict}「当前参数」若是看过这段历史后挑的，它的样本外表现会被高估；「滚动优化」才是真正没见过数据的检验。</p>
     <h4 style="margin-top:14px">样本外净值（金＝滚动优化　白虚线＝当前参数　灰＝买入持有　竖标＝阶段起点）</h4>
     <div id="c-wf" class="chart eq"></div>
     <h4 style="margin-top:14px">各阶段表现（每段只用之前的数据选参数）</h4>
@@ -514,7 +559,7 @@ function renderOpt(runs) {
     <h4 style="margin-top:14px">参数稳定性（窗口 × EMA）</h4>${heatmap(r.heatmap)}`;
   drawWalkForward(wf);
   $("#opt-try").onclick = () => { setParams(rec); window.scrollTo({ top: 0, behavior: "smooth" }); toast("已载入推荐参数，图表为预览效果"); };
-  $("#opt-apply").onclick = async () => { if (!confirm("采用推荐参数？之后的每日信号将按新参数计算。")) return; await api(`/api/instruments/${D.sym}/apply`, { method: "POST", body: rec }); toast("已采用"); route(); };
+  $("#opt-apply").onclick = async () => { if (!confirm(`采用推荐参数？之后的每日信号将按新参数计算，并自动重新做样本外检验。${vp ? "\n自动选参的样本外结论：" + verdictText(vp)[1] : ""}`)) return; await api(`/api/instruments/${D.sym}/apply`, { method: "POST", body: rec }); toast("已采用"); route(); };
 }
 
 function sincePanel(v) {
@@ -527,7 +572,7 @@ function sincePanel(v) {
     : diff > 0 ? `你没完全跟随策略，结果比跟随<b class="up">多赚 ${money(diff, i.currency)}</b>。`
     : `如果完全跟随策略，会比你现在<b class="up">多赚 ${money(-diff, i.currency)}</b>。`;
   return `<section class="panel" id="sec-since"><h4>你的实际 vs 跟随策略 vs 一直持有</h4>
-    <div class="pstats">${cell("你的实际", x.actual)}${cell("完全跟随策略", x.follow)}${cell("一直持有不动", x.hold)}</div>
+    <div class="pstats">${cell("你的实际", x.actual)}${cell("完全跟随策略（按当前参数回算）", x.follow)}${cell("一直持有不动", x.hold)}</div>
     <p class="note">自 <b>${x.start}</b> 起 ${x.days} 个交易日，起始资金按 ${money(x.capital, i.currency)} 计。${verdict}${x.model_switches.length ? ` 期间模型切换 ${x.model_switches.length} 次（${x.model_switches.map((d) => d.slice(5)).join("、")}）。` : ""}</p>
     <div id="c-since" class="chart eq"></div></section>`;
 }
@@ -546,7 +591,7 @@ function myPanel(v) {
   const { instrument: i, signal: s, me } = v, u = i.hold_unit, av = adviceView(v), a = me.advice || {};
   const vehicle = i.hold_code ? `持有品种 ${esc(i.hold_code)}（现价 ${px(me.price)}）` : `持有品种即 ${esc(i.name)}`;
   const status = !me.tracked ? "还没有登记你在这个标的上的持仓，下面按模型信号提示。点「登记现状」直接填你现在持有多少。"
-    : me.held ? `持有 <b>${fq(me.qty, u)}</b>，成本价 ${px(me.avg_cost)}，市值 <b>${money(me.value, i.currency)}</b>，浮盈 <b class="${cls(me.pnl)}">${pct(me.pnl)}</b>，${me.opened} 起持有。`
+    : me.held ? `持有 <b>${fq(me.qty, u)}</b>，成本价 ${px(me.avg_cost)}，市值 <b>${money(me.value, i.currency)}</b>，<b class="${cls(me.pnl)}">${pnlTxt(me.pnl)}</b>，${me.opened} 起持有。`
     : "你目前空仓。";
   const r = me.ratio, tgt = s.position ? 100 : 0;
   const gauge = me.full_amount ? `<div class="alloc-row big"><span class="alloc-name">实际仓位</span>
@@ -554,7 +599,11 @@ function myPanel(v) {
       <span class="alloc-num">${((r || 0) * 100).toFixed(0)}%<small>满仓 ${money(me.full_amount, i.currency)}</small></span></div>` : "";
   const t = a.trigger;
   const next = t ? `下一个提醒：收盘${t.side === "SELL" ? "≤" : "≥"} <b>${px(t.price)}</b>（${pct(t.price / s.close - 1, 2)}）时提示你${t.side === "SELL" ? "卖出" : "买入"}。` : "";
-  const advice = av.todo ? `<div class="todo-item ${av.todo.tone}"><div class="todo-text"><b>${esc(av.todo.title)}</b><div class="small dim">${esc(av.todo.sub)}</div></div><div class="todo-btns">${av.todo.btns}</div></div>`
+  const g = v.gate;
+  const sw = `<div class="fulldef"><label>买卖提醒</label>${seg("a-mode", [["", `自动（${g.auto_active ? "现为开启" : "现为仅参考"}）`], ["on", "始终提醒"], ["off", "不提醒"]], g.advice || "")}
+      <button class="sm" id="a-save">保存</button></div><p class="small faint">${esc(gateNote(g))}</p>`;
+  const advice = av.info ? `<p class="note">ℹ️ 仅参考（${infoWhy(g)}），不提醒买卖。模型${s.position ? "持有" : "空仓"}${turn(s, true) ? "；" + turn(s, true) : ""}。</p>`
+    : av.todo ? `<div class="todo-item ${av.todo.tone}"><div class="todo-text"><b>${esc(av.todo.title)}</b><div class="small dim">${esc(av.todo.sub)}</div></div><div class="todo-btns">${av.todo.btns}</div></div>`
     : av.status ? `<p class="note">⏸ ${esc(av.status)} <button class="sm ghost" data-unskip='${esc(JSON.stringify(av.undo))}'>撤销</button></p>`
     : me.tracked ? `<p class="note">✅ 你的仓位和模型一致（模型${s.position ? "持有" : "空仓"}），不用操作。${next}</p>` : "";
   const rows = me.trades.slice().reverse().map((t) => `<tr><td>${t.date}</td><td class="${t.side === "BUY" ? "up" : t.side === "SELL" ? "down" : "gold"}">${{ BUY: "买入", SELL: "卖出", INIT: "现状" }[t.side]}</td><td>${px(t.price)}</td><td>${t.qty != null ? fq(t.qty, u) : "全部"}</td><td>${t.side === "INIT" ? "登记" : t.signal_date ? "按信号" : "自主"}</td><td>${esc(t.note || "")}</td><td><button class="sm ghost" data-del-trade="${t.id}">删除</button></td></tr>`).join("");
@@ -562,7 +611,7 @@ function myPanel(v) {
   const stateBtn = `<button class="sm${me.tracked ? " ghost" : ""}" data-state='${esc(JSON.stringify({ sym: i.symbol, name: i.name, unit: u, qty: me.qty, price: me.price }))}'>登记现状</button>`;
   return `<section class="panel" id="sec-me"><h4><span>我的仓位与交易</span><span style="display:flex;gap:6px;flex-wrap:wrap;text-transform:none;letter-spacing:0">
       ${stateBtn}${tradeBtn(i, "BUY", s.date, me.price, "登记买入", null, true, a.action === "BUY" ? a.qty : null)}${tradeBtn(i, "SELL", s.date, me.price, "登记卖出", null, true, me.qty || null)}</span></h4>
-    <p class="note">${status}</p>${gauge}${advice}
+    <p class="note">${status}</p>${gauge}${advice}${sw}
     <div class="fulldef">
       <label>满仓定义</label>
       ${seg("f-mode", [["amount", `按金额（${i.currency === "USD" ? "美元" : "元"}）`], ["qty", `按数量（${esc(u)}）`], ["weight", "按总资金比例（%）"]], fm)}
@@ -590,15 +639,15 @@ async function detail(sym) {
         <div class="price-row"><span class="price">${px(s.close)}</span><span class="chg ${cls(s.change)}">${pct(s.change, 2)}</span><span class="small dim">${esc(inst.unit)}</span></div></div>
       <div class="d-stats">
         <div class="stat"><label>你的仓位</label><b class="${v.me.held ? "up" : ""}">${v.me.tracked ? (v.me.held ? "持有" : "空仓") : "未登记"}</b></div>
-        ${v.me.held && v.me.pnl != null ? `<div class="stat"><label>浮盈</label><b class="${cls(v.me.pnl)}">${pct(v.me.pnl)}</b></div>` : ""}
+        ${v.me.held && v.me.pnl != null ? `<div class="stat"><label>${v.me.pnl >= 0 ? "浮盈" : "浮亏"}</label><b class="${cls(v.me.pnl)}">${pct(v.me.pnl)}</b></div>` : ""}
         <div class="stat"><label>模型仓位</label><b class="${s.position ? "up" : ""}">${s.position ? "持有" : "空仓"}</b></div>
         <div class="stat"><label>趋势斜率</label><b class="${cls(s.slope)}">${sgn(s.slope)}%</b></div>
-        <div class="stat"><label>${s.buy_trigger ? "买入触发" : "卖出触发"}</label><b class="${s.buy_trigger ? "up" : "down"}">${px(s.buy_trigger || s.sell_trigger)}</b></div>
-        <div class="stat"><label>距触发</label><b>${s.buy_trigger || s.sell_trigger ? pct((s.buy_trigger || s.sell_trigger) / s.close - 1, 2) : "—"}</b></div>
+        <div class="stat"><label>${adviceView(v).info ? "模型转向价" : s.buy_trigger ? "买入触发" : "卖出触发"}</label><b class="${s.buy_trigger ? "up" : "down"}">${px(s.buy_trigger || s.sell_trigger)}</b></div>
+        <div class="stat"><label>${adviceView(v).info ? "距转向价" : "距触发"}</label><b>${s.buy_trigger || s.sell_trigger ? pct((s.buy_trigger || s.sell_trigger) / s.close - 1, 2) : "—"}</b></div>
       </div>
     </section>
     ${myPanel(v)}
-    ${sincePanel(v)}
+    ${v.gate.active ? sincePanel(v) : ""}
     <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint" style="text-transform:none;letter-spacing:0">金线＝平滑趋势　浅红底＝模型持仓　金方块＝你的真实交易</span></h4>
       <div id="c-price" class="chart"></div><div id="c-slope" class="chart slope"></div></section>
     <section class="panel" id="sec-params"><h4><span>策略参数</span><span id="p-state" class="chip">当前生效参数</span></h4>
@@ -617,8 +666,7 @@ async function detail(sym) {
       <section class="panel"><h4>交易记录</h4><div class="tbl-wrap xscroll" id="trades"></div></section>
     </div>
     <section class="panel" id="sec-opt"><h4><span>参数优化 · 训练机</span><span style="display:flex;gap:8px;text-transform:none;letter-spacing:0">
-      ${seg("o-obj", Object.entries(OBJ), "sharpe")}
-      <button class="sm" id="o-run">开始优化</button></span></h4><div id="opt"></div></section>
+      <button class="sm" id="o-run">开始优化（夏普比率）</button></span></h4><div id="opt"></div></section>
     <section class="panel"><h4><span>标的设置</span></h4>
       <div class="params">
         <div><label>名称</label><input id="s-name" value="${esc(inst.name)}"></div>
@@ -658,8 +706,12 @@ async function detail(sym) {
   $("#p-save").onclick = () => saveParams().catch((e) => toast(e.message));
   $("#p-reset").onclick = () => setParams(inst);
   $("#o-run").onclick = async () => {
-    try { await api(`/api/instruments/${sym}/optimize`, { method: "POST", body: { objective: $("#o-obj").value } }); const d = await api(`/api/instruments/${sym}`); renderOpt(d.optimizations); }
+    try { await api(`/api/instruments/${sym}/optimize`, { method: "POST" }); const d = await api(`/api/instruments/${sym}`); renderOpt(d.optimizations); }
     catch (e) { toast(e.message); }
+  };
+  $("#a-save").onclick = async () => {
+    await api(`/api/instruments/${sym}`, { method: "PATCH", body: { advice: $("#a-mode").value } });
+    toast("提醒设置已保存"); route();
   };
   $("#f-save").onclick = async () => {
     await api(`/api/instruments/${sym}`, { method: "PATCH", body: { full_mode: $("#f-mode").value, full_value: +$("#f-value").value || 0 } });

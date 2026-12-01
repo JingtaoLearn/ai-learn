@@ -24,7 +24,7 @@ case "$target" in
   train|all) ship feng-learn compose.worker.yaml "" ;;&
   hermes|all)
     ssh "$hub" 'set -e; mkdir -p ~/quant-signal-deploy && tar -xzf /tmp/quant-signal.tgz -C ~/quant-signal-deploy deploy
-      for n in quant_daily_cn quant_daily_us quant_alerts; do
+      for n in quant_daily_cn quant_daily_us quant_alerts quant_revalidate; do
         install -m 0755 ~/quant-signal-deploy/deploy/hermes/quant_job.py ~/.hermes/scripts/$n.py
       done
       install -D -m 0755 ~/quant-signal-deploy/deploy/ailearn/quant-train-tunnel.sh ~/.local/libexec/quant-train-tunnel.sh
