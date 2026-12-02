@@ -394,22 +394,58 @@ const chartBase = (el, h) => LightweightCharts.createChart(el, {
   layout: { background: { color: "transparent" }, textColor: DIM, fontFamily: "JetBrains Mono, monospace", fontSize: 11, attributionLogo: false },
   grid: { vertLines: { color: "rgba(38,43,52,.5)" }, horzLines: { color: "rgba(38,43,52,.5)" } },
   rightPriceScale: { borderColor: LINE }, timeScale: { borderColor: LINE },
-  crosshair: { mode: 0 }, localization: { locale: "zh-CN" },
+  crosshair: { mode: 1 }, localization: { locale: "zh-CN" },
 });
 
 let D = null; // current detail state
 
-/* the model's trades, on the execution day (next open) with the fill price; few with a slow rule, so make them loud */
-function markers(bars, pos) {
-  const out = [];
-  for (let t = 1; t < pos.length; t++) {
-    if (pos[t] === pos[t - 1]) continue;
-    const buy = pos[t] === 1, pending = t === pos.length - 1;
-    out.push({ time: bars[pending ? t : t + 1][0], position: buy ? "belowBar" : "aboveBar", color: buy ? UP : DOWN, size: 2,
-      shape: pending ? "circle" : buy ? "arrowUp" : "arrowDown",
-      text: pending ? `明日开盘${buy ? "买入" : "卖出"}` : `${buy ? "买入" : "卖出"} ${px(bars[t + 1][1])}` });
+/* the model's position as a lane under the price: held stretches with entry/exit price and the trade's result,
+   flat stretches with how far the price moved meanwhile (fell = avoided, rose = missed); fills are next-day opens */
+function drawLane(v) {
+  const { bars, position: pos, start_index: si } = v, n = bars.length;
+  const held = (i) => i >= si && i > 0 && !!pos[i - 1];
+  D.series.lane.setData(bars.map((b, i) => ({ time: b[0], value: 1,
+    color: i < si ? "rgba(0,0,0,0)" : held(i) ? "rgba(240,82,79,.72)" : "rgba(138,143,152,.28)" })));
+  const m = [];  // [bar index, marker]
+  for (let a = si; a < n;) {
+    let b = a;
+    while (b + 1 < n && held(b + 1) === held(a)) b++;
+    const end = b + 1 < n ? bars[b + 1][1] : bars[n - 1][4], move = end / bars[a][1] - 1, open = b + 1 >= n;
+    if (held(a)) {
+      m.push([a, { time: bars[a][0], position: "aboveBar", color: UP, shape: "arrowDown", size: 1, text: `买 ${px(bars[a][1])}` }]);
+      if (!open) m.push([b + 1, { time: bars[b + 1][0], position: "aboveBar", color: move >= 0 ? UP : DOWN, shape: "arrowDown", size: 1, text: `卖 ${px(end)} ${pct(move)}` }]);
+    } else if (b > a) {
+      m.push([(a + b) >> 1, { time: bars[(a + b) >> 1][0], position: "belowBar", color: move >= 0 ? UP : DOWN, shape: "circle", size: 0.6,
+        text: `空仓${open ? "至今" : ""} ${pct(move)}${move < 0 ? " 躲过" : " 踏空"}` }]);
+    }
+    a = b + 1;
   }
-  return out;
+  if (n > 1 && pos[n - 1] !== pos[n - 2]) m.push([n - 1, { time: bars[n - 1][0], position: "aboveBar", color: GOLD, shape: "circle", size: 1, text: `明日开盘${pos[n - 1] ? "买入" : "卖出"}` }]);
+  D.laneMarks = m.sort((x, y) => x[0] - y[0]);
+  labelLane();
+}
+
+/* labels only where they fit at the current zoom: crowded ones keep the arrow (flat dots go), details come back on zoom or hover */
+function labelLane() {
+  const r = D.pc.timeScale().getVisibleLogicalRange(), w = $("#c-lane").clientWidth - 74;
+  const gap = r ? 120 / (w / Math.max(r.to - r.from, 1)) : 0, last = {};
+  const out = [];
+  for (const [k, mk] of D.laneMarks) {
+    const room = last[mk.position] == null || k - last[mk.position] >= gap;
+    if (room) last[mk.position] = k;
+    if (room) out.push(mk);
+    else if (mk.shape !== "circle") out.push({ ...mk, text: "" });
+  }
+  D.series.lane.setMarkers(out);
+}
+
+/* the bar under the mouse (or the latest) in words: never a value read off an arbitrary mouse height */
+function showBar(k) {
+  const v = D.cur, b = v.bars[k], prev = v.bars[k - 1], chg = prev ? b[4] / prev[4] - 1 : null;
+  const state = k < v.start_index ? "" : ` · 模型${k > 0 && v.position[k - 1] ? "持有" : "空仓"}`;
+  $("#bar-info").innerHTML = `<b>${b[0]}</b> 开 ${px(b[1])} 高 ${px(b[2])} 低 ${px(b[3])} 收 <b class="${cls(chg)}">${px(b[4])}</b>`
+    + `${chg == null ? "" : ` <span class="${cls(chg)}">${pct(chg, 2)}</span>`}　<span class="gold">趋势 ${v.trend[k] == null ? "—" : px(v.trend[k])}</span>`
+    + `　斜率 ${v.slope[k] == null ? "—" : sgn(v.slope[k])}%/日${state}`;
 }
 
 function drawCharts(v, p) {
@@ -417,12 +453,13 @@ function drawCharts(v, p) {
   const s = D.series;
   s.candle.setData(v.bars.map((b) => ({ time: b[0], open: b[1], high: b[2], low: b[3], close: b[4] })));
   s.trend.setData(dates.map((t, i) => v.trend[i] == null ? { time: t } : { time: t, value: v.trend[i] }));
-  s.hold.setData(dates.map((t, i) => ({ time: t, value: i >= v.start_index && v.position[i - 1] ? 1 : 0 })));
+  drawLane(v);
   const known = new Set(dates);
   const mine = (D.v.me ? D.v.me.trades : []).filter((t) => known.has(t.date)).map((t) => ({ time: t.date, position: t.side === "SELL" ? "aboveBar" : "belowBar",
     color: GOLD, size: 1.5, shape: t.side === "INIT" ? "circle" : "square", text: { BUY: "我买", SELL: "我卖", INIT: "登记" }[t.side] }));
-  s.candle.setMarkers([...markers(v.bars, v.position).filter((m) => m.time >= dates[v.start_index]), ...mine]
-    .sort((a, b) => a.time.localeCompare(b.time)));
+  s.candle.setMarkers(mine);
+  D.cur = v;
+  showBar(v.bars.length - 1);
   s.slope.setData(dates.map((t, i) => v.slope[i] == null ? { time: t } : { time: t, value: v.slope[i], color: v.slope[i] >= 0 ? "rgba(240,82,79,.6)" : "rgba(31,181,127,.6)" }));
   (D.lines || []).forEach((l) => s.slope.removePriceLine(l));
   D.lines = [
@@ -604,8 +641,10 @@ async function detail(sym) {
       </div>
     </section>
     ${myPanel(v)}
-    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线＝平滑趋势　红箭头/绿箭头＝模型买入/卖出（次日开盘价）　红底＝模型持仓期　金点/方块＝你的登记与交易</span></h4>
-      <div id="c-price" class="chart"></div><div id="c-slope" class="chart slope"></div></section>
+    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线＝平滑趋势　金点/方块＝你的登记与交易　鼠标停在图上看当天行情</span></h4>
+      <div class="chart-wrap"><div id="bar-info" class="bar-info"></div><div id="c-price" class="chart"></div></div>
+      <div class="lane-note small faint">模型仓位：<span class="up">红条＝持有</span>（标买入价、卖出价和这笔收益）　<span class="dim">灰条＝空仓</span>（标这段时间股价涨跌：跌了＝躲过，涨了＝踏空）</div>
+      <div id="c-lane" class="chart lane"></div><div id="c-slope" class="chart slope"></div></section>
     <div class="section-title" id="sec-evidence"><h3>证据</h3><span class="small faint">有疑问时看这里：信号靠不靠谱</span></div>
     ${inst.advice ? sincePanel(v) : ""}
     <section class="panel" id="sec-eval"><h4>趋势规则成绩单</h4><div id="eval"></div></section>
@@ -627,20 +666,37 @@ async function detail(sym) {
     ${dock([["sec-me", "仓位"], ["sec-chart", "图表"], ["sec-evidence", "证据"], ["sec-set", "设置"]])}`;
   watchDock();
 
-  const pc = chartBase($("#c-price"), 420), sc = chartBase($("#c-slope"), 150), eq = chartBase($("#c-eq"), 240);
-  pc.applyOptions({ timeScale: { visible: false } });
+  const pc = chartBase($("#c-price"), 420), lc = chartBase($("#c-lane"), 96), sc = chartBase($("#c-slope"), 150), eq = chartBase($("#c-eq"), 240);
+  pc.applyOptions({ timeScale: { visible: false }, crosshair: { horzLine: { visible: false, labelVisible: false } } });  // the bar info box says it
+  lc.applyOptions({ timeScale: { visible: false }, grid: { horzLines: { visible: false } }, crosshair: { horzLine: { visible: false, labelVisible: false } },
+    rightPriceScale: { ticksVisible: false } });
+  for (const c of [pc, lc, sc]) c.applyOptions({ rightPriceScale: { minimumWidth: 74 } });  // one axis width, so the three panes line up
   D.series = {
-    hold: pc.addAreaSeries({ priceScaleId: "hold", lineType: 1, lineColor: "rgba(0,0,0,0)", topColor: "rgba(240,82,79,.16)", bottomColor: "rgba(240,82,79,.16)",
-      priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }),
+    lane: lc.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, base: 0, priceFormat: { type: "custom", formatter: () => "" } }),
     candle: pc.addCandlestickSeries({ upColor: UP, downColor: DOWN, borderVisible: false, wickUpColor: UP, wickDownColor: DOWN }),
     trend: pc.addLineSeries({ color: GOLD, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }),
     slope: sc.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, priceFormat: { type: "custom", formatter: (x) => x.toFixed(2) + "%" } }),
     eq: eq.addLineSeries({ color: GOLD, lineWidth: 2, title: "策略" }),
   };
-  pc.priceScale("hold").applyOptions({ scaleMargins: { top: 0, bottom: 0 }, visible: false });
+  D.series.lane.priceScale().applyOptions({ scaleMargins: { top: 0.42, bottom: 0.3 } });
   D.eq = eq;
-  const sync = (a, b) => a.timeScale().subscribeVisibleLogicalRangeChange((r) => r && b.timeScale().setVisibleLogicalRange(r));
-  sync(pc, sc); sync(sc, pc);
+  const panes = [[pc, D.series.candle, (k) => D.cur.bars[k][4]], [lc, D.series.lane, () => 1], [sc, D.series.slope, (k) => D.cur.slope[k]]];
+  D.pc = pc;
+  pc.timeScale().subscribeVisibleLogicalRangeChange(() => { cancelAnimationFrame(D.relabel); D.relabel = requestAnimationFrame(() => D?.laneMarks && labelLane()); });
+  for (const [a] of panes) {
+    for (const [b] of panes) if (a !== b) a.timeScale().subscribeVisibleLogicalRangeChange((r) => r && b.timeScale().setVisibleLogicalRange(r));
+    a.subscribeCrosshairMove((m) => {  // one date across all panes, described in words above the chart
+      if (!D?.cur) return;  // a previous page's chart can still fire while the route changes
+      const k = m.logical != null && m.time ? Math.round(m.logical) : null;
+      showBar(k != null && k >= 0 && k < D.cur.bars.length ? k : D.cur.bars.length - 1);
+      if (!m.sourceEvent) return;
+      for (const [b, series, val] of panes) {
+        if (b === a) continue;
+        const y = k != null ? val(k) : null;
+        if (y == null) b.clearCrosshairPosition(); else b.setCrosshairPosition(y, m.time, series);
+      }
+    });
+  }
   drawCharts(v, inst);
   const n = v.bars.length;
   pc.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 750), to: n + 5 });  // ~3 years: a slow rule trades about once a year

@@ -193,6 +193,11 @@ input:focus, select:focus { border-color: var(--gold); }
 .h4-note { text-transform: none; letter-spacing: 0; font-weight: 400; }
 .chart { width: 100%; height: 420px; }
 .chart.slope { height: 150px; border-top: 1px solid var(--line); }
+.chart.lane { height: 96px; }
+.chart-wrap { position: relative; }
+.bar-info { position: absolute; left: 6px; top: 4px; z-index: 3; pointer-events: none; padding: 4px 8px; border-radius: 6px;
+  background: rgba(13, 15, 18, .78); font: 12px var(--mono); color: var(--dim); max-width: calc(100% - 90px); }
+.lane-note { margin: 8px 0 2px; }
 .chart.eq { height: 240px; }
 .metrics { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 .metrics th, .metrics td { padding: 8px 6px; text-align: right; border-bottom: 1px solid var(--line); }
@@ -279,7 +284,8 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); }
   .d-head .price { font-size: 28px; }
   .d-stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; width: 100%; }
   .stat b { font-size: 15px; }
-  .chart { height: 280px; } .chart.slope { height: 110px; } .chart.eq { height: 200px; }
+  .chart { height: 280px; } .chart.slope { height: 110px; } .chart.eq { height: 200px; } .chart.lane { height: 90px; }
+  .bar-info { font-size: 11px; }
   .panel h4 { flex-wrap: wrap; letter-spacing: .08em; }
   .feed-row { padding: 10px 12px; font-size: 13px; }
 
