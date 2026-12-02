@@ -5,21 +5,22 @@ from datetime import UTC, date, datetime, timedelta
 import numpy as np
 import pytest
 
-from quant import data, engine, evaluate, messages
-from quant.service import Service, params_of, start_index
-from quant.store import DEFAULT_RULE, INSTRUMENTS, Store
+from quant import data, evaluate, messages, operators
+from quant.operators import Rule
+from quant.service import Service, rule_of
+from quant.store import DEFAULT_RULE, Store
 
 from .test_engine import synthetic
 
 
 def setup(tmp_path, monkeypatch, advice=1):
     store = Store(tmp_path / "q.db")
-    dates, open_, close = synthetic(600)
+    dates, open_, close = synthetic(800)
     bars = [{"date": d, "open": o, "high": max(o, c), "low": min(o, c), "close": c}
             for d, o, c in zip(dates, open_, close)]
     for inst in store.instruments():
         store.replace_bars(inst["symbol"], bars)
-        store.update_instrument(inst["symbol"], start_date=dates[100], advice=advice)
+        store.update_instrument(inst["symbol"], advice=advice)
     monkeypatch.setattr(data, "history", lambda provider, code: bars)
     return Service(store), dates, close
 
@@ -41,17 +42,20 @@ def test_notice_comes_first_even_without_a_new_session(tmp_path, monkeypatch):
     assert "🔧 更正" in text
 
 
-def test_parameter_changes_are_logged_and_labelled(tmp_path, monkeypatch):
+def test_a_hand_picked_rule_locks_the_instrument_and_is_logged(tmp_path, monkeypatch):
     svc, _, _ = setup(tmp_path, monkeypatch)
     params = lambda: [e for e in svc.store.events("601328") if e["kind"] == "params"]
-    svc.set_params("601328", params_of(svc.store.instrument("601328")).as_dict())
-    assert svc.store.instrument("601328")["params_origin"] == "seed" and not params()
-    svc.set_params("601328", {"window": 30, "ema": 5, "buy": 0.2, "sell": -0.2})
-    assert svc.store.instrument("601328")["params_origin"] == "manual" and len(params()) == 1
-    svc.set_params("601328", DEFAULT_RULE)
-    assert svc.store.instrument("601328")["params_origin"] == "seed"
+    svc.set_params("601328", "ema", {"window": 60, "ema": 5}, 0.05, -0.05)
+    inst = svc.store.instrument("601328")
+    assert inst["params_origin"] == "manual" and rule_of(inst) == Rule.of("ema", {"window": 60, "ema": 5}, 0.05, -0.05)
+    assert [e["detail"]["to"] for e in params()] == ["指数均线（窗口 60 平滑 5）买 +0.05 卖 -0.05"]
+    svc.set_params("601328", "ema", {"window": 60, "ema": 5}, 0.05, -0.05)
+    assert len(params()) == 1                                                      # saving it again changes nothing
+    svc.set_params("601328", "ols", {"window": 60, "ema": 5}, 0.0, 0.0)            # buy == sell is a valid rule
     with pytest.raises(ValueError):
-        svc.set_params("601328", {"window": 30, "ema": 5, "buy": 0.0, "sell": 0.0})
+        svc.set_params("601328", "ols", {"window": 60, "ema": 5}, -0.1, 0.1)
+    with pytest.raises(ValueError):
+        svc.set_params("601328", "nope", {"window": 60, "ema": 5}, 0.1, 0.0)
 
 
 def test_reference_only_instruments_get_no_todo_and_no_alert(tmp_path, monkeypatch):
@@ -75,7 +79,9 @@ def test_pre_close_alert_fires_once_when_price_is_beyond_trigger(tmp_path, monke
     svc, dates, close = setup(tmp_path, monkeypatch, advice=0)
     svc.store.update_instrument("AU9999", advice=1)
     inst = svc.store.instrument("AU9999")
-    snap = engine.snapshot(close, params_of(inst), start_index(dates, inst["start_date"]))
+    _, _, o, c = svc._arrays("AU9999")
+    m = svc.model(inst, dates, o, c)
+    snap = operators.snapshot(c, m["rule"], m["pos"], m["slope"])
     side, trigger = ("BUY", snap["buy_trigger"]) if snap["buy_trigger"] else ("SELL", snap["sell_trigger"])
     price = trigger * (1.01 if side == "BUY" else 0.99)
     quote = {"price": price, "prev_close": float(close[-1])}
@@ -123,35 +129,44 @@ def test_declines_report_each_fall_with_its_rebound():
     assert [round(d["fall"], 2) for d in falls] == [-0.3, -0.33]                          # falls inside an unrecovered one count
 
 
-def test_migration_moves_v2_databases_to_the_current_schema(tmp_path):
+V1 = """CREATE TABLE instruments (
+  symbol TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, code TEXT NOT NULL,
+  market TEXT NOT NULL, currency TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '',
+  window INTEGER NOT NULL, ema INTEGER NOT NULL, buy REAL NOT NULL, sell REAL NOT NULL,
+  start_date TEXT NOT NULL, buy_bps REAL NOT NULL, sell_bps REAL NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0,
+  refreshed_at TEXT, refresh_error TEXT,
+  hold_code TEXT, hold_unit TEXT NOT NULL DEFAULT '股', lot REAL NOT NULL DEFAULT 1,
+  full_mode TEXT NOT NULL DEFAULT 'amount', full_value REAL, hold_price REAL, hold_price_at TEXT,
+  params_origin TEXT NOT NULL DEFAULT 'seed', advice INTEGER NOT NULL DEFAULT 0 CHECK (advice IN (0, 1))
+)"""
+
+
+def test_migration_moves_v1_databases_to_the_current_schema(tmp_path):
     db = sqlite3.connect(tmp_path / "old.db")
-    db.executescript(INSTRUMENTS.replace("advice INTEGER NOT NULL DEFAULT 0 CHECK (advice IN (0, 1))", "advice TEXT") + ";"
-                     "CREATE TABLE optimizations (id INTEGER PRIMARY KEY, symbol TEXT, result TEXT);"
-                     "CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, kind TEXT NOT NULL,"
+    db.executescript(V1 + ";CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, kind TEXT NOT NULL,"
                      " date TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL,"
-                     " UNIQUE (symbol, kind, date, action));")
+                     " UNIQUE (symbol, kind, date, action)); PRAGMA user_version=1;")
     row = "INSERT INTO instruments (symbol, name, provider, code, market, currency, window, ema, buy, sell, start_date," \
           " buy_bps, sell_bps, params_origin, advice) VALUES (?, 'x', 'yahoo', 'x', 'cn', 'CNY', ?, ?, ?, ?, '2010-01-04', 3, 3, ?, ?)"
-    db.execute(row, ("AU9999", 55, 1, 0.175, -0.275, "manual", "on"))
-    db.execute(row, ("601328", 20, 5, 0.2, -0.2, "seed", "on"))           # advised, but its rule is about to change
-    db.execute(row, ("MSFT", 30, 3, 0.1, -0.1, "fitted", "off"))
-    db.execute("INSERT INTO optimizations (symbol, result) VALUES ('601328', '{}')")
+    db.execute(row, ("AU9999", 55, 1, 0.175, -0.275, "manual", 1))
+    db.execute(row, ("601328", 250, 21, 0.02, 0.0, "seed", 0))
+    db.execute("INSERT INTO events (symbol, kind, date, action, detail, created_at) VALUES ('601328', 'params', '2026-12-01', 'UPDATE', ?, 'x')",
+               ('{"from": {"window": 20, "ema": 5, "buy": 0.2, "sell": -0.2}, "to": {"window": 250, "ema": 21, "buy": 0.02, "sell": 0.0}, "origin": "seed"}',))
     db.commit()
     db.close()
     store = Store(tmp_path / "old.db")
     inst = {i["symbol"]: i for i in store.instruments()}
-    assert {s: i["advice"] for s, i in inst.items()} == {"AU9999": 1, "601328": 0, "MSFT": 0}
-    assert params_of(inst["601328"]).as_dict() == DEFAULT_RULE and inst["601328"]["params_origin"] == "seed"
-    assert params_of(inst["AU9999"]).as_dict() == {"window": 55, "ema": 1, "buy": 0.175, "sell": -0.275}
-    assert inst["MSFT"]["params_origin"] == "manual" and inst["MSFT"]["window"] == 30
-    assert [e["symbol"] for e in store.events() if e["kind"] == "params"] == ["601328"]
-    assert not store.q("SELECT name FROM sqlite_master WHERE name IN ('optimizations', 'instruments_old')")
+    assert rule_of(inst["AU9999"]) == Rule.of("ols", {"window": 55, "ema": 1}, 0.175, -0.275) and inst["AU9999"]["advice"] == 1
+    assert rule_of(inst["601328"]).as_dict() == DEFAULT_RULE and inst["601328"]["params_origin"] == "seed"
+    [e] = [e for e in store.events() if e["kind"] == "params"]
+    assert e["detail"]["from"] == "回归外推（窗口 20 平滑 5）买 +0.2 卖 -0.2"
     fresh = Store(tmp_path / "fresh.db")
     shape = lambda s: [(c["name"], c["type"], c["notnull"], c["dflt_value"]) for c in s.q("PRAGMA table_info(instruments)")]
     assert shape(store) == shape(fresh)
-    assert store.q("PRAGMA user_version") == fresh.q("PRAGMA user_version") == [{"user_version": 1}]
+    assert store.q("PRAGMA user_version") == fresh.q("PRAGMA user_version") == [{"user_version": 2}]
     Store(tmp_path / "old.db")                                              # reopening is a no-op
-    assert len([e for e in store.events() if e["kind"] == "params"]) == 1
+    assert store.events()[0]["detail"] == e["detail"]
 
 
 def test_closing_window_is_the_last_twenty_minutes():
@@ -287,14 +302,14 @@ def test_jobs_are_tunnel_only_and_backup_is_a_database(client, tmp_path):
 
 
 def test_rule_and_advice_are_set_through_patch(client):
-    r = client.patch("/api/instruments/601328", json={"window": 120, "ema": 5, "buy": 0.05, "sell": -0.05},
-                     headers={"x-quant": "1"})
+    rule = {"operator": "linreg", "op_params": {"window": 120, "ema": 5}, "buy": 0.05, "sell": -0.05}
+    r = client.patch("/api/instruments/601328", json={"rule": rule}, headers={"x-quant": "1"})
     assert r.status_code == 200
-    detail = client.patch("/api/instruments/601328", json={"window": 120}, headers={"x-quant": "1"})
-    assert detail.status_code == 400
+    bad = client.patch("/api/instruments/601328", json={"rule": {**rule, "op_params": {"window": 120}}}, headers={"x-quant": "1"})
+    assert bad.status_code == 400
     assert client.patch("/api/instruments/601328", json={"advice": True}, headers={"x-quant": "1"}).status_code == 200
     import quant.app
     inst = quant.app.svc.store.instrument("601328")
-    assert (inst["window"], inst["params_origin"], inst["advice"]) == (120, "manual", 1)
+    assert (inst["operator"], inst["params_origin"], inst["advice"]) == ("linreg", "manual", 1)
     for path in ("/api/instruments/601328/optimize", "/api/instruments/601328/apply", "/api/jobs/revalidate"):
         assert client.post(path, json={}, headers={"x-quant": "1"}).status_code in (404, 405)
