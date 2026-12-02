@@ -264,10 +264,10 @@ def use_training(symbol: str):
     """Follow the walk-forward picks from now on (also how a manual lock is released)."""
     _inst(symbol)
     try:
-        svc.use_training(symbol)
+        note = svc.use_training(symbol)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
-    return {"ok": True}
+    return {"ok": True, "note": note}
 
 
 @app.delete("/api/instruments/{symbol}")

@@ -15,9 +15,9 @@ from .test_engine import synthetic
 def small_grid(monkeypatch):
     """The real search, on a grid small enough for unit tests."""
     for name, op in list(OPERATORS.items()):
-        monkeypatch.setitem(OPERATORS, name, Operator(name, op.label, {"window": [20, 60], "ema": [1, 5]}, op.fn, op.level))
-    monkeypatch.setattr(train, "BUY", [0.0, 0.1])
-    monkeypatch.setattr(train, "SELL", [0.0, -0.1])
+        monkeypatch.setitem(OPERATORS, name, Operator(name, op.label, {"window": [20, 40, 60, 120], "ema": [1, 3, 5]}, op.fn, op.level))
+    monkeypatch.setattr(train, "BUY", [0.0, 0.02, 0.05, 0.1])  # only inner cells can win: 40/60, 3, .02/.05
+    monkeypatch.setattr(train, "SELL", [0.0, -0.02, -0.05, -0.1])
 
 
 @pytest.mark.parametrize("name", list(OPERATORS))
@@ -37,6 +37,7 @@ def test_walk_forward_uses_only_the_past(small_grid):
     dates, o, c = synthetic(1900)
     picks = train.walk_forward(dates, o, c, 5, 5)
     assert len(picks) >= 3
+    assert all(p["op_params"]["window"] in (40, 60) and p["op_params"]["ema"] == 3 and p["buy"] in (0.02, 0.05) for p in picks)
     cut = train.first_index(dates, picks[1]["half"])
     early = train.walk_forward(dates[:cut + 30], o[:cut + 30], c[:cut + 30], 5, 5)
     assert early[:2] == picks[:2]                                              # extra future bars change no past pick
@@ -68,7 +69,8 @@ def test_training_waits_for_the_owner_then_the_live_signal_is_the_out_of_sample_
     svc.use_training("601328")
     inst = svc.store.instrument("601328")
     tr = svc.store.training("601328")
-    pos, spans = train.stitch(dates, c, tr["picks"])
+    assert tr["live_from"] == dates[-1]                                        # switched on at today's close
+    pos, spans = train.stitch(dates, c, tr["picks"], tr["live_from"])
     v = svc.view(inst)
     assert inst["params_origin"] == "trained" and rule_of(inst) == spans[-1][1]
     assert v["position"] == pos.astype(int).tolist() and v["signal"]["position"] == int(pos[-1])
@@ -118,3 +120,25 @@ def test_next_half_is_due_after_the_last_session_before_it():
     assert next_half(["2026-12-28", "2026-12-29"]) is None
     assert next_half(["2027-06-29", "2027-06-30"]) == "2027-07"
     assert json.loads(json.dumps(train.METHOD))["frozen"] == "2026-12-02"
+
+
+def test_a_retrain_that_reverses_todays_instruction_says_so():
+    assert Service._flip_note((1, "BUY"), 0) == "取消今天的买入：模型改为空仓"
+    assert Service._flip_note((0, "WAIT"), 1) == "模型转为持有，下一交易日开盘买入"
+    assert Service._flip_note((1, "HOLD"), 1) == "模型仓位不变（持有）"
+
+
+def test_a_manual_lock_saved_while_training_runs_wins(tmp_path, monkeypatch, small_grid):
+    svc, *_ = trained_service(tmp_path, monkeypatch)
+    svc.train(svc.store.instrument("601328"))
+    svc.use_training("601328")
+    real = train.walk_forward
+
+    def slow(*a, **k):  # the owner saves a rule while the walk-forward is running
+        svc.set_params("601328", "ema", {"window": 60, "ema": 3}, 0.05, -0.05)
+        return real(*a, **k)
+    monkeypatch.setattr(train, "walk_forward", slow)
+    svc.train(svc.store.instrument("601328"))
+    inst = svc.store.instrument("601328")
+    assert inst["params_origin"] == "manual" and rule_of(inst) == Rule.of("ema", {"window": 60, "ema": 3}, 0.05, -0.05)
+

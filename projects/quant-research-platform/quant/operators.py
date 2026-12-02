@@ -36,7 +36,8 @@ def operator(name: str, label: str, grid: dict[str, list], level: Callable[..., 
     return register
 
 
-WINDOWS, SPANS = [10, 20, 40, 60, 120, 250], [1, 5, 13, 21]
+# outermost values only serve as neighbours (see train._smooth): eligible windows 20-250, spans 3-13
+WINDOWS, SPANS = [10, 20, 40, 60, 120, 250, 500], [1, 3, 5, 8, 13, 21]
 
 
 @operator("ols", "回归外推", {"window": WINDOWS, "ema": SPANS}, level=lambda c, window, ema: engine.smooth_curve(c, window, ema))
@@ -84,7 +85,9 @@ class Rule:
         if op not in OPERATORS:
             raise ValueError(f"unknown operator {op}")
         spec = OPERATORS[op].grid
-        if set(params) != set(spec) or any(int(v) < 2 and k == "window" or int(v) < 1 for k, v in params.items()):
+        bounds = {"window": (2, 500), "ema": (1, 100)}
+        if set(params) != set(spec) or any(not bounds.get(k, (1, 10_000))[0] <= int(v) <= bounds.get(k, (1, 10_000))[1]
+                                           for k, v in params.items()):
             raise ValueError("invalid operator parameters")
         if not float(buy) >= float(sell):
             raise ValueError("buy line must not be below the sell line")
@@ -101,7 +104,7 @@ class Rule:
         names = {"window": "窗口", "ema": "平滑"}
         p = self.p
         args = " ".join(f"{names.get(k, k)} {p[k]}" for k in OPERATORS[self.op].grid)
-        return f"{OPERATORS[self.op].label}（{args}）买 {self.buy:+.2f} 卖 {self.sell:+.2f}"
+        return f"{OPERATORS[self.op].label}（{args}）买 {self.buy:+g} 卖 {self.sell:+g}"
 
 
 def slope(close: np.ndarray, rule: Rule) -> np.ndarray:

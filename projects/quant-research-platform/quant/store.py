@@ -34,7 +34,7 @@ SCHEMA = [INSTRUMENTS, """CREATE TABLE IF NOT EXISTS bars (
   trade_id INTEGER, created_at TEXT NOT NULL, PRIMARY KEY (symbol, signal_date, action)
 )""", "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", """CREATE TABLE IF NOT EXISTS trainings (
   id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, created_at TEXT NOT NULL, data_end TEXT NOT NULL,
-  method TEXT NOT NULL, picks TEXT NOT NULL
+  method TEXT NOT NULL, picks TEXT NOT NULL, live_from TEXT
 )""", "CREATE INDEX IF NOT EXISTS trainings_symbol ON trainings (symbol, id)"]
 VERSION = 2
 
@@ -237,8 +237,13 @@ class Store:
     # walk-forward training runs (picks only; paths are rebuilt from the bars when read)
     def add_training(self, symbol: str, data_end: str, method: dict, picks: list[dict]) -> int:
         with self.tx() as db:
-            return db.execute("INSERT INTO trainings (symbol, created_at, data_end, method, picks) VALUES (?,?,?,?,?)",
-                              (symbol, now_iso(), data_end, json.dumps(method), json.dumps(picks))).lastrowid
+            return db.execute("INSERT INTO trainings (symbol, created_at, data_end, method, picks, live_from) "
+                              "VALUES (?,?,?,?,?,?)",
+                              (symbol, now_iso(), data_end, json.dumps(method), json.dumps(picks), data_end)).lastrowid
+
+    def set_live_from(self, training_id: int, date: str) -> None:
+        with self.tx() as db:
+            db.execute("UPDATE trainings SET live_from=? WHERE id=?", (date, training_id))
 
     def training(self, symbol: str) -> dict | None:
         rows = self.q("SELECT * FROM trainings WHERE symbol=? ORDER BY id DESC LIMIT 1", (symbol,))

@@ -160,7 +160,7 @@ def test_migration_moves_v1_databases_to_the_current_schema(tmp_path):
     assert rule_of(inst["AU9999"]) == Rule.of("ols", {"window": 55, "ema": 1}, 0.175, -0.275) and inst["AU9999"]["advice"] == 1
     assert rule_of(inst["601328"]).as_dict() == DEFAULT_RULE and inst["601328"]["params_origin"] == "seed"
     [e] = [e for e in store.events() if e["kind"] == "params"]
-    assert e["detail"]["from"] == "回归外推（窗口 20 平滑 5）买 +0.20 卖 -0.20"
+    assert e["detail"]["from"] == "回归外推（窗口 20 平滑 5）买 +0.2 卖 -0.2"
     fresh = Store(tmp_path / "fresh.db")
     shape = lambda s: [(c["name"], c["type"], c["notnull"], c["dflt_value"]) for c in s.q("PRAGMA table_info(instruments)")]
     assert shape(store) == shape(fresh)

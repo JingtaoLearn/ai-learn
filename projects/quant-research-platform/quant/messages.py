@@ -200,8 +200,8 @@ def training(run: dict) -> str:
         elif ch.get("pending"):
             continue  # not switched on: shown on its page, no message
         else:
-            act = {"BUY": "模型转为持有，下一交易日开盘买入", "SELL": "模型转为空仓，下一交易日开盘卖出"}.get(ch.get("action"), "模型仓位不变")
-            lines.append(f"🔁 {name} 半年训练更新参数：{ch['from']} → {ch['to']}；{act}")
+            change = "参数不变" if ch["from"] == ch["to"] else f"{ch['from']} → {ch['to']}"
+            lines.append(f"🔁 {name} 半年训练：{change}；{ch['note']}")
     if run.get("left"):
         lines.append(f"⏳ 还有 {run['left']} 个标的待训练，下次任务继续")
     return "\n".join(lines + [f"\n{URL}"]) if lines else ""

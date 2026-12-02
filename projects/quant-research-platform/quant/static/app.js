@@ -186,8 +186,8 @@ function judge(t) {  /* rank among 100 time-shifted copies of the rule's own pos
   if (t.luck_sd < 1e-6) return ["看不出差别", "dim"];  /* never switched in this window: nothing to rank */
   return t.beat >= 0.95 ? ["高于运气范围", "up"] : t.beat <= 0.05 ? ["低于运气范围", "down"] : ["看不出差别", "dim"];
 }
-const PANEL = "方法：每个品种只用当时之前的数据、每半年重新选一次参数，再看之后真实发生的结果（样本外）。72 个品种平均：指数/ETF +1.5%/年，个股 +1.3%/年；" +
-  "但 2019 年以来为负（-0.4% / -1.5%/年）。作用主要是躲开持续深跌，平时常常小亏交易成本。";
+const PANEL = "方法：每个品种只用当时之前的数据、每半年重新选一次参数，再看之后真实发生的结果（样本外）。72 个品种平均：指数/ETF +1.5%/年，个股 +1.0%/年；" +
+  "2019 年以来指数 +0.6%/年、个股 -1.4%/年。作用主要是躲开持续深跌，平时常常小亏交易成本。参数是样本外选的，但方法本身（搜索范围、目标）是看过全部历史后设计的。";
 const BASIS = { true: "样本外：每半年只用之前的数据选参数，拼接而成", trained: "样本外：每半年只用之前的数据选参数，拼接而成",
   seed: "默认规则（还没启用逐期训练）：规则是看过全部历史后选的，偏乐观", manual: "样本内：你选的参数用全部历史评估，偏乐观" };
 const PRICE_INDEX = "指数为价格指数、发布前的历史是回溯计算的；大跌表里不含 ETF 分红（空仓期的现金利息也未计入）。";
@@ -555,18 +555,17 @@ function trainingPanel(v) {
     ? `<p>按逐期训练运行。当前参数：<b class="gold">${esc(t.latest_label)}</b>　<span class="small faint">${t.created_at.slice(0, 10)} 训练，数据截至 ${t.data_end}；6 月、12 月最后一个交易日收盘后重训，当晚通知，次日开盘执行</span></p>`
     : `<div class="todo-item"><div class="todo-text"><b>${t.origin === "manual" ? "你锁定了手动参数" : "训练结果待启用"}：最新选出 ${esc(t.latest_label)}</b>
         <div class="small dim">启用后改按逐期训练的参数运行，${flip}。启用前，信号仍按现在的参数（${esc(v.signal.rule_label)}）。</div></div>
-        <div class="todo-btns"><button class="sm" id="t-use">${t.origin === "manual" ? "恢复逐期训练" : "启用"}</button></div></div>`;
-  const edge = t.edge.length ? `<p class="small faint">⚠️ 最新参数处在搜索范围的边上（${t.edge.map((k) => ({ window: "窗口", ema: "平滑" }[k] || k)).join("、")}），说明这个品种更适合范围外的值，可考虑扩展搜索范围。</p>` : "";
+        <div class="todo-btns"><button class="sm" id="t-use">${t.origin === "manual" ? "启用逐期训练（放弃手动参数）" : "启用"}</button></div></div>`;
   const rows = t.periods.slice().reverse().map((p, k, arr) => {
     const changed = k + 1 < arr.length && arr[k + 1].label !== p.label;
     return `<tr><td>${p.half.replace("-01", " 上半年").replace("-07", " 下半年")}</td><td class="${changed ? "gold" : ""}">${esc(p.label)}</td>
       <td>${p.next ? "下一交易日起" : `${p.held_days}/${p.days} 天`}</td><td class="${cls(p.timing)}">${p.timing == null ? "—" : pct(p.timing, 1)}</td>
       <td>${p.forced ? "是" : ""}</td></tr>`;
   }).join("");
-  return `${head}${edge}
+  return `${head}
     <h4 style="margin-top:12px">样本外成绩单（${t.card.timing ? t.card.timing.from.slice(0, 4) : ""} 年至今，每半年只用之前的数据选参数）</h4>${evalBody(t.card, i)}
     <h4 style="margin-top:14px">每半年选了什么</h4>
-    <div class="tbl-wrap xscroll"><table class="metrics"><thead><tr><th>半年</th><th>选出的参数（金色＝换了参数）</th><th>持有天数</th><th>该期择时贡献</th><th>换参引起交易</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div class="tbl-wrap xscroll"><table class="metrics"><thead><tr><th>半年</th><th>选出的参数（金色＝换了参数）</th><th>持有天数</th><th>该半年择时贡献（未年化）</th><th>换参引起交易</th></tr></thead><tbody>${rows}</tbody></table></div>
     <p class="note">方法（${t.method.frozen} 冻结）：在拟合算子 × 窗口 × 平滑 × 买线 × 卖线的网格里，用截至当时的全部历史，选「相邻参数平均后」择时贡献最高的一组；搜索范围、目标和节奏都固定，改动会记录日期。
       ${i.symbol === "000510" ? "中证A500 指数 2024 年发布，之前为回溯数据，选股名单带有后见之明。" : ""}
       <button class="sm ghost" id="t-run" ${t.running ? "disabled" : ""}>${t.running ? "训练中…" : "重新训练（按同一时间表重放）"}</button></p>`;
@@ -768,9 +767,9 @@ async function detail(sym) {
 function wireTraining(v) {
   const t = v.training;
   $("#t-use")?.addEventListener("click", async () => {
-    const msg = `改按逐期训练的参数运行：${t.latest_label}。\n${t.position_trained !== t.position_now ? `模型仓位会由${t.position_now ? "持有" : "空仓"}变为${t.position_trained ? "持有" : "空仓"}${v.instrument.advice ? "，你开着买卖提醒，会立即收到对应的买卖建议" : ""}。` : "模型仓位不变。"}\n之后每半年自动重训，换参数时当晚通知。确定？`;
+    const msg = `改按逐期训练的参数运行：${t.latest_label}。\n${t.position_trained !== t.position_now ? `模型仓位会由${t.position_now ? "持有" : "空仓"}变为${t.position_trained ? "持有" : "空仓"}${v.instrument.advice ? "；你开着买卖提醒，登记了持仓的话会按你的仓位给出买卖建议" : ""}。` : "模型仓位不变。"}\n之后每半年自动重训，换参数时当晚通知。确定？`;
     if (!confirm(msg)) return;
-    try { await api(`/api/instruments/${D.sym}/use-training`, { method: "POST" }); toast("已启用逐期训练"); route(); } catch (e) { toast(e.message); }
+    try { const r = await api(`/api/instruments/${D.sym}/use-training`, { method: "POST" }); toast(`已启用逐期训练。${r.note || ""}`); route(); } catch (e) { toast(e.message); }
   });
   $("#t-run")?.addEventListener("click", async () => {
     try { await api(`/api/instruments/${D.sym}/train`, { method: "POST" }); toast("开始训练，约半分钟"); pollTraining(); } catch (e) { toast(e.message); }

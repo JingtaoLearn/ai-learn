@@ -44,9 +44,11 @@ never a buy-and-hold comparison; luck = the path shifted in time (same exposure 
 the deepest falls (≥ 25%) with what the model did in the fall and through the rebound to the next high.
 
 Research run (the same walk-forward over 72 instruments): out-of-sample timing value about +1.5%/yr on
-indices/ETFs and +1.3%/yr on stocks (positive on about two thirds), negative since 2019; a wider grid overfits more.
+indices/ETFs and +1.0%/yr on stocks (positive on 69% / 61%); since 2019 +0.6 / −1.4%/yr. Only grid cells with a full
+neighbourhood can win: edge cells average fewer, noisier scores, and on trendless random walks edge picks ran at
+2–3× their share. The picks are out of sample; the method itself (grid, objective) was designed after seeing history.
 Caveats: survivors-only universe, price indices (ETF dividends missed while out), CSI A500 history before 2024 is
-back-calculated.
+back-calculated. An instrument needs about 2 years of bars before any rule trades and 5 before its first pick.
 
 **Advice** is the owner's switch per instrument (`instruments.advice` 1/0): to-dos, buy/sell lines in messages and
 pre-close alerts for 1; everything else is **reference only**. Turning it on while holding and model disagree first
@@ -115,6 +117,8 @@ v=$(sudo docker volume inspect -f '{{.Mountpoint}}' quant-signal_quant-data)
 sudo cp quant-YYYY-MM-DD.db "$v/quant.db" && sudo rm -f "$v/quant.db-wal" "$v/quant.db-shm"
 sudo chown 10001:10001 "$v/quant.db" && sudo docker compose start quant
 ```
+
+Backups from before 2026-12-01 (schema without `user_version`) need the matching older image to open.
 
 ## Develop
 

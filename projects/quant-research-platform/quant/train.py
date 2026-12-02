@@ -16,11 +16,11 @@ import numpy as np
 from . import backtest, engine
 from .operators import OPERATORS, WARMUP, Rule, positions
 
-BUY = [0.0, 0.02, 0.05, 0.1, 0.2]
-SELL = [0.0, -0.02, -0.05, -0.1, -0.2]
+BUY = [0.0, 0.02, 0.05, 0.1, 0.2, 0.3]
+SELL = [0.0, -0.02, -0.05, -0.1, -0.2, -0.3]
 MIN_BARS = 3 * 252  # history after the warm-up before the first pick
-METHOD = {"objective": "timing value, neighbour-smoothed", "cadence": "half-yearly", "buy": BUY, "sell": SELL,
-          "min_years": 3, "warmup": WARMUP, "frozen": "2026-12-02"}
+METHOD = {"objective": "timing value, neighbour-smoothed; only cells with a full neighbourhood can win",
+          "cadence": "half-yearly", "buy": BUY, "sell": SELL, "min_years": 3, "warmup": WARMUP, "frozen": "2026-12-02"}
 
 
 def half(date: str) -> str:
@@ -43,7 +43,9 @@ def pick_starts(dates: list[str], next_half: str | None = None) -> list[tuple[st
 
 
 def _smooth(a: np.ndarray) -> np.ndarray:
-    """Mean over the ±1 neighbourhood on every parameter axis (last axis = pick date)."""
+    """Mean over the ±1 neighbourhood on every parameter axis (last axis = pick date). Only cells with the full
+    neighbourhood are eligible: an edge cell averages fewer, noisier scores, and taking the max would reward that noise
+    (on trendless random walks, edge picks ran at 2-3x their share). Outer grid values still count as neighbours."""
     axes = a.ndim - 1
     pad = np.pad(a, [(1, 1)] * axes + [(0, 0)], constant_values=np.nan)
     tot, cnt = np.zeros_like(a), np.zeros_like(a)
@@ -52,7 +54,7 @@ def _smooth(a: np.ndarray) -> np.ndarray:
         ok = ~np.isnan(v)
         tot += np.where(ok, v, 0)
         cnt += ok
-    return np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan)
+    return np.where(cnt == 3 ** axes, tot / np.maximum(cnt, 1), np.nan)
 
 
 def walk_forward(dates: list[str], o: np.ndarray, c: np.ndarray, buy_bps: float, sell_bps: float,
@@ -99,14 +101,19 @@ def walk_forward(dates: list[str], o: np.ndarray, c: np.ndarray, buy_bps: float,
     return [{"half": h, **rule.as_dict(), "score": float(sc)} for (h, _), rule, sc in zip(starts, choice, best)]
 
 
-def stitch(dates: list[str], c: np.ndarray, picks: list[dict]) -> tuple[np.ndarray, list[tuple[int, Rule]]]:
-    """Live/out-of-sample target positions: pick k decides from the close before its half starts until the close before
-    the next half. Returns positions and (index of first decision, rule) per pick."""
+def stitch(dates: list[str], c: np.ndarray, picks: list[dict], live_from: str | None = None
+           ) -> tuple[np.ndarray, list[tuple[int, Rule]]]:
+    """Out-of-sample target positions: pick k decides from the close before its half starts until the close before
+    the next half. Returns positions and (index of first decision, rule) per pick. `live_from` (live paths only): the
+    latest pick cannot have decided before the close it was trained or switched on at, so the previous pick holds until
+    then and a late switch is today's signal."""
     pos = np.zeros(len(c), bool)
     spans, cache = [], {}
     for k, pk in enumerate(picks):
         rule = Rule.of(pk["operator"], pk["op_params"], pk["buy"], pk["sell"])
         a = first_index(dates, pk["half"]) - 1
+        if live_from and k == len(picks) - 1 and k:
+            a = max(a, next((i for i, d in enumerate(dates) if d >= live_from), len(c)))
         b = first_index(dates, picks[k + 1]["half"]) - 1 if k + 1 < len(picks) else len(c)
         if rule not in cache:
             cache[rule] = positions(c, rule)[1]

@@ -47,6 +47,7 @@ class Service:
         self._prices_at = 0.0
         self._cache: dict = {}
         self._training = threading.Lock()
+        self._busy: str | None = None  # symbol being trained
 
     # live prices of what the user actually holds (ETFs etc.) and USD/CNY, throttled
     def update_vehicle_prices(self, force: bool = False) -> None:
@@ -113,10 +114,13 @@ class Service:
             hit = self._cache[key] = make()
         return hit
 
-    def _picks_path(self, symbol: str, training: dict, dates: list[str], o, c, bps: tuple) -> dict:
-        """Stitched positions of a training's picks, plus what each half-year did (out of sample)."""
+    def _picks_path(self, symbol: str, training: dict, dates: list[str], o, c, bps: tuple, live: bool = False) -> dict:
+        """Stitched positions of a training's picks, plus what each half-year did. live: as actually traded (a late
+        training or 启用 takes effect from that close); otherwise the pure method, for the out-of-sample card."""
+        live_from = training.get("live_from") if live else None
+
         def make():
-            pos, spans = train.stitch(dates, c, training["picks"])
+            pos, spans = train.stitch(dates, c, training["picks"], live_from)
             asset = np.r_[0, c[1:] / c[:-1] - 1]
             net = backtest.daily_returns(o, c, pos, *bps)
             periods, own = [], {}
@@ -138,7 +142,7 @@ class Service:
                     periods.append({"half": training["picks"][k]["half"], "from": None, "to": None, "label": rule.label(),
                                     "held_days": 0, "days": 0, "timing": None, "forced": forced, "next": True})
             return {"pos": pos, "spans": spans, "periods": periods, "start": spans[0][0] + 1}
-        return self._cached((symbol, "picks", training["id"], len(c), dates[-1], float(c[-1]), bps), make)
+        return self._cached((symbol, "picks", training["id"], live_from, len(c), dates[-1], float(c[-1]), bps), make)
 
     def model(self, inst: dict, dates: list[str], o, c) -> dict:
         """Live positions and the rule behind today's decision. Trained instruments follow their stitched picks, so the
@@ -146,7 +150,7 @@ class Service:
         bps = (inst["buy_bps"], inst["sell_bps"])
         tr = self.store.training(inst["symbol"]) if inst["params_origin"] == "trained" else None
         if tr and tr["picks"] and len(c) > WARMUP:
-            p = self._picks_path(inst["symbol"], tr, dates, o, c, bps)
+            p = self._picks_path(inst["symbol"], tr, dates, o, c, bps, live=True)
             rule = p["spans"][-1][1]
             return {"rule": rule, "pos": p["pos"], "slope": operators.slope(c, rule), "start": p["start"],
                     "switch_at": p["spans"][-1][0], "rules_at": [(a, r.label()) for a, r in p["spans"]], "oos": True}
@@ -238,7 +242,7 @@ class Service:
         """The latest walk-forward run with its out-of-sample card, whether or not it is switched on."""
         tr = self.store.training(inst["symbol"])
         out = {"status": "trained" if inst["params_origin"] == "trained" else "pending" if tr else "none",
-               "origin": inst["params_origin"], "method": train.METHOD, "running": self._training.locked()}
+               "origin": inst["params_origin"], "method": train.METHOD, "running": self._busy == inst["symbol"]}
         if not tr or not tr["picks"]:
             return out
         _, dates, o, c = self._arrays(inst["symbol"])
@@ -248,11 +252,9 @@ class Service:
                             lambda: self._card(dates, o, c, p["pos"], p["start"], bps))
         latest = p["spans"][-1][1]
         live = self.model(inst, dates, o, c)
-        edges = {k for k, v in latest.p.items() if v in (min(operators.OPERATORS[latest.op].grid[k]),
-                                                          max(operators.OPERATORS[latest.op].grid[k]))}
         return {**out, "id": tr["id"], "created_at": tr["created_at"], "data_end": tr["data_end"],
                 "periods": p["periods"], "card": card, "latest": latest.as_dict(), "latest_label": latest.label(),
-                "edge": sorted(edges), "position_now": int(live["pos"][-1]), "position_trained": int(p["pos"][-1])}
+                "position_now": int(live["pos"][-1]), "position_trained": int(p["pos"][-1])}
 
     def declare_state(self, symbol: str, qty: float, cost: float | None, position_pct: float | None,
                       date: str | None) -> None:
@@ -407,41 +409,69 @@ class Service:
     def set_params(self, symbol: str, op: str, params: dict, buy: float, sell: float) -> None:
         self._set_rule(self.store.instrument(symbol), Rule.of(op, params, buy, sell), "manual")
 
-    def use_training(self, symbol: str) -> None:
-        """Switch an instrument onto its walk-forward picks (or back from a manual lock)."""
+    def _told(self, inst: dict) -> tuple[int, str] | None:
+        """The model position and action the owner was last told for this instrument."""
+        v = self.view(inst, with_backtest=False)
+        return (v["signal"]["position"], v["signal"]["action"]) if v.get("ready") else None
+
+    @staticmethod
+    def _flip_note(told: tuple[int, str] | None, now: int | None) -> str:
+        if told is None or now is None:
+            return ""
+        pos, action = told
+        if now == pos:
+            return f"模型仓位不变（{'持有' if pos else '空仓'}）"
+        if action in ("BUY", "SELL"):  # today's close already said the opposite: that instruction no longer stands
+            return f"取消今天的{'买入' if action == 'BUY' else '卖出'}：模型改为{'持有' if now else '空仓'}"
+        return f"模型转为{'持有' if now else '空仓'}，下一交易日开盘{'买入' if now else '卖出'}"
+
+    def use_training(self, symbol: str) -> str:
+        """Switch an instrument onto its walk-forward picks (or back from a manual lock); effective from today's close."""
         inst = self.store.instrument(symbol)
         tr = self.store.training(symbol)
         if not tr or not tr["picks"]:
             raise ValueError("no training yet")
+        told = self._told(inst)
         _, dates, _, c = self._arrays(symbol)
-        _, spans = train.stitch(dates, c, tr["picks"])
+        self.store.set_live_from(tr["id"], dates[-1])
+        _, spans = train.stitch(dates, c, tr["picks"], dates[-1])
         self._set_rule(inst, spans[-1][1], "trained")
+        now = self._told(self.store.instrument(symbol))
+        return self._flip_note(told, now and now[0])
 
     # half-yearly training
     def train(self, inst: dict) -> dict | None:
         """Re-run the walk-forward on all final bars; for a trained instrument a changed pick becomes live."""
-        _, dates, o, c = self._arrays(inst["symbol"], final_only=True)
-        picks = train.walk_forward(dates, o, c, inst["buy_bps"], inst["sell_bps"], next_half=next_half(dates))
+        sym = inst["symbol"]
+        self._busy = sym
+        try:
+            _, dates, o, c = self._arrays(sym, final_only=True)
+            picks = train.walk_forward(dates, o, c, inst["buy_bps"], inst["sell_bps"], next_half=next_half(dates))
+        finally:
+            self._busy = None
         if not picks:
             return None
+        inst = self.store.instrument(sym)  # the owner may have locked a manual rule while this ran
+        told = self._told(inst) if inst["params_origin"] == "trained" else None
         method = {**train.METHOD, "buy_bps": inst["buy_bps"], "sell_bps": inst["sell_bps"]}
-        self.store.add_training(inst["symbol"], dates[-1], method, picks)
+        self.store.add_training(sym, dates[-1], method, picks)
+        latest = Rule.of(picks[-1]["operator"], picks[-1]["op_params"], picks[-1]["buy"], picks[-1]["sell"])
         if inst["params_origin"] != "trained":
-            return {"instrument": inst, "pending": True, "label": Rule.of(picks[-1]["operator"], picks[-1]["op_params"],
-                                                                          picks[-1]["buy"], picks[-1]["sell"]).label()}
+            return {"instrument": inst, "pending": True, "label": latest.label()}
         before = rule_of(inst)
-        _, spans = train.stitch(dates, c, picks)
-        after = spans[-1][1]
-        if not self._set_rule(inst, after, "trained"):
+        changed = self._set_rule(inst, latest, "trained")
+        now = self._told(self.store.instrument(sym))
+        note = self._flip_note(told, now and now[0])
+        if not changed and (told is None or now is None or now[0] == told[0]):
             return None
-        v = self.view(self.store.instrument(inst["symbol"]), with_backtest=False)
-        return {"instrument": inst, "from": before.label(), "to": after.label(),
-                "action": v["signal"]["action"] if v.get("ready") else None}
+        return {"instrument": inst, "from": before.label(), "to": latest.label(), "note": note}
 
     def due(self, inst: dict) -> bool:
         _, dates, _, c = self._arrays(inst["symbol"], final_only=True)
         if len(c) < WARMUP + train.MIN_BARS:
             return False
+        if not train.pick_starts(dates, next_half(dates)):
+            return False  # enough bars, but no half-year has started since: nothing to pick yet
         tr = self.store.training(inst["symbol"])
         if not tr or not tr["picks"]:
             return True
