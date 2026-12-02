@@ -404,6 +404,9 @@ const chartBase = (el, h) => LightweightCharts.createChart(el, {
 });
 
 let D = null; // current detail state
+// fixed 0..1 range: marker margins would otherwise squeeze (even invert) the lane bar
+const laneOpts = { priceLineVisible: false, lastValueVisible: false, autoscaleInfoProvider: () => ({ priceRange: { minValue: 0, maxValue: 1 } }),
+  priceFormat: { type: "custom", formatter: () => "" } };
 
 /* the model's position as a lane under the price: held stretches with entry/exit price and the trade's result,
    flat stretches with how far the price moved meanwhile (fell = avoided, rose = missed); fills are next-day opens */
@@ -412,6 +415,8 @@ function drawLane(v) {
   const held = (i) => i >= si && i > 0 && !!pos[i - 1];
   D.series.lane.setData(bars.map((b, i) => ({ time: b[0], value: 1,
     color: i < si ? "rgba(0,0,0,0)" : held(i) ? "rgba(240,82,79,.72)" : "rgba(138,143,152,.28)" })));
+  D.series.laneTop.setData(bars.map((b) => ({ time: b[0], value: 1.35 })));
+  D.series.laneLow.setData(bars.map((b) => ({ time: b[0], value: 0 })));
   const m = [];  // [bar index, marker]
   for (let a = si; a < n;) {
     let b = a;
@@ -447,7 +452,8 @@ function labelLane() {
     if (room) out.push(mk);
     else if (mk.shape !== "circle") out.push({ ...mk, text: "" });
   }
-  D.series.lane.setMarkers(out);
+  D.series.laneLow.setMarkers(out.filter((mk) => mk.position !== "aboveBar"));
+  D.series.laneTop.setMarkers(out.filter((mk) => mk.position === "aboveBar"));
 }
 
 /* the bar under the mouse (or the latest) in words: never a value read off an arbitrary mouse height */
@@ -707,20 +713,22 @@ async function detail(sym) {
     ${dock([["sec-me", "仓位"], ["sec-chart", "图表"], ["sec-evidence", "证据"], ["sec-set", "设置"]])}`;
   watchDock();
 
-  const pc = chartBase($("#c-price"), 420), lc = chartBase($("#c-lane"), 96), sc = chartBase($("#c-slope"), 150), eq = chartBase($("#c-eq"), 240);
+  const pc = chartBase($("#c-price"), 420), lc = chartBase($("#c-lane"), 104), sc = chartBase($("#c-slope"), 150), eq = chartBase($("#c-eq"), 240);
   pc.applyOptions({ crosshair: { mode: 0 } });  // price at the mouse height on the right axis, its date on the axis just below
   sc.applyOptions({ timeScale: { visible: false } });
   lc.applyOptions({ timeScale: { visible: false }, grid: { horzLines: { visible: false } }, crosshair: { horzLine: { visible: false, labelVisible: false } },
     rightPriceScale: { ticksVisible: false } });
   for (const c of [pc, lc, sc]) c.applyOptions({ rightPriceScale: { minimumWidth: 74 } });  // one axis width, so the three panes line up
   D.series = {
-    lane: lc.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, base: 0, priceFormat: { type: "custom", formatter: () => "" } }),
+    lane: lc.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, base: 0, ...laneOpts }),
+    laneTop: lc.addLineSeries({ lineVisible: false, crosshairMarkerVisible: false, ...laneOpts }),  // trade labels, a gap above the bar
+    laneLow: lc.addLineSeries({ lineVisible: false, crosshairMarkerVisible: false, ...laneOpts }),  // flat-stretch labels, under the bar
     candle: pc.addCandlestickSeries({ upColor: UP, downColor: DOWN, borderVisible: false, wickUpColor: UP, wickDownColor: DOWN }),
     trend: pc.addLineSeries({ color: GOLD, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false }),
     slope: sc.addHistogramSeries({ priceLineVisible: false, lastValueVisible: false, priceFormat: { type: "custom", formatter: (x) => x.toFixed(2) + "%" } }),
     eq: eq.addLineSeries({ color: GOLD, lineWidth: 2, title: "策略" }),
   };
-  D.series.lane.priceScale().applyOptions({ scaleMargins: { top: 0.42, bottom: 0.3 } });
+  D.series.lane.priceScale().applyOptions({ scaleMargins: { top: 0.385, bottom: 0.44 } });
   D.eq = eq;
   const panes = [[pc, D.series.candle, (k) => D.cur.bars[k][4]], [lc, D.series.lane, () => 1], [sc, D.series.slope, (k) => D.cur.slope[k]]];
   D.pc = pc;
