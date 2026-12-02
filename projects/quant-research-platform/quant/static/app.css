@@ -170,6 +170,7 @@ input:focus, select:focus { border-color: var(--gold); }
 /* feed */
 .section-title { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: baseline; justify-content: space-between; margin: 40px 0 14px; }
 .section-title h3 { font: 900 20px var(--serif); margin: 0; letter-spacing: .04em; white-space: nowrap; }
+.title-side { display: flex; gap: 12px; align-items: baseline; }
 .feed { border: 1px solid var(--line); border-radius: var(--r); overflow: hidden; }
 .feed-row { display: grid; grid-template-columns: 110px 120px 1fr; gap: 12px; padding: 11px 16px; border-bottom: 1px solid var(--line); font-size: 13.5px; align-items: center; }
 .feed-row:last-child { border-bottom: 0; }

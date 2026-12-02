@@ -80,6 +80,16 @@ function setSeg(id, v) {
   $("#" + id).value = v;
   document.querySelectorAll(`.seg[data-for="${id}"] button`).forEach((b) => b.classList.toggle("on", b.dataset.v === String(v)));
 }
+/* a section the owner can fold away; the choice is remembered per section id */
+const folded = (id) => localStorage.getItem("fold:" + id) === "1";
+const foldTitle = (id, title, note) => `<div class="section-title" id="${id}"><h3>${title}</h3><span class="title-side">
+  <span class="small faint">${note}</span><button class="sm ghost" data-fold="${id}">${folded(id) ? "展开" : "收起"}</button></span></div>`;
+const foldBody = (id, html) => `<div data-fold-body="${id}" ${folded(id) ? "hidden" : ""}>${html}</div>`;
+function setFold(id, on) {
+  localStorage.setItem("fold:" + id, on ? "1" : "0");
+  document.querySelector(`[data-fold-body="${id}"]`).hidden = on;
+  document.querySelector(`[data-fold="${id}"]`).textContent = on ? "展开" : "收起";
+}
 const dock = (items) => `<nav class="dock">${items.map(([id, label]) => `<a data-goto="${id}">${label}</a>`).join("")}</nav>`;
 function watchDock() {  /* the last section whose title has scrolled under the header is the current one */
   const links = [...document.querySelectorAll(".dock a")];
@@ -304,8 +314,8 @@ async function overview() {
     <section class="grid">${items.map(card).join("")}</section>
     <div class="section-title" id="sec-trades"><h3>我的交易</h3><span class="small faint">你确认过的真实买卖</span></div>
     <section class="panel">${myTrades(items)}</section>
-    <div class="section-title" id="sec-evidence"><h3>证据</h3><span class="small faint">趋势规则帮了多少、大跌时躲掉多少</span></div>
-    <section class="panel">${sinceTotals(items)}${scorecard(items)}</section>
+    ${foldTitle("sec-evidence", "证据", "趋势规则帮了多少、大跌时躲掉多少")}
+    ${foldBody("sec-evidence", `<section class="panel">${sinceTotals(items)}${scorecard(items)}</section>`)}
     <div class="section-title" id="sec-log"><h3>信号日志</h3><span class="small faint">买卖 · 预警 · 参数</span></div>
     <section class="feed">${log.length ? log.map((e) => feedRow(e, names)).join("") : '<div class="empty">暂无买卖信号</div>'}</section>
     ${dock([["sec-todo", list.length ? `待办 ${list.length}` : "今日"], ["sec-hold", "持仓"], ["sec-watch", "信号"], ["sec-trades", "交易"], ["sec-evidence", "证据"]])}`;
@@ -370,10 +380,14 @@ document.addEventListener("click", async (e) => {
     }
     return;
   }
-  const t = e.target.closest("[data-trade],[data-state],[data-skip],[data-unskip],[data-del-trade],[data-href],[data-goto]");
+  const t = e.target.closest("[data-trade],[data-state],[data-skip],[data-unskip],[data-del-trade],[data-href],[data-goto],[data-fold]");
   if (!t) return;
   e.stopPropagation();
-  if (t.dataset.goto) return $("#" + t.dataset.goto)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  if (t.dataset.fold) return setFold(t.dataset.fold, !folded(t.dataset.fold));
+  if (t.dataset.goto) {
+    if (folded(t.dataset.goto)) setFold(t.dataset.goto, false);  // jumping to a folded section opens it
+    return $("#" + t.dataset.goto)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  }
   if (t.dataset.trade) return tradeDialog(JSON.parse(t.dataset.trade));
   if (t.dataset.state) return stateDialog(JSON.parse(t.dataset.state));
   if (t.dataset.skip) {
@@ -691,7 +705,8 @@ async function detail(sym) {
       <div class="chart-wrap"><div id="bar-info" class="bar-info"></div><div id="c-price" class="chart"></div></div>
       <div class="lane-note small faint">模型仓位：<span class="up">红条＝持有</span>（标买入价、卖出价和这笔收益）　<span class="dim">灰条＝空仓</span>（标这段时间股价涨跌：跌了＝躲过，涨了＝踏空）</div>
       <div id="c-lane" class="chart lane"></div><div id="c-slope" class="chart slope"></div></section>
-    <div class="section-title" id="sec-evidence"><h3>证据</h3><span class="small faint">有疑问时看这里：信号靠不靠谱</span></div>
+    ${foldTitle("sec-evidence", "证据", "有疑问时看这里：信号靠不靠谱")}
+    <div data-fold-body="sec-evidence" ${folded("sec-evidence") ? "hidden" : ""}>
     ${inst.advice ? sincePanel(v) : ""}
     <section class="panel" id="sec-train"><h4>训练（这个品种自己的参数）</h4><div id="train">${trainingPanel(v)}</div></section>
     <section class="panel" id="sec-eval"><h4>当前运行的成绩单</h4><div id="eval"></div></section>
@@ -707,7 +722,7 @@ async function detail(sym) {
       </div>
       <div class="param-actions"><button id="p-save" disabled>保存为生效参数</button><button class="ghost" id="p-reset">恢复</button>
         <span class="small faint">改参数后图表、回测和成绩单实时预览（样本内）；保存会把这个标的锁定为手动参数</span></div>
-    </section>
+    </section></div>
     <div class="section-title" id="sec-set"><h3>设置</h3><span class="small faint">提醒开关 · 满仓定义 · 标的</span></div>
     ${settingsPanel(v)}
     ${dock([["sec-me", "仓位"], ["sec-chart", "图表"], ["sec-evidence", "证据"], ["sec-set", "设置"]])}`;
