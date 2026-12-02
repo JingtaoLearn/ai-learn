@@ -1,4 +1,4 @@
-"""Panel study: does a trend rule's timing help, by era and asset group? This is how the default rule is chosen.
+"""Background panel study: does a fixed trend rule's timing help, by era and asset group? (Live parameters are trained per instrument in quant/train.py; this informs the fallback rule.)
 
     python research/study.py [cache_dir]     # downloads ~70 instruments once (network), then a few minutes of CPU
 

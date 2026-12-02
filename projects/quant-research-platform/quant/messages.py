@@ -32,7 +32,10 @@ def _exec(i: dict) -> str:
 
 
 def _why(i: dict, s: dict, side: str) -> str:
-    line = i["sell"] if side == "SELL" else i["buy"]
+    if s.get("switch"):
+        return f"半年训练换了参数：{s['rule_label']}"
+    rule = s.get("rule") or i
+    line = rule["sell"] if side == "SELL" else rule["buy"]
     rel = "低于卖线" if side == "SELL" else "高于买线"
     if (side == "SELL" and s["slope"] <= line) or (side == "BUY" and s["slope"] >= line):
         return f"斜率 {s['slope']:+.3f}%/日 {rel} {line:+.3f}"
@@ -68,7 +71,8 @@ def _todo(r: dict) -> list[str]:
     new = "🆕" if a.get("new") else ""
     if a.get("basis") == "model":
         if a["action"] in ("BUY", "SELL"):
-            return [f"📌 {name}：模型{'买入' if a['action'] == 'BUY' else '卖出'}信号（还没登记你的持仓，登记后会按你的实际情况提醒）"]
+            why = f"{_why(i, s, a['action'])}｜" if s.get("switch") else ""
+            return [f"📌 {name}：模型{'买入' if a['action'] == 'BUY' else '卖出'}信号（{why}还没登记你的持仓，登记后会按你的实际情况提醒）"]
         return []
     size = f" {_qty(a['qty'], unit)}{_money(a.get('amount'), cur)}" if a.get("qty") else ""
     if a["action"] == "SELL":
@@ -185,3 +189,19 @@ def alerts(items: list[dict]) -> str:
     lines.append(f"\n{URL}")
     return "\n".join(lines)
 
+
+def training(run: dict) -> str:
+    """Half-yearly training: only instruments whose live rule changed (or that failed); silent otherwise."""
+    lines = []
+    for ch in run["changes"]:
+        name = ch["instrument"]["name"]
+        if ch.get("error"):
+            lines.append(f"❗{name} 训练失败：{ch['error'][:120]}")
+        elif ch.get("pending"):
+            continue  # not switched on: shown on its page, no message
+        else:
+            act = {"BUY": "模型转为持有，下一交易日开盘买入", "SELL": "模型转为空仓，下一交易日开盘卖出"}.get(ch.get("action"), "模型仓位不变")
+            lines.append(f"🔁 {name} 半年训练更新参数：{ch['from']} → {ch['to']}；{act}")
+    if run.get("left"):
+        lines.append(f"⏳ 还有 {run['left']} 个标的待训练，下次任务继续")
+    return "\n".join(lines + [f"\n{URL}"]) if lines else ""

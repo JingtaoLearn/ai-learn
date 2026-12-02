@@ -20,7 +20,7 @@ case "$target" in
       sudo docker compose up -d --build && sudo docker compose ps'" ;;&
   hermes|all)
     ssh "$hub" 'set -e; mkdir -p ~/quant-signal-deploy && tar -xzf /tmp/quant-signal.tgz -C ~/quant-signal-deploy deploy
-      for n in quant_daily_cn quant_daily_us quant_alerts; do
+      for n in quant_daily_cn quant_daily_us quant_alerts quant_train_cn quant_train_us; do
         install -m 0755 ~/quant-signal-deploy/deploy/hermes/quant_job.py ~/.hermes/scripts/$n.py
       done' ;;
   serve) ;;

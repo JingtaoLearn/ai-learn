@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -18,8 +19,9 @@ from starlette.background import BackgroundTask
 
 from . import data, messages
 from .auth import COOKIE, SESSION_TTL, Auth
+from .operators import OPERATORS
 from .service import from_env
-from .store import SEED_DEFAULTS
+from .store import DEFAULT_RULE
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 STATIC = Path(__file__).parent / "static"
@@ -55,9 +57,16 @@ async def guard(request: Request, call_next):
 
 @app.on_event("startup")
 def warm() -> None:
-    empty = [i for i in svc.store.instruments(enabled_only=True) if not svc.store.bars(i["symbol"])]
-    if empty:
-        threading.Thread(target=lambda: [svc.refresh(i) for i in empty], daemon=True).start()
+    """Fetch missing history, then train whatever is due (a restart heals a missed run; repeats are no-ops)."""
+    def run():
+        for i in svc.store.instruments(enabled_only=True):
+            if not svc.store.bars(i["symbol"]):
+                try:
+                    svc.refresh(i)
+                except Exception as exc:
+                    logging.getLogger("quant").warning("refresh %s failed: %s", i["symbol"], exc)
+        svc.train_due(budget=3600)
+    threading.Thread(target=run, daemon=True).start()
 
 
 @app.get("/health")
@@ -130,23 +139,33 @@ def detail(symbol: str):
     v = svc.view(inst)
     v["events"] = svc.store.events(symbol, 50)
     v["evaluation"] = svc.evaluation(inst)
+    v["training"] = svc.training_view(inst)
+    v["operators"] = [{"name": o.name, "label": o.label, "params": list(o.grid)} for o in OPERATORS.values()]
     return v
 
 
-class PreviewIn(BaseModel):
-    window: int = Field(ge=2, le=500)
-    ema: int = Field(ge=1, le=100)
+class RuleIn(BaseModel):
+    operator: str
+    op_params: dict[str, int]
     buy: float
     sell: float
-    start_date: str | None = None
+
+
+def _rule_fields(body: RuleIn) -> dict:
+    from .operators import Rule
+    try:
+        r = Rule.of(body.operator, body.op_params, body.buy, body.sell)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"operator": r.op, "op_params": json.dumps(r.p), "buy": r.buy, "sell": r.sell}
 
 
 @app.post("/api/instruments/{symbol}/preview")
-def preview(symbol: str, body: PreviewIn):
-    """What-if backtest and evaluation for unsaved parameters."""
-    inst = {**_inst(symbol), **body.model_dump(exclude_none=True)}
+def preview(symbol: str, body: RuleIn):
+    """What-if chart, backtest and (in-sample) report card for an unsaved hand-picked rule."""
+    inst = {**_inst(symbol), **_rule_fields(body), "params_origin": "manual"}
     v = svc.view(inst)
-    out = {k: v[k] for k in ("signal", "trend", "slope", "position", "start_index", "backtest") if k in v}
+    out = {k: v[k] for k in ("signal", "trend", "slope", "position", "start_index", "rules_at", "oos", "backtest") if k in v}
     return {**out, "evaluation": svc.evaluation(inst)}
 
 
@@ -158,11 +177,6 @@ class InstrumentIn(BaseModel):
     market: str
     currency: str = "CNY"
     unit: str = ""
-    window: int = Field(SEED_DEFAULTS["window"], ge=2, le=500)
-    ema: int = Field(SEED_DEFAULTS["ema"], ge=1, le=100)
-    buy: float = SEED_DEFAULTS["buy"]
-    sell: float = SEED_DEFAULTS["sell"]
-    start_date: str = Field(SEED_DEFAULTS["start_date"], pattern=r"^\d{4}-\d{2}-\d{2}$")
     buy_bps: float = Field(5, ge=0, le=500)
     sell_bps: float = Field(5, ge=0, le=500)
 
@@ -191,17 +205,15 @@ def lookup(code: str):
 def add(body: InstrumentIn):
     if body.provider not in data.PROVIDERS or body.market not in ("cn", "sge", "us"):
         raise HTTPException(400, "unsupported provider/market")
-    inst = body.model_dump()
-    if inst["buy"] <= inst["sell"]:
-        raise HTTPException(400, "买入线必须高于卖出线")
+    inst = {**body.model_dump(), **DEFAULT_RULE, "op_params": json.dumps(DEFAULT_RULE["op_params"])}
     try:
         bars = data.history(inst["provider"], inst["code"])
     except Exception as exc:
         raise HTTPException(400, f"无法获取行情：{exc}")
     svc.store.upsert_instrument(inst, sort=len(svc.store.instruments()))
-    seed = all(inst[k] == SEED_DEFAULTS[k] for k in ("window", "ema", "buy", "sell"))
-    svc.store.update_instrument(inst["symbol"], params_origin="seed" if seed else "manual")
+    svc.store.update_instrument(inst["symbol"], params_origin="seed")
     svc.store.replace_bars(inst["symbol"], bars)
+    svc.train_now(inst["symbol"])  # its own walk-forward, shown for the owner to switch on
     return {"ok": True, "bars": len(bars)}
 
 
@@ -212,29 +224,20 @@ class PatchIn(BaseModel):
     hold_code: str | None = Field(None, pattern=r"^[A-Za-z0-9_]{0,20}$")
     hold_unit: str | None = Field(None, max_length=8)
     lot: float | None = Field(None, gt=0)
-    start_date: str | None = Field(None, pattern=r"^\d{4}-\d{2}-\d{2}$")
     buy_bps: float | None = Field(None, ge=0, le=500)
     sell_bps: float | None = Field(None, ge=0, le=500)
     enabled: bool | None = None
     advice: bool | None = None  # True = buy/sell instructions, False = reference only
-    window: int | None = Field(None, ge=2, le=500)  # the four rule parameters change together
-    ema: int | None = Field(None, ge=1, le=100)
-    buy: float | None = None
-    sell: float | None = None
+    rule: RuleIn | None = None  # a hand-picked rule locks the instrument (training no longer changes it)
 
 
 @app.patch("/api/instruments/{symbol}")
 def patch(symbol: str, body: PatchIn):
     _inst(symbol)
     fields = body.model_dump(exclude_none=True)
-    rule = {k: fields.pop(k) for k in ("window", "ema", "buy", "sell") if k in fields}
-    if rule:
-        if len(rule) < 4:
-            raise HTTPException(400, "window, ema, buy and sell change together")
-        try:
-            svc.set_params(symbol, rule)
-        except ValueError as exc:
-            raise HTTPException(400, str(exc))
+    if fields.pop("rule", None):
+        r = _rule_fields(body.rule)
+        svc.set_params(symbol, r["operator"], json.loads(r["op_params"]), r["buy"], r["sell"])
     if "hold_code" in fields:  # "" = hold the signal instrument itself
         fields["hold_code"] = fields["hold_code"].lower() or None
         fields["hold_price"] = None
@@ -244,6 +247,26 @@ def patch(symbol: str, body: PatchIn):
         svc.store.update_instrument(symbol, **fields)
     if "hold_code" in fields:
         svc.update_vehicle_prices(force=True)
+    return {"ok": True}
+
+
+@app.post("/api/instruments/{symbol}/train")
+def train_now(symbol: str):
+    """Replay the half-yearly walk-forward now (background; the page polls training.running)."""
+    _inst(symbol)
+    if not svc.train_now(symbol):
+        raise HTTPException(409, "训练进行中，请稍后")
+    return {"ok": True}
+
+
+@app.post("/api/instruments/{symbol}/use-training")
+def use_training(symbol: str):
+    """Follow the walk-forward picks from now on (also how a manual lock is released)."""
+    _inst(symbol)
+    try:
+        svc.use_training(symbol)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
     return {"ok": True}
 
 
@@ -346,6 +369,12 @@ def job_alerts():
 @app.post("/api/jobs/refresh")
 def job_refresh():
     return svc.refresh_all()
+
+
+@app.post("/api/jobs/train")
+def job_train(markets: str = "cn,sge,us", budget: float = 240):
+    """Half-yearly picks that are due (after the last close of June / December); prints what changed."""
+    return {"text": messages.training(svc.train_due(markets.split(","), budget))}
 
 
 @app.get("/api/jobs/backup")

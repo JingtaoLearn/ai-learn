@@ -1,4 +1,4 @@
-"""SQLite persistence: watchlist, bars, signal/alert events, trades, settings."""
+"""SQLite persistence: watchlist, bars, signal/alert events, trades, settings, training runs."""
 from __future__ import annotations
 
 import json
@@ -11,8 +11,8 @@ from pathlib import Path
 INSTRUMENTS = """CREATE TABLE IF NOT EXISTS instruments (
   symbol TEXT PRIMARY KEY, name TEXT NOT NULL, provider TEXT NOT NULL, code TEXT NOT NULL,
   market TEXT NOT NULL, currency TEXT NOT NULL, unit TEXT NOT NULL DEFAULT '',
-  window INTEGER NOT NULL, ema INTEGER NOT NULL, buy REAL NOT NULL, sell REAL NOT NULL,
-  start_date TEXT NOT NULL, buy_bps REAL NOT NULL, sell_bps REAL NOT NULL,
+  operator TEXT NOT NULL DEFAULT 'ols', op_params TEXT NOT NULL DEFAULT '{}', buy REAL NOT NULL, sell REAL NOT NULL,
+  buy_bps REAL NOT NULL, sell_bps REAL NOT NULL,
   enabled INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0,
   refreshed_at TEXT, refresh_error TEXT,
   hold_code TEXT, hold_unit TEXT NOT NULL DEFAULT '股', lot REAL NOT NULL DEFAULT 1,
@@ -32,17 +32,21 @@ SCHEMA = [INSTRUMENTS, """CREATE TABLE IF NOT EXISTS bars (
 )""", """CREATE TABLE IF NOT EXISTS feedback (
   symbol TEXT NOT NULL, signal_date TEXT NOT NULL, action TEXT NOT NULL, response TEXT NOT NULL,
   trade_id INTEGER, created_at TEXT NOT NULL, PRIMARY KEY (symbol, signal_date, action)
-)""", "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"]
-VERSION = 1
+)""", "CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)", """CREATE TABLE IF NOT EXISTS trainings (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL, created_at TEXT NOT NULL, data_end TEXT NOT NULL,
+  method TEXT NOT NULL, picks TEXT NOT NULL
+)""", "CREATE INDEX IF NOT EXISTS trainings_symbol ON trainings (symbol, id)"]
+VERSION = 2
 
 # hold_code: the traded vehicle (an ETF for an index; NULL = the instrument itself).
 # full_mode/full_value define 100% (amount | qty | weight of total capital).
-# params_origin: seed (the default rule) | manual (hand-picked).
+# operator/op_params/buy/sell: the live rule (for trained instruments, the latest pick).
+# params_origin: trained (live = the walk-forward picks) | seed (default rule, not trained or not yet switched on)
+#   | manual (hand-picked, locked: training never changes it).
 # advice: 1 = buy/sell instructions, 0 = reference only (the owner decides; evidence per instrument is too noisy to automate).
-START = "2010-01-04"
 SEED = [
     {"symbol": "AU9999", "name": "黄金 Au99.99", "provider": "sina_gold", "code": "AU9999", "market": "sge",
-     "currency": "CNY", "unit": "元/克", "window": 55, "ema": 1, "buy": 0.175, "sell": -0.275, "buy_bps": 30,
+     "currency": "CNY", "unit": "元/克", "op_params": '{"ema": 1, "window": 55}', "buy": 0.175, "sell": -0.275, "buy_bps": 30,
      "sell_bps": 30, "hold_unit": "克", "params_origin": "manual", "advice": 1},
     {"symbol": "601328", "name": "交通银行", "provider": "yahoo", "code": "601328.SS", "market": "cn",
      "currency": "CNY", "unit": "元", "buy_bps": 8, "sell_bps": 13, "lot": 100},
@@ -53,12 +57,11 @@ SEED = [
     {"symbol": "MSFT", "name": "微软 MSFT", "provider": "yahoo", "code": "MSFT", "market": "us",
      "currency": "USD", "unit": "$", "buy_bps": 2, "sell_bps": 2},
 ]
-# The one-year trend, smoothed: picked inside the flat region of a 71-instrument panel study by lowest turnover
-# (about one round trip a year), not fitted per instrument. See README "Evaluation".
-DEFAULT_RULE = {"window": 250, "ema": 21, "buy": 0.02, "sell": 0.0}
-SEED_DEFAULTS = {**DEFAULT_RULE, "start_date": START, "buy_bps": 3, "sell_bps": 3}
-COLUMNS = ("symbol", "name", "provider", "code", "market", "currency", "unit", "window", "ema",
-           "buy", "sell", "start_date", "buy_bps", "sell_bps")
+# Fallback until an instrument has enough history to train (or until the owner switches training on).
+DEFAULT_RULE = {"operator": "ols", "op_params": {"ema": 21, "window": 250}, "buy": 0.02, "sell": 0.0}
+SEED_DEFAULTS = {**DEFAULT_RULE, "op_params": json.dumps(DEFAULT_RULE["op_params"]), "buy_bps": 3, "sell_bps": 3}
+COLUMNS = ("symbol", "name", "provider", "code", "market", "currency", "unit", "operator", "op_params",
+           "buy", "sell", "buy_bps", "sell_bps")
 
 
 def now_iso() -> str:
@@ -75,39 +78,34 @@ class Store:
         for ddl in SCHEMA:
             self._db.execute(ddl)
         if self._db.execute("PRAGMA user_version").fetchone()[0] < VERSION:
-            self._migrate_v1()
+            self._migrate_v2()
         if not self._db.execute("SELECT 1 FROM instruments LIMIT 1").fetchone():
             for i, row in enumerate(SEED):
                 inst = {**SEED_DEFAULTS, **row, "sort": i}
                 self._db.execute(f"INSERT INTO instruments ({','.join(inst)}) VALUES ({','.join('?' * len(inst))})",
                                  list(inst.values()))
 
-    def _migrate_v1(self) -> None:
-        """One-off (remove once live): advice TEXT -> 0/1, drop optimization runs, default rule for seed instruments."""
+    def _migrate_v2(self) -> None:
+        """One-off (remove once live): window/ema columns -> operator + op_params JSON, start_date dropped (every rule
+        starts after the same warm-up), parameter events carry labels."""
+        from .operators import Rule
         db = self._db
-        cols = {r["name"]: r["type"] for r in db.execute("PRAGMA table_info(instruments)")}
+        cols = [r["name"] for r in db.execute("PRAGMA table_info(instruments)")]
         db.execute("BEGIN IMMEDIATE")
         try:
-            if cols.get("advice") == "TEXT":
-                names = [c for c in cols if c != "advice"]
+            if "window" in cols:
+                keep = [c for c in cols if c not in ("window", "ema", "start_date")]
                 db.execute("ALTER TABLE instruments RENAME TO instruments_old")
                 db.execute(INSTRUMENTS)
-                db.execute(f"INSERT INTO instruments ({','.join(names)}, advice) SELECT {','.join(names)}, "
-                           "CASE advice WHEN 'on' THEN 1 ELSE 0 END FROM instruments_old")
+                db.execute(f"INSERT INTO instruments ({','.join(keep)}, operator, op_params) SELECT {','.join(keep)}, 'ols', "
+                           "json_object('ema', ema, 'window', window) FROM instruments_old")
                 db.execute("DROP TABLE instruments_old")
-                db.execute("UPDATE instruments SET params_origin='manual' WHERE params_origin='fitted'")
-                for r in db.execute("SELECT symbol, window, ema, buy, sell FROM instruments "
-                                    "WHERE params_origin='seed'").fetchall():
-                    old = {k: r[k] for k in DEFAULT_RULE}
-                    if old != DEFAULT_RULE:
-                        # a new rule must not start giving instructions unconfirmed: advice goes back to the owner
-                        db.execute("UPDATE instruments SET window=?, ema=?, buy=?, sell=?, advice=0 WHERE symbol=?",
-                                   (*DEFAULT_RULE.values(), r["symbol"]))
-                        db.execute("INSERT OR IGNORE INTO events (symbol, kind, date, action, detail, created_at) "
-                                   "VALUES (?, 'params', ?, 'UPDATE', ?, ?)",
-                                   (r["symbol"], now_iso(), json.dumps({"from": old, "to": DEFAULT_RULE, "origin": "seed"}),
-                                    now_iso()))
-            db.execute("DROP TABLE IF EXISTS optimizations")
+                for e in db.execute("SELECT id, detail FROM events WHERE kind='params'").fetchall():
+                    d = json.loads(e["detail"])
+                    lab = lambda r: Rule.of("ols", {"window": r["window"], "ema": r["ema"]}, r["buy"], r["sell"]).label()
+                    if "window" in d.get("from", {}):
+                        db.execute("UPDATE events SET detail=? WHERE id=?", (json.dumps(
+                            {"from": lab(d["from"]), "to": lab(d["to"]), "origin": d.get("origin")}, ensure_ascii=False), e["id"]))
             db.execute(f"PRAGMA user_version={VERSION}")
             db.execute("COMMIT")
         except BaseException:
@@ -157,7 +155,7 @@ class Store:
 
     def delete_instrument(self, symbol: str) -> None:
         with self.tx() as db:
-            for table in ("instruments", "bars", "events", "trades", "feedback"):
+            for table in ("instruments", "bars", "events", "trades", "feedback", "trainings"):
                 db.execute(f"DELETE FROM {table} WHERE symbol=?", (symbol,))
 
     # bars
@@ -235,6 +233,18 @@ class Store:
 
     def feedback(self, symbol: str) -> list[dict]:
         return self.q("SELECT * FROM feedback WHERE symbol=?", (symbol,))
+
+    # walk-forward training runs (picks only; paths are rebuilt from the bars when read)
+    def add_training(self, symbol: str, data_end: str, method: dict, picks: list[dict]) -> int:
+        with self.tx() as db:
+            return db.execute("INSERT INTO trainings (symbol, created_at, data_end, method, picks) VALUES (?,?,?,?,?)",
+                              (symbol, now_iso(), data_end, json.dumps(method), json.dumps(picks))).lastrowid
+
+    def training(self, symbol: str) -> dict | None:
+        rows = self.q("SELECT * FROM trainings WHERE symbol=? ORDER BY id DESC LIMIT 1", (symbol,))
+        if not rows:
+            return None
+        return {**rows[0], "method": json.loads(rows[0]["method"]), "picks": json.loads(rows[0]["picks"])}
 
     def backup(self, path: str | Path) -> None:
         """Consistent snapshot of the live DB (WAL included)."""

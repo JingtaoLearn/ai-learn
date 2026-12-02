@@ -25,6 +25,7 @@ setInterval(() => { $("#clock").textContent = new Date().toLocaleString("zh-CN",
 
 /* ---------- overview ---------- */
 function gauge(sig, inst) {
+  inst = sig.rule || inst;
   const R = Math.max(Math.abs(inst.buy), Math.abs(inst.sell), Math.abs(sig.slope)) * 1.35 || 1;
   const at = (v) => `${Math.min(100, Math.max(0, (v + R) / (2 * R) * 100))}%`;
   return `<div class="gauge" title="趋势斜率 %/日">
@@ -116,7 +117,7 @@ function feedRow(e, names) {
   const d = e.detail;
   let what;
   if (e.kind === "close_alert") what = `⏰ 临近收盘 ${e.action === "BUY" ? '<span class="up">高于买入价</span>' : '<span class="down">低于卖出价</span>'} 现价 ${px(d.price)} / 触发 ${px(d.trigger)}`;
-  else if (e.kind === "params") what = `参数更新 ${d.from.window}/${d.from.ema}/${d.from.buy}/${d.from.sell} → <span class="gold">${d.to.window}/${d.to.ema}/${d.to.buy}/${d.to.sell}</span>`;
+  else if (e.kind === "params") what = `${{ trained: "半年训练换参数", manual: "手动参数", seed: "默认规则" }[d.origin] || "参数更新"} ${esc(d.from)} → <span class="gold">${esc(d.to)}</span>`;
   else what = `<span class="badge ${e.action}">${ACT[e.action]}</span> 收盘 ${px(d.close)}，斜率 ${sgn(d.slope)}%/日`;
   return `<div class="feed-row"><span class="mono faint small">${e.date.slice(0, 10)}</span><span>${esc(names[e.symbol] || e.symbol)}</span><span>${what}</span></div>`;
 }
@@ -133,6 +134,8 @@ const pnlTxt = (p) => p == null ? "" : p >= 0 ? `浮盈 ${pct(p)}` : `浮亏 ${p
 /* advice -> what the page says; the same text drives to-dos, cards and the detail panel */
 const ADV = { BUY: "买入", SELL: "卖出", HOLD: "持有", WAIT: "观望" };
 function why(i, s, side) {
+  if (s.switch) return `半年训练换了参数（${s.rule_label}）`;
+  i = s.rule || i;
   const line = side === "SELL" ? i.sell : i.buy;
   if (side === "SELL" ? s.slope <= line : s.slope >= line) return `斜率 ${sgn(s.slope)}%/日 ${side === "SELL" ? "低于卖线" : "高于买线"} ${sgn(line)}`;
   return side === "SELL" ? "模型空仓中" : "模型满仓中";
@@ -183,13 +186,15 @@ function judge(t) {  /* rank among 100 time-shifted copies of the rule's own pos
   if (t.luck_sd < 1e-6) return ["看不出差别", "dim"];  /* never switched in this window: nothing to rank */
   return t.beat >= 0.95 ? ["高于运气范围", "up"] : t.beat <= 0.05 ? ["低于运气范围", "down"] : ["看不出差别", "dim"];
 }
-const PANEL = "71 个品种（指数、ETF、黄金、A 股和美股个股）的研究：这条默认规则 2010 年以来平均择时贡献约 +0.9%/年，" +
-  "2005–2010 年（含 2008 大跌）约 +10%/年；平时作用小，价值在于躲开持续的深跌。证据偏弱，主要来自几次大跌（尤其 2008）。";
+const PANEL = "方法：每个品种只用当时之前的数据、每半年重新选一次参数，再看之后真实发生的结果（样本外）。72 个品种平均：指数/ETF +1.5%/年，个股 +1.3%/年；" +
+  "但 2019 年以来为负（-0.4% / -1.5%/年）。作用主要是躲开持续深跌，平时常常小亏交易成本。";
+const BASIS = { true: "样本外：每半年只用之前的数据选参数，拼接而成", trained: "样本外：每半年只用之前的数据选参数，拼接而成",
+  seed: "默认规则（还没启用逐期训练）：规则是看过全部历史后选的，偏乐观", manual: "样本内：你选的参数用全部历史评估，偏乐观" };
 const PRICE_INDEX = "指数为价格指数、发布前的历史是回溯计算的；大跌表里不含 ETF 分红（空仓期的现金利息也未计入）。";
 function declineRows(ds) {
   if (!ds?.length) return '<p class="note">数据期内没有 25% 以上的下跌。</p>';
   return `<p class="small dim">最深的几次下跌里规则做了什么（看行为，不是收益证据）：</p>
-    <div class="xscroll"><table class="metrics"><thead><tr><th>大跌（高点 → 低点）</th><th>市场跌幅</th><th>按规则进出</th><th>连同反弹到下一个高点：市场 / 规则</th></tr></thead><tbody>
+    <div class="xscroll"><table class="metrics"><thead><tr><th>大跌（高点 → 低点）</th><th>同期市场跌幅（背景）</th><th>按规则进出</th><th>连同反弹到下一个高点：市场 / 规则</th></tr></thead><tbody>
     ${ds.map((d) => `<tr><td>${d.peak} → ${d.trough}</td><td class="down">${pct(d.fall, 0)}</td><td class="${cls(d.rule_fall)}">${d.rule_fall === 0 ? "全程空仓" : pct(d.rule_fall, 0)}</td>
       <td>${pct(d.cycle, 0)} / <b class="${cls(d.rule_cycle - d.cycle)}">${pct(d.rule_cycle, 0)}</b> <span class="faint small">${d.rebound ? `至 ${d.rebound.slice(0, 7)}` : "高点未确认，算至今"}</span></td></tr>`).join("")}</tbody></table></div>`;
 }
@@ -207,7 +212,7 @@ function evalBody(ev, i, note = true) {
         : `<span>${tv(t.luck_mean)}，上下约 ${(t.luck_sd * 100).toFixed(1)} 个点</span>`}</div>
       <div><label>持仓时间 · 交易</label><span>${pct(t.exposure, 0).replace("+", "")} · ${t.trades_per_year.toFixed(1)} 次/年</span></div></div>
     ${declineRows(ev.declines)}
-    ${note ? `<p class="note">${EXPLAIN}${ev.default_rule ? PANEL : "这是你改过的参数，研究结论不适用于它。"}${i.unit === "点" ? PRICE_INDEX : ""}</p>` : ""}`;
+    ${note ? `<p class="note">${EXPLAIN}${PANEL}${i.unit === "点" ? PRICE_INDEX : ""}${i.symbol === "000510" ? "中证A500 指数 2024 年发布，之前为回溯数据。" : ""}</p>` : ""}`;
 }
 function scorecard(items) {
   const rows = items.filter((x) => x.ready && x.evaluation);
@@ -219,7 +224,7 @@ function scorecard(items) {
         <span class="small dim">${worst ? `最深 ${pct(worst.fall, 0)}，含反弹：市场 ${pct(worst.cycle, 0)} / 规则 ${pct(worst.rule_cycle, 0)}` : ""}</span>
         <span class="chip">${i.advice ? "提醒买卖" : "仅参考"}</span></summary>
       ${evalBody(ev, i, false)}
-      <p class="small faint">${ev.default_rule ? "默认规则" : "你改过的参数"} · <a class="gold" href="#/s/${encodeURIComponent(i.symbol)}">看详情 →</a></p></details>`;
+      <p class="small faint">${BASIS[ev.oos ? "trained" : ev.origin]} · <a class="gold" href="#/s/${encodeURIComponent(i.symbol)}">看详情 →</a></p></details>`;
   }).join("") + `<p class="note">点一行展开。${EXPLAIN}${PANEL}${PRICE_INDEX}是否提醒买卖由你在每个标的的设置里决定。</p>`;
 }
 
@@ -228,10 +233,10 @@ function sinceTotals(items) {
   const rows = items.filter((x) => x.ready && x.instrument.advice && x.me.since && x.me.since.days > 0);
   if (!rows.length) return "";
   const sum = (k) => rows.reduce((a, x) => a + x.me.since[k].pnl * x.me.fx, 0);
-  const act = sum("actual"), fol = sum("follow");
+  const act = sum("actual"), fol = sum("follow");  // follow = the model's own positions at each date (trained: the parameters it had then)
   return `<div class="since"><label>自登记以来（提醒买卖的 ${rows.length} 个标的）</label>
     <div><span>你的实际</span><b class="${cls(act)}">${smoney(act)}</b></div>
-    <div><span>完全跟随策略（按当前参数回算）</span><b class="${cls(fol)}">${smoney(fol)}</b></div></div>`;
+    <div><span>完全跟随模型（按当时参数）</span><b class="${cls(fol)}">${smoney(fol)}</b></div></div>`;
 }
 
 /* whole portfolio in CNY, then one row per position */
@@ -423,6 +428,9 @@ function drawLane(v) {
     }
     a = b + 1;
   }
+  (v.rules_at || []).forEach(([a, label], k) => {
+    if (k && label !== v.rules_at[k - 1][1] && a + 1 < n) m.push([a + 1, { time: bars[a + 1][0], position: "belowBar", color: GOLD, shape: "square", size: 0.5, text: "换参" }]);
+  });
   if (n > 1 && pos[n - 1] !== pos[n - 2]) m.push([n - 1, { time: bars[n - 1][0], position: "aboveBar", color: GOLD, shape: "circle", size: 1, text: `明日开盘${pos[n - 1] ? "买入" : "卖出"}` }]);
   D.laneMarks = m.sort((x, y) => x[0] - y[0]);
   labelLane();
@@ -445,7 +453,8 @@ function labelLane() {
 /* the bar under the mouse (or the latest) in words: never a value read off an arbitrary mouse height */
 function showBar(k) {
   const v = D.cur, b = v.bars[k], prev = v.bars[k - 1], chg = prev ? b[4] / prev[4] - 1 : null;
-  const state = k < v.start_index ? "" : ` · 模型${k > 0 && v.position[k - 1] ? "持有" : "空仓"}`;
+  const ra = (v.rules_at || []).filter(([a]) => a < k).at(-1);
+  const state = k < v.start_index ? "" : ` · 模型${k > 0 && v.position[k - 1] ? "持有" : "空仓"}${ra ? `（${esc(ra[1])}）` : ""}`;
   $("#bar-info").innerHTML = `<b>${b[0]}</b> 开 ${px(b[1])} 高 ${px(b[2])} 低 ${px(b[3])} 收 <b class="${cls(chg)}">${px(b[4])}</b>`
     + `${chg == null ? "" : ` <span class="${cls(chg)}">${pct(chg, 2)}</span>`}　<span class="gold">趋势 ${v.trend[k] == null ? "—" : px(v.trend[k])}</span>`
     + `　斜率 ${v.slope[k] == null ? "—" : sgn(v.slope[k])}%/日${state}`;
@@ -462,6 +471,7 @@ function drawCharts(v, p) {
     color: GOLD, size: 1.5, shape: t.side === "INIT" ? "circle" : "square", text: { BUY: "我买", SELL: "我卖", INIT: "登记" }[t.side] }));
   s.candle.setMarkers(mine);
   D.cur = v;
+  D.idx = new Map(dates.map((d, i) => [d, i]));
   showBar(v.bars.length - 1);
   s.slope.setData(dates.map((t, i) => v.slope[i] == null ? { time: t } : { time: t, value: v.slope[i], color: v.slope[i] >= 0 ? "rgba(240,82,79,.6)" : "rgba(31,181,127,.6)" }));
   (D.lines || []).forEach((l) => s.slope.removePriceLine(l));
@@ -496,42 +506,70 @@ function renderBacktest(v) {
 }
 
 function paramValues() {
-  return { window: +$("#p-window").value, ema: +$("#p-ema").value, buy: +$("#p-buy").value, sell: +$("#p-sell").value, start_date: $("#p-start").value };
+  const op = $("#p-op").value, spec = D.v.operators.find((o) => o.name === op);
+  return { operator: op, op_params: Object.fromEntries(spec.params.map((k) => [k, +$(`#p-${k}`).value])), buy: +$("#p-buy").value, sell: +$("#p-sell").value };
 }
 
-function setParams(p) {
-  for (const k of ["window", "ema", "buy", "sell"]) $(`#p-${k}`).value = p[k];
-  if (p.start_date) $("#p-start").value = p.start_date;
+function setParams(r) {
+  $("#p-op").value = r.operator;
+  for (const [k, v] of Object.entries(r.op_params)) $(`#p-${k}`).value = v;
+  $("#p-buy").value = r.buy; $("#p-sell").value = r.sell;
   onParamInput();
 }
 
 function onParamInput() {
-  const p = paramValues(), i = D.inst;
-  const dirty = p.window !== i.window || p.ema !== i.ema || p.buy !== i.buy || p.sell !== i.sell || p.start_date !== i.start_date;
+  const p = paramValues(), r = D.v.signal.rule;
+  const dirty = JSON.stringify(p) !== JSON.stringify({ ...r, op_params: Object.fromEntries(Object.keys(p.op_params).map((k) => [k, r.op_params[k]])) });
   $("#p-state").className = "chip" + (dirty ? " dirty" : "");
   $("#p-state").textContent = dirty ? "预览中 · 未保存" : "当前生效参数";
   $("#p-save").disabled = !dirty;
   clearTimeout(D.deb);
   D.deb = setTimeout(async () => {
-    if (!(p.window >= 2 && p.ema >= 1 && p.buy > p.sell)) return;
+    if (!(Object.values(p.op_params).every((x) => x >= 1) && p.buy >= p.sell)) return;
     try {
       const v = await api(`/api/instruments/${D.sym}/preview`, { method: "POST", body: p });
       drawCharts({ ...D.v, ...v }, p);
       renderBacktest(v);
-      renderEval(v.evaluation, true);
+      renderEval(v.evaluation, dirty);
     } catch (e) { toast(e.message); }
   }, 300);
 }
 
 async function saveParams() {
-  const p = paramValues();
-  await api(`/api/instruments/${D.sym}`, { method: "PATCH", body: { window: p.window, ema: p.ema, buy: p.buy, sell: p.sell, start_date: p.start_date } });
-  toast("参数已保存，之后的信号按新参数计算");
+  if (!confirm("保存后这个标的锁定为你的手动参数：半年训练不再自动更新它，成绩单是样本内的（偏乐观）。可在「训练」里随时恢复逐期训练。确定保存？")) return;
+  await api(`/api/instruments/${D.sym}`, { method: "PATCH", body: { rule: paramValues() } });
+  toast("已保存为手动参数（已锁定）");
   route();
 }
 
 function renderEval(ev, trial) {
-  $("#eval").innerHTML = (trial ? '<p class="chip dirty">试算参数的成绩单</p>' : "") + evalBody(ev, D.inst);
+  $("#eval").innerHTML = `<p class="small dim">${trial ? "试算参数（样本内，偏乐观）" : BASIS[ev?.oos ? "trained" : ev?.origin] || ""}</p>` + evalBody(ev, D.inst);
+}
+
+/* the instrument's own walk-forward: what it picked each half-year and how that did afterwards */
+function trainingPanel(v) {
+  const t = v.training, i = v.instrument;
+  if (t.status === "none") return `<p class="note">${t.running ? '<span class="spinner"></span> 正在训练…' : `历史不足（需要约 ${Math.round((t.method.warmup + 756) / 252)} 年数据），暂用默认规则。`}</p>`;
+  const flip = t.position_trained !== t.position_now ? `模型仓位会由${t.position_now ? "持有" : "空仓"}变为${t.position_trained ? "持有" : "空仓"}` : `模型仓位不变（${t.position_now ? "持有" : "空仓"}）`;
+  const head = t.status === "trained"
+    ? `<p>按逐期训练运行。当前参数：<b class="gold">${esc(t.latest_label)}</b>　<span class="small faint">${t.created_at.slice(0, 10)} 训练，数据截至 ${t.data_end}；6 月、12 月最后一个交易日收盘后重训，当晚通知，次日开盘执行</span></p>`
+    : `<div class="todo-item"><div class="todo-text"><b>${t.origin === "manual" ? "你锁定了手动参数" : "训练结果待启用"}：最新选出 ${esc(t.latest_label)}</b>
+        <div class="small dim">启用后改按逐期训练的参数运行，${flip}。启用前，信号仍按现在的参数（${esc(v.signal.rule_label)}）。</div></div>
+        <div class="todo-btns"><button class="sm" id="t-use">${t.origin === "manual" ? "恢复逐期训练" : "启用"}</button></div></div>`;
+  const edge = t.edge.length ? `<p class="small faint">⚠️ 最新参数处在搜索范围的边上（${t.edge.map((k) => ({ window: "窗口", ema: "平滑" }[k] || k)).join("、")}），说明这个品种更适合范围外的值，可考虑扩展搜索范围。</p>` : "";
+  const rows = t.periods.slice().reverse().map((p, k, arr) => {
+    const changed = k + 1 < arr.length && arr[k + 1].label !== p.label;
+    return `<tr><td>${p.half.replace("-01", " 上半年").replace("-07", " 下半年")}</td><td class="${changed ? "gold" : ""}">${esc(p.label)}</td>
+      <td>${p.next ? "下一交易日起" : `${p.held_days}/${p.days} 天`}</td><td class="${cls(p.timing)}">${p.timing == null ? "—" : pct(p.timing, 1)}</td>
+      <td>${p.forced ? "是" : ""}</td></tr>`;
+  }).join("");
+  return `${head}${edge}
+    <h4 style="margin-top:12px">样本外成绩单（${t.card.timing ? t.card.timing.from.slice(0, 4) : ""} 年至今，每半年只用之前的数据选参数）</h4>${evalBody(t.card, i)}
+    <h4 style="margin-top:14px">每半年选了什么</h4>
+    <div class="tbl-wrap xscroll"><table class="metrics"><thead><tr><th>半年</th><th>选出的参数（金色＝换了参数）</th><th>持有天数</th><th>该期择时贡献</th><th>换参引起交易</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="note">方法（${t.method.frozen} 冻结）：在拟合算子 × 窗口 × 平滑 × 买线 × 卖线的网格里，用截至当时的全部历史，选「相邻参数平均后」择时贡献最高的一组；搜索范围、目标和节奏都固定，改动会记录日期。
+      ${i.symbol === "000510" ? "中证A500 指数 2024 年发布，之前为回溯数据，选股名单带有后见之明。" : ""}
+      <button class="sm ghost" id="t-run" ${t.running ? "disabled" : ""}>${t.running ? "训练中…" : "重新训练（按同一时间表重放）"}</button></p>`;
 }
 
 /* turning advice on mid-regime: say exactly what the first instruction will be */
@@ -560,7 +598,7 @@ function sincePanel(v) {
     : diff > 0 ? `你没完全跟随策略，结果比跟随<b class="up">多赚 ${money(diff, i.currency)}</b>。`
     : `如果完全跟随策略，会比你现在<b class="up">多赚 ${money(-diff, i.currency)}</b>。`;
   return `<section class="panel" id="sec-since"><h4>你的实际 vs 跟随策略</h4>
-    <div class="pstats">${cell("你的实际", x.actual)}${cell("完全跟随策略（按当前参数回算）", x.follow)}</div>
+    <div class="pstats">${cell("你的实际", x.actual)}${cell(D.v.oos ? "完全跟随模型（按当时参数）" : "完全跟随模型（按当前参数回算）", x.follow)}</div>
     <p class="note">自 <b>${x.start}</b> 起 ${x.days} 个交易日，起始资金按 ${money(x.capital, i.currency)} 计。${verdict}${x.model_switches.length ? ` 期间模型切换 ${x.model_switches.length} 次（${x.model_switches.map((d) => d.slice(5)).join("、")}）。` : ""}</p>
     <div id="c-since" class="chart eq"></div></section>`;
 }
@@ -644,25 +682,26 @@ async function detail(sym) {
       </div>
     </section>
     ${myPanel(v)}
-    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线＝平滑趋势　金点/方块＝你的登记与交易　鼠标停在图上看当天行情</span></h4>
+    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线、斜率＝按当前参数回看　金点/方块＝你的登记与交易　鼠标停在图上看当天行情</span></h4>
       <div class="chart-wrap"><div id="bar-info" class="bar-info"></div><div id="c-price" class="chart"></div></div>
       <div class="lane-note small faint">模型仓位：<span class="up">红条＝持有</span>（标买入价、卖出价和这笔收益）　<span class="dim">灰条＝空仓</span>（标这段时间股价涨跌：跌了＝躲过，涨了＝踏空）</div>
       <div id="c-lane" class="chart lane"></div><div id="c-slope" class="chart slope"></div></section>
     <div class="section-title" id="sec-evidence"><h3>证据</h3><span class="small faint">有疑问时看这里：信号靠不靠谱</span></div>
     ${inst.advice ? sincePanel(v) : ""}
-    <section class="panel" id="sec-eval"><h4>趋势规则成绩单</h4><div id="eval"></div></section>
+    <section class="panel" id="sec-train"><h4>训练（这个品种自己的参数）</h4><div id="train">${trainingPanel(v)}</div></section>
+    <section class="panel" id="sec-eval"><h4>当前运行的成绩单</h4><div id="eval"></div></section>
     <section class="panel" id="sec-bt"><h4>全程回测（策略自身）</h4><div id="c-eq" class="chart eq"></div><div id="bt"></div>
       <h4 style="margin-top:14px">回测交易记录</h4><div class="tbl-wrap xscroll" id="trades"></div></section>
     <section class="panel" id="sec-params"><h4><span>策略参数（可试算）</span><span id="p-state" class="chip">当前生效参数</span></h4>
       <div class="params">
-        <div><label>回归窗口（日）</label><input id="p-window" type="number" min="2" max="500" value="${inst.window}"></div>
-        <div><label>EMA 平滑</label><input id="p-ema" type="number" min="1" max="100" value="${inst.ema}"></div>
-        <div><label>买线 %/日</label><input id="p-buy" type="number" step="0.005" value="${inst.buy}"></div>
-        <div><label>卖线 %/日</label><input id="p-sell" type="number" step="0.005" value="${inst.sell}"></div>
-        <div><label>回测起点</label><input id="p-start" type="date" value="${inst.start_date}"></div>
+        <div><label>拟合算子</label><select id="p-op">${v.operators.map((o) => `<option value="${o.name}" ${o.name === v.signal.rule.operator ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></div>
+        <div><label>窗口（日）</label><input id="p-window" type="number" min="2" max="500" value="${v.signal.rule.op_params.window}"></div>
+        <div><label>平滑（EMA）</label><input id="p-ema" type="number" min="1" max="100" value="${v.signal.rule.op_params.ema}"></div>
+        <div><label>买线 %/日</label><input id="p-buy" type="number" step="0.005" value="${v.signal.rule.buy}"></div>
+        <div><label>卖线 %/日</label><input id="p-sell" type="number" step="0.005" value="${v.signal.rule.sell}"></div>
       </div>
       <div class="param-actions"><button id="p-save" disabled>保存为生效参数</button><button class="ghost" id="p-reset">恢复</button>
-        <span class="small faint">改参数后图表、回测和成绩单实时预览，保存后才影响每日信号。默认规则：窗口 250 · EMA 21 · 买 +0.02 · 卖 0</span></div>
+        <span class="small faint">改参数后图表、回测和成绩单实时预览（样本内）；保存会把这个标的锁定为手动参数</span></div>
     </section>
     <div class="section-title" id="sec-set"><h3>设置</h3><span class="small faint">提醒开关 · 满仓定义 · 标的</span></div>
     ${settingsPanel(v)}
@@ -691,7 +730,8 @@ async function detail(sym) {
     for (const [b] of panes) if (a !== b) a.timeScale().subscribeVisibleLogicalRangeChange((r) => r && b.timeScale().setVisibleLogicalRange(r));
     a.subscribeCrosshairMove((m) => {  // one date across all panes, described in words above the chart
       if (!D?.cur) return;  // a previous page's chart can still fire while the route changes
-      const k = m.logical != null && m.time ? Math.round(m.logical) : null;
+      const t = m.time && (typeof m.time === "string" ? m.time : `${m.time.year}-${String(m.time.month).padStart(2, "0")}-${String(m.time.day).padStart(2, "0")}`);
+      const k = t ? D.idx.get(t) ?? null : null;  // by date: the axis label and the box always name the same bar
       showBar(k != null && k >= 0 && k < D.cur.bars.length ? k : D.cur.bars.length - 1);
       if (!m.sourceEvent) return;
       for (const [b, series, val] of panes) {
@@ -701,16 +741,17 @@ async function detail(sym) {
       }
     });
   }
-  drawCharts(v, inst);
+  drawCharts(v, v.signal.rule);
   const n = v.bars.length;
   pc.timeScale().setVisibleLogicalRange({ from: Math.max(0, n - 750), to: n + 5 });  // ~3 years: a slow rule trades about once a year
   renderBacktest(v);
   renderEval(v.evaluation);
   drawSince(v);
 
-  for (const k of ["window", "ema", "buy", "sell", "start"]) $(`#p-${k}`).addEventListener("input", onParamInput);
+  for (const k of ["op", "window", "ema", "buy", "sell"]) $(`#p-${k}`).addEventListener("input", onParamInput);
   $("#p-save").onclick = () => saveParams().catch((e) => toast(e.message));
-  $("#p-reset").onclick = () => setParams(inst);
+  $("#p-reset").onclick = () => setParams(v.signal.rule);
+  wireTraining(v);
   $("#f-save").onclick = async () => {
     await api(`/api/instruments/${sym}`, { method: "PATCH", body: { full_mode: $("#f-mode").value, full_value: +$("#f-value").value || 0 } });
     toast("满仓定义已保存"); route();
@@ -722,6 +763,31 @@ async function detail(sym) {
   };
   $("#s-refresh").onclick = async () => { $("#s-refresh").disabled = true; try { const r = await api(`/api/instruments/${sym}/refresh`, { method: "POST" }); toast(`已刷新 ${r.bars} 根日线`); route(); } catch (e) { toast(e.message); $("#s-refresh").disabled = false; } };
   $("#s-del").onclick = async () => { if (confirm(`删除 ${inst.name}？`)) { await api(`/api/instruments/${sym}`, { method: "DELETE" }); location.hash = "#/"; } };
+}
+
+function wireTraining(v) {
+  const t = v.training;
+  $("#t-use")?.addEventListener("click", async () => {
+    const msg = `改按逐期训练的参数运行：${t.latest_label}。\n${t.position_trained !== t.position_now ? `模型仓位会由${t.position_now ? "持有" : "空仓"}变为${t.position_trained ? "持有" : "空仓"}${v.instrument.advice ? "，你开着买卖提醒，会立即收到对应的买卖建议" : ""}。` : "模型仓位不变。"}\n之后每半年自动重训，换参数时当晚通知。确定？`;
+    if (!confirm(msg)) return;
+    try { await api(`/api/instruments/${D.sym}/use-training`, { method: "POST" }); toast("已启用逐期训练"); route(); } catch (e) { toast(e.message); }
+  });
+  $("#t-run")?.addEventListener("click", async () => {
+    try { await api(`/api/instruments/${D.sym}/train`, { method: "POST" }); toast("开始训练，约半分钟"); pollTraining(); } catch (e) { toast(e.message); }
+  });
+  if (t.running) pollTraining();
+}
+function pollTraining() {
+  const sym = D.sym;
+  clearTimeout(D.poll);
+  D.poll = setTimeout(async () => {
+    if (D?.sym !== sym) return;
+    const v = await api(`/api/instruments/${encodeURIComponent(sym)}`);
+    if (D?.sym !== sym) return;
+    D.v.training = v.training;
+    $("#train").innerHTML = trainingPanel(v);
+    wireTraining(v);
+  }, 3000);
 }
 
 /* ---------- add instrument ---------- */
@@ -742,13 +808,13 @@ $("#add-confirm").onclick = async () => {
   $("#add-result").insertAdjacentHTML("beforeend", '<p class="dim"><span class="spinner"></span> 下载历史数据…</p>');
   try {
     await api("/api/instruments", { method: "POST", body: { symbol: found.symbol.replace(/^(SH|SZ)/, ""), name: found.name || found.symbol, provider: found.provider, code: found.code, market: found.market, currency: found.currency, unit: found.unit } });
-    $("#dlg-add").close(); toast("已添加：默认规则、仅参考，可在详情页开启提醒"); route();
+    $("#dlg-add").close(); toast("已添加：正在按它自己的历史训练，完成后在详情页启用（默认仅参考）"); route();
   } catch (e) { toast(e.message); $("#add-confirm").disabled = false; }
 };
 
 /* ---------- router ---------- */
 async function route() {
-  D = null;
+  clearTimeout(D?.poll); D = null;
   const m = location.hash.match(/^#\/s\/(.+)$/);
   try { m ? await detail(decodeURIComponent(m[1])) : await overview(); }
   catch (e) { if (e.message !== "login") $("#view").innerHTML = `<div class="empty">加载失败：${esc(e.message)}</div>`; }

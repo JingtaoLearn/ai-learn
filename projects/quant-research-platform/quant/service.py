@@ -1,16 +1,18 @@
-"""Orchestration: refresh data, views, rule evaluation, daily signals, pre-close alerts."""
+"""Orchestration: refresh data, per-instrument training, views, daily signals, pre-close alerts."""
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
+import threading
 import time
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 
 import numpy as np
 
-from . import backtest, compare, data, engine, evaluate, portfolio
-from .engine import Params
+from . import backtest, compare, data, engine, evaluate, operators, portfolio, train
+from .operators import WARMUP, Rule
 from .store import DEFAULT_RULE, Store
 
 log = logging.getLogger("quant")
@@ -19,19 +21,32 @@ RECENT = "2010-01-04"  # report cards also show the timing value without the 200
 ACTION_CN = {"BUY": "买入", "SELL": "卖出", "HOLD": "持有", "WAIT": "观望"}
 
 
-def params_of(inst: dict) -> Params:
-    return Params(int(inst["window"]), int(inst["ema"]), float(inst["buy"]), float(inst["sell"]))
+def rule_of(inst: dict) -> Rule:
+    p = inst["op_params"]
+    return Rule.of(inst["operator"], json.loads(p) if isinstance(p, str) else p, inst["buy"], inst["sell"])
 
 
 def start_index(dates: list[str], start: str) -> int:
     return next((i for i, d in enumerate(dates) if d >= start), len(dates))
 
 
+def next_half(dates: list[str]) -> str | None:
+    """The half-year that starts at the next session, if the next weekday opens one (a pick is due tonight)."""
+    if not dates:
+        return None
+    nxt = date.fromisoformat(dates[-1]) + timedelta(days=1)
+    while nxt.weekday() >= 5:
+        nxt += timedelta(days=1)
+    h = train.half(nxt.isoformat())
+    return h if h != train.half(dates[-1]) else None
+
+
 class Service:
     def __init__(self, store: Store):
         self.store = store
         self._prices_at = 0.0
-        self._evals: dict = {}
+        self._cache: dict = {}
+        self._training = threading.Lock()
 
     # live prices of what the user actually holds (ETFs etc.) and USD/CNY, throttled
     def update_vehicle_prices(self, force: bool = False) -> None:
@@ -81,47 +96,105 @@ class Service:
         self.update_vehicle_prices(force=True)
         return out
 
-    def _arrays(self, symbol: str, upto: str | None = None):
-        bars = [b for b in self.store.bars(symbol) if upto is None or b["date"] < upto]
+    def _arrays(self, symbol: str, upto: str | None = None, final_only: bool = False):
+        bars = [b for b in self.store.bars(symbol)
+                if (upto is None or b["date"] < upto) and not (final_only and b["provisional"])]
         dates = [b["date"] for b in bars]
         o = np.array([b["open"] for b in bars], float)
         c = np.array([b["close"] for b in bars], float)
         return bars, dates, o, c
 
+    # the live model: one rule, or the stitched walk-forward picks
+    def _cached(self, key: tuple, make):
+        hit = self._cache.get(key)
+        if hit is None:
+            if len(self._cache) > 200:  # what-if trials and old data days
+                self._cache.clear()
+            hit = self._cache[key] = make()
+        return hit
+
+    def _picks_path(self, symbol: str, training: dict, dates: list[str], o, c, bps: tuple) -> dict:
+        """Stitched positions of a training's picks, plus what each half-year did (out of sample)."""
+        def make():
+            pos, spans = train.stitch(dates, c, training["picks"])
+            asset = np.r_[0, c[1:] / c[:-1] - 1]
+            net = backtest.daily_returns(o, c, pos, *bps)
+            periods, own = [], {}
+            for k, (a, rule) in enumerate(spans):
+                b = spans[k + 1][0] if k + 1 < len(spans) else len(c) - 1
+                d0, d1 = a + 1, b + 1  # sessions traded under this pick
+                prev = spans[k - 1][1] if k else None
+                if prev is not None and prev != rule and prev not in own:
+                    own[prev] = operators.positions(c, prev)[1]
+                # did the switch itself move the position (the old rule would have kept it)?
+                forced = bool(prev is not None and prev != rule and a < len(c) and own[prev][a] != pos[a])
+                if d0 < len(c):
+                    held = pos[a:b].astype(float)
+                    x = float(held.mean()) if len(held) else 0.0
+                    periods.append({"half": training["picks"][k]["half"], "from": dates[d0], "to": dates[min(d1, len(c)) - 1],
+                                    "label": rule.label(), "held_days": int(held.sum()), "days": len(held),
+                                    "timing": float((net[d0:d1] - x * asset[d0:d1]).sum()), "forced": forced})
+                else:
+                    periods.append({"half": training["picks"][k]["half"], "from": None, "to": None, "label": rule.label(),
+                                    "held_days": 0, "days": 0, "timing": None, "forced": forced, "next": True})
+            return {"pos": pos, "spans": spans, "periods": periods, "start": spans[0][0] + 1}
+        return self._cached((symbol, "picks", training["id"], len(c), dates[-1], float(c[-1]), bps), make)
+
+    def model(self, inst: dict, dates: list[str], o, c) -> dict:
+        """Live positions and the rule behind today's decision. Trained instruments follow their stitched picks, so the
+        live signal is the last day of the out-of-sample path; seed and manual instruments follow one rule."""
+        bps = (inst["buy_bps"], inst["sell_bps"])
+        tr = self.store.training(inst["symbol"]) if inst["params_origin"] == "trained" else None
+        if tr and tr["picks"] and len(c) > WARMUP:
+            p = self._picks_path(inst["symbol"], tr, dates, o, c, bps)
+            rule = p["spans"][-1][1]
+            return {"rule": rule, "pos": p["pos"], "slope": operators.slope(c, rule), "start": p["start"],
+                    "switch_at": p["spans"][-1][0], "rules_at": [(a, r.label()) for a, r in p["spans"]], "oos": True}
+        rule = rule_of(inst)
+        s, pos = operators.positions(c, rule)
+        t0 = engine.first_eligible(s, WARMUP)
+        return {"rule": rule, "pos": pos, "slope": s, "start": t0 + 1, "switch_at": None,
+                "rules_at": [(t0, rule.label())], "oos": False}
+
     # views
     def view(self, inst: dict, with_backtest: bool = True) -> dict:
         bars, dates, o, c = self._arrays(inst["symbol"])
-        p = params_of(inst)
-        if len(c) < p.window + 3:
+        if len(c) < 3:
             return {"instrument": inst, "ready": False}
-        si = start_index(dates, inst["start_date"])
-        snap = engine.snapshot(c, p, si)
+        m = self.model(inst, dates, o, c)
+        rule, pos, s = m["rule"], m["pos"], m["slope"]
+        if np.isnan(s[-1]) or np.isnan(s[-2]):
+            return {"instrument": inst, "ready": False}
+        snap = operators.snapshot(c, rule, pos, s)
+        n = len(c)
+        if m["switch_at"] == n - 1 and snap["action"] in ("BUY", "SELL"):
+            snap["switch"] = True  # the half-yearly pick changed the position, not a crossing
+            snap[f"{snap['action'].lower()}_cross_index"] = n - 1
         snap.update(date=dates[-1], close=float(c[-1]), change=float(c[-1] / c[-2] - 1),
-                    provisional=bool(bars[-1]["provisional"]),
+                    provisional=bool(bars[-1]["provisional"]), rule=rule.as_dict(), rule_label=rule.label(),
                     buy_cross=dates[snap["buy_cross_index"]] if snap["buy_cross_index"] is not None else None,
                     sell_cross=dates[snap["sell_cross_index"]] if snap["sell_cross_index"] is not None else None)
-        for side, line in (("buy", p.buy), ("sell", p.sell)):
+        for side, line in (("buy", rule.buy), ("sell", rule.sell)):
             far = snap[f"{side}_line_price"] and abs(snap[f"{side}_line_price"] / c[-1] - 1) > FAR
             snap[f"far_{side}"] = line if far else None
             if far:
                 snap[f"{side}_line_price"] = snap[f"{side}_trigger"] = None
         out = {"instrument": inst, "ready": True, "signal": snap, "me": self.me(inst, snap, c)}
-        _, model_pos = engine.single_positions(c, p, si)
         out["me"]["since"] = compare.since_start(
-            dates, o, c, model_pos, out["me"]["trades"], out["me"]["vehicle_ratio"],
+            dates, o, c, pos, out["me"]["trades"], out["me"]["vehicle_ratio"],
             inst["buy_bps"], inst["sell_bps"], out["me"]["full_amount"])
         if with_backtest:
-            slope, pos = engine.single_positions(c, p, si)
-            smooth = np.exp(engine.smooth_curve(c, p.window, p.ema))
-            bt = backtest.run(dates, o, c, pos, inst["buy_bps"], inst["sell_bps"], si)
+            lv = operators.level(c, rule)
             out.update(
                 bars=[[b["date"], round(b["open"], 4), round(b["high"], 4), round(b["low"], 4),
                        round(b["close"], 4)] for b in bars],
-                trend=[None if np.isnan(v) else round(float(v), 4) for v in smooth],
-                slope=[None if np.isnan(v) else round(float(v), 4) for v in slope],
+                trend=[None] * n if lv is None else [None if np.isnan(v) else round(float(v), 4) for v in lv],
+                slope=[None if np.isnan(v) else round(float(v), 4) for v in s],
                 position=pos.astype(int).tolist(),
-                start_index=si,
-                backtest=bt,
+                start_index=m["start"],
+                rules_at=m["rules_at"],
+                oos=m["oos"],
+                backtest=backtest.run(dates, o, c, pos, inst["buy_bps"], inst["sell_bps"], m["start"]),
             )
         return out
 
@@ -131,6 +204,8 @@ class Service:
         k = inst["hold_price"] / snap["close"] if inst["hold_code"] and inst["hold_price"] else 1.0
         m["vehicle_ratio"] = k
         adv = m.get("advice") or {}
+        if snap.get("switch") and adv.get("side"):
+            adv["switch"] = True
         # Whipsaw: the model's opposite line is within one typical daily move of today's close.
         other = {"SELL": snap["buy_line_price"], "BUY": snap["sell_line_price"]}.get(adv.get("action"))
         if other and len(close) > 21:
@@ -139,27 +214,45 @@ class Service:
                 adv["whipsaw"] = {"price": other, "dist": other / snap["close"] - 1}
         return m
 
+    def _card(self, dates, o, c, pos, start: int, bps: tuple) -> dict:
+        args = (dates, o, c, pos, *bps, start)
+        since = start_index(dates, RECENT)
+        return {"timing": evaluate.timing(*args), "declines": evaluate.declines(*args),
+                "recent": evaluate.timing(*args[:-1], since) if since > start + 252 else None}
+
     def evaluation(self, inst: dict) -> dict | None:
-        """Timing value with its luck band and the deepest falls, over all history after the trend warm-up.
-        Heavy (100 shifted paths), so cached per data day, parameters and costs; never used by jobs."""
+        """Report card of the live model: out of sample for trained instruments, in sample for a single rule.
+        Heavy (100 shifted paths), so cached per data day, model and costs; never used by jobs."""
         _, dates, o, c = self._arrays(inst["symbol"])
-        p = params_of(inst)
-        key = (inst["symbol"], len(c), dates[-1] if dates else None, float(c[-1]) if len(c) else None,
-               *p.as_dict().values(), inst["buy_bps"], inst["sell_bps"])
-        ev = self._evals.get(key)
-        if ev is None:
-            if len(c) < p.window + 3:
-                return None
-            slope, pos = engine.single_positions(c, p, 0)
-            t0 = engine.first_eligible(slope, 0) + 1
-            args = (dates, o, c, pos, inst["buy_bps"], inst["sell_bps"], t0)
-            since = start_index(dates, RECENT)
-            if len(self._evals) > 50:  # trial parameters from the what-if panel
-                self._evals.clear()
-            ev = self._evals[key] = {"timing": evaluate.timing(*args), "declines": evaluate.declines(*args),
-                                     "recent": evaluate.timing(*args[:-1], since) if since > t0 else None,
-                                     "default_rule": p.as_dict() == DEFAULT_RULE}
-        return ev
+        if len(c) <= WARMUP + 2:
+            return None
+        m = self.model(inst, dates, o, c)
+        bps = (inst["buy_bps"], inst["sell_bps"])
+        tr = self.store.training(inst["symbol"])
+        key = (inst["symbol"], "card", inst["params_origin"], tr and tr["id"], m["rule"], len(c), dates[-1], float(c[-1]), bps)
+        card = self._cached(key, lambda: self._card(dates, o, c, m["pos"], m["start"], bps))
+        return {**card, "oos": m["oos"], "origin": inst["params_origin"], "rule": m["rule"].as_dict(),
+                "default_rule": m["rule"].as_dict() == DEFAULT_RULE}
+
+    def training_view(self, inst: dict) -> dict:
+        """The latest walk-forward run with its out-of-sample card, whether or not it is switched on."""
+        tr = self.store.training(inst["symbol"])
+        out = {"status": "trained" if inst["params_origin"] == "trained" else "pending" if tr else "none",
+               "origin": inst["params_origin"], "method": train.METHOD, "running": self._training.locked()}
+        if not tr or not tr["picks"]:
+            return out
+        _, dates, o, c = self._arrays(inst["symbol"])
+        bps = (inst["buy_bps"], inst["sell_bps"])
+        p = self._picks_path(inst["symbol"], tr, dates, o, c, bps)
+        card = self._cached((inst["symbol"], "tcard", tr["id"], len(c), dates[-1], float(c[-1]), bps),
+                            lambda: self._card(dates, o, c, p["pos"], p["start"], bps))
+        latest = p["spans"][-1][1]
+        live = self.model(inst, dates, o, c)
+        edges = {k for k, v in latest.p.items() if v in (min(operators.OPERATORS[latest.op].grid[k]),
+                                                          max(operators.OPERATORS[latest.op].grid[k]))}
+        return {**out, "id": tr["id"], "created_at": tr["created_at"], "data_end": tr["data_end"],
+                "periods": p["periods"], "card": card, "latest": latest.as_dict(), "latest_label": latest.label(),
+                "edge": sorted(edges), "position_now": int(live["pos"][-1]), "position_trained": int(p["pos"][-1])}
 
     def declare_state(self, symbol: str, qty: float, cost: float | None, position_pct: float | None,
                       date: str | None) -> None:
@@ -273,13 +366,16 @@ class Service:
         alerts = []
         for inst, session in due:
             q = quotes.get(data.sina_code(inst["provider"], inst["code"]))
-            _, dates, _, c = self._arrays(inst["symbol"], upto=session)
-            p = params_of(inst)
-            if not q or q["price"] <= 0 or len(c) < p.window + 3:
+            _, dates, o, c = self._arrays(inst["symbol"], upto=session)
+            if not q or q["price"] <= 0 or len(c) < 3:
                 continue
             if not q.get("prev_close") or abs(c[-1] / q["prev_close"] - 1) > 0.003:
                 continue  # stored last close is not the market's previous close: the trigger would be stale
-            snap = engine.snapshot(c, p, start_index(dates, inst["start_date"]))
+            m = self.model(inst, dates, o, c)
+            rule, s = m["rule"], m["slope"]
+            if np.isnan(s[-1]) or np.isnan(s[-2]):
+                continue
+            snap = operators.snapshot(c, rule, m["pos"], s)
             price = q["price"]
             # Known holdings: watch only the line on your side (holders: sell line, flat: buy line).
             led = portfolio.ledger(self.store.trades(inst["symbol"]))
@@ -290,24 +386,106 @@ class Service:
             for side, trigger in (("BUY", buy_t), ("SELL", sell_t)):
                 if trigger and (price >= trigger if side == "BUY" else price <= trigger):
                     detail = {"price": price, "trigger": trigger, "prev_close": float(c[-1]),
-                              "slope_if_close": engine.projected_slope(c, p, price),
-                              "threshold": p.buy if side == "BUY" else p.sell,
+                              "slope_if_close": float(operators.slope(np.append(c, price), rule)[-1]),
+                              "threshold": rule.buy if side == "BUY" else rule.sell,
                               "held_qty": led["qty"] if tracked else None}
                     if self.store.add_event(inst["symbol"], "close_alert", session, side, detail):
                         alerts.append({"instrument": inst, "side": side, **detail})
         return alerts
 
-    def set_params(self, symbol: str, params: dict) -> None:
-        p = Params(int(params["window"]), int(params["ema"]), float(params["buy"]), float(params["sell"]))
-        if not (2 <= p.window <= 500 and 1 <= p.ema <= 100 and p.buy > p.sell):
-            raise ValueError("invalid parameters")
-        old = params_of(self.store.instrument(symbol)).as_dict()
-        if old == p.as_dict():
-            return
-        origin = "seed" if p.as_dict() == DEFAULT_RULE else "manual"
-        self.store.update_instrument(symbol, **p.as_dict(), params_origin=origin)
-        self.store.add_event(symbol, "params", datetime.now(UTC).isoformat(timespec="seconds"),
-                             "UPDATE", {"from": old, "to": p.as_dict(), "origin": origin})
+    # rules: the owner's hand-picked rule locks the instrument; switching training on follows the picks
+    def _set_rule(self, inst: dict, rule: Rule, origin: str) -> bool:
+        old = rule_of(inst)
+        if old == rule and inst["params_origin"] == origin:
+            return False
+        self.store.update_instrument(inst["symbol"], operator=rule.op, op_params=json.dumps(rule.p),
+                                     buy=rule.buy, sell=rule.sell, params_origin=origin)
+        self.store.add_event(inst["symbol"], "params", datetime.now(UTC).isoformat(timespec="seconds"), "UPDATE",
+                             {"from": old.label(), "to": rule.label(), "origin": origin})
+        return True
+
+    def set_params(self, symbol: str, op: str, params: dict, buy: float, sell: float) -> None:
+        self._set_rule(self.store.instrument(symbol), Rule.of(op, params, buy, sell), "manual")
+
+    def use_training(self, symbol: str) -> None:
+        """Switch an instrument onto its walk-forward picks (or back from a manual lock)."""
+        inst = self.store.instrument(symbol)
+        tr = self.store.training(symbol)
+        if not tr or not tr["picks"]:
+            raise ValueError("no training yet")
+        _, dates, _, c = self._arrays(symbol)
+        _, spans = train.stitch(dates, c, tr["picks"])
+        self._set_rule(inst, spans[-1][1], "trained")
+
+    # half-yearly training
+    def train(self, inst: dict) -> dict | None:
+        """Re-run the walk-forward on all final bars; for a trained instrument a changed pick becomes live."""
+        _, dates, o, c = self._arrays(inst["symbol"], final_only=True)
+        picks = train.walk_forward(dates, o, c, inst["buy_bps"], inst["sell_bps"], next_half=next_half(dates))
+        if not picks:
+            return None
+        method = {**train.METHOD, "buy_bps": inst["buy_bps"], "sell_bps": inst["sell_bps"]}
+        self.store.add_training(inst["symbol"], dates[-1], method, picks)
+        if inst["params_origin"] != "trained":
+            return {"instrument": inst, "pending": True, "label": Rule.of(picks[-1]["operator"], picks[-1]["op_params"],
+                                                                          picks[-1]["buy"], picks[-1]["sell"]).label()}
+        before = rule_of(inst)
+        _, spans = train.stitch(dates, c, picks)
+        after = spans[-1][1]
+        if not self._set_rule(inst, after, "trained"):
+            return None
+        v = self.view(self.store.instrument(inst["symbol"]), with_backtest=False)
+        return {"instrument": inst, "from": before.label(), "to": after.label(),
+                "action": v["signal"]["action"] if v.get("ready") else None}
+
+    def due(self, inst: dict) -> bool:
+        _, dates, _, c = self._arrays(inst["symbol"], final_only=True)
+        if len(c) < WARMUP + train.MIN_BARS:
+            return False
+        tr = self.store.training(inst["symbol"])
+        if not tr or not tr["picks"]:
+            return True
+        need = next_half(dates) or train.half(dates[-1])
+        return tr["picks"][-1]["half"] < need or (tr["method"].get("buy_bps"), tr["method"].get("sell_bps")) != (
+            inst["buy_bps"], inst["sell_bps"])
+
+    def train_due(self, markets: list[str] | None = None, budget: float = 240) -> dict:
+        """Train every instrument whose half-year pick is due, within a time budget; one run at a time."""
+        if not self._training.acquire(blocking=False):
+            return {"busy": True, "changes": [], "left": 0}
+        try:
+            t0, changes, left = time.time(), [], 0
+            for inst in self.store.instruments(enabled_only=True):
+                if markets and inst["market"] not in markets or not self.due(inst):
+                    continue
+                if time.time() - t0 > budget:
+                    left += 1
+                    continue
+                try:
+                    ch = self.train(inst)
+                except Exception as exc:
+                    log.exception("training %s failed", inst["symbol"])
+                    ch = {"instrument": inst, "error": str(exc)[:200]}
+                if ch:
+                    changes.append(ch)
+            return {"busy": False, "changes": changes, "left": left}
+        finally:
+            self._training.release()
+
+    def train_now(self, symbol: str) -> bool:
+        """Replay the same half-year schedule for one instrument in the background (the detail page polls)."""
+        if not self._training.acquire(blocking=False):
+            return False
+
+        def run():
+            try:
+                self.train(self.store.instrument(symbol))
+            except Exception:
+                log.exception("training %s failed", symbol)
+            finally:
+                self._training.release()
+        threading.Thread(target=run, daemon=True).start()
+        return True
 
 
 def from_env() -> Service:
