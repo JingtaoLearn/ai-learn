@@ -394,7 +394,8 @@ const chartBase = (el, h) => LightweightCharts.createChart(el, {
   layout: { background: { color: "transparent" }, textColor: DIM, fontFamily: "JetBrains Mono, monospace", fontSize: 11, attributionLogo: false },
   grid: { vertLines: { color: "rgba(38,43,52,.5)" }, horzLines: { color: "rgba(38,43,52,.5)" } },
   rightPriceScale: { borderColor: LINE }, timeScale: { borderColor: LINE },
-  crosshair: { mode: 1 }, localization: { locale: "zh-CN" },
+  crosshair: { mode: 1 }, localization: { locale: "zh-CN", timeFormatter: (t) => typeof t === "string" ? t
+    : `${t.year}-${String(t.month).padStart(2, "0")}-${String(t.day).padStart(2, "0")}` },
 });
 
 let D = null; // current detail state
@@ -411,11 +412,13 @@ function drawLane(v) {
     let b = a;
     while (b + 1 < n && held(b + 1) === held(a)) b++;
     const end = b + 1 < n ? bars[b + 1][1] : bars[n - 1][4], move = end / bars[a][1] - 1, open = b + 1 >= n;
+    const mid = (a + b) >> 1, tone = move >= 0 ? UP : DOWN;
     if (held(a)) {
       m.push([a, { time: bars[a][0], position: "aboveBar", color: UP, shape: "arrowDown", size: 1, text: `买 ${px(bars[a][1])}` }]);
-      if (!open) m.push([b + 1, { time: bars[b + 1][0], position: "aboveBar", color: move >= 0 ? UP : DOWN, shape: "arrowDown", size: 1, text: `卖 ${px(end)} ${pct(move)}` }]);
-    } else if (b > a) {
-      m.push([(a + b) >> 1, { time: bars[(a + b) >> 1][0], position: "belowBar", color: move >= 0 ? UP : DOWN, shape: "circle", size: 0.6,
+      if (!open) m.push([b + 1, { time: bars[b + 1][0], position: "aboveBar", color: tone, shape: "arrowDown", size: 1, text: `卖 ${px(end)} ${pct(move)}` }]);
+      else m.push([mid, { time: bars[mid][0], position: "belowBar", color: tone, shape: "circle", size: 0.6, text: `持有至今 ${pct(move)}`, keep: true }]);
+    } else if (b > a || open) {
+      m.push([mid, { time: bars[mid][0], position: "belowBar", color: tone, shape: "circle", size: 0.6, keep: open,
         text: `空仓${open ? "至今" : ""} ${pct(move)}${move < 0 ? " 躲过" : " 踏空"}` }]);
     }
     a = b + 1;
@@ -430,8 +433,8 @@ function labelLane() {
   const r = D.pc.timeScale().getVisibleLogicalRange(), w = $("#c-lane").clientWidth - 74;
   const gap = r ? 120 / (w / Math.max(r.to - r.from, 1)) : 0, last = {};
   const out = [];
-  for (const [k, mk] of D.laneMarks) {
-    const room = last[mk.position] == null || k - last[mk.position] >= gap;
+  for (const [k, { keep, ...mk }] of D.laneMarks) {  // where things stand now (keep) is always labelled
+    const room = keep || last[mk.position] == null || k - last[mk.position] >= gap;
     if (room) last[mk.position] = k;
     if (room) out.push(mk);
     else if (mk.shape !== "circle") out.push({ ...mk, text: "" });
@@ -667,7 +670,8 @@ async function detail(sym) {
   watchDock();
 
   const pc = chartBase($("#c-price"), 420), lc = chartBase($("#c-lane"), 96), sc = chartBase($("#c-slope"), 150), eq = chartBase($("#c-eq"), 240);
-  pc.applyOptions({ timeScale: { visible: false }, crosshair: { horzLine: { visible: false, labelVisible: false } } });  // the bar info box says it
+  pc.applyOptions({ crosshair: { mode: 0 } });  // price at the mouse height on the right axis, its date on the axis just below
+  sc.applyOptions({ timeScale: { visible: false } });
   lc.applyOptions({ timeScale: { visible: false }, grid: { horzLines: { visible: false } }, crosshair: { horzLine: { visible: false, labelVisible: false } },
     rightPriceScale: { ticksVisible: false } });
   for (const c of [pc, lc, sc]) c.applyOptions({ rightPriceScale: { minimumWidth: 74 } });  // one axis width, so the three panes line up
