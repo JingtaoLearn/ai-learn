@@ -94,7 +94,15 @@ input:focus, select:focus { border-color: var(--gold); }
 .price-row { display: flex; align-items: baseline; gap: 10px; margin: 10px 0 4px; }
 .price { font: 600 28px var(--mono); letter-spacing: -.02em; }
 .chg { font: 600 13px var(--mono); }
-.spark { width: 100%; height: 54px; display: block; margin: 6px 0 4px; }
+.blk { border-top: 1px solid var(--line); margin-top: 10px; padding-top: 9px; }
+.blk-h { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 12px; color: var(--dim); }
+.blk-h b { font: 600 12px var(--mono); }
+.spark { position: relative; height: 54px; margin: 6px 0 3px; }
+.spark svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.spark-dot { position: absolute; width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px; border-radius: 50%; box-shadow: 0 0 0 2px var(--ink-2); }
+.spark-dot.up { background: var(--up); } .spark-dot.down { background: var(--down); }
+.spark-ends { display: flex; justify-content: space-between; gap: 8px; font: 11px var(--mono); color: var(--faint); }
+.spark-ends b { font-weight: 600; }
 
 .badge { font: 700 12px var(--sans); padding: 4px 10px; border-radius: 999px; white-space: nowrap; letter-spacing: .06em; }
 .badge.BUY { background: var(--up); color: #fff; animation: pulse 1.8s infinite; }
@@ -104,14 +112,20 @@ input:focus, select:focus { border-color: var(--gold); }
 .d-head h1 .badge { vertical-align: middle; font-size: 14px; }
 @keyframes pulse { 50% { box-shadow: 0 0 0 6px transparent; } 0% { box-shadow: 0 0 0 0 rgba(255, 255, 255, .25); } }
 
-/* slope gauge: sell line | neutral | buy line, needle = current slope */
-.gauge { margin: 10px 0 6px; }
-.gauge-track { position: relative; height: 8px; border-radius: 99px; background: linear-gradient(90deg, var(--down-soft), rgba(255, 255, 255, .04) 50%, var(--up-soft)); }
+/* trend-value gauge: sell zone | hold still | buy zone, needle = today */
+.gauge { margin: 12px 0 2px; }
+.gauge-track { position: relative; height: 8px; }
+.zone { position: absolute; top: 0; bottom: 0; }
+.zone.sell { left: 0; background: var(--down-soft); border-radius: 99px 0 0 99px; }
+.zone.mid { background: rgba(255, 255, 255, .05); }
+.zone.buy { right: 0; background: var(--up-soft); border-radius: 0 99px 99px 0; }
 .gauge-mark { position: absolute; top: -4px; bottom: -4px; width: 2px; border-radius: 2px; }
 .gauge-mark.buy { background: var(--up); } .gauge-mark.sell { background: var(--down); }
 .gauge-needle { position: absolute; top: -6px; width: 14px; height: 20px; margin-left: -7px; transition: left .8s cubic-bezier(.2, .8, .2, 1); }
 .gauge-needle::after { content: ""; position: absolute; left: 5px; top: 0; width: 4px; height: 20px; border-radius: 3px; background: var(--text); box-shadow: 0 0 10px rgba(255, 255, 255, .5); }
-.gauge-labels { display: flex; justify-content: space-between; font: 11px var(--mono); color: var(--faint); margin-top: 7px; }
+.gauge-labels { position: relative; height: 16px; font: 11px var(--mono); color: var(--faint); margin-top: 7px; }
+.gauge-labels span { position: absolute; white-space: nowrap; }
+.hint { font-size: 11.5px; color: var(--faint); margin: 6px 0 0; }
 .trigger { display: flex; justify-content: space-between; align-items: baseline; padding-top: 10px; margin-top: 8px; border-top: 1px dashed var(--line); font-size: 13px; }
 .trigger b { font: 600 14px var(--mono); }
 .dist { font: 600 12px var(--mono); padding: 2px 7px; border-radius: 6px; background: var(--ink-3); }

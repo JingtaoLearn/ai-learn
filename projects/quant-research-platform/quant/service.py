@@ -299,6 +299,7 @@ class Service:
             if v["ready"]:
                 _, dates, _, c = self._arrays(inst["symbol"])
                 v["spark"] = [round(float(x), 4) for x in c[-120:]]
+                v["spark_dates"] = dates[-120:]
                 v["evaluation"] = self.evaluation(inst)
             out.append(v)
         return out
