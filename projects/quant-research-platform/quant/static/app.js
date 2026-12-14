@@ -24,27 +24,28 @@ const cls = (v) => v > 0 ? "up" : v < 0 ? "down" : "";
 setInterval(() => { $("#clock").textContent = new Date().toLocaleString("zh-CN", { hour12: false, timeZone: "Asia/Shanghai" }) + " 北京"; }, 1000);
 
 /* ---------- overview ---------- */
-function gauge(sig, inst) {
-  inst = sig.rule || inst;
-  const R = Math.max(Math.abs(inst.buy), Math.abs(inst.sell), Math.abs(sig.slope)) * 1.35 || 1;
-  const at = (v) => `${Math.min(100, Math.max(0, (v + R) / (2 * R) * 100))}%`;
-  return `<div class="gauge" title="趋势斜率 %/日">
-    <div class="gauge-track">
-      <span class="gauge-mark sell" style="left:${at(inst.sell)}"></span>
-      <span class="gauge-mark buy" style="left:${at(inst.buy)}"></span>
-      <span class="gauge-needle" style="left:${at(sig.slope)}"></span>
-    </div>
-    <div class="gauge-labels"><span class="down">卖 ${sgn(inst.sell)}</span><span class="${cls(sig.slope)}">斜率 ${sgn(sig.slope)}%/日</span><span class="up">买 ${sgn(inst.buy)}</span></div>
-  </div>`;
+/* the trend value is the instrument's own operator output: it means something only against its own lines */
+function trendBlock(sig) {
+  const r = sig.rule, R = Math.max(Math.abs(r.buy), Math.abs(r.sell), Math.abs(sig.slope)) * 1.35 || 1;
+  const at = (v) => Math.min(100, Math.max(0, (v + R) / (2 * R) * 100)), b = at(r.buy), s = at(r.sell);
+  const zone = sig.slope <= r.sell ? "down" : sig.slope >= r.buy ? "up" : "dim";
+  return `<div class="blk"><div class="blk-h"><span>趋势值 <b class="${zone}">${sgn(sig.slope)}</b></span><span class="faint">${esc(sig.rule_label.slice(0, sig.rule_label.indexOf("）") + 1))}</span></div>
+    <div class="gauge"><div class="gauge-track">
+      <span class="zone sell" style="width:${s}%"></span><span class="zone mid" style="left:${s}%;width:${b - s}%"></span><span class="zone buy" style="width:${100 - b}%"></span>
+      <span class="gauge-mark sell" style="left:${s}%"></span><span class="gauge-mark buy" style="left:${b}%"></span>
+      <span class="gauge-needle" style="left:${at(sig.slope)}%"></span></div>
+    <div class="gauge-labels"><span class="down" style="left:0">卖出区 ≤ ${sgn(r.sell)}</span><span style="left:${(s + b) / 2}%;transform:translateX(-50%)">不动</span><span class="up" style="right:0">≥ ${sgn(r.buy)} 买入区</span></div></div>
+    <p class="hint">白线＝今天的趋势值。持有时跌进卖出区就卖，空仓时涨进买入区就买。</p></div>`;
 }
 
-/* a slow trend cannot turn on one close: past this distance say how far the slope is instead of a price */
-const farTxt = (s, side) => s[`far_${side}`] == null ? "" : `斜率 ${sgn(s.slope)}%/日，${side === "buy" ? "买" : "卖"}线 ${sgn(s[`far_${side}`])}%/日，还差 ${Math.abs(s[`far_${side}`] - s.slope).toFixed(3)}（慢速趋势，通常要几周以上）`;
+/* a slow trend cannot turn on one close: past this distance say how far the trend value is instead of a price */
+const farGap = (s, side) => s[`far_${side}`] == null ? "" : `离${side === "buy" ? "买" : "卖"}线还差 ${Math.abs(s[`far_${side}`] - s.slope).toFixed(3)} · 慢速趋势`;
+const farTxt = (s, side) => s[`far_${side}`] == null ? "" : `趋势值 ${sgn(s.slope)}，${side === "buy" ? "买" : "卖"}线 ${sgn(s[`far_${side}`])}，还差 ${Math.abs(s[`far_${side}`] - s.slope).toFixed(3)}（慢速趋势）`;
 function myTrigger(it) {
   const { signal: s, me } = it, a = me.advice || {}, t = a.trigger;
   if (a.side && !a.dismissed) return `<div class="trigger"><span class="${a.action === "SELL" ? "down" : "up"}">建议${ADV[a.action]}：${why(it.instrument, s, a.action)}</span></div>`;
   if (a.dismissed) return `<div class="trigger"><span class="faint">${adviceView(it).status}</span></div>`;
-  if (!t) return `<div class="trigger"><span class="faint">${farTxt(s, me.held ? "sell" : "buy") || (me.held ? "斜率已低于卖线" : "斜率已高于买线")}</span></div>`;
+  if (!t) return `<div class="trigger"><span class="faint">${farGap(s, me.held ? "sell" : "buy") || (me.held ? "趋势值已在卖出区" : "趋势值已在买入区")}</span></div>`;
   const up = t.side === "BUY";
   return `<div class="trigger"><span class="dim">收盘 ${up ? "≥" : "≤"} <b class="${up ? "up" : "down"}">${px(t.price)}</b> ${up ? "提示你买入" : "提示你卖出"}</span><span class="dist ${up ? "up" : "down"}">${pct(t.price / s.close - 1, 2)}</span></div>`;
 }
@@ -52,26 +53,32 @@ function myTrigger(it) {
 function trigger(sig, unit) {
   if (sig.buy_trigger) return `<div class="trigger"><span class="dim">收盘 ≥ <b class="up">${px(sig.buy_trigger)}</b> 触发买入</span><span class="dist up">${pct(sig.buy_trigger / sig.close - 1, 2)}</span></div>`;
   if (sig.sell_trigger) return `<div class="trigger"><span class="dim">收盘 ≤ <b class="down">${px(sig.sell_trigger)}</b> 触发卖出</span><span class="dist down">${pct(sig.sell_trigger / sig.close - 1, 2)}</span></div>`;
-  return `<div class="trigger"><span class="faint">${farTxt(sig, sig.position ? "sell" : "buy") || (sig.position ? "斜率已低于卖线，等待回升后再下穿" : "斜率已高于买线，等待回落后再上穿")}</span></div>`;
+  return `<div class="trigger"><span class="faint">${farGap(sig, sig.position ? "sell" : "buy") || (sig.position ? "趋势值已在卖出区，要先回升再跌破卖线" : "趋势值已在买入区，要先回落再涨过买线")}</span></div>`;
 }
 
 function turn(sig, plain) {
   const t = sig.buy_trigger || sig.sell_trigger, up = !!sig.buy_trigger;
-  const far = farTxt(sig, sig.position ? "sell" : "buy");
-  if (!t) return plain ? far : `<div class="trigger"><span class="faint">模型${sig.position ? "持有" : "空仓"}${far ? "；" + far : ""}</span></div>`;
+  if (!t) return plain ? farTxt(sig, sig.position ? "sell" : "buy") : `<div class="trigger"><span class="faint">${farGap(sig, sig.position ? "sell" : "buy")}</span></div>`;
   const txt = `下个收盘 ${up ? "≥" : "≤"} ${px(t)}（${pct(t / sig.close - 1, 2)}）模型转为${up ? "持有" : "空仓"}`;
   return plain ? txt : `<div class="trigger"><span class="dim">${txt}</span></div>`;
 }
 
-function spark(values, held) {
+function priceBlock(values, dates, close) {
   if (!values || values.length < 2) return "";
-  const w = 300, h = 54, lo = Math.min(...values), hi = Math.max(...values);
-  const pts = values.map((v, i) => [i / (values.length - 1) * w, h - 4 - (v - lo) / (hi - lo || 1) * (h - 8)]);
-  const d = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join("");
+  const n = values.length, lo = Math.min(...values), hi = Math.max(...values), iHi = values.indexOf(hi), iLo = values.indexOf(lo);
+  const y = (v) => 6 + (1 - (v - lo) / (hi - lo || 1)) * 88;  // % of the box height
+  const d = values.map((v, i) => `${i ? "L" : "M"}${(i / (n - 1) * 300).toFixed(1)},${y(v).toFixed(2)}`).join("");
   const c = values.at(-1) >= values[0] ? UP : DOWN;
-  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
-    <defs><linearGradient id="g${held}${c.slice(1)}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${c}" stop-opacity=".28"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></linearGradient></defs>
-    <path d="${d}L${w},${h}L0,${h}Z" fill="url(#g${held}${c.slice(1)})"/><path d="${d}" fill="none" stroke="${c}" stroke-width="1.6"/></svg>`;
+  const dot = (i, k) => `<span class="spark-dot ${k}" style="left:${i / (n - 1) * 100}%;top:${y(values[i])}%"></span>`;
+  const ends = (iHi < iLo ? [[iHi, "up", "高"], [iLo, "down", "低"]] : [[iLo, "down", "低"], [iHi, "up", "高"]])
+    .map(([i, k, w]) => `<span>${w} <b class="${k}">${px(values[i])}</b> ${dates[i].slice(5)}</span>`).join("");
+  return `<div class="blk"><div class="blk-h"><span>价格 · 近 6 个月 <span class="mono faint">${dates[0].slice(5)} 起</span></span>
+      <span>距高点 <b class="${cls(close / hi - 1)}">${pct(close / hi - 1)}</b></span></div>
+    <div class="spark"><svg viewBox="0 0 300 100" preserveAspectRatio="none">
+      <defs><linearGradient id="g${c.slice(1)}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${c}" stop-opacity=".28"/><stop offset="1" stop-color="${c}" stop-opacity="0"/></linearGradient></defs>
+      <path d="${d}L300,100L0,100Z" fill="url(#g${c.slice(1)})"/><path d="${d}" fill="none" stroke="${c}" stroke-width="1.6" vector-effect="non-scaling-stroke"/></svg>
+      ${dot(iHi, "up")}${dot(iLo, "down")}</div>
+    <div class="spark-ends">${ends}</div></div>`;
 }
 
 const seg = (id, opts, cur) => `<input type="hidden" id="${id}" value="${esc(cur)}"><div class="seg" data-for="${id}">${
@@ -117,8 +124,8 @@ function card(item, i) {
     </div>
     <div class="price-row"><span class="price">${px(s.close)}</span><span class="chg ${cls(s.change)}">${pct(s.change, 2)}</span>
       <span class="small" style="margin-left:auto">${mine}${me.held && me.pnl != null ? ` <span class="${cls(me.pnl)}">${pnlTxt(me.pnl)}</span>` : ""}</span></div>
-    ${spark(item.spark, s.position)}
-    ${gauge(s, inst)}
+    ${priceBlock(item.spark, item.spark_dates, s.close)}
+    ${trendBlock(s)}
     ${av.info ? turn(s) : me.tracked ? myTrigger(item) : trigger(s, inst.unit)}
   </article>`;
 }
@@ -128,7 +135,7 @@ function feedRow(e, names) {
   let what;
   if (e.kind === "close_alert") what = `⏰ 临近收盘 ${e.action === "BUY" ? '<span class="up">高于买入价</span>' : '<span class="down">低于卖出价</span>'} 现价 ${px(d.price)} / 触发 ${px(d.trigger)}`;
   else if (e.kind === "params") what = `${{ trained: "半年训练换参数", manual: "手动参数", seed: "默认规则" }[d.origin] || "参数更新"} ${esc(d.from)} → <span class="gold">${esc(d.to)}</span>`;
-  else what = `<span class="badge ${e.action}">${ACT[e.action]}</span> 收盘 ${px(d.close)}，斜率 ${sgn(d.slope)}%/日`;
+  else what = `<span class="badge ${e.action}">${ACT[e.action]}</span> 收盘 ${px(d.close)}，趋势值 ${sgn(d.slope)}`;
   return `<div class="feed-row"><span class="mono faint small">${e.date.slice(0, 10)}</span><span>${esc(names[e.symbol] || e.symbol)}</span><span>${what}</span></div>`;
 }
 
@@ -147,7 +154,7 @@ function why(i, s, side) {
   if (s.switch) return `半年训练换了参数（${s.rule_label}）`;
   i = s.rule || i;
   const line = side === "SELL" ? i.sell : i.buy;
-  if (side === "SELL" ? s.slope <= line : s.slope >= line) return `斜率 ${sgn(s.slope)}%/日 ${side === "SELL" ? "低于卖线" : "高于买线"} ${sgn(line)}`;
+  if (side === "SELL" ? s.slope <= line : s.slope >= line) return `趋势值 ${sgn(s.slope)} ${side === "SELL" ? "低于卖线" : "高于买线"} ${sgn(line)}`;
   return side === "SELL" ? "模型空仓中" : "模型满仓中";
 }
 function whipsaw(a) {
@@ -171,7 +178,7 @@ function adviceView(it) {
   const sell0 = a.side === "SELL";
   if (a.dismissed) {
     return { badge: `未跟随${sell0 ? "卖出" : "买入"}`, cls: "",
-      status: `你 ${a.skipped_on.slice(5)} 选择不${sell0 ? "卖" : "买"}；之后再${sell0 ? "跌" : "涨"}也不会重复提醒，要等斜率先回到${sell0 ? "卖线以上、再次下穿" : "买线以下、再次上穿"}时才再提醒`,
+      status: `你 ${a.skipped_on.slice(5)} 选择不${sell0 ? "卖" : "买"}；之后再${sell0 ? "跌" : "涨"}也不会重复提醒，要等趋势值先回到${sell0 ? "卖线以上、再次下穿" : "买线以下、再次上穿"}时才再提醒`,
       undo: { sym: i.symbol, signal_date: a.skipped_on, action: a.side } };
   }
   if (a.action !== "BUY" && a.action !== "SELL") return { badge: ADV[a.action], cls: "" };
@@ -477,7 +484,7 @@ function showBar(k) {
   const state = k < v.start_index ? "" : ` · 模型${k > 0 && v.position[k - 1] ? "持有" : "空仓"}${ra ? `（${esc(ra[1])}）` : ""}`;
   $("#bar-info").innerHTML = `<b>${b[0]}</b> 开 ${px(b[1])} 高 ${px(b[2])} 低 ${px(b[3])} 收 <b class="${cls(chg)}">${px(b[4])}</b>`
     + `${chg == null ? "" : ` <span class="${cls(chg)}">${pct(chg, 2)}</span>`}　<span class="gold">趋势 ${v.trend[k] == null ? "—" : px(v.trend[k])}</span>`
-    + `　斜率 ${v.slope[k] == null ? "—" : sgn(v.slope[k])}%/日${state}`;
+    + `　趋势值 ${v.slope[k] == null ? "—" : sgn(v.slope[k])}${state}`;
 }
 
 function drawCharts(v, p) {
@@ -597,7 +604,7 @@ function adviceOnText(v) {
   if (me.tracked && me.held && !s.position) {
     const d = s.sell_cross;
     return `开启后会立即建议你卖出 ${fq(me.qty, i.hold_unit)}：模型${d ? ` ${d}（${lvl} ${px(at(d))}）起` : ""}已空仓，现在${lvl} ${px(s.close)}。`
-      + `${s.buy_trigger ? `之后收盘 ≥ ${px(s.buy_trigger)} 会再提示买回。` : `买回要等斜率回到买线 ${sgn(i.buy)}%/日以上，可能要几个月。`}`
+      + `${s.buy_trigger ? `之后收盘 ≥ ${px(s.buy_trigger)} 会再提示买回。` : `买回要等趋势值回到买线 ${sgn(i.buy)} 以上。`}`
       + `\n规则卖出时通常已从高点跌了一段；这是按规则执行，不是预测还会跌。慢速趋势一年约交易一次，价值在躲开持续深跌，不是每次都对。确定开启？`;
   }
   if (me.tracked && !me.held && s.position) {
@@ -701,7 +708,7 @@ async function detail(sym) {
       </div>
     </section>
     ${myPanel(v)}
-    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线、斜率＝按当前参数回看　金点/方块＝你的登记与交易　鼠标停在图上看当天行情</span></h4>
+    <section class="panel" id="sec-chart"><h4><span>价格 · 趋势线 · 买卖点</span><span class="small faint h4-note">金线、趋势值＝按当前参数回看　金点/方块＝你的登记与交易　鼠标停在图上看当天行情</span></h4>
       <div class="chart-wrap"><div id="bar-info" class="bar-info"></div><div id="c-price" class="chart"></div></div>
       <div class="lane-note small faint">模型仓位：<span class="up">红条＝持有</span>（标买入价、卖出价和这笔收益）　<span class="dim">灰条＝空仓</span>（标这段时间股价涨跌：跌了＝躲过，涨了＝踏空）</div>
       <div id="c-lane" class="chart lane"></div><div id="c-slope" class="chart slope"></div></section>
@@ -717,8 +724,8 @@ async function detail(sym) {
         <div><label>拟合算子</label><select id="p-op">${v.operators.map((o) => `<option value="${o.name}" ${o.name === v.signal.rule.operator ? "selected" : ""}>${esc(o.label)}</option>`).join("")}</select></div>
         <div><label>窗口（日）</label><input id="p-window" type="number" min="2" max="500" value="${v.signal.rule.op_params.window}"></div>
         <div><label>平滑（EMA）</label><input id="p-ema" type="number" min="1" max="100" value="${v.signal.rule.op_params.ema}"></div>
-        <div><label>买线 %/日</label><input id="p-buy" type="number" step="0.005" value="${v.signal.rule.buy}"></div>
-        <div><label>卖线 %/日</label><input id="p-sell" type="number" step="0.005" value="${v.signal.rule.sell}"></div>
+        <div><label>买线</label><input id="p-buy" type="number" step="0.005" value="${v.signal.rule.buy}"></div>
+        <div><label>卖线</label><input id="p-sell" type="number" step="0.005" value="${v.signal.rule.sell}"></div>
       </div>
       <div class="param-actions"><button id="p-save" disabled>保存为生效参数</button><button class="ghost" id="p-reset">恢复</button>
         <span class="small faint">改参数后图表、回测和成绩单实时预览（样本内）；保存会把这个标的锁定为手动参数</span></div>

@@ -38,7 +38,7 @@ def _why(i: dict, s: dict, side: str) -> str:
     line = rule["sell"] if side == "SELL" else rule["buy"]
     rel = "低于卖线" if side == "SELL" else "高于买线"
     if (side == "SELL" and s["slope"] <= line) or (side == "BUY" and s["slope"] >= line):
-        return f"斜率 {s['slope']:+.3f}%/日 {rel} {line:+.3f}"
+        return f"趋势值 {s['slope']:+.3f} {rel} {line:+.3f}"
     return f"模型{'空仓' if side == 'SELL' else '满仓'}中"
 
 
@@ -59,8 +59,8 @@ def _whipsaw(a: dict) -> str:
 
 def _far(s: dict, side: str) -> str:
     line = s.get(f"far_{side}")
-    return "" if line is None else (f"斜率 {s['slope']:+.3f}%/日，{'买' if side == 'buy' else '卖'}线 {line:+.3f}%/日，"
-                                    f"还差 {abs(line - s['slope']):.3f}（慢速趋势，通常要几周以上）")
+    return "" if line is None else (f"趋势值 {s['slope']:+.3f}，{'买' if side == 'buy' else '卖'}线 {line:+.3f}，"
+                                    f"还差 {abs(line - s['slope']):.3f}（慢速趋势）")
 
 
 def _todo(r: dict) -> list[str]:
@@ -95,7 +95,7 @@ def _held_size(r: dict) -> str:
 def _skipped(a: dict) -> str:
     sell = a["side"] == "SELL"
     return (f"你 {a['skipped_on'][5:]} 选择不{'卖' if sell else '买'}；之后再{'跌' if sell else '涨'}也不会重复提醒，"
-            f"要等斜率先回到{'卖' if sell else '买'}线{'以上' if sell else '以下'}、再次{'下穿' if sell else '上穿'}时才再提醒")
+            f"要等趋势值先回到{'卖' if sell else '买'}线{'以上' if sell else '以下'}、再次{'下穿' if sell else '上穿'}时才再提醒")
 
 
 def _line(r: dict) -> str:
@@ -183,7 +183,7 @@ def alerts(items: list[dict]) -> str:
         lines.append(
             f"\n{i['name']}{mine} 现价 {_px(a['price'])}"
             f"（{a['price'] / a['prev_close'] - 1:+.2%}）仍{'低于卖出' if sell else '高于买入'}触发价 {_px(a['trigger'])}\n"
-            f"  若按此收盘 → {'卖出' if sell else '买入'}信号（斜率 {a['slope_if_close']:+.3f}%/日），"
+            f"  若按此收盘 → {'卖出' if sell else '买入'}信号（趋势值 {a['slope_if_close']:+.3f}），"
             f"{_exec(i)}。无需现在操作，以收盘提醒为准。"
         )
     lines.append(f"\n{URL}")
