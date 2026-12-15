@@ -20,6 +20,8 @@ A rule = a **trend operator** with its parameters, plus `buy` / `sell` threshold
 Every operator is a linear filter of log price followed by linear EMAs, so the next slope is affine in the log of the
 next close: two evaluations give the exact **trigger price** (the next close that would fire). When it is more than 10%
 from the close it cannot fire on the next close; the app and messages then show how far the slope is from the line.
+The same linearity gives the detail page's **threshold** line: one impulse response yields, for every n up to 250
+trading days, the price a steady path must reach by day n to flip the signal, and the day a flat price flips it alone.
 
 ## Training: each instrument's own parameters, out of sample
 
