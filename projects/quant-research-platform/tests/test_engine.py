@@ -67,3 +67,25 @@ def test_vectorised_positions_equal_single_runs():
         _, one = engine.single_positions(close, Params(25, 3, buys[k], sells[k]), 50)
         assert (many[:, k] == one).all()
 
+
+
+@pytest.mark.parametrize("op,held", [("ols", True), ("linreg", False), ("ema", True)])
+def test_threshold_is_the_smallest_steady_move_that_flips(op, held):
+    from quant import operators
+    _, _, close = synthetic()
+    rule = operators.Rule.of(op, {"window": 60, "ema": 5}, 0.3, -0.3)
+    s0 = operators.slope(close, rule)[-1]
+    rule = operators.Rule.of(op, {"window": 60, "ema": 5}, max(s0 + 0.05, 0.3), min(s0 - 0.05, -0.3))
+    t = operators.threshold(close, rule, held)
+    line = rule.sell if held else rule.buy
+    crossed = lambda s: (s <= line + 1e-9) if held else (s >= line - 1e-9)
+
+    def flips_by(n, price):
+        path = close[-1] * (price / close[-1]) ** (np.arange(1, n + 1) / n)
+        return crossed(operators.slope(np.append(close, path), rule)[-n:]).any()
+
+    flat = operators.slope(np.append(close, np.full(250, close[-1])), rule)[-250:]
+    assert t["flat_day"] == (int(np.argmax(crossed(flat))) + 1 if crossed(flat).any() else None)
+    for n, price in t["ladder"][4:60:11]:
+        assert flips_by(n, price * (0.9999 if held else 1.0001))  # ladder prices are rounded
+        assert not flips_by(n, close[-1] + (price - close[-1]) * 0.99)

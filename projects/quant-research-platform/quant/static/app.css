@@ -313,3 +313,12 @@ dialog::backdrop { background: rgba(0, 0, 0, .6); backdrop-filter: blur(4px); }
   .dock a.on { color: var(--gold); font-weight: 700; }
   .dock a:active { background: rgba(255, 255, 255, .06); }
 }
+
+/* signal threshold under the chart */
+.gate { height: 240px; position: relative; }
+.gate svg { display: block; }
+.gate-grid { stroke: rgba(38, 43, 52, .7); }
+.gate-ax { font: 11px var(--mono); fill: var(--faint); }
+.gate-lbl { font: 12px var(--sans); fill: var(--text); }
+.gate-zone { font: 600 13px var(--sans); opacity: .9; }
+@media (max-width: 640px) { .gate { height: 200px; } }

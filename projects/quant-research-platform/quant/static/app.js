@@ -506,9 +506,73 @@ function drawCharts(v, p) {
     s.slope.createPriceLine({ price: p.buy, color: UP, lineWidth: 1, lineStyle: 2, title: "买线" }),
     s.slope.createPriceLine({ price: p.sell, color: DOWN, lineWidth: 1, lineStyle: 2, title: "卖线" }),
   ];
+  drawGate(v);
   const bt = v.backtest;
   s.eq.setData(bt.dates.map((t, i) => ({ time: t, value: bt.equity[i] })));
   D.eq.timeScale().fitContent();
+}
+
+/* the price a steady path must reach by each coming trading day to flip the signal; a flat price flips on flat_day */
+function drawGate(v) {
+  const t = v.threshold, sec = $("#sec-gate");
+  const close = v.bars.at(-1)[4], sell = t?.side === "sell", tone = sell ? DOWN : UP;
+  const lad = (t?.ladder || []).filter(([, p]) => sell ? p >= close * 0.55 : p <= close * 1.6);  // beyond: not a real-world move
+  sec.hidden = !lad.length;
+  if (sec.hidden) return;
+  const past = v.bars.slice(-120), P = past.map((b) => b[4]);
+  const end = t.flat_day || t.ladder.at(-1)[0];
+  const el = $("#c-gate"), W = el.clientWidth, H = el.clientHeight, L = 8, R = 58, T = 12, B = 22;
+  let lo = Math.min(...P, ...lad.map((r) => r[1])), hi = Math.max(...P, ...lad.map((r) => r[1]));
+  const pad = (hi - lo) * 0.06; lo -= pad; hi += pad;
+  const x = (i) => L + (i + P.length - 1) / (P.length - 1 + end) * (W - L - R);  // i: 0 = today, past < 0
+  const y = (p) => T + (1 - (p - lo) / (hi - lo)) * (H - T - B);
+  const pts = (rows) => rows.map(([i, p]) => `${x(i).toFixed(1)},${y(p).toFixed(1)}`).join(" ");
+  const edge = t.flat_day ? [...lad, [t.flat_day, close]] : lad;
+  const base = y(sell ? lo : hi);
+  const mag = 10 ** Math.floor(Math.log10((hi - lo) / 4)), ticks = mag * ([1, 2, 5].find((k) => (hi - lo) / (k * mag) <= 6) || 10);
+  const grid = [];
+  for (let p = Math.ceil(lo / ticks) * ticks; p <= hi; p += ticks) grid.push(p);
+  const dec = Math.max(0, -Math.floor(Math.log10(ticks))), fp = (p) => p.toFixed(dec);
+  const placed = [];
+  const dot = (i, p, label, up) => {
+    const lx = x(i) + (i === end ? -7 : 7), hit = (yy) => placed.some(([px_, py]) => Math.abs(px_ - lx) < 90 && Math.abs(py - yy) < 15);
+    let ly = y(p) + (up ? -8 : 15);
+    if (hit(ly)) ly = y(p) + (up ? 15 : -8);  // flip to the other side of the dot
+    placed.push([lx, ly]);
+    return `<circle cx="${x(i)}" cy="${y(p)}" r="4" fill="${tone}" stroke="var(--ink-2)" stroke-width="2"/>`
+      + `<text x="${lx}" y="${ly}" ${i === end ? 'text-anchor="end"' : ""} class="gate-lbl">${label}</text>`;
+  };
+  const lp = (p) => p.toFixed(p >= 1000 ? 0 : p >= 100 ? 1 : 2), days = (W < 560 ? [20] : [20, 40, 60]).filter((n) => n < end);
+  const marks = days.map((n) => lad.find((r) => r[0] === n)).filter(Boolean).map(([n, p]) => dot(n, p, `${n} 天 ${lp(p)}`, !sell)).join("");
+  el.innerHTML = `<svg width="${W}" height="${H}">
+    ${grid.map((p) => `<line x1="${L}" x2="${W - R}" y1="${y(p)}" y2="${y(p)}" class="gate-grid"/><text x="${W - R + 6}" y="${y(p) + 4}" class="gate-ax">${fp(p)}</text>`).join("")}
+    <path d="M${x(edge[0][0])},${base}L${edge.map(([n, p]) => `${x(n).toFixed(1)},${y(p).toFixed(1)}`).join("L")}L${x(end)},${base}Z" fill="${tone}" fill-opacity=".14"/>
+    <polyline points="${pts(lad)}" fill="none" stroke="${tone}" stroke-width="2"/>
+    <polyline points="${pts(P.map((p, k) => [k - P.length + 1, p]))}" fill="none" stroke="${DIM}" stroke-width="1.6"/>
+    <line x1="${x(0)}" x2="${x(end)}" y1="${y(close)}" y2="${y(close)}" stroke="${DIM}" stroke-dasharray="3 4"/>
+    <circle cx="${x(0)}" cy="${y(close)}" r="3.5" fill="var(--text)"/>
+    ${marks}${t.flat_day ? dot(t.flat_day, close, `不动 第 ${t.flat_day} 天`, sell) : ""}
+    <text x="${x(end * 0.62)}" y="${sell ? base - 10 : base + 18}" text-anchor="middle" class="gate-zone" fill="${tone}">${sell ? "卖出区" : "买入区"}</text>
+    <text x="${x(-P.length + 1)}" y="${H - 6}" class="gate-ax">${past[0][0].slice(5)}</text>
+    <text x="${x(0)}" y="${H - 6}" text-anchor="middle" class="gate-ax">今天</text>
+    ${days.map((n) => `<text x="${x(n)}" y="${H - 6}" text-anchor="middle" class="gate-ax">+${n}</text>`).join("")}
+    <text x="${x(end)}" y="${H - 6}" text-anchor="middle" class="gate-ax">+${end}</text>
+    <g class="gate-hover" visibility="hidden"><line y1="${T}" y2="${H - B}" stroke="${DIM}"/><circle r="4" fill="${tone}"/><text class="gate-lbl"/></g>
+    <rect x="${x(1)}" y="0" width="${x(end) - x(1)}" height="${H}" fill="transparent"/></svg>`;
+  $("#gate-h").textContent = sell ? "卖出门槛" : "买入门槛";
+  const g = el.querySelector(".gate-hover"), [ln, c, tx] = g.children;
+  el.querySelector("rect").onmousemove = (e) => {
+    const r = el.getBoundingClientRect(), n = Math.round((e.clientX - r.left - L) / (W - L - R) * (P.length - 1 + end) - P.length + 1);
+    const row = t.ladder.find((q) => q[0] === n);
+    g.setAttribute("visibility", row ? "visible" : "hidden");
+    if (!row) return;
+    ln.setAttribute("x1", x(n)); ln.setAttribute("x2", x(n));
+    c.setAttribute("cx", x(n)); c.setAttribute("cy", y(Math.min(Math.max(row[1], lo), hi)));
+    tx.setAttribute("x", x(n) + (x(n) > W * 0.7 ? -8 : 8)); tx.setAttribute("y", T + 12);
+    tx.setAttribute("text-anchor", x(n) > W * 0.7 ? "end" : "start");
+    tx.textContent = `${n} 天内到 ${lp(row[1])}（${pct(row[1] / close - 1)}）`;
+  };
+  el.querySelector("rect").onmouseleave = () => g.setAttribute("visibility", "hidden");
 }
 
 function metricsTable(rows) {
@@ -712,6 +776,7 @@ async function detail(sym) {
       <div class="chart-wrap"><div id="bar-info" class="bar-info"></div><div id="c-price" class="chart"></div></div>
       <div class="lane-note small faint">模型仓位：<span class="up">红条＝持有</span>（标买入价、卖出价和这笔收益）　<span class="dim">灰条＝空仓</span>（标这段时间股价涨跌：跌了＝躲过，涨了＝踏空）</div>
       <div id="c-lane" class="chart lane"></div><div id="c-slope" class="chart slope"></div></section>
+    <section class="panel" id="sec-gate" hidden><h4 id="gate-h"></h4><div id="c-gate" class="gate"></div></section>
     ${foldTitle("sec-evidence", "证据", "有疑问时看这里：信号靠不靠谱")}
     <div data-fold-body="sec-evidence" ${folded("sec-evidence") ? "hidden" : ""}>
     ${inst.advice ? sincePanel(v) : ""}

@@ -199,6 +199,7 @@ class Service:
                 rules_at=m["rules_at"],
                 oos=m["oos"],
                 backtest=backtest.run(dates, o, c, pos, inst["buy_bps"], inst["sell_bps"], m["start"]),
+                threshold=operators.threshold(c, rule, bool(pos[-1])),
             )
         return out
 

@@ -129,6 +129,32 @@ def trigger(close: np.ndarray, rule: Rule, target: float) -> float:
     return math.exp(x1 + (math.log1p(target / 100) - f1) * (x2 - x1) / (f2 - f1))
 
 
+def threshold(close: np.ndarray, rule: Rule, held: bool, horizon: int = 250) -> dict | None:
+    """Price a steady path must reach by day n (1..horizon) to cross the line the position watches, and the day a
+    flat price crosses on its own. log1p(slope/100) is a time-invariant linear filter of log price, so one impulse
+    response gives every n exactly: ramp to total u over n days moves day k by u/n * sum_j j*h[k-j]."""
+    line = rule.sell if held else rule.buy
+    now = slope(close, rule)[-1]
+    if (now <= line) if held else (now >= line):
+        return None
+    x0, eps, target = math.log(close[-1]), 0.01, math.log1p(line / 100)
+    flat_logs = np.full(horizon, x0)
+    f = lambda logs: np.log1p(slope(np.append(close, np.exp(logs)), rule)[-horizon:] / 100)
+    flat = f(flat_logs)
+    h = (f(flat_logs + np.r_[eps, np.zeros(horizon - 1)]) - flat) / eps
+    a = np.convolve(np.arange(1, horizon + 1), h)[:horizon]
+    crossed = flat <= target if held else flat >= target
+    flat_day = int(np.argmax(crossed)) + 1 if crossed.any() else None
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.where(a > 1e-12, (target - flat) / a, -np.inf if held else np.inf)
+    q = np.maximum.accumulate(q) if held else np.minimum.accumulate(q)
+    n = np.arange(1, (flat_day or horizon + 1))
+    u = np.minimum(n * q[n - 1], 0) if held else np.maximum(n * q[n - 1], 0)
+    ok = np.isfinite(u)
+    return {"side": "sell" if held else "buy", "flat_day": flat_day,
+            "ladder": [[int(k), round(float(close[-1] * math.exp(v)), 4)] for k, v in zip(n[ok], u[ok])]}
+
+
 def snapshot(close: np.ndarray, rule: Rule, pos: np.ndarray, s: np.ndarray) -> dict:
     """State after the latest close for the live position path `pos` (which may be stitched from several rules) and
     the current rule's slope `s`, plus the next-close prices that would cross each line."""

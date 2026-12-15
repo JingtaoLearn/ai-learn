@@ -165,7 +165,7 @@ def preview(symbol: str, body: RuleIn):
     """What-if chart, backtest and (in-sample) report card for an unsaved hand-picked rule."""
     inst = {**_inst(symbol), **_rule_fields(body), "params_origin": "manual"}
     v = svc.view(inst)
-    out = {k: v[k] for k in ("signal", "trend", "slope", "position", "start_index", "rules_at", "oos", "backtest") if k in v}
+    out = {k: v[k] for k in ("signal", "trend", "slope", "position", "start_index", "rules_at", "oos", "backtest", "threshold") if k in v}
     return {**out, "evaluation": svc.evaluation(inst)}
 
 
