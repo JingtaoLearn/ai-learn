@@ -27,6 +27,10 @@ fi
 
 ARGS=(--model "${SANDBOX_MODEL}")
 
+if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
+  ARGS+=(--reasoning-effort "${SANDBOX_REASONING_EFFORT}")
+fi
+
 if [[ "${SANDBOX_READ_ONLY}" == "true" ]]; then
   ARGS+=(--deny-tool write --deny-tool shell)
 elif [[ "${SANDBOX_ALLOW_ALL}" == "true" ]]; then
