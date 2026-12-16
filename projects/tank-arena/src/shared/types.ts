@@ -422,6 +422,8 @@ export interface ComputeWorkerInfo {
   hostname: string;
   cores: number;
   memoryMb: number;
+  freeMemMb?: number;
+  loadAvg1m?: number;
   busy: boolean;
   activeJobId: string | null;
   lastSeenAt: string;
@@ -430,7 +432,13 @@ export interface ComputeWorkerInfo {
 
 export interface ComputeStatusResponse {
   heavyThreshold: number;
+  heavyCpuSecThreshold?: number;
   remoteOnline: boolean;
+  local?: {
+    cores: number;
+    loadAvg1m: number;
+    freeMemMb: number;
+  };
   workers: ComputeWorkerInfo[];
 }
 
@@ -446,6 +454,9 @@ export interface TournamentSummary {
   completedMatches: number;
   computeTarget: "local" | "feng-learn";
   workerId?: string | null;
+  estTotalCpuSec?: number;
+  effectiveConcurrency?: number;
+  routingReason?: string;
   errorMessage?: string | null;
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;

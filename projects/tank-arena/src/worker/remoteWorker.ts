@@ -3,6 +3,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { StrategyRecord, TournamentPlanItem } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
+import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { chooseDynamicConcurrency, estimateTournamentCost } from "../server/scheduler.js";
 
 export interface RemoteWorkerConfig {
   serverUrl: string;
@@ -39,7 +41,7 @@ export class RemoteComputeWorker {
   private readonly baseUrl: string;
   private readonly workerId: string;
   private readonly token?: string;
-  private readonly concurrency: number;
+  private readonly overrideConcurrency?: number;
   private activeJobId: string | null = null;
   private running = false;
 
@@ -47,7 +49,7 @@ export class RemoteComputeWorker {
     this.baseUrl = config.serverUrl.replace(/\/+$/, "");
     this.workerId = config.workerId;
     this.token = config.token;
-    this.concurrency = Math.max(1, config.concurrency ?? Math.max(2, os.cpus().length - 1));
+    this.overrideConcurrency = config.concurrency;
   }
 
   async sendHeartbeat(): Promise<void> {
@@ -58,6 +60,8 @@ export class RemoteComputeWorker {
         hostname: os.hostname(),
         cores: os.cpus().length,
         memoryMb: Math.round(os.totalmem() / (1024 * 1024)),
+        freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+        loadAvg1m: Number((os.loadavg()[0] || 0).toFixed(2)),
         busy: Boolean(this.activeJobId),
         activeJobId: this.activeJobId
       },
@@ -65,10 +69,6 @@ export class RemoteComputeWorker {
     );
   }
 
-  /**
-   * Attempts to claim and execute one heavy tournament job from the central Tank Arena server.
-   * Returns true if a job was claimed and processed.
-   */
   async pollAndExecuteOnce(): Promise<boolean> {
     const claimed = await postJson<{ job: ClaimedJob | null }>(
       `${this.baseUrl}/api/compute/claim`,
@@ -79,8 +79,19 @@ export class RemoteComputeWorker {
 
     const job = claimed.job;
     this.activeJobId = job.tournamentId;
+
+    const est = estimateTournamentCost(job.remainingItems, job.strategies);
+    const chosen = chooseDynamicConcurrency({
+      cores: os.cpus().length,
+      loadAvg1m: os.loadavg()[0] || 0,
+      maxBotAvgTickMs: est.maxBotAvgTickMs,
+      tanksPerMatch: est.maxTanksPerMatch,
+      isPrimaryServer: false,
+      overrideConcurrency: this.overrideConcurrency
+    });
+
     console.log(
-      `[worker:${this.workerId}] Claimed tournament ${job.tournamentId} (${job.name}) — ${job.remainingItems.length} matches, concurrency=${this.concurrency}`
+      `[worker:${this.workerId}] Claimed tournament ${job.tournamentId} (${job.name}) — ${job.remainingItems.length} matches, estCpu=${est.estTotalCpuSec}s, ${chosen.reason}`
     );
 
     try {
@@ -113,7 +124,7 @@ export class RemoteComputeWorker {
         }
       };
 
-      const slots = Math.min(this.concurrency, Math.max(1, job.remainingItems.length));
+      const slots = Math.min(chosen.concurrency, Math.max(1, job.remainingItems.length));
       await Promise.all(Array.from({ length: slots }, () => runSlot()));
 
       await postJson(
@@ -140,7 +151,7 @@ export class RemoteComputeWorker {
   async startLoop(pollIntervalMs = 3000, heartbeatIntervalMs = 10_000): Promise<void> {
     this.running = true;
     console.log(
-      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (concurrency=${this.concurrency})`
+      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, mode=dynamic-warm-pool)`
     );
 
     const hbTimer = setInterval(() => {
@@ -164,6 +175,7 @@ export class RemoteComputeWorker {
       }
     } finally {
       clearInterval(hbTimer);
+      await shutdownSharedMatchPool();
     }
   }
 
