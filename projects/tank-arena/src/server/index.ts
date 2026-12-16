@@ -14,6 +14,7 @@ import {
 } from "../builtins/prompts.js";
 import { validateStrategyCode } from "../sandbox/validator.js";
 import { runMatch } from "../sandbox/runner.js";
+import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { runSparring } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { buildStrategyAnalysis } from "./analysis.js";
@@ -537,6 +538,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       hostname?: string;
       cores?: number;
       memoryMb?: number;
+      freeMemMb?: number;
+      loadAvg1m?: number;
       busy?: boolean;
       activeJobId?: string | null;
     };
@@ -547,6 +550,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       hostname: req.body?.hostname || "feng-learn",
       cores: Number(req.body?.cores || 2),
       memoryMb: Number(req.body?.memoryMb || 4096),
+      freeMemMb: req.body?.freeMemMb !== undefined ? Number(req.body.freeMemMb) : undefined,
+      loadAvg1m: req.body?.loadAvg1m !== undefined ? Number(req.body.loadAvg1m) : undefined,
       busy: Boolean(req.body?.busy),
       activeJobId: req.body?.activeJobId ?? null
     });
@@ -653,6 +658,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.addHook("onClose", async () => {
     coordinator.close();
+    await shutdownSharedMatchPool();
     db.close();
   });
 

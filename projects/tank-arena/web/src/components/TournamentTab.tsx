@@ -220,7 +220,7 @@ export const TournamentTab: React.FC<Props> = ({
           <div className="row" style={{ gap: 6 }}>
             {computeStatus?.remoteOnline ? (
               <span className="badge badge-green">
-                feng-learn online ({onlineWorker?.cores ?? "?"} cores)
+                feng-learn online ({onlineWorker?.cores ?? "?"}c · load {onlineWorker?.loadAvg1m ?? 0})
               </span>
             ) : (
               <span className="badge badge-neutral">feng-learn offline · local async</span>
@@ -414,8 +414,11 @@ export const TournamentTab: React.FC<Props> = ({
                     <code>{activeTour.workerId || activeTour.computeTarget}</code>
                   </strong>{" "}
                   — {activeTour.completedMatches} of {activeTour.totalMatches} matches completed ({progressPct}%).
-                  Standings update live automatically.
+                  Wave-first schedule updates all competitors&apos; standings live.
                 </div>
+                {activeTour.routingReason && (
+                  <div style={{ fontSize: 12, marginTop: 4 }}>{activeTour.routingReason}</div>
+                )}
                 <div className="progress-track">
                   <div className="progress-fill" style={{ width: `${progressPct}%` }} />
                 </div>

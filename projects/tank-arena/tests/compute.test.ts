@@ -1,16 +1,19 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { createServer } from "../src/server/index.js";
+import { buildTournamentPlan } from "../src/server/compute.js";
+import { chooseDynamicConcurrency } from "../src/server/scheduler.js";
 import { RemoteComputeWorker } from "../src/worker/remoteWorker.js";
 
-describe("Async Tournament Routing & Remote Feng Worker", () => {
+describe("Async Tournament Routing, Wave-First Plan & Remote Feng Worker", () => {
   let app: FastifyInstance;
   let baseUrl = "";
 
   beforeAll(async () => {
-    // Use low heavyThreshold=2 so we can test light (<=2) vs heavy (>2) routing fast
+    // Use low heavyThreshold=2 and high heavyCpuSecThreshold=999 to cleanly test count routing
     app = await createServer(":memory:", {
       heavyThreshold: 2,
+      heavyCpuSecThreshold: 999,
       localConcurrency: 2,
       workerOnlineTtlMs: 30_000,
       remoteLeaseTimeoutMs: 60_000,
@@ -21,6 +24,48 @@ describe("Async Tournament Routing & Remote Feng Worker", () => {
 
   afterAll(async () => {
     await app.close();
+  });
+
+  it("orders 1v1 tournament plans wave-first by seed before repeating pairs", () => {
+    const plan = buildTournamentPlan("1v1", ["A", "B", "C"], [101, 202], true);
+    // 3 pairs * 2 seeds * 2 seats = 12 matches
+    expect(plan.length).toBe(12);
+    // First 3 matches must all be seed 101 covering all 3 distinct pairs (Wave 1)
+    expect(plan.slice(0, 3).map((m) => m.seed)).toEqual([101, 101, 101]);
+    expect(plan.slice(0, 3).map((m) => m.strategyIds.join("-"))).toEqual(["A-B", "A-C", "B-C"]);
+    // Next 3 matches are seed 101 swapped seats (Wave 2)
+    expect(plan.slice(3, 6).map((m) => m.strategyIds.join("-"))).toEqual(["B-A", "C-A", "C-B"]);
+    // Seed 202 starts only at index 6
+    expect(plan[6].seed).toBe(202);
+  });
+
+  it("chooses dynamic concurrency conservatively on busy primary server and adaptively on compute nodes", () => {
+    const busyLocal = chooseDynamicConcurrency({
+      cores: 2,
+      loadAvg1m: 1.8,
+      maxBotAvgTickMs: 2.0,
+      tanksPerMatch: 2,
+      isPrimaryServer: true
+    });
+    expect(busyLocal.concurrency).toBe(1);
+
+    const idleFengHeavy = chooseDynamicConcurrency({
+      cores: 4,
+      loadAvg1m: 0.4,
+      maxBotAvgTickMs: 1.8,
+      tanksPerMatch: 2,
+      isPrimaryServer: false
+    });
+    expect(idleFengHeavy.concurrency).toBe(3);
+
+    const idleFengLight = chooseDynamicConcurrency({
+      cores: 4,
+      loadAvg1m: 0.3,
+      maxBotAvgTickMs: 0.5,
+      tanksPerMatch: 2,
+      isPrimaryServer: false
+    });
+    expect(idleFengLight.concurrency).toBe(4);
   });
 
   it("keeps light tournaments local even when feng-learn is online, and offloads heavy tournaments to feng-learn", async () => {

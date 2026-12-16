@@ -1,3 +1,4 @@
+import os from "node:os";
 import type {
   SparringMatchDiagnostic,
   SparringReport,
@@ -11,6 +12,13 @@ export interface SparringOptions {
   seeds?: number[];
   swapSeats?: boolean;
   maxTicks?: number;
+  concurrency?: number;
+}
+
+interface SparringTask {
+  opp: StrategyRecord;
+  seed: number;
+  candidateSeat: 0 | 1;
 }
 
 export async function runSparring(
@@ -53,20 +61,102 @@ export async function runSparring(
     createdAt: new Date().toISOString()
   };
 
-  const matchDiagnostics: SparringMatchDiagnostic[] = [];
+  // Wave-ordered tasks executed concurrently on the persistent warm MatchWorkerPool
+  const tasks: SparringTask[] = [];
+  for (const seed of seeds) {
+    const seats: Array<0 | 1> = swapSeats ? [0, 1] : [0];
+    for (const candidateSeat of seats) {
+      for (const opp of opponents) {
+        tasks.push({ opp, seed, candidateSeat });
+      }
+    }
+  }
+
+  const concurrency = Math.max(
+    1,
+    Math.min(options.concurrency ?? Math.min(3, Math.max(2, os.cpus().length)), tasks.length)
+  );
+
+  const matchDiagnostics = new Array<SparringMatchDiagnostic>(tasks.length);
+  let cursor = 0;
+
+  const workerFn = async () => {
+    while (true) {
+      const idx = cursor++;
+      if (idx >= tasks.length) break;
+      const { opp, seed, candidateSeat } = tasks[idx];
+      const pair = candidateSeat === 0 ? [candidateRecord, opp] : [opp, candidateRecord];
+      const { replay } = await runMatch(pair, seed, maxTicks);
+      const candPart = replay.participants[candidateSeat];
+
+      let outcome: "win" | "loss" | "draw" = "draw";
+      if (replay.outcome === "win") {
+        outcome = replay.winnerSeat === candidateSeat ? "win" : "loss";
+      }
+
+      let shotsFired = 0;
+      let bouncesTriggered = 0;
+      let selfKilled = false;
+      let matchRicochetKills = 0;
+      let killNote = "";
+
+      for (const frame of replay.frames) {
+        for (const ev of frame.events) {
+          if (ev.type === "fire" && ev.tankId === candidateSeat) shotsFired++;
+          if (ev.type === "bounce" && ev.ownerId === candidateSeat) bouncesTriggered++;
+          if (ev.type === "kill") {
+            if (ev.victimId === candidateSeat && ev.selfKill) {
+              selfKilled = true;
+              killNote = `Self-killed by own reflected shell at tick ${ev.tick}`;
+            } else if (ev.victimId === candidateSeat) {
+              killNote = `Eliminated by ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
+            } else if (ev.killerId === candidateSeat && !ev.selfKill) {
+              if (ev.ricochet) matchRicochetKills++;
+              killNote = `Defeated ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
+            }
+          }
+        }
+      }
+
+      let summary = killNote;
+      if (!summary) {
+        if (candPart.disqualifiedReason) {
+          summary = `Disqualified: ${candPart.disqualifiedReason}`;
+        } else if (outcome === "draw") {
+          summary = `Draw at tick ${replay.totalTicks} (shots=${shotsFired}, bounces=${bouncesTriggered})`;
+        } else if (outcome === "win") {
+          summary = `Won vs ${opp.name} at tick ${replay.totalTicks}`;
+        } else {
+          summary = `Lost vs ${opp.name} at tick ${replay.totalTicks}`;
+        }
+      }
+
+      matchDiagnostics[idx] = {
+        opponentId: opp.id,
+        opponentName: opp.name,
+        seed,
+        candidateSeat,
+        outcome,
+        ticks: replay.totalTicks,
+        kills: candPart.kills,
+        selfKilled,
+        ricochetKills: matchRicochetKills,
+        bouncesTriggered,
+        shotsFired,
+        faults: candPart.faults,
+        avgTickMs: candPart.avgTickMs,
+        maxTickMs: candPart.maxTickMs,
+        summary
+      };
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => workerFn()));
+
   const oppMap = new Map<
     string,
     { opponentId: string; opponentName: string; wins: number; draws: number; losses: number; games: number }
   >();
-
-  let wins = 0;
-  let draws = 0;
-  let losses = 0;
-  let selfKills = 0;
-  let ricochetKills = 0;
-  let totalAvgMs = 0;
-  let peakMs = 0;
-
   for (const opp of opponents) {
     oppMap.set(opp.id, {
       opponentId: opp.id,
@@ -76,93 +166,33 @@ export async function runSparring(
       losses: 0,
       games: 0
     });
+  }
 
-    for (const seed of seeds) {
-      const seatConfigs = swapSeats ? [0, 1] : [0];
-      for (const candidateSeat of seatConfigs) {
-        const pair = candidateSeat === 0 ? [candidateRecord, opp] : [opp, candidateRecord];
-        const { replay } = await runMatch(pair, seed, maxTicks);
-        const candPart = replay.participants[candidateSeat];
+  let wins = 0;
+  let draws = 0;
+  let losses = 0;
+  let selfKills = 0;
+  let ricochetKills = 0;
+  let totalAvgMs = 0;
+  let peakMs = 0;
 
-        let outcome: "win" | "loss" | "draw" = "draw";
-        if (replay.outcome === "win") {
-          outcome = replay.winnerSeat === candidateSeat ? "win" : "loss";
-        }
-
-        let shotsFired = 0;
-        let bouncesTriggered = 0;
-        let selfKilled = false;
-        let matchRicochetKills = 0;
-        let killNote = "";
-
-        for (const frame of replay.frames) {
-          for (const ev of frame.events) {
-            if (ev.type === "fire" && ev.tankId === candidateSeat) shotsFired++;
-            if (ev.type === "bounce" && ev.ownerId === candidateSeat) bouncesTriggered++;
-            if (ev.type === "kill") {
-              if (ev.victimId === candidateSeat && ev.selfKill) {
-                selfKilled = true;
-                killNote = `Self-killed by own reflected shell at tick ${ev.tick}`;
-              } else if (ev.victimId === candidateSeat) {
-                killNote = `Eliminated by ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
-              } else if (ev.killerId === candidateSeat && !ev.selfKill) {
-                if (ev.ricochet) matchRicochetKills++;
-                killNote = `Defeated ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
-              }
-            }
-          }
-        }
-
-        let summary = killNote;
-        if (!summary) {
-          if (candPart.disqualifiedReason) {
-            summary = `Disqualified: ${candPart.disqualifiedReason}`;
-          } else if (outcome === "draw") {
-            summary = `Draw at tick ${replay.totalTicks} (shots=${shotsFired}, bounces=${bouncesTriggered})`;
-          } else if (outcome === "win") {
-            summary = `Won vs ${opp.name} at tick ${replay.totalTicks}`;
-          } else {
-            summary = `Lost vs ${opp.name} at tick ${replay.totalTicks}`;
-          }
-        }
-
-        const oppStat = oppMap.get(opp.id)!;
-        oppStat.games++;
-        if (outcome === "win") {
-          wins++;
-          oppStat.wins++;
-        } else if (outcome === "loss") {
-          losses++;
-          oppStat.losses++;
-        } else {
-          draws++;
-          oppStat.draws++;
-        }
-
-        if (selfKilled) selfKills++;
-        ricochetKills += matchRicochetKills;
-        totalAvgMs += candPart.avgTickMs;
-        if (candPart.maxTickMs > peakMs) peakMs = candPart.maxTickMs;
-
-        matchDiagnostics.push({
-          opponentId: opp.id,
-          opponentName: opp.name,
-          seed,
-          candidateSeat,
-          outcome,
-          ticks: replay.totalTicks,
-          kills: candPart.kills,
-          selfKilled,
-          ricochetKills: matchRicochetKills,
-          bouncesTriggered,
-          shotsFired,
-          faults: candPart.faults,
-          avgTickMs: candPart.avgTickMs,
-          maxTickMs: candPart.maxTickMs,
-          summary
-        });
-      }
+  for (const diag of matchDiagnostics) {
+    const oppStat = oppMap.get(diag.opponentId)!;
+    oppStat.games++;
+    if (diag.outcome === "win") {
+      wins++;
+      oppStat.wins++;
+    } else if (diag.outcome === "loss") {
+      losses++;
+      oppStat.losses++;
+    } else {
+      draws++;
+      oppStat.draws++;
     }
+    if (diag.selfKilled) selfKills++;
+    ricochetKills += diag.ricochetKills;
+    totalAvgMs += diag.avgTickMs;
+    if (diag.maxTickMs > peakMs) peakMs = diag.maxTickMs;
   }
 
   const totalGames = matchDiagnostics.length;

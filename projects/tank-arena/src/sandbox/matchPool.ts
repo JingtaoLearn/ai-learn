@@ -1,0 +1,211 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import type { MatchReplay, StrategyRecord } from "../shared/types.js";
+import { DEFAULT_RULES } from "../engine/index.js";
+import { executeMatchInProcess } from "./inProcessRunner.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WORKER_JS_PATH = path.resolve(__dirname, "matchWorker.js");
+
+interface QueuedTask {
+  id: number;
+  strategies: StrategyRecord[];
+  seed: number;
+  maxTicks: number;
+  resolve: (res: { replay: MatchReplay; durationMs: number }) => void;
+  reject: (err: Error) => void;
+}
+
+interface WorkerSlot {
+  worker: Worker;
+  busy: boolean;
+  currentTask: QueuedTask | null;
+  timer: NodeJS.Timeout | null;
+}
+
+/**
+ * Persistent warm Match-Worker pool.
+ * Keeps compiled `vm.Script` caches and V8 TurboFan JIT warm across matches,
+ * eliminating per-match thread spawn overhead and per-tick cross-thread IPC.
+ */
+export class MatchWorkerPool {
+  readonly maxWorkers: number;
+  private readonly useWorkerThreads: boolean;
+  private slots: WorkerSlot[] = [];
+  private queue: QueuedTask[] = [];
+  private nextId = 1;
+  private closed = false;
+
+  constructor(maxWorkers = Math.max(2, os.cpus().length)) {
+    this.maxWorkers = Math.max(1, maxWorkers);
+    this.useWorkerThreads = fs.existsSync(WORKER_JS_PATH);
+  }
+
+  runMatch(
+    strategies: StrategyRecord[],
+    seed: number,
+    maxTicks = DEFAULT_RULES.maxTicks
+  ): Promise<{ replay: MatchReplay; durationMs: number }> {
+    if (this.closed) {
+      return Promise.reject(new Error("MatchWorkerPool has been shut down."));
+    }
+
+    // Fallback for uncompiled Vitest `.ts` runs (identical deterministic VM sandbox)
+    if (!this.useWorkerThreads) {
+      return new Promise((resolve, reject) => {
+        setImmediate(() => {
+          try {
+            resolve(executeMatchInProcess(strategies, seed, maxTicks));
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+          }
+        });
+      });
+    }
+
+    return new Promise((resolve, reject) => {
+      const task: QueuedTask = {
+        id: this.nextId++,
+        strategies,
+        seed,
+        maxTicks,
+        resolve,
+        reject
+      };
+      this.queue.push(task);
+      this.dispatch();
+    });
+  }
+
+  private dispatch(): void {
+    if (this.closed || this.queue.length === 0) return;
+
+    let slot = this.slots.find((s) => !s.busy);
+    if (!slot && this.slots.length < this.maxWorkers) {
+      slot = this.spawnSlot();
+      this.slots.push(slot);
+    }
+    if (!slot) return;
+
+    const task = this.queue.shift()!;
+    slot.busy = true;
+    slot.currentTask = task;
+
+    // Hard safety net per full match (2400 ticks * 25ms * 4 bots upper ceiling = 90s)
+    const hardTimeoutMs = Math.max(30_000, task.maxTicks * 45);
+    slot.timer = setTimeout(() => {
+      const timedOutTask = slot!.currentTask;
+      this.recycleSlot(slot!);
+      timedOutTask?.reject(new Error(`Match worker exceeded hard timeout (${hardTimeoutMs}ms).`));
+      this.dispatch();
+    }, hardTimeoutMs);
+
+    slot.worker.postMessage({
+      id: task.id,
+      strategies: task.strategies,
+      seed: task.seed,
+      maxTicks: task.maxTicks
+    });
+  }
+
+  private spawnSlot(): WorkerSlot {
+    const worker = new Worker(WORKER_JS_PATH, {
+      resourceLimits: {
+        maxOldGenerationSizeMb: 128,
+        maxYoungGenerationSizeMb: 32
+      }
+    });
+
+    const slot: WorkerSlot = {
+      worker,
+      busy: false,
+      currentTask: null,
+      timer: null
+    };
+
+    worker.on(
+      "message",
+      (msg: { id: number; ok: boolean; replay?: MatchReplay; durationMs?: number; error?: string }) => {
+        const task = slot.currentTask;
+        if (!task || msg.id !== task.id) return;
+        if (slot.timer) {
+          clearTimeout(slot.timer);
+          slot.timer = null;
+        }
+        slot.busy = false;
+        slot.currentTask = null;
+
+        if (msg.ok && msg.replay) {
+          task.resolve({ replay: msg.replay, durationMs: msg.durationMs ?? 0 });
+        } else {
+          task.reject(new Error(msg.error || "Match execution failed in worker."));
+        }
+        this.dispatch();
+      }
+    );
+
+    worker.on("error", (err) => {
+      const task = slot.currentTask;
+      this.recycleSlot(slot);
+      task?.reject(err instanceof Error ? err : new Error(String(err)));
+      this.dispatch();
+    });
+
+    worker.on("exit", (code) => {
+      if (slot.currentTask && !this.closed) {
+        const task = slot.currentTask;
+        this.recycleSlot(slot);
+        task.reject(new Error(`Match worker exited unexpectedly with code ${code}.`));
+        this.dispatch();
+      }
+    });
+
+    return slot;
+  }
+
+  private recycleSlot(slot: WorkerSlot): void {
+    if (slot.timer) {
+      clearTimeout(slot.timer);
+      slot.timer = null;
+    }
+    slot.busy = false;
+    slot.currentTask = null;
+    this.slots = this.slots.filter((s) => s !== slot);
+    slot.worker.terminate().catch(() => {});
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const pending = this.queue.splice(0, this.queue.length);
+    for (const t of pending) {
+      t.reject(new Error("MatchWorkerPool closed."));
+    }
+    const existing = this.slots.splice(0, this.slots.length);
+    await Promise.all(
+      existing.map((s) => {
+        if (s.timer) clearTimeout(s.timer);
+        return s.worker.terminate().catch(() => {});
+      })
+    );
+  }
+}
+
+let sharedPool: MatchWorkerPool | null = null;
+
+export function getSharedMatchPool(minSlots = Math.max(2, os.cpus().length)): MatchWorkerPool {
+  if (!sharedPool) {
+    sharedPool = new MatchWorkerPool(minSlots);
+  }
+  return sharedPool;
+}
+
+export async function shutdownSharedMatchPool(): Promise<void> {
+  if (sharedPool) {
+    const p = sharedPool;
+    sharedPool = null;
+    await p.close();
+  }
+}
