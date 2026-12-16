@@ -35,6 +35,7 @@ import {
 } from "../builtins/prompts.js";
 import { hashCode, validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
+import { compactReplayForStorage } from "../engine/hydrateReplay.js";
 import { nextUniqueVersion } from "./version.js";
 
 const BUILTIN_VERSION = "20261216-000000";
@@ -614,6 +615,7 @@ export class ArenaDatabase {
       input.replay.winnerSeat !== null ? input.replay.participants[input.replay.winnerSeat] : null;
     const winnerLabel = winnerParticipant ? `${winnerParticipant.name} (${winnerParticipant.version})` : null;
 
+    const storedReplay = compactReplayForStorage(input.replay);
     this.db
       .prepare(
         `INSERT INTO matches (id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at)
@@ -631,7 +633,7 @@ export class ArenaDatabase {
         input.replay.outcome,
         input.replay.totalTicks,
         input.durationMs,
-        JSON.stringify(input.replay),
+        JSON.stringify(storedReplay),
         createdAt
       );
 

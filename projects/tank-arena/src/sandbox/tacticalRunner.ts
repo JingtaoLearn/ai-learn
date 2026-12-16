@@ -3,6 +3,7 @@ import type {
   MatchParticipant,
   MatchReplay,
   StrategyRecord,
+  TacticalActionTape,
   TacticalEvent,
   TacticalSquadAction,
   TacticalTankAction,
@@ -160,9 +161,9 @@ function parseSquadAction(
     }
 
     out[String(id)] = {
-      drive: Math.max(-1, Math.min(1, drive)),
-      turn: Math.max(-1, Math.min(1, turn)),
-      turretTurn: Math.max(-1, Math.min(1, turretTurn)),
+      drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
+      turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,
+      turretTurn: Math.round(Math.max(-1, Math.min(1, turretTurn)) * 10000) / 10000,
       fire
     };
   }
@@ -195,6 +196,8 @@ export function executeTacticalMatchInProcess(
   const maxTickMs: [number, number] = [0, 0];
   const dqReason: [string | undefined, string | undefined] = [undefined, undefined];
   const bootEvents: TacticalEvent[] = [];
+  const tapeTicks: TacticalActionTape["ticks"] = [];
+  const tapeFaults: TacticalActionTape["faults"] = [];
 
   for (const team of [0, 1] as const) {
     const strat = strategies[team];
@@ -232,6 +235,7 @@ export function executeTacticalMatchInProcess(
       dqReason[team] = reason;
       sim.teamFaults[team]++;
       sim.disqualifyTeam(team, reason, bootEvents);
+      tapeFaults.push({ tick: -1, team, reason, disqualified: true });
     }
   }
 
@@ -287,11 +291,21 @@ export function executeTacticalMatchInProcess(
           dqReason[team] = errMsg;
           contexts[team] = null;
           sim.disqualifyTeam(team, errMsg, preEvents);
+          tapeFaults.push({ tick: sim.tick, team, reason: errMsg, disqualified: true });
         } else {
           preEvents.push({ type: "fault", tick: sim.tick, team, reason: errMsg, disqualified: false });
+          tapeFaults.push({ tick: sim.tick, team, reason: errMsg, disqualified: false });
         }
       }
     }
+
+    const tickRow: Array<[number, number, number, 0 | 1] | null> = [null, null, null, null];
+    for (let tankId = 0; tankId < 4; tankId++) {
+      const sq = teamActions[tankId < 2 ? 0 : 1];
+      const a = sq ? sq[String(tankId)] : undefined;
+      if (a) tickRow[tankId] = [a.drive, a.turn, a.turretTurn, a.fire ? 1 : 0];
+    }
+    tapeTicks.push(tickRow);
 
     tacticalFrames.push(sim.step(teamActions, preEvents));
   }
@@ -328,6 +342,11 @@ export function executeTacticalMatchInProcess(
     tacticalArena: sim.arena,
     tacticalRules: sim.rules,
     tacticalFrames,
+    actionTape: {
+      variant: "tactical-fog",
+      ticks: tapeTicks,
+      faults: tapeFaults
+    },
     winnerSeat: sim.winnerTeam,
     winnerStrategyId: sim.winnerTeam !== null ? strategies[sim.winnerTeam].id : null,
     outcome: sim.outcome,

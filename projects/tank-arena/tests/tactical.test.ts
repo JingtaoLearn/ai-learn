@@ -1,6 +1,7 @@
 import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { TACTICAL_RULES, TacticalFogSimulation, classifyArmorArc } from "../src/engine/tacticalFog.js";
+import { compactReplayForStorage, hydrateMatchReplay } from "../src/engine/hydrateReplay.js";
 import {
   BUILTIN_TACTICAL_STRATEGIES,
   TACTICAL_STARTER_TEMPLATE_CODE
@@ -216,6 +217,26 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
       });
       expect(badParent.statusCode).toBe(400);
 
+      // Compact action-tape storage & bit-for-bit deterministic frontend re-hydration!
+      const compactRes = await app.inject({
+        method: "GET",
+        url: `/api/matches/${matchJson.summary.id}?compact=1`
+      });
+      expect(compactRes.statusCode).toBe(200);
+      const compactPayload = compactRes.json();
+      expect(compactPayload.replay.actionTape?.variant).toBe("tactical-fog");
+      expect(compactPayload.replay.tacticalFrames.length).toBe(0);
+
+      // Re-hydrate from compact action tape and verify bit-for-bit equality with full server simulation!
+      const hydrated = hydrateMatchReplay(compactPayload.replay);
+      expect(hydrated.tacticalFrames?.length).toBe(matchJson.replay.tacticalFrames.length);
+      expect(hydrated.tacticalFrames).toEqual(matchJson.replay.tacticalFrames);
+
+      // Verify compact action tape is dramatically smaller than full frame snapshots
+      const fullBytes = JSON.stringify(matchJson.replay).length;
+      const compactBytes = JSON.stringify(compactReplayForStorage(matchJson.replay)).length;
+      expect(compactBytes).toBeLessThan(fullBytes * 0.25);
+
       // Gzip compression on GET /api/matches/:id
       const gzRes = await app.inject({
         method: "GET",
@@ -227,6 +248,7 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
       const decoded = JSON.parse(zlib.gunzipSync(gzRes.rawPayload).toString("utf8"));
       expect(decoded.summary.id).toBe(matchJson.summary.id);
       expect(decoded.replay.variant).toBe("tactical-fog");
+      expect(decoded.replay.tacticalFrames.length).toBe(matchJson.replay.tacticalFrames.length);
     } finally {
       await app.close();
     }

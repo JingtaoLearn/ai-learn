@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import type { StrategyRecord, TournamentPlanItem } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { compactReplayForStorage } from "../engine/hydrateReplay.js";
 import { chooseDynamicConcurrency, estimateTournamentCost } from "../server/scheduler.js";
 
 export interface RemoteWorkerConfig {
@@ -110,13 +111,14 @@ export class RemoteComputeWorker {
           if (pair.length < 2) continue;
 
           const { replay, durationMs } = await runMatch(pair, item.seed);
+          const compactReplay = compactReplayForStorage(replay);
           await postJson(
             `${this.baseUrl}/api/compute/jobs/${encodeURIComponent(job.tournamentId)}/match`,
             {
               workerId: this.workerId,
               planIndex: item.index,
               mode: item.mode,
-              replay,
+              replay: compactReplay,
               durationMs
             },
             this.token
