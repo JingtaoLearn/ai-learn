@@ -1,0 +1,145 @@
+import type { HeadToHeadCell, MatchSummary, RatingEntry, StrategyRecord } from "../shared/types.js";
+
+/**
+ * Computes Bradley-Terry ratings (Elo-scaled, centered at 1000) and a head-to-head matrix
+ * from completed matches. Uses mild Laplace smoothing (prior = 0.25) so undefeated or
+ * zero-win strategies receive finite, well-ordered ratings.
+ */
+export function computeRatings(
+  strategies: StrategyRecord[],
+  matches: MatchSummary[]
+): {
+  standings: RatingEntry[];
+  matrix: Record<string, Record<string, HeadToHeadCell>>;
+} {
+  const byId = new Map<string, StrategyRecord>();
+  for (const s of strategies) byId.set(s.id, s);
+
+  const stats = new Map<
+    string,
+    { wins: number; draws: number; losses: number; games: number; kills: number; faults: number }
+  >();
+  const matrix: Record<string, Record<string, HeadToHeadCell>> = {};
+
+  const ensure = (id: string) => {
+    if (!stats.has(id)) {
+      stats.set(id, { wins: 0, draws: 0, losses: 0, games: 0, kills: 0, faults: 0 });
+    }
+    if (!matrix[id]) matrix[id] = {};
+  };
+
+  for (const s of strategies) ensure(s.id);
+
+  // Pairwise scores: pairWins[a][b] = effective wins of a over b (1 for win, 0.5 for draw)
+  const pairWins = new Map<string, Map<string, number>>();
+  const pairGames = new Map<string, Map<string, number>>();
+
+  const addPair = (a: string, b: string, scoreA: number) => {
+    if (a === b) return;
+    ensure(a);
+    ensure(b);
+    if (!pairWins.has(a)) pairWins.set(a, new Map());
+    if (!pairGames.has(a)) pairGames.set(a, new Map());
+    pairWins.get(a)!.set(b, (pairWins.get(a)!.get(b) ?? 0) + scoreA);
+    pairGames.get(a)!.set(b, (pairGames.get(a)!.get(b) ?? 0) + 1);
+
+    if (!matrix[a][b]) matrix[a][b] = { wins: 0, draws: 0, losses: 0, games: 0 };
+    matrix[a][b].games++;
+    if (scoreA === 1) matrix[a][b].wins++;
+    else if (scoreA === 0.5) matrix[a][b].draws++;
+    else matrix[a][b].losses++;
+  };
+
+  for (const m of matches) {
+    for (const p of m.participants) {
+      ensure(p.strategyId);
+      const st = stats.get(p.strategyId)!;
+      st.games++;
+      st.kills += p.kills;
+      st.faults += p.faults;
+      if (m.outcome === "draw") {
+        st.draws++;
+      } else if (m.winnerStrategyId === p.strategyId) {
+        st.wins++;
+      } else {
+        st.losses++;
+      }
+    }
+
+    if (m.outcome === "win" && m.winnerStrategyId) {
+      const winner = m.winnerStrategyId;
+      for (const p of m.participants) {
+        if (p.strategyId !== winner) {
+          addPair(winner, p.strategyId, 1);
+          addPair(p.strategyId, winner, 0);
+        }
+      }
+    } else {
+      for (let i = 0; i < m.participants.length; i++) {
+        for (let j = i + 1; j < m.participants.length; j++) {
+          const a = m.participants[i].strategyId;
+          const b = m.participants[j].strategyId;
+          addPair(a, b, 0.5);
+          addPair(b, a, 0.5);
+        }
+      }
+    }
+  }
+
+  const ids = Array.from(stats.keys());
+  const strength = new Map<string, number>();
+  for (const id of ids) strength.set(id, 1.0);
+
+  // Iterative MM Bradley-Terry solver with small virtual anchor opponent (strength = 1.0)
+  const prior = 0.25;
+  for (let iter = 0; iter < 80; iter++) {
+    const next = new Map<string, number>();
+    for (const i of ids) {
+      const wMap = pairWins.get(i);
+      const gMap = pairGames.get(i);
+      let winsTotal = prior * 0.5;
+      let denom = prior / ((strength.get(i) ?? 1) + 1.0);
+
+      if (wMap && gMap) {
+        for (const [j, g] of gMap.entries()) {
+          winsTotal += wMap.get(j) ?? 0;
+          denom += g / ((strength.get(i) ?? 1) + (strength.get(j) ?? 1));
+        }
+      }
+      next.set(i, denom > 0 ? Math.max(1e-4, winsTotal / denom) : 1.0);
+    }
+
+    // Normalize geometric mean to 1.0
+    const logMean =
+      ids.reduce((acc, id) => acc + Math.log(next.get(id) ?? 1), 0) / Math.max(1, ids.length);
+    const scale = Math.exp(logMean);
+    for (const id of ids) {
+      strength.set(id, (next.get(id) ?? 1) / scale);
+    }
+  }
+
+  const standings: RatingEntry[] = ids
+    .map((id) => {
+      const rec = byId.get(id);
+      const st = stats.get(id)!;
+      const sVal = strength.get(id) ?? 1.0;
+      const rating = Math.round(1000 + 400 * Math.log10(sVal));
+      return {
+        strategyId: id,
+        name: rec?.name ?? id,
+        version: rec?.version ?? 1,
+        isBuiltin: rec?.isBuiltin ?? false,
+        rating,
+        wins: st.wins,
+        draws: st.draws,
+        losses: st.losses,
+        games: st.games,
+        winRate: st.games > 0 ? Number((((st.wins + st.draws * 0.5) / st.games) * 100).toFixed(1)) : 0,
+        kills: st.kills,
+        faults: st.faults
+      };
+    })
+    .sort((a, b) => b.rating - a.rating || b.winRate - a.winRate || b.kills - a.kills);
+
+  return { standings, matrix };
+}

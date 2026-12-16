@@ -1,0 +1,370 @@
+import crypto from "node:crypto";
+import vm from "node:vm";
+import { Worker } from "node:worker_threads";
+import type { StrategyAction, StrategyState, ValidationReport, ValidationStage } from "../shared/types.js";
+import { TankSimulation } from "../engine/index.js";
+import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
+
+export const MAX_STRATEGY_BYTES = 64 * 1024;
+export const TICK_TIMEOUT_MS = 25;
+export const MAX_AVG_TICK_MS = 8;
+export const MAX_PEAK_TICK_MS = 25;
+
+interface ForbiddenRule {
+  pattern: RegExp;
+  label: string;
+}
+
+const FORBIDDEN_RULES: ForbiddenRule[] = [
+  { pattern: /\brequire\s*\(/, label: "require(...)" },
+  { pattern: /\bimport\s*\(/, label: "dynamic import(...)" },
+  { pattern: /^\s*import\s+/m, label: "ES module import statement" },
+  { pattern: /\bprocess\b/, label: "process global" },
+  { pattern: /\bchild_process\b/, label: "child_process reference" },
+  { pattern: /\bworker_threads\b/, label: "worker_threads reference" },
+  { pattern: /\bglobalThis\b/, label: "globalThis escape" },
+  { pattern: /\beval\s*\(/, label: "eval(...)" },
+  { pattern: /\bnew\s+Function\b/, label: "new Function(...)" },
+  { pattern: /\bFunction\s*\(/, label: "Function(...)" },
+  { pattern: /\bfetch\s*\(/, label: "fetch(...)" },
+  { pattern: /\bWebSocket\b/, label: "WebSocket" },
+  { pattern: /\bXMLHttpRequest\b/, label: "XMLHttpRequest" },
+  { pattern: /__proto__/, label: "__proto__ access" },
+  { pattern: /\bconstructor\s*\.\s*constructor\b/, label: "constructor.constructor escape" },
+  { pattern: /\bsetTimeout\b|\bsetInterval\b/, label: "async timer usage" }
+];
+
+export function hashCode(code: string): string {
+  return crypto.createHash("sha256").update(code, "utf8").digest("hex");
+}
+
+/**
+ * Strip JS comments so benign comment mentions don't trigger false positives.
+ */
+function stripComments(source: string): string {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .replace(/\/\/[^\n]*/g, " ");
+}
+
+export class StrategyWorkerClient {
+  private worker: Worker;
+  private nextId = 1;
+  private disposed = false;
+
+  private constructor(worker: Worker) {
+    this.worker = worker;
+  }
+
+  static async create(code: string, tickTimeoutMs = TICK_TIMEOUT_MS): Promise<{
+    client: StrategyWorkerClient | null;
+    error?: string;
+    hasInit?: boolean;
+  }> {
+    return new Promise((resolve) => {
+      const worker = new Worker(STRATEGY_WORKER_SOURCE, {
+        eval: true,
+        workerData: { code, tickTimeoutMs, initTimeoutMs: 120 },
+        resourceLimits: {
+          maxOldGenerationSizeMb: 48,
+          maxYoungGenerationSizeMb: 16
+        }
+      });
+
+      const timer = setTimeout(() => {
+        worker.terminate().catch(() => {});
+        resolve({ client: null, error: "Strategy initialization timed out (> 300ms)." });
+      }, 300);
+
+      worker.once("message", (msg: { type?: string; ok?: boolean; error?: string; hasInit?: boolean }) => {
+        clearTimeout(timer);
+        if (msg.type === "ready" && msg.ok) {
+          resolve({ client: new StrategyWorkerClient(worker), hasInit: msg.hasInit });
+        } else {
+          worker.terminate().catch(() => {});
+          resolve({ client: null, error: msg.error || "Failed to load strategy." });
+        }
+      });
+
+      worker.once("error", (err) => {
+        clearTimeout(timer);
+        worker.terminate().catch(() => {});
+        resolve({ client: null, error: err.message || String(err) });
+      });
+    });
+  }
+
+  async reset(meta: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
+    if (this.disposed) return { ok: false, error: "Worker already terminated." };
+    const id = this.nextId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.dispose();
+        resolve({ ok: false, error: "init(meta, memory) timed out." });
+      }, 200);
+
+      const onMsg = (msg: { type?: string; id?: number; ok?: boolean; error?: string }) => {
+        if (msg.type === "reset_done" && msg.id === id) {
+          clearTimeout(timer);
+          this.worker.off("message", onMsg);
+          resolve({ ok: Boolean(msg.ok), error: msg.error });
+        }
+      };
+      this.worker.on("message", onMsg);
+      this.worker.postMessage({ type: "reset", id, meta });
+    });
+  }
+
+  async decide(state: StrategyState, hardTimeoutMs = 60): Promise<{
+    ok: boolean;
+    action?: StrategyAction;
+    elapsedMs: number;
+    error?: string;
+    timedOut?: boolean;
+  }> {
+    if (this.disposed) {
+      return { ok: false, elapsedMs: hardTimeoutMs, error: "Worker terminated." };
+    }
+    const id = this.nextId++;
+    const started = performance.now();
+
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.dispose();
+        resolve({
+          ok: false,
+          elapsedMs: Number((performance.now() - started).toFixed(2)),
+          error: `Strategy exceeded hard tick limit (${hardTimeoutMs}ms) and was terminated.`,
+          timedOut: true
+        });
+      }, hardTimeoutMs);
+
+      const onMsg = (msg: {
+        type?: string;
+        id?: number;
+        ok?: boolean;
+        action?: StrategyAction;
+        elapsedMs?: number;
+        error?: string;
+      }) => {
+        if (msg.type === "action" && msg.id === id) {
+          clearTimeout(timer);
+          this.worker.off("message", onMsg);
+          resolve({
+            ok: Boolean(msg.ok),
+            action: msg.action,
+            elapsedMs: Number((msg.elapsedMs ?? performance.now() - started).toFixed(3)),
+            error: msg.error
+          });
+        }
+      };
+      this.worker.on("message", onMsg);
+      this.worker.postMessage({ type: "tick", id, state });
+    });
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.worker.terminate().catch(() => {});
+  }
+}
+
+/**
+ * Runs the 4-stage unified strategy validation pipeline:
+ * 1. Static security & syntax verification
+ * 2. Unified interface contract check (`decide(state, memory)`)
+ * 3. 120-tick smoke simulation across 2 deterministic ricochet seeds
+ * 4. Latency budget check (avg <= 8ms, peak <= 25ms)
+ */
+export async function validateStrategyCode(code: string): Promise<ValidationReport> {
+  const byteLength = Buffer.byteLength(code || "", "utf8");
+  const codeHash = hashCode(code || "");
+  const stages: ValidationStage[] = [];
+  const metrics = {
+    ticksSimulated: 0,
+    avgTickMs: 0,
+    maxTickMs: 0,
+    fireCount: 0,
+    moveCount: 0,
+    sampleActions: [] as StrategyAction[]
+  };
+
+  // Stage 1: Static security & syntax check
+  const staticErrors: string[] = [];
+  if (!code || !code.trim()) {
+    staticErrors.push("Strategy source code cannot be empty.");
+  }
+  if (byteLength > MAX_STRATEGY_BYTES) {
+    staticErrors.push(`Code exceeds ${MAX_STRATEGY_BYTES} bytes limit (got ${byteLength} bytes).`);
+  }
+
+  const stripped = stripComments(code || "");
+  for (const rule of FORBIDDEN_RULES) {
+    if (rule.pattern.test(stripped)) {
+      staticErrors.push(`Forbidden API or syntax detected: ${rule.label}`);
+    }
+  }
+
+  if (staticErrors.length === 0) {
+    try {
+      new vm.Script(`"use strict";\n${code}\n`, { filename: "syntax-check.js" });
+    } catch (err) {
+      staticErrors.push(`JavaScript syntax error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  if (staticErrors.length > 0) {
+    stages.push({
+      stage: "static_security",
+      label: "Static Security & Syntax",
+      passed: false,
+      message: staticErrors[0],
+      details: staticErrors
+    });
+    stages.push({
+      stage: "interface_contract",
+      label: "Unified Interface Contract",
+      passed: false,
+      message: "Skipped because static check failed."
+    });
+    stages.push({
+      stage: "smoke_simulation",
+      label: "120-Tick Physics Smoke Test",
+      passed: false,
+      message: "Skipped because static check failed."
+    });
+    stages.push({
+      stage: "latency_budget",
+      label: "Tick Latency Budget",
+      passed: false,
+      message: "Skipped because static check failed."
+    });
+    return { valid: false, codeHash, byteLength, stages, metrics };
+  }
+
+  stages.push({
+    stage: "static_security",
+    label: "Static Security & Syntax",
+    passed: true,
+    message: `Syntax clean, ${byteLength} bytes, no restricted APIs detected.`
+  });
+
+  // Stage 2: Load in isolated worker & check unified interface
+  const created = await StrategyWorkerClient.create(code, TICK_TIMEOUT_MS);
+  if (!created.client) {
+    stages.push({
+      stage: "interface_contract",
+      label: "Unified Interface Contract",
+      passed: false,
+      message: created.error || "Failed to initialize strategy."
+    });
+    stages.push({
+      stage: "smoke_simulation",
+      label: "120-Tick Physics Smoke Test",
+      passed: false,
+      message: "Skipped because interface contract check failed."
+    });
+    stages.push({
+      stage: "latency_budget",
+      label: "Tick Latency Budget",
+      passed: false,
+      message: "Skipped because interface contract check failed."
+    });
+    return { valid: false, codeHash, byteLength, stages, metrics };
+  }
+
+  const client = created.client;
+  stages.push({
+    stage: "interface_contract",
+    label: "Unified Interface Contract",
+    passed: true,
+    message: created.hasInit
+      ? "Found required decide(state, memory) and optional init(meta, memory)."
+      : "Found required decide(state, memory) function."
+  });
+
+  // Stage 3: 120-tick smoke simulation across 2 seeds (60 ticks each)
+  const smokeErrors: string[] = [];
+  let totalMs = 0;
+  let maxMs = 0;
+  let ticksRun = 0;
+  let fireCount = 0;
+  let moveCount = 0;
+  const samples: StrategyAction[] = [];
+
+  try {
+    for (const seed of [101, 202]) {
+      const sim = new TankSimulation(seed, [
+        { strategyId: "candidate", name: "Candidate" },
+        { strategyId: "sparring", name: "SparringDummy" }
+      ]);
+      const resetRes = await client.reset({ seed, seat: 0, totalTanks: 2 });
+      if (!resetRes.ok) {
+        smokeErrors.push(`init() failed on seed ${seed}: ${resetRes.error}`);
+        break;
+      }
+
+      for (let t = 0; t < 60 && !sim.done; t++) {
+        const state = sim.buildStateForTank(0);
+        const res = await client.decide(state, 60);
+        ticksRun++;
+        totalMs += res.elapsedMs;
+        if (res.elapsedMs > maxMs) maxMs = res.elapsedMs;
+
+        if (!res.ok || !res.action) {
+          smokeErrors.push(`Tick ${t} (seed ${seed}): ${res.error || "Invalid action"}`);
+          break;
+        }
+        if (res.action.fire) fireCount++;
+        if (Math.abs(res.action.drive) > 0.05 || Math.abs(res.action.turn) > 0.05) moveCount++;
+        if (samples.length < 3) samples.push(res.action);
+
+        // Simple deterministic sparring partner so shells & ricochets occur during smoke test
+        const sparringAction: StrategyAction = {
+          drive: 0.4,
+          turn: Math.sin(t * 0.2) * 0.5,
+          fire: t % 15 === 0
+        };
+        sim.step([res.action, sparringAction]);
+      }
+      if (smokeErrors.length > 0) break;
+    }
+  } finally {
+    client.dispose();
+  }
+
+  metrics.ticksSimulated = ticksRun;
+  metrics.avgTickMs = ticksRun > 0 ? Number((totalMs / ticksRun).toFixed(3)) : 0;
+  metrics.maxTickMs = Number(maxMs.toFixed(3));
+  metrics.fireCount = fireCount;
+  metrics.moveCount = moveCount;
+  metrics.sampleActions = samples;
+
+  const smokePassed = smokeErrors.length === 0 && ticksRun >= 10;
+  stages.push({
+    stage: "smoke_simulation",
+    label: "120-Tick Physics Smoke Test",
+    passed: smokePassed,
+    message: smokePassed
+      ? `Completed ${ticksRun} ticks cleanly across 2 ricochet arenas (moves=${moveCount}, fires=${fireCount}).`
+      : smokeErrors[0] || "Smoke simulation failed.",
+    details: smokeErrors.length > 0 ? smokeErrors : undefined
+  });
+
+  // Stage 4: Latency budget
+  const latencyPassed = smokePassed && metrics.avgTickMs <= MAX_AVG_TICK_MS && metrics.maxTickMs <= MAX_PEAK_TICK_MS;
+  stages.push({
+    stage: "latency_budget",
+    label: "Tick Latency Budget",
+    passed: latencyPassed,
+    message: latencyPassed
+      ? `Avg ${metrics.avgTickMs}ms/tick (limit ${MAX_AVG_TICK_MS}ms), peak ${metrics.maxTickMs}ms (limit ${MAX_PEAK_TICK_MS}ms).`
+      : smokePassed
+        ? `Exceeded latency budget: avg ${metrics.avgTickMs}ms (limit ${MAX_AVG_TICK_MS}ms), peak ${metrics.maxTickMs}ms (limit ${MAX_PEAK_TICK_MS}ms).`
+        : "Skipped because smoke simulation failed."
+  });
+
+  const valid = stages.every((s) => s.passed);
+  return { valid, codeHash, byteLength, stages, metrics };
+}

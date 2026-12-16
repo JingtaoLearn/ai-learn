@@ -37,6 +37,7 @@ projects/
 | [content-hub](content-hub/) | `hub.${S_DOMAIN}` | Generic two-level content registry: category directory → searchable category dashboards → canonical artifact links |
 | [share-hosting](share-hosting/) | `share.${S_DOMAIN}` | UUID-only static file share for ad-hoc HTML/PDF/MD/TXT — unguessable paths, scan-resistant |
 | [quant-research-platform](quant-research-platform/) | `quant.ai.jingtao.fun` | Trend Sentinel: trend-following buy/sell signals for stocks, indices and gold, with an honest timing report card per instrument and Feishu close/intraday alerts |
+| [tank-arena](tank-arena/) | `tank.${S_DOMAIN}` | 2D ricochet maze tank AI strategy competition platform with unified strategy validation, isolated worker sandbox, tournaments, and Canvas replay |
 
 ## Adding a New Project
 
