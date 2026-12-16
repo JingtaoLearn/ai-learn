@@ -2,16 +2,20 @@ import React, { useEffect, useState } from "react";
 import type {
   PromptRecord,
   SparringReport,
+  StrategyAnalysisReport,
   StrategyRecord,
+  TournamentSummary,
   ValidationReport
 } from "../../../src/shared/types";
 import { api, type ApiSpec } from "../api";
+import { buildClientIteratePrompt } from "../iteratePrompt";
 import { navigateTo } from "../router";
 
 interface Props {
   spec: ApiSpec | null;
   prompts: PromptRecord[];
   strategies: StrategyRecord[];
+  tournaments: TournamentSummary[];
   initialStrategyId?: string;
   onStrategiesChanged: () => void;
 }
@@ -27,6 +31,7 @@ export const SubmitTab: React.FC<Props> = ({
   spec,
   prompts,
   strategies,
+  tournaments,
   initialStrategyId,
   onStrategiesChanged
 }) => {
@@ -35,11 +40,15 @@ export const SubmitTab: React.FC<Props> = ({
   const [author, setAuthor] = useState("");
   const [agentHarness, setAgentHarness] = useState("web-ui");
   const [promptVersion, setPromptVersion] = useState("manual");
+  const [parentStrategyId, setParentStrategyId] = useState("");
+  const [basedOnTournamentId, setBasedOnTournamentId] = useState("");
+  const [iterationNotes, setIterationNotes] = useState("");
   const [description, setDescription] = useState("");
   const [code, setCode] = useState("");
   const [report, setReport] = useState<ValidationReport | null>(null);
   const [sparring, setSparring] = useState<SparringReport | null>(null);
-  const [busy, setBusy] = useState<false | "validate" | "sparring" | "submit">(false);
+  const [analysis, setAnalysis] = useState<StrategyAnalysisReport | null>(null);
+  const [busy, setBusy] = useState<false | "validate" | "sparring" | "submit" | "analyze">(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -64,6 +73,9 @@ export const SubmitTab: React.FC<Props> = ({
       setAuthor(found.author);
       setAgentHarness(found.agentHarness);
       setPromptVersion(found.promptVersion === "builtin" ? "manual" : found.promptVersion);
+      setParentStrategyId(found.parentStrategyId || "");
+      setBasedOnTournamentId(found.basedOnTournamentId || "");
+      setIterationNotes(found.iterationNotes || "");
       setDescription(found.description);
       setCode(found.code);
       setReport(found.validation);
@@ -131,6 +143,9 @@ export const SubmitTab: React.FC<Props> = ({
         author: author.trim() || "Anonymous",
         agentHarness: agentHarness.trim() || "web-ui",
         promptVersion: promptVersion.trim() || "manual",
+        parentStrategyId: parentStrategyId || undefined,
+        basedOnTournamentId: basedOnTournamentId || undefined,
+        iterationNotes: iterationNotes.trim() || undefined,
         description: description.trim(),
         code
       });
@@ -138,8 +153,8 @@ export const SubmitTab: React.FC<Props> = ({
       setStatusMsg({
         kind: "ok",
         text: res.duplicate
-          ? `Identical code already registered as ${res.strategy.name} (${res.strategy.version}, model=${res.strategy.model}).`
-          : `Submitted ${res.strategy.name} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
+          ? `Identical code already registered as ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}).`
+          : `Submitted ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
       });
       navigateTo(`/submit?strategy=${res.strategy.id}`);
       onStrategiesChanged();
@@ -175,6 +190,30 @@ export const SubmitTab: React.FC<Props> = ({
       onStrategiesChanged();
     } catch (err) {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    }
+  };
+
+  const handleAnalyze = async (id: string) => {
+    setBusy("analyze");
+    setStatusMsg(null);
+    try {
+      const res = await api.getStrategyAnalysis(id);
+      setAnalysis(res.analysis);
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    } catch (err) {
+      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleCopyIterate = async (s: StrategyRecord) => {
+    try {
+      await navigator.clipboard.writeText(buildClientIteratePrompt(s.id, s.name));
+      setCopiedKey(`iter-${s.id}`);
+      window.setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      setStatusMsg({ kind: "info", text: "Visit /prompts to copy the iteration prompt." });
     }
   };
 
@@ -291,14 +330,52 @@ export const SubmitTab: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className="field">
-            <label>Algorithm Notes</label>
-            <input
-              type="text"
-              placeholder="e.g. 2-bounce mirror raycast + perpendicular shell dodge"
-              value={description}
-              onChange={(e) => setDescription(e.target.value)}
-            />
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="field">
+              <label>Parent Strategy (optional — links R1 → R2 → R3 lineage)</label>
+              <select value={parentStrategyId} onChange={(e) => setParentStrategyId(e.target.value)}>
+                <option value="">None (Round 1 · Initial Build)</option>
+                {strategies
+                  .filter((s) => !s.isBuiltin)
+                  .map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name} R{s.iterationRound} [{s.model}] ({s.version})
+                    </option>
+                  ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Based on Tournament (optional)</label>
+              <select value={basedOnTournamentId} onChange={(e) => setBasedOnTournamentId(e.target.value)}>
+                <option value="">None</option>
+                {tournaments.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.completedMatches} games)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="field">
+              <label>Algorithm Notes</label>
+              <input
+                type="text"
+                placeholder="e.g. 2-bounce mirror raycast + perpendicular shell dodge"
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+              />
+            </div>
+            <div className="field">
+              <label>Iteration Changes (for R2+)</label>
+              <input
+                type="text"
+                placeholder="e.g. Fixed corner self-kill & added 1-bounce dodge"
+                value={iterationNotes}
+                onChange={(e) => setIterationNotes(e.target.value)}
+              />
+            </div>
           </div>
 
           <div className="field">
@@ -432,6 +509,79 @@ export const SubmitTab: React.FC<Props> = ({
             </div>
           )}
 
+          {analysis && (
+            <div className="card">
+              <div className="card-title">
+                <span>
+                  Post-Mortem: {analysis.strategy.name} R{analysis.strategy.iterationRound}
+                </span>
+                <button className="btn btn-sm" onClick={() => setAnalysis(null)}>
+                  Close
+                </button>
+              </div>
+              <div className="metrics-strip" style={{ marginTop: 0, marginBottom: 10 }}>
+                <div className="metric-box">
+                  <div className="metric-val">
+                    {analysis.summary.wins}-{analysis.summary.draws}-{analysis.summary.losses}
+                  </div>
+                  <div className="metric-lbl">W-D-L ({analysis.summary.winRate}%)</div>
+                </div>
+                <div className="metric-box">
+                  <div className="metric-val">{analysis.summary.ricochetKills}</div>
+                  <div className="metric-lbl">Bank Kills</div>
+                </div>
+                <div className="metric-box">
+                  <div className="metric-val">{analysis.summary.deathsByRicochet}</div>
+                  <div className="metric-lbl">Died to Bank</div>
+                </div>
+                <div className="metric-box">
+                  <div className="metric-val">{analysis.summary.selfKills}</div>
+                  <div className="metric-lbl">Self-Kills</div>
+                </div>
+              </div>
+              {analysis.byOpponent.length > 0 && (
+                <div style={{ marginBottom: 10 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 4 }}>
+                    Toughest Rivals (Lowest Score %)
+                  </div>
+                  <div className="event-feed" style={{ maxHeight: 120 }}>
+                    {analysis.byOpponent.map((o) => (
+                      <div key={o.opponentId} className="event-row mono">
+                        <strong>{o.opponentName}</strong> [{o.opponentModel}]: {o.wins}-{o.draws}-{o.losses} ({o.winRate}%)
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {analysis.sampleLossesAndDraws.length > 0 && (
+                <div>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 4 }}>
+                    Recent Losses &amp; Draws (Click to Watch)
+                  </div>
+                  <div className="event-feed" style={{ maxHeight: 150 }}>
+                    {analysis.sampleLossesAndDraws.slice(0, 6).map((m) => (
+                      <div key={m.matchId} className="event-row row" style={{ justifyContent: "space-between" }}>
+                        <span>
+                          <strong>{m.outcome.toUpperCase()}</strong>: {m.cause}
+                        </span>
+                        <a
+                          className="btn btn-sm"
+                          href={`/matches/${m.matchId}`}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            navigateTo(`/matches/${m.matchId}`);
+                          }}
+                        >
+                          Watch
+                        </a>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="card">
             <div className="card-title">
               <span>Agent API Endpoints</span>
@@ -446,12 +596,13 @@ export const SubmitTab: React.FC<Props> = ({
                 Manage Prompts
               </a>
             </div>
-            <pre className="spec-pre">{`GET  /llms.txt                 # Active prompt (text)
-GET  /api/prompts/latest       # Active prompt + version
-POST /api/strategies/validate  # 4-stage check (no save)
-POST /api/strategies/sparring  # Dry-run vs built-ins
-POST /api/strategies           # Submit (requires promptVersion)
-PATCH /api/strategies/:id      # Fix name/model metadata`}</pre>
+            <pre className="spec-pre">{`GET  /llms.txt                      # Round 1 initial prompt
+GET  /llms-iterate.txt              # Round 2+ iterate prompt
+GET  /api/strategies/:id/analysis   # Post-mortem diagnostics
+POST /api/strategies/validate       # 4-stage check (no save)
+POST /api/strategies/sparring       # Spar vs any rival IDs
+POST /api/strategies                # Submit (parentStrategyId)
+PATCH /api/strategies/:id           # Fix name/model metadata`}</pre>
           </div>
         </div>
       </div>
@@ -496,10 +647,20 @@ PATCH /api/strategies/:id      # Fix name/model metadata`}</pre>
                     ) : (
                       <>
                         <strong>{s.name}</strong>{" "}
+                        {!s.isBuiltin && (
+                          <span className={`badge ${s.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
+                            R{s.iterationRound}
+                          </span>
+                        )}{" "}
                         <span className="badge badge-neutral mono">{s.version}</span>{" "}
                         {s.isBuiltin && <span className="badge badge-blue">Built-in</span>}
                         {s.description && (
                           <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>{s.description}</div>
+                        )}
+                        {s.iterationNotes && (
+                          <div style={{ fontSize: 11.5, color: "var(--green)" }}>
+                            Iterated: {s.iterationNotes}
+                          </div>
                         )}
                       </>
                     )}
@@ -552,8 +713,21 @@ PATCH /api/strategies/:id      # Fix name/model metadata`}</pre>
                           >
                             Load
                           </a>
+                          <button
+                            className="btn btn-sm"
+                            disabled={Boolean(busy)}
+                            onClick={() => handleAnalyze(s.id)}
+                          >
+                            Analyze
+                          </button>
                           {!s.isBuiltin && (
                             <>
+                              <button
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => handleCopyIterate(s)}
+                              >
+                                {copiedKey === `iter-${s.id}` ? "Copied!" : "Copy Iterate"}
+                              </button>
                               <button
                                 className="btn btn-sm"
                                 onClick={() => {

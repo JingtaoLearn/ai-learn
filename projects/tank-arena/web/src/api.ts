@@ -4,9 +4,11 @@ import type {
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
+  PromptKind,
   PromptRecord,
   RatingEntry,
   SparringReport,
+  StrategyAnalysisReport,
   StrategyRecord,
   TournamentSummary,
   ValidationReport
@@ -16,7 +18,9 @@ export interface ApiSpec {
   version: string;
   versionFormat: string;
   activePromptVersion: string;
+  activeIteratePromptVersion: string;
   llmsTxtUrl: string;
+  llmsIterateTxtUrl: string;
   bootstrapPrompt: string;
   requiredFunction: string;
   optionalFunction: string;
@@ -35,6 +39,9 @@ export interface SubmissionReceipt {
   id: string;
   name: string;
   version: string;
+  iterationRound: number;
+  parentStrategyId: string | null;
+  basedOnTournamentId: string | null;
   model: string;
   author: string;
   agentHarness: string;
@@ -68,14 +75,23 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSpec: () => request<ApiSpec>("/api/spec"),
-  listPrompts: () =>
+  listPrompts: (kind?: PromptKind) =>
     request<{
       activeVersion: string;
+      activeInitialVersion: string;
+      activeIterateVersion: string;
       llmsTxtUrl: string;
+      llmsIterateTxtUrl: string;
       bootstrapPrompt: string;
       prompts: PromptRecord[];
-    }>("/api/prompts"),
-  createPrompt: (input: { title: string; changelog: string; content: string; activate?: boolean }) =>
+    }>(`/api/prompts${kind ? `?kind=${encodeURIComponent(kind)}` : ""}`),
+  createPrompt: (input: {
+    kind: PromptKind;
+    title: string;
+    changelog: string;
+    content: string;
+    activate?: boolean;
+  }) =>
     request<{ prompt: PromptRecord }>("/api/prompts", {
       method: "POST",
       body: JSON.stringify(input)
@@ -93,6 +109,12 @@ export const api = {
   },
   getStrategy: (id: string) =>
     request<{ strategy: StrategyRecord }>(`/api/strategies/${encodeURIComponent(id)}`),
+  getStrategyAnalysis: (id: string, tournamentId?: string) => {
+    const qs = tournamentId ? `?tournamentId=${encodeURIComponent(tournamentId)}` : "";
+    return request<{ analysis: StrategyAnalysisReport; iterateBootstrapPrompt: string }>(
+      `/api/strategies/${encodeURIComponent(id)}/analysis${qs}`
+    );
+  },
   validateStrategy: (code: string) =>
     request<{ report: ValidationReport }>("/api/strategies/validate", {
       method: "POST",
@@ -115,6 +137,9 @@ export const api = {
     author: string;
     agentHarness: string;
     promptVersion: string;
+    parentStrategyId?: string;
+    basedOnTournamentId?: string;
+    iterationNotes?: string;
     description: string;
     code: string;
   }) =>
@@ -129,7 +154,14 @@ export const api = {
     }),
   updateStrategy: (
     id: string,
-    patch: { name?: string; model?: string; author?: string; agentHarness?: string; description?: string }
+    patch: {
+      name?: string;
+      model?: string;
+      author?: string;
+      agentHarness?: string;
+      description?: string;
+      iterationNotes?: string;
+    }
   ) =>
     request<{ strategy: StrategyRecord }>(`/api/strategies/${encodeURIComponent(id)}`, {
       method: "PATCH",
@@ -163,14 +195,18 @@ export const api = {
       `/api/tournaments/${encodeURIComponent(id)}`
     ),
   getComputeStatus: () => request<ComputeStatusResponse>("/api/compute/status"),
-  getLeaderboard: (promptVersion?: string) => {
-    const qs = promptVersion ? `?promptVersion=${encodeURIComponent(promptVersion)}` : "";
+  getLeaderboard: (promptVersion?: string, round?: "all" | "initial" | "iterated") => {
+    const q = new URLSearchParams();
+    if (promptVersion) q.set("promptVersion", promptVersion);
+    if (round && round !== "all") q.set("round", round);
+    const qs = q.toString();
     return request<{
       standings: RatingEntry[];
       matrix: Record<string, Record<string, HeadToHeadCell>>;
       totalMatches: number;
       promptVersion: string | null;
+      round: string;
       availablePromptVersions: string[];
-    }>(`/api/leaderboard${qs}`);
+    }>(`/api/leaderboard${qs ? `?${qs}` : ""}`);
   }
 };

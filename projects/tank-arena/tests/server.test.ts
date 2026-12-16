@@ -241,4 +241,69 @@ describe("Tank Arena REST API", () => {
     expect(lb.json().promptVersion).toBe(activePromptVersion);
     expect(lb.json().availablePromptVersions).toContain(activePromptVersion);
   });
+
+  it("supports Round 2+ iterative prompts, strategy analysis post-mortem, and R1->R2 lineage", async () => {
+    const llmsIter = await app.inject({ method: "GET", url: "/llms-iterate.txt" });
+    expect(llmsIter.statusCode).toBe(200);
+    expect(llmsIter.body).toContain("parentStrategyId");
+    expect(llmsIter.body).toContain("/analysis");
+
+    const iterPromptRes = await app.inject({ method: "GET", url: "/api/prompts/latest?kind=iterate" });
+    expect(iterPromptRes.statusCode).toBe(200);
+    const iterPv = iterPromptRes.json().prompt.version;
+    expect(iterPromptRes.json().prompt.kind).toBe("iterate");
+
+    // Submit R1 parent strategy
+    const r1 = await app.inject({
+      method: "POST",
+      url: "/api/strategies",
+      payload: {
+        name: "EvolveBot",
+        model: "claude-opus-5-5",
+        promptVersion: activePromptVersion,
+        code: STARTER_TEMPLATE_CODE + "\n// r1\n"
+      }
+    });
+    expect(r1.statusCode).toBe(201);
+    const r1Id = r1.json().strategy.id;
+    expect(r1.json().strategy.iterationRound).toBe(1);
+
+    // Run a match so analysis has real telemetry
+    await app.inject({
+      method: "POST",
+      url: "/api/matches",
+      payload: { strategyIds: [r1Id, "builtin-ricochet-sniper"], seed: 901, maxTicks: 250 }
+    });
+
+    const analysisRes = await app.inject({ method: "GET", url: `/api/strategies/${r1Id}/analysis` });
+    expect(analysisRes.statusCode).toBe(200);
+    const analysisBody = analysisRes.json();
+    expect(analysisBody.analysis.scope.matchesAnalyzed).toBe(1);
+    expect(analysisBody.analysis.byOpponent.length).toBe(1);
+    expect(analysisBody.iterateBootstrapPrompt).toContain(r1Id);
+
+    // Submit R2 child strategy linked to R1
+    const r2 = await app.inject({
+      method: "POST",
+      url: "/api/strategies",
+      payload: {
+        name: "EvolveBot",
+        model: "claude-opus-5-5",
+        promptVersion: iterPv,
+        parentStrategyId: r1Id,
+        iterationNotes: "Improved ricochet dodge after R1 analysis",
+        code: STARTER_TEMPLATE_CODE + "\n// r2 improved\n"
+      }
+    });
+    expect(r2.statusCode).toBe(201);
+    expect(r2.json().strategy.iterationRound).toBe(2);
+    expect(r2.json().strategy.parentStrategyId).toBe(r1Id);
+
+    // Leaderboard round filter separates initial vs iterated
+    const lbIter = await app.inject({ method: "GET", url: "/api/leaderboard?round=iterated" });
+    expect(lbIter.statusCode).toBe(200);
+    const iterIds = lbIter.json().standings.map((s: { strategyId: string }) => s.strategyId);
+    expect(iterIds).toContain(r2.json().strategy.id);
+    expect(iterIds).not.toContain(r1Id);
+  });
 });

@@ -6,6 +6,7 @@ import type {
   TournamentSummary
 } from "../../../src/shared/types";
 import { api } from "../api";
+import { buildClientIteratePrompt } from "../iteratePrompt";
 import { navigateTo } from "../router";
 
 interface Props {
@@ -31,6 +32,7 @@ export const TournamentTab: React.FC<Props> = ({
   const [swapSeats, setSwapSeats] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
+  const [copiedIterId, setCopiedIterId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeTour, setActiveTour] = useState<TournamentSummary | null>(null);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
@@ -141,6 +143,18 @@ export const TournamentTab: React.FC<Props> = ({
       await navigator.clipboard.writeText(`${window.location.origin}/tournaments/${activeTour.id}`);
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleCopyIterateForRow = async (strategyId: string, strategyName: string) => {
+    if (!activeTour) return;
+    const text = buildClientIteratePrompt(strategyId, strategyName, activeTour.id);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedIterId(strategyId);
+      window.setTimeout(() => setCopiedIterId(null), 2000);
     } catch {
       // ignore
     }
@@ -313,7 +327,7 @@ export const TournamentTab: React.FC<Props> = ({
                     <th>BT Rating</th>
                     <th>W-D-L</th>
                     <th>Score %</th>
-                    <th>Kills</th>
+                    <th>Iterate</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -323,7 +337,12 @@ export const TournamentTab: React.FC<Props> = ({
                         <strong>{i + 1}</strong>
                       </td>
                       <td>
-                        <strong>{r.name}</strong>
+                        <strong>{r.name}</strong>{" "}
+                        {!r.isBuiltin && (
+                          <span className={`badge ${r.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
+                            R{r.iterationRound}
+                          </span>
+                        )}
                         <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
                           {r.version}
                         </div>
@@ -334,12 +353,30 @@ export const TournamentTab: React.FC<Props> = ({
                       </td>
                       <td className="mono">
                         <strong>{r.rating}</strong>
+                        {r.ratingDelta !== null && (
+                          <div style={{ marginTop: 2 }}>
+                            <span className={`badge ${r.ratingDelta >= 0 ? "badge-green" : "badge-red"}`}>
+                              {r.ratingDelta >= 0 ? `+${r.ratingDelta}` : r.ratingDelta}
+                            </span>
+                          </div>
+                        )}
                       </td>
                       <td className="mono">
                         {r.wins}-{r.draws}-{r.losses}
                       </td>
                       <td className="mono">{r.winRate}%</td>
-                      <td className="mono">{r.kills}</td>
+                      <td>
+                        {!r.isBuiltin ? (
+                          <button
+                            className="btn btn-secondary btn-sm"
+                            onClick={() => handleCopyIterateForRow(r.strategyId, r.name)}
+                          >
+                            {copiedIterId === r.strategyId ? "Copied!" : "Copy Iterate"}
+                          </button>
+                        ) : (
+                          <span style={{ color: "var(--ink-subtle)", fontSize: 12 }}>Built-in</span>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

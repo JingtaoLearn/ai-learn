@@ -6,8 +6,9 @@ interface Props {
   matrix: Record<string, Record<string, HeadToHeadCell>>;
   totalMatches: number;
   selectedPromptVersion: string;
+  selectedRound: "all" | "initial" | "iterated";
   availablePromptVersions: string[];
-  onChangePromptVersion: (pv: string) => void;
+  onChangeFilter: (pv: string, round: "all" | "initial" | "iterated") => void;
   onRefresh: () => void;
 }
 
@@ -16,8 +17,9 @@ export const LeaderboardTab: React.FC<Props> = ({
   matrix,
   totalMatches,
   selectedPromptVersion,
+  selectedRound,
   availablePromptVersions,
-  onChangePromptVersion,
+  onChangeFilter,
   onRefresh
 }) => {
   return (
@@ -26,10 +28,23 @@ export const LeaderboardTab: React.FC<Props> = ({
         <div className="card-title">
           <span>Global Bradley-Terry Leaderboard</span>
           <div className="row" style={{ gap: 8 }}>
-            <div style={{ width: 230 }}>
+            <div style={{ width: 175 }}>
+              <select
+                value={selectedRound}
+                onChange={(e) =>
+                  onChangeFilter(selectedPromptVersion, e.target.value as "all" | "initial" | "iterated")
+                }
+                aria-label="Filter by iteration stage"
+              >
+                <option value="all">All Rounds (R1 &amp; R2+)</option>
+                <option value="initial">Round 1 (Initial Build)</option>
+                <option value="iterated">Round 2+ (Iterated)</option>
+              </select>
+            </div>
+            <div style={{ width: 225 }}>
               <select
                 value={selectedPromptVersion}
-                onChange={(e) => onChangePromptVersion(e.target.value)}
+                onChange={(e) => onChangeFilter(e.target.value, selectedRound)}
                 aria-label="Filter by prompt version"
               >
                 <option value="">All Prompt Versions</option>
@@ -47,10 +62,22 @@ export const LeaderboardTab: React.FC<Props> = ({
           </div>
         </div>
 
-        {selectedPromptVersion && (
+        {(selectedPromptVersion || selectedRound !== "all") && (
           <div className="alert alert-info">
-            Filtered to strategies generated under prompt version <code className="mono">{selectedPromptVersion}</code>{" "}
-            (plus built-in benchmark opponents for cross-version reference).
+            Active filters:{" "}
+            <strong>
+              {selectedRound === "initial"
+                ? "Round 1 (Cold-Start Initial Build)"
+                : selectedRound === "iterated"
+                  ? "Round 2+ (Iterative Optimization)"
+                  : "All Rounds"}
+            </strong>
+            {selectedPromptVersion ? (
+              <>
+                {" · "}prompt <code className="mono">{selectedPromptVersion}</code>
+              </>
+            ) : null}{" "}
+            (built-in benchmarks kept as rating anchors).
           </div>
         )}
 
@@ -59,14 +86,14 @@ export const LeaderboardTab: React.FC<Props> = ({
             <thead>
               <tr>
                 <th>Rank</th>
-                <th>Strategy</th>
+                <th>Strategy &amp; Round</th>
                 <th>Model</th>
                 <th>Prompt Version</th>
                 <th>BT Rating</th>
+                <th>&Delta; vs Parent</th>
                 <th>W-D-L</th>
                 <th>Score %</th>
                 <th>Kills</th>
-                <th>Faults</th>
               </tr>
             </thead>
             <tbody>
@@ -77,6 +104,11 @@ export const LeaderboardTab: React.FC<Props> = ({
                   </td>
                   <td>
                     <strong>{r.name}</strong>{" "}
+                    {!r.isBuiltin && (
+                      <span className={`badge ${r.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
+                        R{r.iterationRound}
+                      </span>
+                    )}{" "}
                     <span className="badge badge-neutral mono">{r.version}</span>{" "}
                     {r.isBuiltin && <span className="badge badge-blue">Built-in</span>}
                   </td>
@@ -90,11 +122,19 @@ export const LeaderboardTab: React.FC<Props> = ({
                     <strong>{r.rating}</strong>
                   </td>
                   <td className="mono">
+                    {r.ratingDelta === null ? (
+                      <span style={{ color: "var(--ink-subtle)" }}>—</span>
+                    ) : (
+                      <span className={`badge ${r.ratingDelta >= 0 ? "badge-green" : "badge-red"}`}>
+                        {r.ratingDelta >= 0 ? `+${r.ratingDelta}` : r.ratingDelta}
+                      </span>
+                    )}
+                  </td>
+                  <td className="mono">
                     {r.wins}-{r.draws}-{r.losses}
                   </td>
                   <td className="mono">{r.winRate}%</td>
                   <td className="mono">{r.kills}</td>
-                  <td className="mono">{r.faults}</td>
                 </tr>
               ))}
             </tbody>
@@ -113,7 +153,10 @@ export const LeaderboardTab: React.FC<Props> = ({
                 <tr>
                   <th>Strategy</th>
                   {standings.map((c) => (
-                    <th key={c.strategyId}>{c.name}</th>
+                    <th key={c.strategyId}>
+                      {c.name}
+                      {!c.isBuiltin ? ` (R${c.iterationRound})` : ""}
+                    </th>
                   ))}
                 </tr>
               </thead>
@@ -122,6 +165,11 @@ export const LeaderboardTab: React.FC<Props> = ({
                   <tr key={row.strategyId}>
                     <td>
                       <strong>{row.name}</strong>
+                      {!row.isBuiltin && (
+                        <span className="mono" style={{ fontSize: 11, marginLeft: 4, color: "var(--ink-subtle)" }}>
+                          R{row.iterationRound}
+                        </span>
+                      )}
                     </td>
                     {standings.map((col) => {
                       if (row.strategyId === col.strategyId) {

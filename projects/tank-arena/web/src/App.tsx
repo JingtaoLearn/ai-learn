@@ -25,7 +25,9 @@ export const App: React.FC = () => {
   const [spec, setSpec] = useState<ApiSpec | null>(null);
   const [prompts, setPrompts] = useState<PromptRecord[]>([]);
   const [activePromptVersion, setActivePromptVersion] = useState("");
+  const [activeIterateVersion, setActiveIterateVersion] = useState("");
   const [llmsTxtUrl, setLlmsTxtUrl] = useState("/llms.txt");
+  const [llmsIterateTxtUrl, setLlmsIterateTxtUrl] = useState("/llms-iterate.txt");
   const [bootstrapPrompt, setBootstrapPrompt] = useState("");
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [matches, setMatches] = useState<MatchSummary[]>([]);
@@ -54,13 +56,15 @@ export const App: React.FC = () => {
         api.listStrategies(),
         api.listMatches(30),
         api.listTournaments(),
-        api.getLeaderboard(route.promptVersion),
+        api.getLeaderboard(route.promptVersion, route.round),
         api.getComputeStatus()
       ]);
       setSpec(sp);
       setPrompts(pr.prompts);
-      setActivePromptVersion(pr.activeVersion);
+      setActivePromptVersion(pr.activeInitialVersion || pr.activeVersion);
+      setActiveIterateVersion(pr.activeIterateVersion || "");
       setLlmsTxtUrl(pr.llmsTxtUrl);
+      setLlmsIterateTxtUrl(pr.llmsIterateTxtUrl || "/llms-iterate.txt");
       setBootstrapPrompt(pr.bootstrapPrompt);
       setStrategies(st.strategies);
       setMatches(ms.matches);
@@ -74,7 +78,7 @@ export const App: React.FC = () => {
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [route.promptVersion]);
+  }, [route.promptVersion, route.round]);
 
   useEffect(() => {
     refreshAll();
@@ -184,6 +188,7 @@ export const App: React.FC = () => {
             spec={spec}
             prompts={prompts}
             strategies={strategies}
+            tournaments={tournaments}
             initialStrategyId={route.strategyId}
             onStrategiesChanged={refreshAll}
           />
@@ -205,9 +210,14 @@ export const App: React.FC = () => {
             matrix={matrix}
             totalMatches={totalMatches}
             selectedPromptVersion={route.promptVersion || ""}
+            selectedRound={route.round || "all"}
             availablePromptVersions={availablePromptVersions}
-            onChangePromptVersion={(pv) => {
-              navigateTo(pv ? `/leaderboard?promptVersion=${encodeURIComponent(pv)}` : "/leaderboard");
+            onChangeFilter={(pv, round) => {
+              const q = new URLSearchParams();
+              if (pv) q.set("promptVersion", pv);
+              if (round && round !== "all") q.set("round", round);
+              const qs = q.toString();
+              navigateTo(qs ? `/leaderboard?${qs}` : "/leaderboard");
             }}
             onRefresh={refreshAll}
           />
@@ -216,8 +226,12 @@ export const App: React.FC = () => {
         {route.tab === "prompts" && (
           <PromptsTab
             prompts={prompts}
-            activeVersion={activePromptVersion}
+            strategies={strategies}
+            tournaments={tournaments}
+            activeInitialVersion={activePromptVersion}
+            activeIterateVersion={activeIterateVersion}
             llmsTxtUrl={llmsTxtUrl}
+            llmsIterateTxtUrl={llmsIterateTxtUrl}
             bootstrapPrompt={bootstrapPrompt}
             onPromptsChanged={refreshAll}
           />

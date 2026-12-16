@@ -1,22 +1,37 @@
 import React, { useEffect, useState } from "react";
-import type { PromptRecord } from "../../../src/shared/types";
+import type {
+  PromptKind,
+  PromptRecord,
+  StrategyRecord,
+  TournamentSummary
+} from "../../../src/shared/types";
 import { api } from "../api";
+import { buildClientIteratePrompt } from "../iteratePrompt";
 
 interface Props {
   prompts: PromptRecord[];
-  activeVersion: string;
+  strategies: StrategyRecord[];
+  tournaments: TournamentSummary[];
+  activeInitialVersion: string;
+  activeIterateVersion: string;
   llmsTxtUrl: string;
+  llmsIterateTxtUrl: string;
   bootstrapPrompt: string;
   onPromptsChanged: () => void;
 }
 
 export const PromptsTab: React.FC<Props> = ({
   prompts,
-  activeVersion,
+  strategies,
+  tournaments,
+  activeInitialVersion,
+  activeIterateVersion,
   llmsTxtUrl,
+  llmsIterateTxtUrl,
   bootstrapPrompt,
   onPromptsChanged
 }) => {
+  const [editorKind, setEditorKind] = useState<PromptKind>("initial");
   const [title, setTitle] = useState("");
   const [changelog, setChangelog] = useState("");
   const [content, setContent] = useState("");
@@ -25,13 +40,38 @@ export const PromptsTab: React.FC<Props> = ({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
 
+  // Interactive Round 2+ Iteration Prompt Builder
+  const customStrategies = strategies.filter((s) => !s.isBuiltin);
+  const [iterStrategyId, setIterStrategyId] = useState("");
+  const [iterTournamentId, setIterTournamentId] = useState("");
+
   useEffect(() => {
-    if (prompts.length > 0 && !content) {
-      const current = prompts.find((p) => p.isActive) || prompts[0];
+    if (!iterStrategyId && customStrategies.length > 0) {
+      setIterStrategyId(customStrategies[0].id);
+    }
+  }, [customStrategies, iterStrategyId]);
+
+  useEffect(() => {
+    if (!iterTournamentId && tournaments.length > 0) {
+      setIterTournamentId(tournaments[0].id);
+    }
+  }, [tournaments, iterTournamentId]);
+
+  useEffect(() => {
+    const matching = prompts.filter((p) => p.kind === editorKind);
+    if (matching.length > 0) {
+      const current = matching.find((p) => p.isActive) || matching[0];
       setTitle(current.title);
       setContent(current.content);
     }
-  }, [prompts, content]);
+  }, [editorKind, prompts]);
+
+  const selectedIterStrategy =
+    customStrategies.find((s) => s.id === iterStrategyId) || strategies.find((s) => s.id === iterStrategyId);
+
+  const generatedIteratePrompt = selectedIterStrategy
+    ? buildClientIteratePrompt(selectedIterStrategy.id, selectedIterStrategy.name, iterTournamentId || undefined)
+    : "Submit at least one Round 1 strategy first to generate a targeted Round 2+ iteration prompt.";
 
   const copyText = async (key: string, text: string) => {
     try {
@@ -52,6 +92,7 @@ export const PromptsTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.createPrompt({
+        kind: editorKind,
         title: title.trim(),
         changelog: changelog.trim() || "Updated agent instructions",
         content,
@@ -60,7 +101,7 @@ export const PromptsTab: React.FC<Props> = ({
       setChangelog("");
       setStatusMsg({
         kind: "ok",
-        text: `Published immutable prompt version ${res.prompt.version}${res.prompt.isActive ? " (now active)" : ""}.`
+        text: `Published immutable ${res.prompt.kind} prompt version ${res.prompt.version}${res.prompt.isActive ? " (now active)" : ""}.`
       });
       onPromptsChanged();
     } catch (err) {
@@ -70,12 +111,15 @@ export const PromptsTab: React.FC<Props> = ({
     }
   };
 
-  const handleActivate = async (version: string) => {
+  const handleActivate = async (version: string, kind: PromptKind) => {
     setBusy(true);
     setStatusMsg(null);
     try {
       await api.activatePrompt(version);
-      setStatusMsg({ kind: "ok", text: `Prompt version ${version} is now active on /llms.txt and /api/prompts/latest.` });
+      setStatusMsg({
+        kind: "ok",
+        text: `Prompt ${version} is now active for ${kind === "iterate" ? "/llms-iterate.txt" : "/llms.txt"}.`
+      });
       onPromptsChanged();
     } catch (err) {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
@@ -84,42 +128,112 @@ export const PromptsTab: React.FC<Props> = ({
     }
   };
 
+  const filteredPrompts = prompts.filter((p) => p.kind === editorKind);
+
   return (
     <div>
-      <div className="card">
-        <div className="card-title">
-          <span>AI Agent Quickstart (Stable Entry Prompt)</span>
-          <span className="badge badge-green mono">Active: {activeVersion || "—"}</span>
+      <div className="grid-2" style={{ marginBottom: 16 }}>
+        <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card-title">
+            <span>Round 1 · Initial Build Quickstart</span>
+            <span className="badge badge-green mono">{activeInitialVersion || "—"}</span>
+          </div>
+          <p style={{ marginTop: 0, color: "var(--ink-muted)", fontSize: 13 }}>
+            Cold-start benchmark: test how well an AI builds a strategy from scratch using only the spec and built-in
+            sparring bots.
+          </p>
+          <pre className="spec-pre" style={{ whiteSpace: "pre-wrap" }}>
+            {bootstrapPrompt}
+          </pre>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button className="btn btn-primary btn-sm" onClick={() => copyText("boot-init", bootstrapPrompt)}>
+              {copiedKey === "boot-init" ? "Copied!" : "Copy Initial Prompt"}
+            </button>
+            <a className="btn btn-sm" href={llmsTxtUrl} target="_blank" rel="noreferrer">
+              /llms.txt
+            </a>
+          </div>
         </div>
-        <p style={{ marginTop: 0, color: "var(--ink-muted)", fontSize: 13.5 }}>
-          Paste this short instruction into any AI coding session (Claude Code, Codex CLI, Gemini CLI, Cursor, etc.).
-          The agent fetches the live prompt directly from <code>/llms.txt</code>, develops locally, validates, spars
-          against built-in bots, confirms name &amp; model with you, and submits with the exact{" "}
-          <code>promptVersion</code>.
-        </p>
 
-        <pre className="spec-pre" style={{ whiteSpace: "pre-wrap" }}>
-          {bootstrapPrompt}
-        </pre>
-
-        <div className="row" style={{ marginTop: 10 }}>
-          <button className="btn btn-primary btn-sm" onClick={() => copyText("boot", bootstrapPrompt)}>
-            {copiedKey === "boot" ? "Copied Entry Prompt!" : "Copy Entry Prompt"}
-          </button>
-          <a className="btn btn-sm" href={llmsTxtUrl} target="_blank" rel="noreferrer">
-            Open /llms.txt
-          </a>
-          <a className="btn btn-sm" href="/api/prompts/latest" target="_blank" rel="noreferrer">
-            Open /api/prompts/latest (JSON)
-          </a>
+        <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card-title">
+            <span>Round 2+ · Iterative Optimization Launcher</span>
+            <span className="badge badge-blue mono">{activeIterateVersion || "—"}</span>
+          </div>
+          <p style={{ marginTop: 0, color: "var(--ink-muted)", fontSize: 13 }}>
+            Continuous improvement benchmark: pick a strategy &amp; tournament so the AI diagnoses its own losses, spars
+            against real platform rivals, and submits a linked child version (<code>R1 → R2 → R3</code>).
+          </p>
+          <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label>Strategy to Iterate</label>
+              <select value={iterStrategyId} onChange={(e) => setIterStrategyId(e.target.value)}>
+                {customStrategies.length === 0 && <option value="">No custom strategies yet</option>}
+                {customStrategies.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name} R{s.iterationRound} [{s.model}]
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field" style={{ marginBottom: 0 }}>
+              <label>Focus Tournament (optional)</label>
+              <select value={iterTournamentId} onChange={(e) => setIterTournamentId(e.target.value)}>
+                <option value="">All recorded matches</option>
+                {tournaments.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name} ({t.completedMatches} games)
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+          <pre className="spec-pre" style={{ whiteSpace: "pre-wrap" }}>
+            {generatedIteratePrompt}
+          </pre>
+          <div className="row" style={{ marginTop: 10 }}>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={!selectedIterStrategy}
+              onClick={() => copyText("boot-iter", generatedIteratePrompt)}
+            >
+              {copiedKey === "boot-iter" ? "Copied!" : "Copy Iterate Prompt"}
+            </button>
+            <a className="btn btn-sm" href={llmsIterateTxtUrl} target="_blank" rel="noreferrer">
+              /llms-iterate.txt
+            </a>
+            {selectedIterStrategy && (
+              <a
+                className="btn btn-sm"
+                href={`/api/strategies/${encodeURIComponent(selectedIterStrategy.id)}/analysis${iterTournamentId ? `?tournamentId=${encodeURIComponent(iterTournamentId)}` : ""}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                Inspect /analysis JSON
+              </a>
+            )}
+          </div>
         </div>
       </div>
 
       <div className="grid-main">
         <div className="card">
           <div className="card-title">
-            <span>Publish New Immutable Prompt Version</span>
-            <span className="badge badge-blue mono">Format: YYYYMMDD-HHMMSS</span>
+            <span>Publish Immutable Prompt Version</span>
+            <div className="row" style={{ gap: 6 }}>
+              <button
+                className={`btn btn-sm ${editorKind === "initial" ? "btn-secondary" : ""}`}
+                onClick={() => setEditorKind("initial")}
+              >
+                Initial Prompt (/llms.txt)
+              </button>
+              <button
+                className={`btn btn-sm ${editorKind === "iterate" ? "btn-secondary" : ""}`}
+                onClick={() => setEditorKind("iterate")}
+              >
+                Iterate Prompt (/llms-iterate.txt)
+              </button>
+            </div>
           </div>
 
           {statusMsg && (
@@ -143,7 +257,7 @@ export const PromptsTab: React.FC<Props> = ({
                 type="text"
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="e.g. Ricochet Guide + Mirror Bank-Shot Hints"
+                placeholder="e.g. Iterative Post-Mortem Guide v2"
               />
             </div>
             <div className="field">
@@ -152,7 +266,7 @@ export const PromptsTab: React.FC<Props> = ({
                 type="text"
                 value={changelog}
                 onChange={(e) => setChangelog(e.target.value)}
-                placeholder="e.g. Added 2-bounce self-damage check & sparring target"
+                placeholder="e.g. Emphasized 2-bounce shell dodge & parent sparring gate"
               />
             </div>
           </div>
@@ -173,24 +287,24 @@ export const PromptsTab: React.FC<Props> = ({
           <div className="row">
             <label className="row" style={{ gap: 6, fontSize: 13, cursor: "pointer" }}>
               <input type="checkbox" checked={activate} onChange={(e) => setActivate(e.target.checked)} />
-              Promote as active prompt immediately
+              Promote as active <strong>{editorKind}</strong> prompt immediately
             </label>
             <button className="btn btn-primary" disabled={busy} onClick={handlePublish}>
-              {busy ? "Publishing..." : "Publish New Version"}
+              {busy ? "Publishing..." : `Publish ${editorKind === "iterate" ? "Iterate" : "Initial"} Version`}
             </button>
           </div>
         </div>
 
         <div className="card">
           <div className="card-title">
-            <span>Prompt Version History</span>
-            <span className="badge badge-neutral">{prompts.length} versions</span>
+            <span>{editorKind === "iterate" ? "Iterate" : "Initial"} Prompt History</span>
+            <span className="badge badge-neutral">{filteredPrompts.length} versions</span>
           </div>
           <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
-            Prompt versions are immutable once published so historical benchmark comparisons remain fair and reproducible.
+            Each prompt kind maintains its own immutable <code>YYYYMMDD-HHMMSS</code> timeline and active version.
           </p>
           <div className="stage-list">
-            {prompts.map((p) => (
+            {filteredPrompts.map((p) => (
               <div key={p.version} className={`stage-item ${p.isActive ? "pass" : ""}`}>
                 <div className="stage-head">
                   <span className="mono">{p.version}</span>
@@ -227,7 +341,7 @@ export const PromptsTab: React.FC<Props> = ({
                     <button
                       className="btn btn-secondary btn-sm"
                       disabled={busy}
-                      onClick={() => handleActivate(p.version)}
+                      onClick={() => handleActivate(p.version, p.kind)}
                     >
                       Set Active
                     </button>

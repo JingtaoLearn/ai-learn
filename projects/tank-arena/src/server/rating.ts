@@ -118,18 +118,34 @@ export function computeRatings(
     }
   }
 
+  const ratingById = new Map<string, number>();
+  for (const id of ids) {
+    const sVal = strength.get(id) ?? 1.0;
+    ratingById.set(id, Math.round(1000 + 400 * Math.log10(sVal)));
+  }
+
   const standings: RatingEntry[] = ids
     .map((id) => {
       const rec = byId.get(id);
       const st = stats.get(id)!;
-      const sVal = strength.get(id) ?? 1.0;
-      const rating = Math.round(1000 + 400 * Math.log10(sVal));
+      const rating = ratingById.get(id) ?? 1000;
+      const parentId = rec?.parentStrategyId ?? null;
+      const parentStats = parentId ? stats.get(parentId) : undefined;
+      const parentRating = parentId ? ratingById.get(parentId) : undefined;
+      const ratingDelta =
+        parentId && parentRating !== undefined && parentStats && parentStats.games > 0 && st.games > 0
+          ? rating - parentRating
+          : null;
+
       return {
         strategyId: id,
         name: rec?.name ?? id,
         version: rec?.version ?? "20261216-000000",
         model: rec?.model ?? "unknown",
         promptVersion: rec?.promptVersion ?? "manual",
+        iterationRound: rec?.iterationRound ?? 1,
+        parentStrategyId: parentId,
+        ratingDelta,
         isBuiltin: rec?.isBuiltin ?? false,
         rating,
         wins: st.wins,

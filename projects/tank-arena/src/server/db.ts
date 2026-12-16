@@ -6,6 +6,7 @@ import type {
   MatchParticipant,
   MatchReplay,
   MatchSummary,
+  PromptKind,
   PromptRecord,
   StrategyRecord,
   TournamentSummary,
@@ -13,6 +14,10 @@ import type {
 } from "../shared/types.js";
 import { BUILTIN_STRATEGIES } from "../builtins/strategies.js";
 import {
+  DEFAULT_ITERATE_PROMPT_CHANGELOG,
+  DEFAULT_ITERATE_PROMPT_CONTENT,
+  DEFAULT_ITERATE_PROMPT_TITLE,
+  DEFAULT_ITERATE_PROMPT_VERSION,
   DEFAULT_PROMPT_CHANGELOG,
   DEFAULT_PROMPT_CONTENT,
   DEFAULT_PROMPT_TITLE,
@@ -22,6 +27,12 @@ import { hashCode, validateStrategyCode } from "../sandbox/validator.js";
 import { nextUniqueVersion } from "./version.js";
 
 const BUILTIN_VERSION = "20261216-000000";
+
+const STRATEGY_SELECT = `
+  id, name, model, author, agent_harness, prompt_version, version,
+  parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes,
+  description, code, code_hash, is_builtin, validation_json, created_at
+`;
 
 export class ArenaDatabase {
   private db: DatabaseSync;
@@ -40,6 +51,7 @@ export class ArenaDatabase {
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS prompts (
         version TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'initial',
         title TEXT NOT NULL,
         changelog TEXT NOT NULL,
         content TEXT NOT NULL,
@@ -58,6 +70,10 @@ export class ArenaDatabase {
         agent_harness TEXT NOT NULL DEFAULT 'web-ui',
         prompt_version TEXT NOT NULL DEFAULT 'manual',
         version TEXT NOT NULL,
+        parent_strategy_id TEXT,
+        iteration_round INTEGER NOT NULL DEFAULT 1,
+        based_on_tournament_id TEXT,
+        iteration_notes TEXT NOT NULL DEFAULT '',
         description TEXT NOT NULL,
         code TEXT NOT NULL,
         code_hash TEXT NOT NULL,
@@ -101,7 +117,14 @@ export class ArenaDatabase {
       CREATE INDEX IF NOT EXISTS idx_tournaments_created ON tournaments(created_at DESC);
     `);
 
-    // Safe forward migration for existing SQLite databases created before v2 columns
+    // Safe forward migration for prompts table
+    const pCols = this.db.prepare("PRAGMA table_info(prompts)").all() as Array<{ name: string }>;
+    const pColNames = new Set(pCols.map((c) => c.name));
+    if (!pColNames.has("kind")) {
+      this.db.exec("ALTER TABLE prompts ADD COLUMN kind TEXT NOT NULL DEFAULT 'initial';");
+    }
+
+    // Safe forward migration for strategies table
     const cols = this.db.prepare("PRAGMA table_info(strategies)").all() as Array<{ name: string }>;
     const colNames = new Set(cols.map((c) => c.name));
     if (!colNames.has("model")) {
@@ -113,8 +136,19 @@ export class ArenaDatabase {
     if (!colNames.has("agent_harness")) {
       this.db.exec("ALTER TABLE strategies ADD COLUMN agent_harness TEXT NOT NULL DEFAULT 'web-ui';");
     }
+    if (!colNames.has("parent_strategy_id")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN parent_strategy_id TEXT;");
+    }
+    if (!colNames.has("iteration_round")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN iteration_round INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!colNames.has("based_on_tournament_id")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN based_on_tournament_id TEXT;");
+    }
+    if (!colNames.has("iteration_notes")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN iteration_notes TEXT NOT NULL DEFAULT '';");
+    }
 
-    // Normalize legacy built-in metadata if upgraded from v1 DB
     this.db.exec(`
       UPDATE strategies
       SET model = 'builtin',
@@ -126,22 +160,49 @@ export class ArenaDatabase {
   }
 
   seedPrompts(): void {
-    const countRow = this.db.prepare("SELECT COUNT(*) AS cnt FROM prompts").get() as { cnt: number };
-    if (countRow.cnt > 0) return;
+    const initialCount = (
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM prompts WHERE kind = 'initial'").get() as { cnt: number }
+    ).cnt;
+    if (initialCount === 0) {
+      this.db
+        .prepare(
+          `INSERT INTO prompts (version, kind, title, changelog, content, content_hash, is_active, created_at)
+           VALUES (?, 'initial', ?, ?, ?, ?, 1, ?)`
+        )
+        .run(
+          DEFAULT_PROMPT_VERSION,
+          DEFAULT_PROMPT_TITLE,
+          DEFAULT_PROMPT_CHANGELOG,
+          DEFAULT_PROMPT_CONTENT,
+          hashCode(DEFAULT_PROMPT_CONTENT),
+          new Date().toISOString()
+        );
+    }
 
-    this.db
-      .prepare(
-        `INSERT INTO prompts (version, title, changelog, content, content_hash, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, 1, ?)`
-      )
-      .run(
-        DEFAULT_PROMPT_VERSION,
-        DEFAULT_PROMPT_TITLE,
-        DEFAULT_PROMPT_CHANGELOG,
-        DEFAULT_PROMPT_CONTENT,
-        hashCode(DEFAULT_PROMPT_CONTENT),
-        new Date().toISOString()
+    const iterateCount = (
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM prompts WHERE kind = 'iterate'").get() as { cnt: number }
+    ).cnt;
+    if (iterateCount === 0) {
+      const existingVersions = new Set(
+        (this.db.prepare("SELECT version FROM prompts").all() as Array<{ version: string }>).map((r) => r.version)
       );
+      const ver = existingVersions.has(DEFAULT_ITERATE_PROMPT_VERSION)
+        ? nextUniqueVersion(existingVersions)
+        : DEFAULT_ITERATE_PROMPT_VERSION;
+      this.db
+        .prepare(
+          `INSERT INTO prompts (version, kind, title, changelog, content, content_hash, is_active, created_at)
+           VALUES (?, 'iterate', ?, ?, ?, ?, 1, ?)`
+        )
+        .run(
+          ver,
+          DEFAULT_ITERATE_PROMPT_TITLE,
+          DEFAULT_ITERATE_PROMPT_CHANGELOG,
+          DEFAULT_ITERATE_PROMPT_CONTENT,
+          hashCode(DEFAULT_ITERATE_PROMPT_CONTENT),
+          new Date().toISOString()
+        );
+    }
   }
 
   async seedBuiltins(): Promise<void> {
@@ -154,8 +215,8 @@ export class ArenaDatabase {
       const report = await validateStrategyCode(spec.code);
       this.db
         .prepare(
-          `INSERT INTO strategies (id, name, model, author, agent_harness, prompt_version, version, description, code, code_hash, is_builtin, validation_json, created_at)
-           VALUES (?, ?, 'builtin', ?, 'builtin', 'builtin', ?, ?, ?, ?, 1, ?, ?)`
+          `INSERT INTO strategies (id, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
+           VALUES (?, ?, 'builtin', ?, 'builtin', 'builtin', ?, NULL, 1, NULL, '', ?, ?, ?, 1, ?, ?)`
         )
         .run(
           spec.id,
@@ -173,40 +234,43 @@ export class ArenaDatabase {
 
   // ---- Prompts ----
 
-  listPrompts(): PromptRecord[] {
+  listPrompts(kind?: PromptKind): PromptRecord[] {
+    const where = kind ? "WHERE p.kind = ?" : "";
+    const params = kind ? [kind] : [];
     const rows = this.db
       .prepare(
-        `SELECT p.version, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
+        `SELECT p.version, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
                 (SELECT COUNT(*) FROM strategies s WHERE s.prompt_version = p.version) AS strategy_count
          FROM prompts p
+         ${where}
          ORDER BY p.version DESC`
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapPrompt(r));
   }
 
-  getActivePrompt(): PromptRecord {
+  getActivePrompt(kind: PromptKind = "initial"): PromptRecord {
     const row = this.db
       .prepare(
-        `SELECT p.version, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
+        `SELECT p.version, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
                 (SELECT COUNT(*) FROM strategies s WHERE s.prompt_version = p.version) AS strategy_count
          FROM prompts p
-         WHERE p.is_active = 1
+         WHERE p.kind = ? AND p.is_active = 1
          ORDER BY p.version DESC
          LIMIT 1`
       )
-      .get() as Record<string, unknown> | undefined;
+      .get(kind) as Record<string, unknown> | undefined;
     if (row) return this.mapPrompt(row);
-    const list = this.listPrompts();
+    const list = this.listPrompts(kind);
     if (list.length > 0) return list[0];
     this.seedPrompts();
-    return this.listPrompts()[0];
+    return this.listPrompts(kind)[0];
   }
 
   getPrompt(version: string): PromptRecord | null {
     const row = this.db
       .prepare(
-        `SELECT p.version, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
+        `SELECT p.version, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
                 (SELECT COUNT(*) FROM strategies s WHERE s.prompt_version = p.version) AS strategy_count
          FROM prompts p
          WHERE p.version = ?`
@@ -216,11 +280,13 @@ export class ArenaDatabase {
   }
 
   createPrompt(input: {
+    kind?: PromptKind;
     title: string;
     changelog: string;
     content: string;
     activate?: boolean;
   }): PromptRecord {
+    const kind: PromptKind = input.kind === "iterate" ? "iterate" : "initial";
     const existingRows = this.db.prepare("SELECT version FROM prompts").all() as Array<{ version: string }>;
     const version = nextUniqueVersion(new Set(existingRows.map((r) => r.version)));
     const contentHash = hashCode(input.content);
@@ -228,16 +294,17 @@ export class ArenaDatabase {
     const activate = input.activate !== false;
 
     if (activate) {
-      this.db.exec("UPDATE prompts SET is_active = 0;");
+      this.db.prepare("UPDATE prompts SET is_active = 0 WHERE kind = ?").run(kind);
     }
 
     this.db
       .prepare(
-        `INSERT INTO prompts (version, title, changelog, content, content_hash, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO prompts (version, kind, title, changelog, content, content_hash, is_active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         version,
+        kind,
         input.title.trim(),
         input.changelog.trim(),
         input.content,
@@ -248,6 +315,7 @@ export class ArenaDatabase {
 
     return {
       version,
+      kind,
       title: input.title.trim(),
       changelog: input.changelog.trim(),
       content: input.content,
@@ -261,7 +329,7 @@ export class ArenaDatabase {
   activatePrompt(version: string): PromptRecord | null {
     const found = this.getPrompt(version);
     if (!found) return null;
-    this.db.exec("UPDATE prompts SET is_active = 0;");
+    this.db.prepare("UPDATE prompts SET is_active = 0 WHERE kind = ?").run(found.kind);
     this.db.prepare("UPDATE prompts SET is_active = 1 WHERE version = ?").run(version);
     return this.getPrompt(version);
   }
@@ -282,7 +350,7 @@ export class ArenaDatabase {
     const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
-        `SELECT id, name, model, author, agent_harness, prompt_version, version, description, code, code_hash, is_builtin, validation_json, created_at
+        `SELECT ${STRATEGY_SELECT}
          FROM strategies
          ${clause}
          ORDER BY is_builtin DESC, created_at DESC`
@@ -293,10 +361,7 @@ export class ArenaDatabase {
 
   getStrategy(id: string): StrategyRecord | null {
     const row = this.db
-      .prepare(
-        `SELECT id, name, model, author, agent_harness, prompt_version, version, description, code, code_hash, is_builtin, validation_json, created_at
-         FROM strategies WHERE id = ?`
-      )
+      .prepare(`SELECT ${STRATEGY_SELECT} FROM strategies WHERE id = ?`)
       .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapStrategy(row) : null;
   }
@@ -307,6 +372,9 @@ export class ArenaDatabase {
     author: string;
     agentHarness: string;
     promptVersion: string;
+    parentStrategyId?: string | null;
+    basedOnTournamentId?: string | null;
+    iterationNotes?: string;
     description: string;
     code: string;
     validation: ValidationReport;
@@ -314,7 +382,7 @@ export class ArenaDatabase {
     const cleanName = input.name.trim();
     const existingSame = this.db
       .prepare(
-        `SELECT id, name, model, author, agent_harness, prompt_version, version, description, code, code_hash, is_builtin, validation_json, created_at
+        `SELECT ${STRATEGY_SELECT}
          FROM strategies WHERE lower(name) = lower(?) AND code_hash = ? LIMIT 1`
       )
       .get(cleanName, input.validation.codeHash) as Record<string, unknown> | undefined;
@@ -322,6 +390,9 @@ export class ArenaDatabase {
     if (existingSame) {
       return { record: this.mapStrategy(existingSame), duplicate: true };
     }
+
+    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId) : null;
+    const iterationRound = parent ? parent.iterationRound + 1 : 1;
 
     const existingVersions = this.db
       .prepare("SELECT version FROM strategies WHERE lower(name) = lower(?)")
@@ -335,11 +406,14 @@ export class ArenaDatabase {
     const cleanHarness = input.agentHarness.trim() || "api";
     const cleanPromptVersion = input.promptVersion.trim();
     const cleanDesc = input.description.trim();
+    const cleanParentId = parent ? parent.id : null;
+    const cleanTourId = input.basedOnTournamentId?.trim() || null;
+    const cleanIterNotes = (input.iterationNotes || "").trim();
 
     this.db
       .prepare(
-        `INSERT INTO strategies (id, name, model, author, agent_harness, prompt_version, version, description, code, code_hash, is_builtin, validation_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        `INSERT INTO strategies (id, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
       )
       .run(
         id,
@@ -349,6 +423,10 @@ export class ArenaDatabase {
         cleanHarness,
         cleanPromptVersion,
         version,
+        cleanParentId,
+        iterationRound,
+        cleanTourId,
+        cleanIterNotes,
         cleanDesc,
         input.code,
         input.validation.codeHash,
@@ -365,6 +443,10 @@ export class ArenaDatabase {
         agentHarness: cleanHarness,
         promptVersion: cleanPromptVersion,
         version,
+        parentStrategyId: cleanParentId,
+        iterationRound,
+        basedOnTournamentId: cleanTourId,
+        iterationNotes: cleanIterNotes,
         description: cleanDesc,
         code: input.code,
         codeHash: input.validation.codeHash,
@@ -384,6 +466,7 @@ export class ArenaDatabase {
       author?: string;
       agentHarness?: string;
       description?: string;
+      iterationNotes?: string;
     }
   ): { record: StrategyRecord | null; error?: string } {
     const existing = this.getStrategy(id);
@@ -397,6 +480,7 @@ export class ArenaDatabase {
     const nextAuthor = patch.author !== undefined ? patch.author.trim() : existing.author;
     const nextHarness = patch.agentHarness !== undefined ? patch.agentHarness.trim() : existing.agentHarness;
     const nextDesc = patch.description !== undefined ? patch.description.trim() : existing.description;
+    const nextNotes = patch.iterationNotes !== undefined ? patch.iterationNotes.trim() : existing.iterationNotes;
 
     if (!nextName || nextName.length > 48) {
       return { record: null, error: "Strategy name must be 1-48 characters." };
@@ -408,10 +492,10 @@ export class ArenaDatabase {
     this.db
       .prepare(
         `UPDATE strategies
-         SET name = ?, model = ?, author = ?, agent_harness = ?, description = ?
+         SET name = ?, model = ?, author = ?, agent_harness = ?, description = ?, iteration_notes = ?
          WHERE id = ?`
       )
-      .run(nextName, nextModel, nextAuthor || "Anonymous", nextHarness || "api", nextDesc, id);
+      .run(nextName, nextModel, nextAuthor || "Anonymous", nextHarness || "api", nextDesc, nextNotes, id);
 
     return { record: this.getStrategy(id) };
   }
@@ -493,13 +577,43 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
+  listMatchesForStrategy(
+    strategyId: string,
+    tournamentId?: string,
+    limit = 200
+  ): Array<{ summary: MatchSummary; replay: MatchReplay }> {
+    const likePattern = `%"strategyId":"${strategyId}"%`;
+    const rows = tournamentId
+      ? (this.db
+          .prepare(
+            `SELECT id, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+             FROM matches
+             WHERE tournament_id = ? AND participants_json LIKE ?
+             ORDER BY created_at DESC LIMIT ?`
+          )
+          .all(tournamentId, likePattern, limit) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT id, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+             FROM matches
+             WHERE participants_json LIKE ?
+             ORDER BY created_at DESC LIMIT ?`
+          )
+          .all(likePattern, limit) as Array<Record<string, unknown>>);
+
+    return rows.map((row) => ({
+      summary: this.mapMatchSummary(row),
+      replay: JSON.parse(String(row.replay_json)) as MatchReplay
+    }));
+  }
+
   listAllMatchesForRatings(): MatchSummary[] {
     const rows = this.db
       .prepare(
         `SELECT id, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-         FROM matches ORDER BY created_at DESC LIMIT 2000`
+         FROM matches ORDER BY created_at DESC LIMIT ?`
       )
-      .all() as Array<Record<string, unknown>>;
+      .all(limitSafe(2000)) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
@@ -574,6 +688,7 @@ export class ArenaDatabase {
   private mapPrompt(r: Record<string, unknown>): PromptRecord {
     return {
       version: String(r.version),
+      kind: String(r.kind) === "iterate" ? "iterate" : "initial",
       title: String(r.title),
       changelog: String(r.changelog),
       content: String(r.content),
@@ -593,6 +708,10 @@ export class ArenaDatabase {
       agentHarness: String(r.agent_harness || "web-ui"),
       promptVersion: String(r.prompt_version || "manual"),
       version: String(r.version),
+      parentStrategyId: r.parent_strategy_id ? String(r.parent_strategy_id) : null,
+      iterationRound: Number(r.iteration_round || 1),
+      basedOnTournamentId: r.based_on_tournament_id ? String(r.based_on_tournament_id) : null,
+      iterationNotes: String(r.iteration_notes || ""),
       description: String(r.description),
       code: String(r.code),
       codeHash: String(r.code_hash),
@@ -617,4 +736,8 @@ export class ArenaDatabase {
       createdAt: String(r.created_at)
     };
   }
+}
+
+function limitSafe(n: number): number {
+  return Math.max(1, Math.min(5000, Math.floor(n)));
 }
