@@ -9,6 +9,7 @@ import type {
 import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
+import { shortStrategyName, stripVersionSuffix } from "../format";
 
 interface Props {
   variant: GameVariant;
@@ -312,17 +313,19 @@ export const TournamentTab: React.FC<Props> = ({
               {customStrategies.map((s) => {
                 const checked = selectedIds.includes(s.id);
                 return (
-                  <label key={s.id} className={`check-card ${checked ? "selected" : ""}`}>
+                  <label key={s.id} className={`check-card ${checked ? "selected" : ""}`} title={`${s.name} [${s.model}] (${s.version})`}>
                     <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
-                    <span>
-                      <strong>{s.name}</strong>{" "}
-                      <span className={`badge ${s.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
-                        R{s.iterationRound}
-                      </span>{" "}
-                      <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                        [{s.model}]
-                      </span>
-                    </span>
+                    <div className="check-card-body">
+                      <span className="check-card-name">{s.name}</span>
+                      <div className="check-card-meta">
+                        <span className={`badge ${s.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
+                          R{s.iterationRound}
+                        </span>
+                        <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                          {s.model}
+                        </span>
+                      </div>
+                    </div>
                   </label>
                 );
               })}
@@ -479,8 +482,8 @@ export const TournamentTab: React.FC<Props> = ({
                       <td className="mono">
                         <strong>{i + 1}</strong>
                       </td>
-                      <td>
-                        <strong>{r.name}</strong>{" "}
+                      <td className="name-wrap" style={{ minWidth: 165 }}>
+                        <strong title={r.name}>{r.name}</strong>{" "}
                         {!r.isBuiltin && (
                           <span className={`badge ${r.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
                             R{r.iterationRound}
@@ -549,32 +552,34 @@ export const TournamentTab: React.FC<Props> = ({
                   Head-to-Head Matrix (Row Wins-Draws-Losses vs Column)
                 </div>
                 <div className="table-wrap">
-                  <table>
+                  <table className="matrix-table">
                     <thead>
                       <tr>
-                        <th>Strategy</th>
-                        {activeTour.standings.map((col) => (
-                          <th key={col.strategyId}>{col.name}</th>
+                        <th className="matrix-row-head">Strategy</th>
+                        {activeTour.standings.map((c) => (
+                          <th key={c.strategyId} className="matrix-col-head" title={c.name}>
+                            {shortStrategyName(c.name, 16)}
+                          </th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
                       {activeTour.standings.map((row) => (
                         <tr key={row.strategyId}>
-                          <td>
+                          <td className="matrix-row-head" title={row.name}>
                             <strong>{row.name}</strong>
                           </td>
                           {activeTour.standings.map((col) => {
                             if (row.strategyId === col.strategyId) {
                               return (
-                                <td key={col.strategyId} style={{ color: "var(--ink-subtle)" }}>
+                                <td key={col.strategyId} className="matrix-cell" style={{ color: "var(--ink-subtle)" }}>
                                   —
                                 </td>
                               );
                             }
                             const cell = activeTour.matrix[row.strategyId]?.[col.strategyId];
                             return (
-                              <td key={col.strategyId} className="mono">
+                              <td key={col.strategyId} className="mono matrix-cell">
                                 {cell ? `${cell.wins}-${cell.draws}-${cell.losses}` : "0-0-0"}
                               </td>
                             );
@@ -598,30 +603,41 @@ export const TournamentTab: React.FC<Props> = ({
                   Click any match to open 2D Replay ({activeMatches.length})
                 </div>
                 <div className="event-feed" style={{ maxHeight: 260 }}>
-                  {activeMatches.map((m) => (
-                    <div
-                      key={m.id}
-                      className="event-row row"
-                      style={{ justifyContent: "space-between" }}
-                    >
-                      <div>
-                        <strong>{m.participants.map((p) => p.name).join(" vs ")}</strong>
-                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
-                          seed #{m.seed} · {m.outcome === "win" ? `Won by ${m.winnerName}` : "Draw"}
-                        </div>
-                      </div>
-                      <a
-                        className="btn btn-sm"
-                        href={gamePath(m.gameVariant || variant, `matches/${m.id}`)}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          navigateTo(gamePath(m.gameVariant || variant, `matches/${m.id}`));
-                        }}
+                  {activeMatches.map((m) => {
+                    const cleanWin = stripVersionSuffix(m.winnerName);
+                    return (
+                      <div
+                        key={m.id}
+                        className="event-row row"
+                        style={{ justifyContent: "space-between", flexWrap: "nowrap", gap: 8 }}
                       >
-                        Replay
-                      </a>
-                    </div>
-                  ))}
+                        <div className="matchup-stack" style={{ flex: 1 }}>
+                          <div className="matchup-line" title={m.participants.map((p) => p.name).join(" vs ")}>
+                            {m.participants.map((p, idx) => (
+                              <React.Fragment key={p.seat}>
+                                {idx > 0 && <span className="matchup-vs">vs</span>}
+                                <span>{p.name}</span>
+                              </React.Fragment>
+                            ))}
+                          </div>
+                          <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
+                            seed #{m.seed} · {m.outcome === "win" ? `Won by ${cleanWin}` : "Draw"}
+                          </div>
+                        </div>
+                        <a
+                          className="btn btn-sm"
+                          style={{ flexShrink: 0 }}
+                          href={gamePath(m.gameVariant || variant, `matches/${m.id}`)}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            navigateTo(gamePath(m.gameVariant || variant, `matches/${m.id}`));
+                          }}
+                        >
+                          Replay
+                        </a>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}

@@ -1,4 +1,5 @@
 import type { MatchReplay, TacticalEvent, TacticalReplayFrame } from "../../../src/shared/types";
+import { fitCanvasText } from "../format";
 
 export type ViewMode = "god" | "team0" | "team1";
 
@@ -735,13 +736,18 @@ export function renderTacticalFrame(
     }
   }
 
-  // 15. Winner overlay banner at match end
+  // 15. Winner overlay banner at match end (dynamically sized to text width so long names never overflow)
   if (idx0 >= frames.length - 1) {
     const winner = replay.winnerSeat !== null ? replay.participants[replay.winnerSeat] : null;
-    const text = winner
+    const rawText = winner
       ? `WINNER: ${winner.name} (${winner.seat === 0 ? "Red" : "Blue"} Squad)`
       : "DRAW — TIME LIMIT REACHED";
-    const bw = options.compact ? 340 : 450;
+    ctx.font = `700 ${options.compact ? 12 : 14}px Inter, sans-serif`;
+    ctx.textAlign = "center";
+    const maxBannerW = width - 48;
+    const fittedText = fitCanvasText(ctx, rawText, maxBannerW - 36);
+    const minW = options.compact ? 280 : 360;
+    const bw = Math.max(minW, Math.min(maxBannerW, Math.ceil(ctx.measureText(fittedText).width) + 36));
     ctx.fillStyle = "rgba(12, 15, 20, 0.88)";
     ctx.beginPath();
     ctx.roundRect(width / 2 - bw / 2, 14, bw, 36, 8);
@@ -750,9 +756,7 @@ export function renderTacticalFrame(
     ctx.lineWidth = 2;
     ctx.stroke();
     ctx.fillStyle = "#ffffff";
-    ctx.font = `700 ${options.compact ? 12 : 14}px Inter, sans-serif`;
-    ctx.textAlign = "center";
-    ctx.fillText(text, width / 2, 37);
+    ctx.fillText(fittedText, width / 2, 37);
   }
 }
 

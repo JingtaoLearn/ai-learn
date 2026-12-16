@@ -293,7 +293,9 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
           return (
             <div key={p.seat} className={`tank-pill ${aliveCnt === 0 ? "dead" : ""}`}>
               <span className="color-dot" style={{ background: p.color }} />
-              <strong>{p.name}</strong>
+              <span className="tank-pill-name" title={p.name}>
+                {p.name}
+              </span>
               <span className="badge badge-green mono">
                 {aliveCnt}/2 · {totalHp} HP
               </span>
@@ -488,8 +490,8 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
               <div className="warroom-side-stack">
                 <div className="warroom-pane">
                   <div className="warroom-pane-title" style={{ borderLeft: "3px solid #e27d5a" }}>
-                    <span>🔴 红队迷雾视角 · {redName}</span>
-                    <span className="mono">地图探索 {exploredPct0}%</span>
+                    <span title={`红队迷雾视角 · ${redName}`}>🔴 红队 · {redName}</span>
+                    <span className="mono">探索 {exploredPct0}%</span>
                   </div>
                   <div className="warroom-canvas-box">
                     <canvas ref={modalTeam0Ref} className="warroom-canvas" />
@@ -498,8 +500,8 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
 
                 <div className="warroom-pane">
                   <div className="warroom-pane-title" style={{ borderLeft: "3px solid #4b9ec9" }}>
-                    <span>🔵 蓝队迷雾视角 · {blueName}</span>
-                    <span className="mono">地图探索 {exploredPct1}%</span>
+                    <span title={`蓝队迷雾视角 · ${blueName}`}>🔵 蓝队 · {blueName}</span>
+                    <span className="mono">探索 {exploredPct1}%</span>
                   </div>
                   <div className="warroom-canvas-box">
                     <canvas ref={modalTeam1Ref} className="warroom-canvas" />

@@ -3,6 +3,7 @@ import type { GameVariant, MatchReplay, MatchSummary, StrategyRecord } from "../
 import { getGameVariantMeta } from "../../../src/shared/variants";
 import { api } from "../api";
 import { gamePath, navigateTo } from "../router";
+import { stripVersionSuffix } from "../format";
 import { ArenaCanvas } from "./ArenaCanvas";
 import { TacticalCanvas } from "./TacticalCanvas";
 
@@ -240,37 +241,52 @@ export const ArenaTab: React.FC<Props> = ({
                 </tr>
               </thead>
               <tbody>
-                {matches.slice(0, 18).map((m) => (
-                  <tr key={m.id}>
-                    <td>
-                      <div style={{ fontWeight: 600 }}>
-                        {m.participants.map((p) => p.name).join(" vs ")}
-                      </div>
-                      <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
-                        seed #{m.seed} · {m.totalTicks} ticks · {m.durationMs}ms
-                      </div>
-                    </td>
-                    <td>
-                      {m.outcome === "win" ? (
-                        <span className="badge badge-green">{m.winnerName}</span>
-                      ) : (
-                        <span className="badge badge-amber">Draw</span>
-                      )}
-                    </td>
-                    <td>
-                      <a
-                        className="btn btn-sm"
-                        href={gamePath(m.gameVariant, `matches/${m.id}`)}
-                        onClick={(e) => {
-                          e.preventDefault();
-                          navigateTo(gamePath(m.gameVariant, `matches/${m.id}`));
-                        }}
-                      >
-                        Watch
-                      </a>
-                    </td>
-                  </tr>
-                ))}
+                {matches.slice(0, 18).map((m) => {
+                  const cleanWinner = stripVersionSuffix(m.winnerName);
+                  return (
+                    <tr key={m.id}>
+                      <td>
+                        <div className="matchup-stack">
+                          <div
+                            className="matchup-line"
+                            title={m.participants.map((p) => p.name).join(" vs ")}
+                          >
+                            {m.participants.map((p, idx) => (
+                              <React.Fragment key={p.seat}>
+                                {idx > 0 && <span className="matchup-vs">vs</span>}
+                                <span>{p.name}</span>
+                              </React.Fragment>
+                            ))}
+                          </div>
+                          <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
+                            seed #{m.seed} · {m.totalTicks} ticks · {m.durationMs}ms
+                          </div>
+                        </div>
+                      </td>
+                      <td>
+                        {m.outcome === "win" ? (
+                          <span className="badge badge-green badge-trunc" title={m.winnerName || cleanWinner}>
+                            {cleanWinner}
+                          </span>
+                        ) : (
+                          <span className="badge badge-amber">Draw</span>
+                        )}
+                      </td>
+                      <td>
+                        <a
+                          className="btn btn-sm"
+                          href={gamePath(m.gameVariant, `matches/${m.id}`)}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            navigateTo(gamePath(m.gameVariant, `matches/${m.id}`));
+                          }}
+                        >
+                          Watch
+                        </a>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

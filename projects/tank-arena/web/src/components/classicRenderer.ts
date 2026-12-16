@@ -1,4 +1,5 @@
 import type { MatchReplay } from "../../../src/shared/types";
+import { fitCanvasText, shortStrategyName } from "../format";
 
 export interface ClassicRenderOptions {
   showTrails: boolean;
@@ -358,11 +359,18 @@ export function renderClassicFrame(
 
     ctx.restore();
 
-    // Name tag above tank
-    ctx.fillStyle = "rgba(245, 243, 235, 0.92)";
-    ctx.font = "700 11px Inter, sans-serif";
+    // Name tag above tank (clean pill backdrop + auto-fitted short name so long names never collide)
+    const rawName = part?.name || `Tank ${t0.id}`;
+    const displayTag = shortStrategyName(rawName, 18);
+    ctx.font = "700 10.5px Inter, sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText(part?.name || `Tank ${t0.id}`, x, y - r - 9);
+    const tagW = Math.min(130, ctx.measureText(displayTag).width + 10);
+    ctx.fillStyle = "rgba(12, 15, 20, 0.72)";
+    ctx.beginPath();
+    ctx.roundRect(x - tagW / 2, y - r - 20, tagW, 14, 4);
+    ctx.fill();
+    ctx.fillStyle = "rgba(245, 243, 235, 0.96)";
+    ctx.fillText(fitCanvasText(ctx, displayTag, tagW - 8), x, y - r - 9.5);
   }
 
   // 6. Glowing Shells
@@ -435,22 +443,25 @@ export function renderClassicFrame(
     }
   }
 
-  // 8. Final frame winner banner
+  // 8. Final frame winner banner (dynamically sized to text width so long names never overflow)
   if (idx0 >= frames.length - 1) {
     const winner = replay.winnerSeat !== null ? replay.participants[replay.winnerSeat] : null;
-    const bannerText = winner
+    const rawBanner = winner
       ? `WINNER: ${winner.name} (${winner.model || "bot"})`
       : "DRAW — ROUND LIMIT REACHED";
+    ctx.font = "700 14px Inter, sans-serif";
+    ctx.textAlign = "center";
+    const maxBannerW = width - 48;
+    const fittedText = fitCanvasText(ctx, rawBanner, maxBannerW - 36);
+    const bw = Math.max(320, Math.min(maxBannerW, Math.ceil(ctx.measureText(fittedText).width) + 38));
     ctx.fillStyle = "rgba(12, 15, 20, 0.88)";
     ctx.beginPath();
-    ctx.roundRect(width / 2 - 210, 14, 420, 38, 8);
+    ctx.roundRect(width / 2 - bw / 2, 14, bw, 38, 8);
     ctx.fill();
     ctx.strokeStyle = winner ? winner.color : "#b7b2a6";
     ctx.lineWidth = 2;
     ctx.stroke();
     ctx.fillStyle = "#ffffff";
-    ctx.font = "700 14px Inter, sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText(bannerText, width / 2, 38);
+    ctx.fillText(fittedText, width / 2, 38);
   }
 }
