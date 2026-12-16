@@ -453,9 +453,109 @@ export interface ValidationReport {
   };
 }
 
+export const DEFAULT_ENV_ID = "public";
+
+export interface EnvironmentRecord {
+  id: string;
+  label: string;
+  blindMode: boolean;
+  createdAt: string;
+}
+
+export interface StrategyTelemetry {
+  costUsd?: number | null;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  cacheReadTokens?: number | null;
+  reasoningTokens?: number | null;
+  cacheHitRate?: number | null;
+  reasoningEffort?: string | null;
+  effortsObserved?: string[];
+  buildDurationSec?: number | null;
+}
+
+export type EvalCli = "claude" | "codex" | "copilot" | "pi";
+
+export interface EvalCompetitorSpec {
+  key: string;
+  cli: EvalCli;
+  model: string;
+  reasoningEffort?: string;
+  label?: string;
+}
+
+export type EvalRunStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type EvalTaskStatus =
+  | "queued"
+  | "coding"
+  | "submitted"
+  | "failed"
+  | "cancelled";
+
+export interface EvalCompetitorRoundState {
+  round: number;
+  competitorKey: string;
+  cli: EvalCli;
+  model: string;
+  reasoningEffort: string;
+  strategyName: string;
+  status: EvalTaskStatus;
+  strategyId: string | null;
+  parentStrategyId: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  durationSec: number | null;
+  costUsd: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheHitRate: number | null;
+  effortsObserved: string[];
+  summary: string;
+  error: string | null;
+}
+
+export interface EvalRoundSummary {
+  round: number;
+  status: "pending" | "coding" | "tournament" | "completed" | "failed" | "cancelled";
+  tournamentId: string | null;
+  tournamentName: string | null;
+  startedAt: string | null;
+  finishedAt: string | null;
+  tasks: EvalCompetitorRoundState[];
+}
+
+export interface EvalExperimentRecord {
+  id: string;
+  envId: string;
+  gameVariant: GameVariant;
+  name: string;
+  status: EvalRunStatus;
+  totalRounds: number;
+  currentRound: number;
+  seedCount: number;
+  swapSeats: boolean;
+  concurrency: number;
+  timeoutSec: number;
+  maxTotalCostUsd: number;
+  competitors: EvalCompetitorSpec[];
+  rounds: EvalRoundSummary[];
+  totalCostUsd: number;
+  runnerId: string | null;
+  errorMessage: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type PromptKind = "initial" | "iterate";
 
 export interface PromptRecord {
+  envId: string;
   version: string;
   gameVariant: GameVariant;
   kind: PromptKind;
@@ -470,6 +570,7 @@ export interface PromptRecord {
 
 export interface StrategyRecord {
   id: string;
+  envId: string;
   gameVariant: GameVariant;
   name: string;
   model: string;
@@ -486,6 +587,7 @@ export interface StrategyRecord {
   codeHash: string;
   isBuiltin: boolean;
   validation: ValidationReport;
+  telemetry?: StrategyTelemetry | null;
   createdAt: string;
 }
 
@@ -617,6 +719,7 @@ export interface SparringReport {
 
 export interface MatchSummary {
   id: string;
+  envId: string;
   gameVariant: GameVariant;
   tournamentId: string | null;
   seed: number;
@@ -691,6 +794,7 @@ export interface ComputeStatusResponse {
 
 export interface TournamentSummary {
   id: string;
+  envId: string;
   gameVariant: GameVariant;
   name: string;
   mode: "1v1" | "ffa";

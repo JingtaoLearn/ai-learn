@@ -118,6 +118,7 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
 
     const mkStrat = (spec: (typeof BUILTIN_TACTICAL_STRATEGIES)[number]) => ({
       id: spec.id,
+      envId: "public",
       gameVariant: "tactical-fog" as const,
       name: spec.name,
       model: "builtin",

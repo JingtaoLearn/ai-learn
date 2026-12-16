@@ -48,6 +48,7 @@ export async function runSparring(
 
   const candidateRecord: StrategyRecord = {
     id: "sparring-candidate",
+    envId: opponents[0]?.envId || "public",
     gameVariant: variant,
     name: "Candidate",
     model: "draft",

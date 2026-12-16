@@ -28,7 +28,7 @@ describe("Tank Arena REST API", () => {
     expect(llms.statusCode).toBe(200);
     expect(llms.headers["content-type"]).toContain("text/plain");
     expect(llms.body).toContain(activePromptVersion);
-    expect(llms.body).toContain("/api/strategies/sparring");
+    expect(llms.body).toContain("/api/env/public/strategies/sparring");
 
     const latest = await app.inject({ method: "GET", url: "/api/prompts/latest" });
     expect(latest.statusCode).toBe(200);
