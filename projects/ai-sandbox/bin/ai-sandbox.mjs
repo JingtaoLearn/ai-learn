@@ -27,7 +27,7 @@ RUN OPTIONS (identical across all 4 CLIs):
   -p, --prompt <text>       Run single-shot headless prompt (omit for interactive TTY session)
   --network <mode>          open (default) | llm-only (no internet, LLM proxy only)
   --wire-api <mode>         auto (default) | responses | completions | messages
-  --reasoning-effort <lvl>  Optional reasoning effort (low|medium|high|xhigh)
+  --reasoning-effort <lvl>  Optional reasoning effort (none|minimal|low|medium|high|xhigh|max)
   --tag <tags>              Comma-separated LiteLLM spend tags (e.g. tank-arena,round-1)
   --memory <limit>          Container memory limit (default: 2g)
   --cpus <limit>            Container CPU limit (default: 2)
