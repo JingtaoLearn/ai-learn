@@ -1,0 +1,272 @@
+export interface WallSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface ArenaRules {
+  dt: number;
+  maxTicks: number;
+  tankRadius: number;
+  tankSpeed: number;
+  reverseScale: number;
+  turnSpeed: number;
+  shellRadius: number;
+  shellSpeed: number;
+  maxBounces: number;
+  shellTtl: number;
+  fireCooldown: number;
+  maxActiveShells: number;
+  selfDamageGrace: number;
+  wallThickness: number;
+}
+
+export interface ArenaLayout {
+  seed: number;
+  width: number;
+  height: number;
+  cols: number;
+  rows: number;
+  cellSize: number;
+  walls: WallSegment[];
+}
+
+export interface TankSnapshot {
+  id: number;
+  strategyId: string;
+  name: string;
+  color: string;
+  x: number;
+  y: number;
+  angle: number;
+  radius: number;
+  alive: boolean;
+  cooldown: number;
+  activeShells: number;
+  maxShells: number;
+  kills: number;
+  faults: number;
+}
+
+export interface ShellSnapshot {
+  id: number;
+  ownerId: number;
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  bouncesLeft: number;
+  bouncesUsed: number;
+  ttl: number;
+  age: number;
+}
+
+/**
+ * Unified read-only state snapshot passed to every strategy's `decide(state, memory)`.
+ */
+export interface StrategyState {
+  tick: number;
+  dt: number;
+  time: number;
+  me: {
+    id: number;
+    name: string;
+    x: number;
+    y: number;
+    angle: number;
+    radius: number;
+    alive: boolean;
+    cooldown: number;
+    activeShells: number;
+    maxShells: number;
+  };
+  enemies: Array<{
+    id: number;
+    name: string;
+    x: number;
+    y: number;
+    angle: number;
+    radius: number;
+    alive: boolean;
+    cooldown: number;
+  }>;
+  shells: Array<{
+    id: number;
+    ownerId: number;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    bouncesLeft: number;
+    ttl: number;
+  }>;
+  arena: {
+    width: number;
+    height: number;
+    cols: number;
+    rows: number;
+    cellSize: number;
+    walls: WallSegment[];
+  };
+  rules: {
+    tankSpeed: number;
+    reverseScale: number;
+    turnSpeed: number;
+    shellSpeed: number;
+    maxBounces: number;
+    shellTtl: number;
+    fireCooldown: number;
+    selfDamageGrace: number;
+  };
+}
+
+/**
+ * Unified action returned by `decide(state, memory)` each tick.
+ */
+export interface StrategyAction {
+  drive: number;
+  turn: number;
+  fire: boolean;
+}
+
+export type MatchEvent =
+  | { type: "fire"; tick: number; tankId: number; shellId: number; x: number; y: number }
+  | { type: "bounce"; tick: number; shellId: number; ownerId: number; x: number; y: number; bouncesLeft: number }
+  | { type: "kill"; tick: number; killerId: number; victimId: number; x: number; y: number; selfKill: boolean; ricochet: boolean }
+  | { type: "fault"; tick: number; tankId: number; reason: string; disqualified: boolean };
+
+export interface ReplayFrame {
+  tick: number;
+  tanks: Array<{
+    id: number;
+    x: number;
+    y: number;
+    angle: number;
+    alive: boolean;
+    cooldown: number;
+  }>;
+  shells: Array<{
+    id: number;
+    ownerId: number;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    bouncesLeft: number;
+  }>;
+  events: MatchEvent[];
+}
+
+export interface MatchParticipant {
+  seat: number;
+  strategyId: string;
+  name: string;
+  version: number;
+  color: string;
+  alive: boolean;
+  kills: number;
+  faults: number;
+  avgTickMs: number;
+  maxTickMs: number;
+  disqualifiedReason?: string;
+}
+
+export interface MatchReplay {
+  seed: number;
+  arena: ArenaLayout;
+  rules: ArenaRules;
+  participants: MatchParticipant[];
+  frames: ReplayFrame[];
+  winnerSeat: number | null;
+  winnerStrategyId: string | null;
+  outcome: "win" | "draw";
+  totalTicks: number;
+}
+
+export interface ValidationStage {
+  stage: "static_security" | "interface_contract" | "smoke_simulation" | "latency_budget";
+  label: string;
+  passed: boolean;
+  message: string;
+  details?: string[];
+}
+
+export interface ValidationReport {
+  valid: boolean;
+  codeHash: string;
+  byteLength: number;
+  stages: ValidationStage[];
+  metrics: {
+    ticksSimulated: number;
+    avgTickMs: number;
+    maxTickMs: number;
+    fireCount: number;
+    moveCount: number;
+    sampleActions: StrategyAction[];
+  };
+}
+
+export interface StrategyRecord {
+  id: string;
+  name: string;
+  author: string;
+  version: number;
+  description: string;
+  code: string;
+  codeHash: string;
+  isBuiltin: boolean;
+  validation: ValidationReport;
+  createdAt: string;
+}
+
+export interface MatchSummary {
+  id: string;
+  tournamentId: string | null;
+  seed: number;
+  mode: string;
+  participants: MatchParticipant[];
+  winnerStrategyId: string | null;
+  winnerName: string | null;
+  outcome: "win" | "draw";
+  totalTicks: number;
+  durationMs: number;
+  createdAt: string;
+}
+
+export interface RatingEntry {
+  strategyId: string;
+  name: string;
+  version: number;
+  isBuiltin: boolean;
+  rating: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  games: number;
+  winRate: number;
+  kills: number;
+  faults: number;
+}
+
+export interface HeadToHeadCell {
+  wins: number;
+  draws: number;
+  losses: number;
+  games: number;
+}
+
+export interface TournamentSummary {
+  id: string;
+  name: string;
+  mode: "1v1" | "ffa";
+  strategyIds: string[];
+  seeds: number[];
+  swapSeats: boolean;
+  status: "completed" | "running" | "failed";
+  totalMatches: number;
+  standings: RatingEntry[];
+  matrix: Record<string, Record<string, HeadToHeadCell>>;
+  matchIds: string[];
+  createdAt: string;
+}

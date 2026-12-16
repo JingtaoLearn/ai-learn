@@ -1,0 +1,25 @@
+services:
+  tank-arena:
+    build: .
+    container_name: tank-arena-app
+    restart: always
+    environment:
+      - VIRTUAL_HOST=tank.${S_DOMAIN}
+      - VIRTUAL_PORT=3000
+      - LETSENCRYPT_HOST=tank.${S_DOMAIN}
+      - LETSENCRYPT_EMAIL=${S_EMAIL}
+      - PORT=3000
+      - DB_PATH=/data/tank-arena.db
+    volumes:
+      - tank-arena-data:/data
+    expose:
+      - "3000"
+    networks:
+      - nginx-proxy
+
+volumes:
+  tank-arena-data:
+
+networks:
+  nginx-proxy:
+    external: true
