@@ -195,18 +195,34 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // ---- Strategies: Validate, Sparring, CRUD ----
 
-  app.get<{ Querystring: { promptVersion?: string; model?: string } }>("/api/strategies", async (req) => ({
-    strategies: db.listStrategies({
-      promptVersion: req.query.promptVersion?.trim() || undefined,
-      model: req.query.model?.trim() || undefined
-    })
-  }));
+  app.get<{ Querystring: { promptVersion?: string; model?: string; includeCode?: string } }>(
+    "/api/strategies",
+    async (req) => {
+      const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
+      const rows = db.listStrategies({
+        promptVersion: req.query.promptVersion?.trim() || undefined,
+        model: req.query.model?.trim() || undefined
+      });
+      // Built-in strategies remain readable as Round 1 reference; custom competitors' source code
+      // is hidden from list responses by default so AI agents cannot peek at rivals' code.
+      const strategies = includeCode
+        ? rows
+        : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
+      return { strategies };
+    }
+  );
 
-  app.get<{ Params: { id: string } }>("/api/strategies/:id", async (req, reply) => {
-    const strategy = db.getStrategy(req.params.id);
-    if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
-    return { strategy };
-  });
+  app.get<{ Params: { id: string }; Querystring: { includeCode?: string } }>(
+    "/api/strategies/:id",
+    async (req, reply) => {
+      const strategy = db.getStrategy(req.params.id);
+      if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
+      const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
+      return {
+        strategy: strategy.isBuiltin || includeCode ? strategy : { ...strategy, code: "" }
+      };
+    }
+  );
 
   app.get<{ Params: { id: string }; Querystring: { tournamentId?: string } }>(
     "/api/strategies/:id/analysis",

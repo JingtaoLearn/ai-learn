@@ -107,8 +107,10 @@ export const api = {
     const qs = q.toString();
     return request<{ strategies: StrategyRecord[] }>(`/api/strategies${qs ? `?${qs}` : ""}`);
   },
-  getStrategy: (id: string) =>
-    request<{ strategy: StrategyRecord }>(`/api/strategies/${encodeURIComponent(id)}`),
+  getStrategy: (id: string, includeCode = true) =>
+    request<{ strategy: StrategyRecord }>(
+      `/api/strategies/${encodeURIComponent(id)}${includeCode ? "?includeCode=1" : ""}`
+    ),
   getStrategyAnalysis: (id: string, tournamentId?: string) => {
     const qs = tournamentId ? `?tournamentId=${encodeURIComponent(tournamentId)}` : "";
     return request<{ analysis: StrategyAnalysisReport; iterateBootstrapPrompt: string }>(

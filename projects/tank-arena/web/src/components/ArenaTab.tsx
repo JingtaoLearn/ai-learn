@@ -32,6 +32,16 @@ export const ArenaTab: React.FC<Props> = ({
 
   useEffect(() => {
     if (strategies.length >= 2 && seats.length === 0) {
+      const custom = strategies.filter((s) => !s.isBuiltin);
+      if (custom.length >= 2) {
+        setSeats([
+          custom[0].id,
+          custom[1].id,
+          custom[2]?.id || strategies[0].id,
+          custom[3]?.id || strategies[1].id
+        ]);
+        return;
+      }
       const sniper = strategies.find((s) => s.name === "RicochetSniper");
       const dodger = strategies.find((s) => s.name === "PhantomDodger");
       const chaser = strategies.find((s) => s.name === "ChaserBot");

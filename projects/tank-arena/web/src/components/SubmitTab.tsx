@@ -66,8 +66,9 @@ export const SubmitTab: React.FC<Props> = ({
 
   useEffect(() => {
     if (!initialStrategyId || strategies.length === 0) return;
-    const found = strategies.find((s) => s.id === initialStrategyId);
-    if (found) {
+    let cancelled = false;
+    const applyLoaded = (found: StrategyRecord) => {
+      if (cancelled) return;
       setName(found.name);
       setModel(found.model);
       setAuthor(found.author);
@@ -81,9 +82,24 @@ export const SubmitTab: React.FC<Props> = ({
       setReport(found.validation);
       setStatusMsg({
         kind: "info",
-        text: `Loaded ${found.name} (${found.version}) · model=${found.model} · prompt=${found.promptVersion}`
+        text: `Loaded ${found.name} R${found.iterationRound} (${found.version}) · model=${found.model} · prompt=${found.promptVersion}`
       });
+    };
+
+    const cached = strategies.find((s) => s.id === initialStrategyId);
+    if (cached && cached.code) {
+      applyLoaded(cached);
+    } else {
+      api
+        .getStrategy(initialStrategyId, true)
+        .then((res) => applyLoaded(res.strategy))
+        .catch(() => {
+          if (cached) applyLoaded(cached);
+        });
     }
+    return () => {
+      cancelled = true;
+    };
   }, [initialStrategyId, strategies]);
 
   const handleValidateOnly = async () => {
@@ -174,7 +190,38 @@ export const SubmitTab: React.FC<Props> = ({
       setCopiedKey("boot");
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the agent instructions." });
+      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 1 prompt." });
+    }
+  };
+
+  const handleCopyIterateTop = async () => {
+    const customList = strategies.filter((s) => !s.isBuiltin);
+    const target =
+      (initialStrategyId ? customList.find((s) => s.id === initialStrategyId) : null) ||
+      (parentStrategyId ? customList.find((s) => s.id === parentStrategyId) : null) ||
+      customList[0];
+    if (!target) {
+      setStatusMsg({
+        kind: "info",
+        text: "Submit at least one Round 1 strategy first, or open /prompts to view /llms-iterate.txt."
+      });
+      return;
+    }
+    const text = buildClientIteratePrompt(
+      target.id,
+      target.name,
+      basedOnTournamentId || tournaments[0]?.id || undefined
+    );
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey("boot-r2");
+      setStatusMsg({
+        kind: "info",
+        text: `Copied Round 2+ Iterate prompt targeting "${target.name}" R${target.iterationRound}. You can also copy per-strategy prompts in the table below or on /prompts.`
+      });
+      window.setTimeout(() => setCopiedKey(null), 2000);
+    } catch {
+      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 2+ prompt." });
     }
   };
 
@@ -257,7 +304,10 @@ export const SubmitTab: React.FC<Props> = ({
                 Test Invalid Sample
               </button>
               <button className="btn btn-secondary btn-sm" onClick={handleCopyBootstrap}>
-                {copiedKey === "boot" ? "Copied Agent Prompt!" : "Copy Agent Entry Prompt"}
+                {copiedKey === "boot" ? "Copied R1!" : "Copy R1 Prompt (Initial)"}
+              </button>
+              <button className="btn btn-secondary btn-sm" onClick={handleCopyIterateTop}>
+                {copiedKey === "boot-r2" ? "Copied R2+!" : "Copy R2+ Prompt (Iterate)"}
               </button>
             </div>
           </div>

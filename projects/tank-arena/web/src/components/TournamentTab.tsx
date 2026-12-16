@@ -37,11 +37,27 @@ export const TournamentTab: React.FC<Props> = ({
   const [activeTour, setActiveTour] = useState<TournamentSummary | null>(null);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
 
+  const [selectionInitialized, setSelectionInitialized] = useState(false);
+  const [showBuiltins, setShowBuiltins] = useState(false);
+
+  const customStrategies = strategies.filter((s) => !s.isBuiltin);
+  const builtinStrategies = strategies.filter((s) => s.isBuiltin);
+
   useEffect(() => {
-    if (strategies.length >= 2 && selectedIds.length === 0) {
+    if (selectionInitialized || strategies.length < 2) return;
+    setSelectionInitialized(true);
+    if (customStrategies.length >= 2) {
+      // Never auto-select built-ins once real submitted strategies exist
+      setSelectedIds(customStrategies.slice(0, 8).map((s) => s.id));
+    } else if (customStrategies.length === 1) {
+      const sniper = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
+      setSelectedIds(sniper ? [customStrategies[0].id, sniper.id] : [customStrategies[0].id]);
+      setShowBuiltins(true);
+    } else {
       setSelectedIds(strategies.slice(0, Math.min(4, strategies.length)).map((s) => s.id));
+      setShowBuiltins(true);
     }
-  }, [strategies, selectedIds.length]);
+  }, [strategies, customStrategies, builtinStrategies, selectionInitialized]);
 
   // Initial load or route change for /tournaments/:id
   useEffect(() => {
@@ -205,23 +221,99 @@ export const TournamentTab: React.FC<Props> = ({
         {error && <div className="alert alert-err">{error}</div>}
 
         <div className="field">
-          <label>Select Competitors ({selectedIds.length} selected)</label>
-          <div className="checklist-grid">
-            {strategies.map((s) => {
-              const checked = selectedIds.includes(s.id);
-              return (
-                <label key={s.id} className={`check-card ${checked ? "selected" : ""}`}>
-                  <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
-                  <span>
-                    <strong>{s.name}</strong>{" "}
-                    <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                      [{s.model}]
-                    </span>
-                  </span>
-                </label>
-              );
-            })}
+          <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+            <label style={{ margin: 0 }}>
+              Submitted AI Strategies ({selectedIds.length} selected)
+            </label>
+            <div className="row" style={{ gap: 6 }}>
+              {customStrategies.length > 0 && (
+                <>
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={() => setSelectedIds(customStrategies.slice(0, 8).map((s) => s.id))}
+                  >
+                    Select All Custom ({Math.min(8, customStrategies.length)})
+                  </button>
+                  <button
+                    className="btn btn-sm"
+                    type="button"
+                    onClick={() => {
+                      const latestByName = new Map<string, StrategyRecord>();
+                      for (const s of customStrategies) {
+                        const key = s.name.toLowerCase();
+                        const prev = latestByName.get(key);
+                        if (!prev || s.iterationRound > prev.iterationRound || s.version > prev.version) {
+                          latestByName.set(key, s);
+                        }
+                      }
+                      setSelectedIds(Array.from(latestByName.values()).slice(0, 8).map((s) => s.id));
+                    }}
+                  >
+                    Latest Version Each
+                  </button>
+                </>
+              )}
+              <button className="btn btn-sm" type="button" onClick={() => setSelectedIds([])}>
+                Clear
+              </button>
+              <button
+                className="btn btn-sm"
+                type="button"
+                onClick={() => setShowBuiltins((v) => !v)}
+              >
+                {showBuiltins ? "Hide Built-ins" : `Show Built-ins (${builtinStrategies.length})`}
+              </button>
+            </div>
           </div>
+
+          {customStrategies.length === 0 ? (
+            <p style={{ margin: "4px 0 8px", fontSize: 12.5, color: "var(--ink-muted)" }}>
+              No custom AI strategies submitted yet. Built-in baselines are shown below.
+            </p>
+          ) : (
+            <div className="checklist-grid">
+              {customStrategies.map((s) => {
+                const checked = selectedIds.includes(s.id);
+                return (
+                  <label key={s.id} className={`check-card ${checked ? "selected" : ""}`}>
+                    <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
+                    <span>
+                      <strong>{s.name}</strong>{" "}
+                      <span className={`badge ${s.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
+                        R{s.iterationRound}
+                      </span>{" "}
+                      <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                        [{s.model}]
+                      </span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          )}
+
+          {showBuiltins && builtinStrategies.length > 0 && (
+            <div style={{ marginTop: 8 }}>
+              <label style={{ display: "block", marginBottom: 6 }}>
+                Built-in Baselines (Optional — unchecked by default)
+              </label>
+              <div className="checklist-grid" style={{ marginBottom: 0 }}>
+                {builtinStrategies.map((s) => {
+                  const checked = selectedIds.includes(s.id);
+                  return (
+                    <label key={s.id} className={`check-card ${checked ? "selected" : ""}`}>
+                      <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
+                      <span>
+                        <strong>{s.name}</strong>{" "}
+                        <span className="badge badge-blue">Built-in</span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         <div className="row" style={{ marginBottom: 4 }}>
