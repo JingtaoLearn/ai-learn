@@ -114,6 +114,8 @@ export async function runMatch(
       strategyId: strategies[i].id,
       name: strategies[i].name,
       version: strategies[i].version,
+      model: strategies[i].model,
+      promptVersion: strategies[i].promptVersion,
       color: t.color,
       alive: t.alive,
       kills: t.kills,

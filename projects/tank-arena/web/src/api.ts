@@ -3,7 +3,9 @@ import type {
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
+  PromptRecord,
   RatingEntry,
+  SparringReport,
   StrategyRecord,
   TournamentSummary,
   ValidationReport
@@ -11,6 +13,10 @@ import type {
 
 export interface ApiSpec {
   version: string;
+  versionFormat: string;
+  activePromptVersion: string;
+  llmsTxtUrl: string;
+  bootstrapPrompt: string;
   requiredFunction: string;
   optionalFunction: string;
   limits: {
@@ -22,6 +28,19 @@ export interface ApiSpec {
   rules: ArenaRules;
   starterTemplate: string;
   aiPrompt: string;
+}
+
+export interface SubmissionReceipt {
+  id: string;
+  name: string;
+  version: string;
+  model: string;
+  author: string;
+  agentHarness: string;
+  promptVersion: string;
+  avgTickMs: number;
+  maxTickMs: number;
+  viewUrl: string;
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -48,16 +67,72 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSpec: () => request<ApiSpec>("/api/spec"),
-  listStrategies: () => request<{ strategies: StrategyRecord[] }>("/api/strategies"),
+  listPrompts: () =>
+    request<{
+      activeVersion: string;
+      llmsTxtUrl: string;
+      bootstrapPrompt: string;
+      prompts: PromptRecord[];
+    }>("/api/prompts"),
+  createPrompt: (input: { title: string; changelog: string; content: string; activate?: boolean }) =>
+    request<{ prompt: PromptRecord }>("/api/prompts", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  activatePrompt: (version: string) =>
+    request<{ prompt: PromptRecord }>(`/api/prompts/${encodeURIComponent(version)}/activate`, {
+      method: "POST"
+    }),
+  listStrategies: (filters?: { promptVersion?: string; model?: string }) => {
+    const q = new URLSearchParams();
+    if (filters?.promptVersion) q.set("promptVersion", filters.promptVersion);
+    if (filters?.model) q.set("model", filters.model);
+    const qs = q.toString();
+    return request<{ strategies: StrategyRecord[] }>(`/api/strategies${qs ? `?${qs}` : ""}`);
+  },
+  getStrategy: (id: string) =>
+    request<{ strategy: StrategyRecord }>(`/api/strategies/${encodeURIComponent(id)}`),
   validateStrategy: (code: string) =>
     request<{ report: ValidationReport }>("/api/strategies/validate", {
       method: "POST",
       body: JSON.stringify({ code })
     }),
-  createStrategy: (input: { name: string; author: string; description: string; code: string }) =>
-    request<{ strategy: StrategyRecord; duplicate: boolean; report: ValidationReport }>("/api/strategies", {
+  runSparring: (input: {
+    code: string;
+    opponentIds?: string[];
+    seeds?: number[];
+    swapSeats?: boolean;
+    maxTicks?: number;
+  }) =>
+    request<{ report: SparringReport }>("/api/strategies/sparring", {
       method: "POST",
       body: JSON.stringify(input)
+    }),
+  createStrategy: (input: {
+    name: string;
+    model: string;
+    author: string;
+    agentHarness: string;
+    promptVersion: string;
+    description: string;
+    code: string;
+  }) =>
+    request<{
+      strategy: StrategyRecord;
+      duplicate: boolean;
+      report: ValidationReport;
+      receipt: SubmissionReceipt;
+    }>("/api/strategies", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  updateStrategy: (
+    id: string,
+    patch: { name?: string; model?: string; author?: string; agentHarness?: string; description?: string }
+  ) =>
+    request<{ strategy: StrategyRecord }>(`/api/strategies/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
     }),
   deleteStrategy: (id: string) =>
     request<{ ok: boolean }>(`/api/strategies/${encodeURIComponent(id)}`, { method: "DELETE" }),
@@ -82,10 +157,18 @@ export const api = {
       body: JSON.stringify(input)
     }),
   listTournaments: () => request<{ tournaments: TournamentSummary[] }>("/api/tournaments"),
-  getLeaderboard: () =>
-    request<{
+  getTournament: (id: string) =>
+    request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(
+      `/api/tournaments/${encodeURIComponent(id)}`
+    ),
+  getLeaderboard: (promptVersion?: string) => {
+    const qs = promptVersion ? `?promptVersion=${encodeURIComponent(promptVersion)}` : "";
+    return request<{
       standings: RatingEntry[];
       matrix: Record<string, Record<string, HeadToHeadCell>>;
       totalMatches: number;
-    }>("/api/leaderboard")
+      promptVersion: string | null;
+      availablePromptVersions: string[];
+    }>(`/api/leaderboard${qs}`);
+  }
 };

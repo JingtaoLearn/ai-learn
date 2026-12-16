@@ -127,7 +127,9 @@ export function computeRatings(
       return {
         strategyId: id,
         name: rec?.name ?? id,
-        version: rec?.version ?? 1,
+        version: rec?.version ?? "20261216-000000",
+        model: rec?.model ?? "unknown",
+        promptVersion: rec?.promptVersion ?? "manual",
         isBuiltin: rec?.isBuiltin ?? false,
         rating,
         wins: st.wins,

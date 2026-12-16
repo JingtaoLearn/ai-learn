@@ -96,6 +96,9 @@ code, pre, textarea.code-editor {
 }
 
 .nav-btn {
+  display: inline-flex;
+  align-items: center;
+  text-decoration: none;
   border: 1px solid transparent;
   background: transparent;
   color: var(--ink-muted);
@@ -105,6 +108,10 @@ code, pre, textarea.code-editor {
   border-radius: 9px;
   cursor: pointer;
   transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+a.btn {
+  text-decoration: none;
 }
 
 .nav-btn:hover {

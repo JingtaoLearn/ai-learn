@@ -3,130 +3,196 @@ import type {
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
+  PromptRecord,
   RatingEntry,
   StrategyRecord,
   TournamentSummary
 } from "../../src/shared/types";
 import { api, type ApiSpec } from "./api";
+import { navigateTo, parseRoute, type AppRoute } from "./router";
 import { ArenaTab } from "./components/ArenaTab";
 import { SubmitTab } from "./components/SubmitTab";
 import { TournamentTab } from "./components/TournamentTab";
 import { LeaderboardTab } from "./components/LeaderboardTab";
-
-type TabKey = "arena" | "submit" | "tournament" | "leaderboard";
+import { PromptsTab } from "./components/PromptsTab";
 
 export const App: React.FC = () => {
-  const [tab, setTab] = useState<TabKey>("arena");
+  const [route, setRoute] = useState<AppRoute>(() =>
+    parseRoute(window.location.pathname, window.location.search)
+  );
   const [spec, setSpec] = useState<ApiSpec | null>(null);
+  const [prompts, setPrompts] = useState<PromptRecord[]>([]);
+  const [activePromptVersion, setActivePromptVersion] = useState("");
+  const [llmsTxtUrl, setLlmsTxtUrl] = useState("/llms.txt");
+  const [bootstrapPrompt, setBootstrapPrompt] = useState("");
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [matches, setMatches] = useState<MatchSummary[]>([]);
   const [tournaments, setTournaments] = useState<TournamentSummary[]>([]);
   const [standings, setStandings] = useState<RatingEntry[]>([]);
   const [matrix, setMatrix] = useState<Record<string, Record<string, HeadToHeadCell>>>({});
   const [totalMatches, setTotalMatches] = useState(0);
+  const [availablePromptVersions, setAvailablePromptVersions] = useState<string[]>([]);
+  const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
+  useEffect(() => {
+    const onPop = () => setRoute(parseRoute(window.location.pathname, window.location.search));
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
   const refreshAll = useCallback(async () => {
     try {
-      const [sp, st, ms, ts, lb] = await Promise.all([
+      const [sp, pr, st, ms, ts, lb] = await Promise.all([
         api.getSpec(),
+        api.listPrompts(),
         api.listStrategies(),
         api.listMatches(30),
         api.listTournaments(),
-        api.getLeaderboard()
+        api.getLeaderboard(route.promptVersion)
       ]);
       setSpec(sp);
+      setPrompts(pr.prompts);
+      setActivePromptVersion(pr.activeVersion);
+      setLlmsTxtUrl(pr.llmsTxtUrl);
+      setBootstrapPrompt(pr.bootstrapPrompt);
       setStrategies(st.strategies);
       setMatches(ms.matches);
       setTournaments(ts.tournaments);
       setStandings(lb.standings);
       setMatrix(lb.matrix);
       setTotalMatches(lb.totalMatches);
+      setAvailablePromptVersions(lb.availablePromptVersions);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, []);
+  }, [route.promptVersion]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
 
-  const handleWatchMatch = async (matchId: string) => {
-    try {
-      const res = await api.getMatch(matchId);
-      setActiveReplay(res.replay);
-      setTab("arena");
-    } catch (err) {
-      setLoadError(err instanceof Error ? err.message : String(err));
-    }
+  // Load match automatically when visiting /matches/:id
+  useEffect(() => {
+    if (!route.matchId) return;
+    if (activeMatchId === route.matchId && activeReplay) return;
+    api
+      .getMatch(route.matchId)
+      .then((res) => {
+        setActiveMatchId(res.summary.id);
+        setActiveReplay(res.replay);
+      })
+      .catch((err) => {
+        setLoadError(err instanceof Error ? err.message : String(err));
+      });
+  }, [route.matchId, activeMatchId, activeReplay]);
+
+  const handleNavClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigateTo(url);
   };
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand">
+        <a href="/" className="brand" style={{ textDecoration: "none", color: "inherit" }} onClick={handleNavClick("/")}>
           <div className="brand-mark">TA</div>
           <div>
             <h1>Tank Arena</h1>
-            <p>2D Ricochet Maze · Unified AI Strategy Submission, Validation & Competition</p>
+            <p>2D Ricochet Maze · Agent-Native Strategy Validation, Sparring &amp; Competition</p>
           </div>
-        </div>
+        </a>
 
         <nav className="nav-tabs">
-          <button className={`nav-btn ${tab === "arena" ? "active" : ""}`} onClick={() => setTab("arena")}>
-            Arena & Replay
-          </button>
-          <button className={`nav-btn ${tab === "submit" ? "active" : ""}`} onClick={() => setTab("submit")}>
-            Submit & Validate
-          </button>
-          <button
-            className={`nav-btn ${tab === "tournament" ? "active" : ""}`}
-            onClick={() => setTab("tournament")}
+          <a href="/arena" className={`nav-btn ${route.tab === "arena" ? "active" : ""}`} onClick={handleNavClick("/arena")}>
+            Arena &amp; Replay
+          </a>
+          <a href="/submit" className={`nav-btn ${route.tab === "submit" ? "active" : ""}`} onClick={handleNavClick("/submit")}>
+            Submit &amp; Validate
+          </a>
+          <a
+            href="/tournaments"
+            className={`nav-btn ${route.tab === "tournament" ? "active" : ""}`}
+            onClick={handleNavClick("/tournaments")}
           >
             Tournaments
-          </button>
-          <button
-            className={`nav-btn ${tab === "leaderboard" ? "active" : ""}`}
-            onClick={() => setTab("leaderboard")}
+          </a>
+          <a
+            href="/leaderboard"
+            className={`nav-btn ${route.tab === "leaderboard" ? "active" : ""}`}
+            onClick={handleNavClick("/leaderboard")}
           >
             Leaderboard
-          </button>
+          </a>
+          <a
+            href="/prompts"
+            className={`nav-btn ${route.tab === "prompts" ? "active" : ""}`}
+            onClick={handleNavClick("/prompts")}
+          >
+            Prompts &amp; API
+          </a>
         </nav>
       </header>
 
       {loadError && <div className="alert alert-err">API Error: {loadError}</div>}
 
-      {tab === "arena" && (
+      {route.tab === "arena" && (
         <ArenaTab
           strategies={strategies}
           matches={matches}
+          activeMatchId={activeMatchId}
           activeReplay={activeReplay}
-          onSelectReplay={setActiveReplay}
+          onSelectReplay={(id, rep) => {
+            setActiveMatchId(id);
+            setActiveReplay(rep);
+          }}
           onMatchCreated={refreshAll}
         />
       )}
 
-      {tab === "submit" && (
-        <SubmitTab spec={spec} strategies={strategies} onStrategiesChanged={refreshAll} />
-      )}
-
-      {tab === "tournament" && (
-        <TournamentTab
+      {route.tab === "submit" && (
+        <SubmitTab
+          spec={spec}
+          prompts={prompts}
           strategies={strategies}
-          tournaments={tournaments}
-          onTournamentCreated={refreshAll}
-          onWatchMatch={handleWatchMatch}
+          initialStrategyId={route.strategyId}
+          onStrategiesChanged={refreshAll}
         />
       )}
 
-      {tab === "leaderboard" && (
+      {route.tab === "tournament" && (
+        <TournamentTab
+          strategies={strategies}
+          tournaments={tournaments}
+          initialTournamentId={route.tournamentId}
+          onTournamentCreated={refreshAll}
+        />
+      )}
+
+      {route.tab === "leaderboard" && (
         <LeaderboardTab
           standings={standings}
           matrix={matrix}
           totalMatches={totalMatches}
+          selectedPromptVersion={route.promptVersion || ""}
+          availablePromptVersions={availablePromptVersions}
+          onChangePromptVersion={(pv) => {
+            navigateTo(pv ? `/leaderboard?promptVersion=${encodeURIComponent(pv)}` : "/leaderboard");
+          }}
           onRefresh={refreshAll}
+        />
+      )}
+
+      {route.tab === "prompts" && (
+        <PromptsTab
+          prompts={prompts}
+          activeVersion={activePromptVersion}
+          llmsTxtUrl={llmsTxtUrl}
+          bootstrapPrompt={bootstrapPrompt}
+          onPromptsChanged={refreshAll}
         />
       )}
     </div>

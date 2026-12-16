@@ -1,10 +1,18 @@
 import React, { useEffect, useState } from "react";
-import type { StrategyRecord, ValidationReport } from "../../../src/shared/types";
+import type {
+  PromptRecord,
+  SparringReport,
+  StrategyRecord,
+  ValidationReport
+} from "../../../src/shared/types";
 import { api, type ApiSpec } from "../api";
+import { navigateTo } from "../router";
 
 interface Props {
   spec: ApiSpec | null;
+  prompts: PromptRecord[];
   strategies: StrategyRecord[];
+  initialStrategyId?: string;
   onStrategiesChanged: () => void;
 }
 
@@ -15,24 +23,59 @@ function decide(state, memory) {
 }
 `;
 
-export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChanged }) => {
+export const SubmitTab: React.FC<Props> = ({
+  spec,
+  prompts,
+  strategies,
+  initialStrategyId,
+  onStrategiesChanged
+}) => {
   const [name, setName] = useState("");
+  const [model, setModel] = useState("human");
   const [author, setAuthor] = useState("");
+  const [agentHarness, setAgentHarness] = useState("web-ui");
+  const [promptVersion, setPromptVersion] = useState("manual");
   const [description, setDescription] = useState("");
   const [code, setCode] = useState("");
   const [report, setReport] = useState<ValidationReport | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [sparring, setSparring] = useState<SparringReport | null>(null);
+  const [busy, setBusy] = useState<false | "validate" | "sparring" | "submit">(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
-  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Inline metadata edit state
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editName, setEditName] = useState("");
+  const [editModel, setEditModel] = useState("");
+  const [editDesc, setEditDesc] = useState("");
 
   useEffect(() => {
-    if (spec && !code) {
+    if (spec && !code && !initialStrategyId) {
       setCode(spec.starterTemplate);
     }
-  }, [spec, code]);
+  }, [spec, code, initialStrategyId]);
+
+  useEffect(() => {
+    if (!initialStrategyId || strategies.length === 0) return;
+    const found = strategies.find((s) => s.id === initialStrategyId);
+    if (found) {
+      setName(found.name);
+      setModel(found.model);
+      setAuthor(found.author);
+      setAgentHarness(found.agentHarness);
+      setPromptVersion(found.promptVersion === "builtin" ? "manual" : found.promptVersion);
+      setDescription(found.description);
+      setCode(found.code);
+      setReport(found.validation);
+      setStatusMsg({
+        kind: "info",
+        text: `Loaded ${found.name} (${found.version}) · model=${found.model} · prompt=${found.promptVersion}`
+      });
+    }
+  }, [initialStrategyId, strategies]);
 
   const handleValidateOnly = async () => {
-    setBusy(true);
+    setBusy("validate");
     setStatusMsg(null);
     try {
       const res = await api.validateStrategy(code);
@@ -40,11 +83,31 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
       setStatusMsg({
         kind: res.report.valid ? "ok" : "err",
         text: res.report.valid
-          ? "All 4 validation stages passed. This strategy complies with the unified interface and is ready to submit."
-          : "Validation failed. Review the diagnostics on the right before submitting."
+          ? "All 4 validation stages passed. You can run Sparring Benchmark or Submit."
+          : "Validation failed. Review the diagnostics on the right."
       });
     } catch (err) {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSparring = async () => {
+    setBusy("sparring");
+    setStatusMsg(null);
+    try {
+      const res = await api.runSparring({ code, seeds: [101, 202], swapSeats: true });
+      setReport(res.report.validation);
+      setSparring(res.report);
+      setStatusMsg({
+        kind: "ok",
+        text: `Sparring complete (${res.report.totalGames} ephemeral games, not saved to leaderboard): Win Rate ${res.report.winRate}%, Self-Kills ${res.report.selfKills}, Ricochet Kills ${res.report.ricochetKills}.`
+      });
+    } catch (err) {
+      const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
+      if (e.payload?.report) setReport(e.payload.report);
+      setStatusMsg({ kind: "err", text: e.payload?.error || e.message });
     } finally {
       setBusy(false);
     }
@@ -55,12 +118,19 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
       setStatusMsg({ kind: "err", text: "Please enter a strategy name before submitting." });
       return;
     }
-    setBusy(true);
+    if (!model.trim()) {
+      setStatusMsg({ kind: "err", text: "Please specify the AI model (or 'human')." });
+      return;
+    }
+    setBusy("submit");
     setStatusMsg(null);
     try {
       const res = await api.createStrategy({
         name: name.trim(),
+        model: model.trim(),
         author: author.trim() || "Anonymous",
+        agentHarness: agentHarness.trim() || "web-ui",
+        promptVersion: promptVersion.trim() || "manual",
         description: description.trim(),
         code
       });
@@ -68,29 +138,43 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
       setStatusMsg({
         kind: "ok",
         text: res.duplicate
-          ? `Identical code already registered as ${res.strategy.name} v${res.strategy.version} (deduplicated).`
-          : `Submitted ${res.strategy.name} v${res.strategy.version} successfully! Ready for Arena & Tournaments.`
+          ? `Identical code already registered as ${res.strategy.name} (${res.strategy.version}, model=${res.strategy.model}).`
+          : `Submitted ${res.strategy.name} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
       });
+      navigateTo(`/submit?strategy=${res.strategy.id}`);
       onStrategiesChanged();
     } catch (err) {
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
-      if (e.payload?.report) {
-        setReport(e.payload.report);
-      }
+      if (e.payload?.report) setReport(e.payload.report);
       setStatusMsg({ kind: "err", text: e.payload?.error || e.message });
     } finally {
       setBusy(false);
     }
   };
 
-  const handleCopyPrompt = async () => {
+  const handleCopyBootstrap = async () => {
     if (!spec) return;
     try {
-      await navigator.clipboard.writeText(spec.aiPrompt);
-      setCopiedPrompt(true);
-      window.setTimeout(() => setCopiedPrompt(false), 2000);
+      await navigator.clipboard.writeText(spec.bootstrapPrompt);
+      setCopiedKey("boot");
+      window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Clipboard unavailable; copy the interface spec below manually." });
+      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the agent instructions." });
+    }
+  };
+
+  const handleSaveEdit = async (id: string) => {
+    try {
+      await api.updateStrategy(id, {
+        name: editName.trim(),
+        model: editModel.trim(),
+        description: editDesc.trim()
+      });
+      setEditingId(null);
+      setStatusMsg({ kind: "ok", text: "Updated strategy metadata (code & version preserved)." });
+      onStrategiesChanged();
+    } catch (err) {
+      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -109,13 +193,14 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
       <div className="grid-main">
         <div className="card">
           <div className="card-title">
-            <span>Submit & Validate Strategy Code</span>
+            <span>Submit, Validate &amp; Spar Strategy Code</span>
             <div className="row" style={{ gap: 6 }}>
               <button
                 className="btn btn-sm"
                 onClick={() => {
                   if (spec) setCode(spec.starterTemplate);
                   setReport(null);
+                  setSparring(null);
                   setStatusMsg(null);
                 }}
               >
@@ -126,13 +211,14 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
                 onClick={() => {
                   setCode(INVALID_DEMO_CODE);
                   setReport(null);
+                  setSparring(null);
                   setStatusMsg({ kind: "info", text: "Loaded invalid sample. Click Validate Code to inspect rejection." });
                 }}
               >
                 Test Invalid Sample
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={handleCopyPrompt}>
-                {copiedPrompt ? "Copied AI Prompt!" : "Copy AI Prompt"}
+              <button className="btn btn-secondary btn-sm" onClick={handleCopyBootstrap}>
+                {copiedKey === "boot" ? "Copied Agent Prompt!" : "Copy Agent Entry Prompt"}
               </button>
             </div>
           </div>
@@ -153,27 +239,60 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
 
           <div className="grid-2" style={{ gap: 10 }}>
             <div className="field">
-              <label>Strategy Name * (same name auto-increments version)</label>
+              <label>Strategy Name * (version auto-stamped YYYYMMDD-HHMMSS)</label>
               <input
                 type="text"
-                placeholder="e.g. ClaudeBankShot"
+                placeholder="e.g. MirrorBankHunter"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
               />
             </div>
             <div className="field">
-              <label>Author / AI Model</label>
+              <label>AI Model * (e.g. claude-opus-4-6 / gpt-5.4 / human)</label>
               <input
                 type="text"
-                placeholder="e.g. Claude / GPT / Gemini / Jingtao"
-                value={author}
-                onChange={(e) => setAuthor(e.target.value)}
+                placeholder="e.g. claude-opus-4-6"
+                value={model}
+                onChange={(e) => setModel(e.target.value)}
               />
             </div>
           </div>
 
+          <div className="grid-2" style={{ gap: 10 }}>
+            <div className="field">
+              <label>Prompt Version * (tracks prompt impact on leaderboard)</label>
+              <select value={promptVersion} onChange={(e) => setPromptVersion(e.target.value)}>
+                <option value="manual">manual (hand-written / custom)</option>
+                {prompts.map((p) => (
+                  <option key={p.version} value={p.version}>
+                    {p.version} {p.isActive ? "(Active)" : ""} — {p.title}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label>Author &amp; Harness</label>
+              <div className="row" style={{ gap: 6 }}>
+                <input
+                  type="text"
+                  style={{ flex: 1 }}
+                  placeholder="Author (e.g. Jingtao)"
+                  value={author}
+                  onChange={(e) => setAuthor(e.target.value)}
+                />
+                <input
+                  type="text"
+                  style={{ width: 130 }}
+                  placeholder="web-ui / cli"
+                  value={agentHarness}
+                  onChange={(e) => setAgentHarness(e.target.value)}
+                />
+              </div>
+            </div>
+          </div>
+
           <div className="field">
-            <label>Notes / Strategy Summary</label>
+            <label>Algorithm Notes</label>
             <input
               type="text"
               placeholder="e.g. 2-bounce mirror raycast + perpendicular shell dodge"
@@ -193,11 +312,14 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
           </div>
 
           <div className="row">
-            <button className="btn btn-secondary" disabled={busy} onClick={handleValidateOnly}>
-              {busy ? "Running 4-Stage Validator..." : "Validate Code"}
+            <button className="btn btn-secondary" disabled={Boolean(busy)} onClick={handleValidateOnly}>
+              {busy === "validate" ? "Validating..." : "Validate Code"}
             </button>
-            <button className="btn btn-primary" disabled={busy} onClick={handleSubmit}>
-              {busy ? "Validating & Saving..." : "Validate & Submit Strategy"}
+            <button className="btn" disabled={Boolean(busy)} onClick={handleSparring}>
+              {busy === "sparring" ? "Sparring vs Built-ins..." : "Run Sparring Benchmark"}
+            </button>
+            <button className="btn btn-primary" disabled={Boolean(busy)} onClick={handleSubmit}>
+              {busy === "submit" ? "Submitting..." : "Validate & Submit Strategy"}
             </button>
           </div>
         </div>
@@ -217,11 +339,9 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
 
             {!report ? (
               <p style={{ color: "var(--ink-muted)", fontSize: 13, margin: 0 }}>
-                Click <strong>Validate Code</strong> to run:
-                <br />1. Static security & JS syntax audit
-                <br />2. Unified interface check (<code>decide(state, memory)</code>)
-                <br />3. 120-tick real physics smoke simulation across 2 ricochet seeds
-                <br />4. Per-tick latency budget check (&le; 8ms avg, &le; 25ms peak)
+                Click <strong>Validate Code</strong> to run all 4 contract checks, or{" "}
+                <strong>Run Sparring Benchmark</strong> to test your strategy against built-in bots without saving to
+                the leaderboard.
               </p>
             ) : (
               <div>
@@ -268,29 +388,70 @@ export const SubmitTab: React.FC<Props> = ({ spec, strategies, onStrategiesChang
             )}
           </div>
 
+          {sparring && (
+            <div className="card">
+              <div className="card-title">
+                <span>Ephemeral Sparring Diagnostics</span>
+                <span className="badge badge-blue mono">Score {sparring.winRate}%</span>
+              </div>
+              <div className="metrics-strip" style={{ marginTop: 0, marginBottom: 10 }}>
+                <div className="metric-box">
+                  <div className="metric-val">
+                    {sparring.wins}-{sparring.draws}-{sparring.losses}
+                  </div>
+                  <div className="metric-lbl">W-D-L</div>
+                </div>
+                <div className="metric-box">
+                  <div className="metric-val">{sparring.ricochetKills}</div>
+                  <div className="metric-lbl">Bank Kills</div>
+                </div>
+                <div className="metric-box">
+                  <div className="metric-val">{sparring.selfKills}</div>
+                  <div className="metric-lbl">Self-Kills</div>
+                </div>
+                <div className="metric-box">
+                  <div className="metric-val">{sparring.avgTickMs}ms</div>
+                  <div className="metric-lbl">Avg Tick</div>
+                </div>
+              </div>
+              <div className="event-feed" style={{ maxHeight: 200 }}>
+                {sparring.matches.map((m, i) => (
+                  <div key={i} className="event-row">
+                    <span
+                      className={`badge ${
+                        m.outcome === "win" ? "badge-green" : m.outcome === "loss" ? "badge-red" : "badge-amber"
+                      }`}
+                      style={{ marginRight: 6 }}
+                    >
+                      {m.outcome.toUpperCase()}
+                    </span>
+                    <strong>vs {m.opponentName}</strong> <span className="mono">(seed #{m.seed})</span> — {m.summary}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="card">
             <div className="card-title">
-              <span>Unified Strategy Interface (v1)</span>
-              <span className="badge badge-blue">20 Hz · 900×630</span>
+              <span>Agent API Endpoints</span>
+              <a
+                className="btn btn-sm"
+                href="/prompts"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigateTo("/prompts");
+                }}
+              >
+                Manage Prompts
+              </a>
             </div>
-            <p style={{ fontSize: 13, color: "var(--ink-muted)", marginTop: 0 }}>
-              Every submitted strategy must define a synchronous pure-JS function <code>decide(state, memory)</code>{" "}
-              (optional <code>init(meta, memory)</code>) with no network, filesystem, or timer APIs.
-            </p>
-            <pre className="spec-pre">{`// Input snapshot each tick (dt = 0.05s):
-state = {
-  tick, dt, time,
-  me: { id, x, y, angle, radius: 14, alive, cooldown, activeShells, maxShells: 5 },
-  enemies: [{ id, x, y, angle, radius, alive, cooldown }],
-  shells: [{ id, ownerId, x, y, vx, vy, bouncesLeft, ttl }],
-  arena: { width: 900, height: 630, cols: 10, rows: 7, cellSize: 90,
-           walls: [{ x1, y1, x2, y2 }] },
-  rules: { tankSpeed: 135, turnSpeed: 3.2, shellSpeed: 270,
-           maxBounces: 3, fireCooldown: 0.35, selfDamageGrace: 0.22 }
-}
-
-// Required return value:
-return { drive: -1..1, turn: -1..1, fire: true | false };`}</pre>
+            <pre className="spec-pre">{`GET  /llms.txt                 # Active prompt (text)
+GET  /api/prompts/latest       # Active prompt + version
+POST /api/strategies/validate  # 4-stage check (no save)
+POST /api/strategies/sparring  # Dry-run vs built-ins
+POST /api/strategies           # Submit (requires promptVersion)
+PATCH /api/strategies/:id      # Fix name/model metadata`}</pre>
           </div>
         </div>
       </div>
@@ -304,10 +465,10 @@ return { drive: -1..1, turn: -1..1, fire: true | false };`}</pre>
           <table>
             <thead>
               <tr>
-                <th>Strategy</th>
-                <th>Author</th>
-                <th>Validation & Speed</th>
-                <th>Description</th>
+                <th>Strategy &amp; Version</th>
+                <th>Model</th>
+                <th>Prompt Version</th>
+                <th>Speed</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -315,42 +476,104 @@ return { drive: -1..1, turn: -1..1, fire: true | false };`}</pre>
               {strategies.map((s) => (
                 <tr key={s.id}>
                   <td>
-                    <strong>{s.name}</strong>{" "}
-                    <span className="badge badge-neutral mono">v{s.version}</span>{" "}
-                    {s.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                    {editingId === s.id ? (
+                      <div className="row" style={{ gap: 6 }}>
+                        <input
+                          type="text"
+                          style={{ width: 150 }}
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                          placeholder="Name"
+                        />
+                        <input
+                          type="text"
+                          style={{ width: 170 }}
+                          value={editDesc}
+                          onChange={(e) => setEditDesc(e.target.value)}
+                          placeholder="Description"
+                        />
+                      </div>
+                    ) : (
+                      <>
+                        <strong>{s.name}</strong>{" "}
+                        <span className="badge badge-neutral mono">{s.version}</span>{" "}
+                        {s.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                        {s.description && (
+                          <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>{s.description}</div>
+                        )}
+                      </>
+                    )}
                   </td>
-                  <td>{s.author}</td>
                   <td className="mono" style={{ fontSize: 12 }}>
-                    <span className="badge badge-green">PASS</span> avg {s.validation.metrics.avgTickMs}ms · peak{" "}
-                    {s.validation.metrics.maxTickMs}ms
+                    {editingId === s.id ? (
+                      <input
+                        type="text"
+                        style={{ width: 150 }}
+                        value={editModel}
+                        onChange={(e) => setEditModel(e.target.value)}
+                        placeholder="Model ID"
+                      />
+                    ) : (
+                      <>
+                        {s.model}
+                        <div style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
+                          {s.author} · {s.agentHarness}
+                        </div>
+                      </>
+                    )}
                   </td>
-                  <td style={{ color: "var(--ink-muted)" }}>{s.description || "—"}</td>
+                  <td className="mono" style={{ fontSize: 12 }}>
+                    <span className="badge badge-neutral">{s.promptVersion}</span>
+                  </td>
+                  <td className="mono" style={{ fontSize: 12 }}>
+                    <span className="badge badge-green">PASS</span> {s.validation.metrics.avgTickMs}ms
+                  </td>
                   <td>
                     <div className="row" style={{ gap: 6 }}>
-                      <button
-                        className="btn btn-sm"
-                        onClick={() => {
-                          setName(s.isBuiltin ? `${s.name}Custom` : s.name);
-                          setAuthor(s.isBuiltin ? "" : s.author);
-                          setDescription(s.description);
-                          setCode(s.code);
-                          setReport(s.validation);
-                          setStatusMsg({
-                            kind: "info",
-                            text: `Loaded ${s.name} v${s.version} into editor.`
-                          });
-                          window.scrollTo({ top: 0, behavior: "smooth" });
-                        }}
-                      >
-                        Load in Editor
-                      </button>
-                      {!s.isBuiltin && (
-                        <button
-                          className="btn btn-danger btn-sm"
-                          onClick={() => handleDelete(s.id, `${s.name} v${s.version}`)}
-                        >
-                          Delete
-                        </button>
+                      {editingId === s.id ? (
+                        <>
+                          <button className="btn btn-primary btn-sm" onClick={() => handleSaveEdit(s.id)}>
+                            Save
+                          </button>
+                          <button className="btn btn-sm" onClick={() => setEditingId(null)}>
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <a
+                            className="btn btn-sm"
+                            href={`/submit?strategy=${s.id}`}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              navigateTo(`/submit?strategy=${s.id}`);
+                              window.scrollTo({ top: 0, behavior: "smooth" });
+                            }}
+                          >
+                            Load
+                          </a>
+                          {!s.isBuiltin && (
+                            <>
+                              <button
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setEditingId(s.id);
+                                  setEditName(s.name);
+                                  setEditModel(s.model);
+                                  setEditDesc(s.description);
+                                }}
+                              >
+                                Edit Meta
+                              </button>
+                              <button
+                                className="btn btn-danger btn-sm"
+                                onClick={() => handleDelete(s.id, `${s.name} (${s.version})`)}
+                              >
+                                Delete
+                              </button>
+                            </>
+                          )}
+                        </>
                       )}
                     </div>
                   </td>

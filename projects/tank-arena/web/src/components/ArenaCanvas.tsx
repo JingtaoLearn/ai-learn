@@ -219,7 +219,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     if (frameIdx >= replay.frames.length - 1) {
       const winner = replay.winnerSeat !== null ? replay.participants[replay.winnerSeat] : null;
       const bannerText = winner
-        ? `WINNER: ${winner.name} v${winner.version}`
+        ? `WINNER: ${winner.name} (${winner.model || "bot"})`
         : "DRAW — ROUND LIMIT REACHED";
       ctx.fillStyle = "rgba(20, 23, 28, 0.78)";
       ctx.fillRect(width / 2 - 190, 18, 380, 38);
@@ -254,8 +254,9 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
             <div key={p.seat} className={`tank-pill ${live?.alive ? "" : "dead"}`}>
               <span className="color-dot" style={{ background: p.color }} />
               <strong>
-                {p.name} <span className="mono">v{p.version}</span>
+                {p.name}
               </strong>
+              <span className="badge badge-blue mono">{p.model}</span>
               <span className="badge badge-neutral mono">{p.avgTickMs}ms</span>
               {p.kills > 0 && <span className="badge badge-green">{p.kills} kill</span>}
               {p.disqualifiedReason && <span className="badge badge-red">DQ</span>}
