@@ -1,0 +1,47 @@
+# Build definitions for all ai-sandbox images (shared base + 4 isolated CLI images).
+# Build all:   docker compose build base && docker compose build claude codex copilot pi
+# Or simply:   ./scripts/build-images.sh all
+
+services:
+  base:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/base/Dockerfile
+    profiles: ["build"]
+
+  claude:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-claude:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/claude/Dockerfile
+      args:
+        BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    profiles: ["build"]
+
+  codex:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-codex:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/codex/Dockerfile
+      args:
+        BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    profiles: ["build"]
+
+  copilot:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-copilot:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/copilot/Dockerfile
+      args:
+        BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    profiles: ["build"]
+
+  pi:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-pi:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/pi/Dockerfile
+      args:
+        BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    profiles: ["build"]

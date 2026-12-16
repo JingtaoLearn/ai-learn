@@ -1,0 +1,139 @@
+# AI Sandbox
+
+General-purpose Docker sandbox environment for running autonomous AI coding CLIs (**Claude Code**, **OpenAI Codex**, **GitHub Copilot**, and **Pi**) against a **LiteLLM** gateway with zero-key-in-container secret isolation, strict model allowlisting, and a single uniform interface.
+
+Built to be general-purpose for any autonomous coding workflow, with first-class support for AI competition platforms such as [Tank Arena](../tank-arena/).
+
+## Key Features
+
+- **Separate Docker image per CLI, shared base layer**:
+  - `ai-sandbox-base` — Node 22, Python 3, git, curl, jq, ripgrep, non-root `sandbox` user, unified entrypoint
+  - `ai-sandbox-claude` — `@anthropic-ai/claude-code`
+  - `ai-sandbox-codex` — `@openai/codex`
+  - `ai-sandbox-copilot` — `@github/copilot` (runs in `COPILOT_OFFLINE=true` BYOK mode — no GitHub login required)
+  - `ai-sandbox-pi` — `@earendil-works/pi-coding-agent`
+- **Uniform parameters across all 4 CLIs**: `--cli`, `--model`, `--allowed-models`, `--allow-all`, `--read-only`, `--workspace`, `--prompt`, `--network`, `--timeout`, `--summary-out`.
+- **Zero-key-in-container secret security**:
+  - Real `LITELLM_API_KEY` / `S_LITELLM_API_KEY` stays strictly in the host launcher process and **never enters the container** (absent from container `env`, mounted files, and `docker inspect`).
+  - Each run starts an ephemeral host-side credential-injecting reverse proxy authenticated with a 256-bit per-session random token (`sbx_<hex>`).
+  - The proxy enforces a strict **path allowlist** (only inference endpoints + `/v1/models`; blocks LiteLLM admin/key/spend endpoints with `403`) and a strict **model allowlist** (filters `GET /v1/models` and rejects disallowed models in `POST` payloads with `403`).
+- **Permission toggle (`--allow-all`)**:
+  - `--allow-all` enables full autonomous execution inside the container (ideal for AI Arena strategy loops).
+  - Omitting `--allow-all` keeps each CLI in workspace-restricted / confirmation mode; `--read-only` additionally mounts `/workspace` read-only (`:ro`).
+- **Container hardening**: non-root UID/GID matching host user, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU/memory/PID limits, ephemeral RAM-backed `/home/sandbox` and `/tmp` tmpfs mounts, and optional `--network llm-only` (`--network none` + Unix domain socket relay).
+- **Programmatic Node.js ESM API**: zero runtime dependencies (`node >= 22`), importable directly by Tank Arena or other orchestrators.
+
+## Architecture
+
+```text
+Host (trusted boundary)                           Docker Container (untrusted sandbox)
+┌──────────────────────────────────────────┐      ┌────────────────────────────────────────┐
+│ ai-sandbox launcher (Node 22, zero deps) │      │ ai-sandbox-{claude|codex|copilot|pi}   │
+│                                          │      │  - Non-root user, cap-drop=ALL         │
+│  [Ephemeral Credential-Injecting Proxy]  │◄────►│  - Sees ONLY LLM_SESSION_TOKEN (sbx_*) │
+│   • Verifies 256-bit session token       │ HTTP │  - Uniform SANDBOX_* env contract      │
+│   • Enforces path & model allowlists     │  or  │  - Ephemeral tmpfs /home/sandbox       │
+│   • Injects real LITELLM_API_KEY + tags  │ Unix │  - Bind-mounted /workspace (:rw | :ro) │
+└───────────────────┬──────────────────────┘ sock └────────────────────────────────────────┘
+                    │ HTTPS + real Bearer key
+                    ▼
+        LiteLLM Gateway (e.g. https://litellm.jingtao.fun)
+```
+
+## Quick Start
+
+### 1. Host Environment
+
+Copy `.env.example` or export the host variables (never commit real keys):
+
+```bash
+export S_LITELLM_API_URL=https://litellm.jingtao.fun
+export S_LITELLM_API_KEY=<your-litellm-virtual-key>
+```
+
+### 2. Build Images
+
+Build all 5 images (base + 4 CLIs) or any individual CLI image:
+
+```bash
+cd projects/ai-sandbox
+./scripts/build-images.sh all
+# Or build a single CLI image:
+./scripts/build-images.sh codex
+```
+
+Verify readiness:
+
+```bash
+node ./bin/ai-sandbox.mjs doctor
+node ./bin/ai-sandbox.mjs models
+```
+
+### 3. Run Any CLI with Identical Parameters
+
+Headless single-shot run with full container permissions (`--allow-all`):
+
+```bash
+node ./bin/ai-sandbox.mjs run \
+  --cli claude \
+  --model gpt-6.1-sol \
+  --allowed-models gpt-6.1-sol,gemini-4-neon \
+  --allow-all \
+  --workspace ./work \
+  --tag tank-arena \
+  --summary-out ./run-summary.json \
+  -p "Read https://tank.ai.jingtao.fun/llms.txt and build a strategy."
+```
+
+Switch `--cli` to `codex`, `copilot`, or `pi` with the **exact same flags**. Omit `-p` for an interactive TTY session.
+
+### 4. Network Modes
+
+- `--network open` *(default)*: Container has normal outbound network access (e.g., calling Tank Arena APIs, fetching docs, installing packages) plus access to the host LLM proxy bound strictly to the Docker bridge gateway IP.
+- `--network llm-only`: Container runs with `--network none` (zero internet or LAN access) and reaches the host LLM proxy exclusively through an ephemeral Unix domain socket relay.
+
+## Permission Mapping Across CLIs
+
+| Flag | Claude Code | Codex CLI | GitHub Copilot CLI | Pi CLI |
+|---|---|---|---|---|
+| Default (`--allow-all=false`) | `--permission-mode default` | `--sandbox workspace-write` | Workspace-scoped | `--tools read,edit,write,grep,find,ls` (no `bash`) |
+| `--allow-all` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--allow-all` | `--tools read,bash,edit,write,grep,find,ls` |
+| `--read-only` (`:ro` mount) | `--permission-mode plan --allowedTools Read,Glob,Grep` | `--sandbox read-only` | `--deny-tool write --deny-tool shell` | `--tools read,grep,find,ls` |
+
+## Programmatic Usage (e.g., Tank Arena Orchestrator)
+
+```js
+import { runSandbox } from '../ai-sandbox/src/index.mjs';
+
+const result = await runSandbox({
+  cli: 'codex', // 'claude' | 'codex' | 'copilot' | 'pi'
+  model: 'gpt-6.1-sol',
+  allowedModels: ['gpt-6.1-sol'],
+  allowAll: true,
+  workspace: '/path/to/strategy-workspace',
+  tags: ['tank-arena', 'round-1'],
+  timeoutSec: 600,
+  prompt: 'Develop and validate a Tank Arena strategy following /llms.txt.',
+});
+
+console.log(result.exitCode, result.durationMs, result.proxy);
+```
+
+## LiteLLM Protocol Compatibility Notes
+
+- **Claude Code** speaks Anthropic `/v1/messages` (all auxiliary haiku/sonnet/opus env vars are mapped to `--model` so background calls stay within `--allowed-models`).
+- **Codex CLI** speaks OpenAI `/v1/responses` (`web_search = "disabled"` is set in generated `config.toml` so non-OpenAI LiteLLM models also work cleanly).
+- **Copilot CLI** and **Pi CLI** auto-select `responses` vs `completions` (`*-chat` models default to `completions`; override with `--wire-api completions|responses`).
+
+## Testing
+
+```bash
+# Unit tests (proxy security, model allowlist, config & Docker hardening)
+npm test
+
+# Live Docker E2E verification (secret isolation, llm-only socket relay, read-only)
+node ./scripts/verify-e2e.mjs
+
+# Full 4-CLI live inference matrix against your LiteLLM gateway
+node ./scripts/verify-e2e.mjs --all-clis
+```

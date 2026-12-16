@@ -1,0 +1,26 @@
+{
+  "name": "ai-sandbox",
+  "version": "1.0.0",
+  "description": "General-purpose Docker sandbox for running Claude, Codex, Copilot, and Pi coding CLIs through LiteLLM with zero-key-in-container secret isolation and model allowlisting.",
+  "type": "module",
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./proxy": "./src/proxy.mjs",
+    "./docker": "./src/docker.mjs",
+    "./models": "./src/models.mjs",
+    "./config": "./src/config.mjs"
+  },
+  "bin": {
+    "ai-sandbox": "./bin/ai-sandbox.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "build:images": "./scripts/build-images.sh all",
+    "doctor": "node ./bin/ai-sandbox.mjs doctor",
+    "models": "node ./bin/ai-sandbox.mjs models"
+  }
+}
