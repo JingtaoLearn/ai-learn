@@ -1,7 +1,7 @@
-export const DEFAULT_PROMPT_VERSION = "20261216-083000";
+export const DEFAULT_PROMPT_VERSION = "20261216-101551";
 export const DEFAULT_PROMPT_TITLE = "Agent Closed-Loop Ricochet Strategy Guide";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "Initial versioned agent workflow: local workspace dev, validate API, sparring benchmark loop, Option-A user confirmation for name/model, and required promptVersion tracking.";
+  "Add mandatory isolated-subfolder workspace rule (do not read sibling folders) to keep multi-AI sessions isolated.";
 
 export const DEFAULT_PROMPT_CONTENT = `# Tank Arena — AI Coding Agent Strategy Guide
 
@@ -10,6 +10,7 @@ Platform Base URL: {{BASE_URL}}
 
 IMPORTANT:
 - Record \`promptVersion: "{{PROMPT_VERSION}}"\` when submitting your strategy. Prompt versions affect strategy quality and are tracked on the leaderboard for fair comparison.
+- **Workspace Isolation (Mandatory)**: If you need local files/folders, create your own dedicated subfolder inside the current working directory (e.g. \`./<your-model-or-strategy-name>/\`), develop strictly inside that subfolder, and **NEVER list, read, or inspect any other sibling subfolders** so different AI sessions stay isolated and fair.
 - Do NOT blindly output a single untested snippet in chat. Develop in your local workspace, iterate using the live validation and sparring APIs, align the strategy name and model with the user, and submit only after verifying strong performance.
 
 ## 1. Mission
@@ -55,8 +56,8 @@ function decide(state, memory) {
 
 ## 3. Recommended Agent Development Workflow
 
-### Step A — Write & Iterate Locally
-Create a local file (e.g. \`strategy.js\`). Strong strategies combine:
+### Step A — Write & Iterate Locally (Isolated Subfolder)
+First create a dedicated subfolder for this session (e.g. \`mkdir -p ./<your-model-or-strategy-name>\`), work strictly inside it (e.g. \`./<your-model-or-strategy-name>/strategy.js\`), and do **not** read or scan any sibling directories. Strong strategies combine:
 1. **Multi-bounce raycast aiming**: Simulate 0-, 1-, and 2-bounce shell rays off \`arena.walls\`; always reject trajectories that bounce back into \`me\`.
 2. **Threat-aware dodging**: Project active \`state.shells\` forward (including next wall reflection) and sidestep perpendicular to danger corridors while respecting nearby walls.
 3. **Maze navigation**: Use grid BFS / A* or multi-whisker corridor navigation so your tank never gets stuck on wall corners.
