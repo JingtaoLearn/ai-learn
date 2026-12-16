@@ -29,7 +29,7 @@ export async function runSparring(
       : [101, 202];
   const swapSeats = options.swapSeats !== false;
   const maxTicks =
-    typeof options.maxTicks === "number" && options.maxTicks >= 120 && options.maxTicks <= 1200
+    typeof options.maxTicks === "number" && options.maxTicks >= 120 && options.maxTicks <= 2400
       ? Math.floor(options.maxTicks)
       : 600;
 
