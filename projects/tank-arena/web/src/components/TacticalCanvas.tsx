@@ -85,6 +85,8 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
   const [viewMode, setViewMode] = useState<ViewMode>("god");
   const [showVisionOverlay, setShowVisionOverlay] = useState(true);
   const [fullscreenOpen, setFullscreenOpen] = useState(false);
+  const [warRoomLayout, setWarRoomLayout] = useState<"focus" | "columns">("focus");
+  const [showMobileLegend, setShowMobileLegend] = useState(false);
 
   const frames = replay?.tacticalFrames || [];
   const arena = replay?.tacticalArena;
@@ -311,7 +313,7 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
             className={`btn btn-sm ${viewMode === "god" ? "btn-primary" : ""}`}
             onClick={() => setViewMode("god")}
           >
-            上帝视角 (God View)
+            混合视野 (God+红蓝)
           </button>
           <button
             className={`btn btn-sm ${viewMode === "team0" ? "btn-primary" : ""}`}
@@ -442,18 +444,38 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
                   上帝视角显示红/蓝视野区域
                 </label>
               </div>
-              <div className="row" style={{ gap: 8 }}>
-                <span style={{ fontSize: 11.5, color: "#8e9aa8" }}>快捷键: Space 播放/暂停 · ←/→ 步进 · ESC 关闭</span>
+              <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
+                <div className="row warroom-layout-switch" style={{ gap: 4 }}>
+                  <button
+                    className={`btn btn-sm ${warRoomLayout === "focus" ? "btn-primary" : ""}`}
+                    onClick={() => setWarRoomLayout("focus")}
+                  >
+                    1+2 主副布局
+                  </button>
+                  <button
+                    className={`btn btn-sm ${warRoomLayout === "columns" ? "btn-primary" : ""}`}
+                    onClick={() => setWarRoomLayout("columns")}
+                  >
+                    三列并排
+                  </button>
+                </div>
+                <button
+                  className="btn btn-sm mobile-legend-btn"
+                  onClick={() => setShowMobileLegend((v) => !v)}
+                >
+                  {showMobileLegend ? "收起图例" : "图例说明"}
+                </button>
+                <span className="warroom-hotkey-hint">Space 播放/暂停 · ←/→ 步进 · ESC 关闭</span>
                 <button className="btn btn-sm" onClick={() => setFullscreenOpen(false)}>
                   ✕ 关闭全屏
                 </button>
               </div>
             </div>
 
-            <div className="warroom-grid">
+            <div className={`warroom-grid ${warRoomLayout === "columns" ? "layout-columns" : ""}`}>
               <div className="warroom-pane warroom-pane-main">
                 <div className="warroom-pane-title">
-                  <span>🌐 上帝视角 (God View · 全图真实态势 + 双方视野重叠)</span>
+                  <span>🌐 混合视野 (God View + 红蓝视野重叠)</span>
                   <span className="mono">
                     t={(cur.tick * rules.dt).toFixed(1)}s
                   </span>
@@ -488,7 +510,9 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
 
             <div className="warroom-footer">
               {renderPlaybackControls(true)}
-              <LegendStrip dark />
+              <div className={`warroom-legend-wrap ${showMobileLegend ? "mobile-open" : ""}`}>
+                <LegendStrip dark />
+              </div>
             </div>
           </div>
         </div>

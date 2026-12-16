@@ -217,7 +217,8 @@ export function generateTacticalArena(seed: number): TacticalArenaLayout {
     });
   }
 
-  // Place 2 symmetric home-side resupply depots + 1 contested center depot
+  // Place 4 point-symmetric depots strictly at cell centers (guaranteed zero wall intersection):
+  // 2 home-sector depots + 2 contested mid-map depots
   const depots: TacticalDepot[] = [
     { id: 1, team: 0, x: 1.5 * TACTICAL_CELL_SIZE, y: 1.5 * TACTICAL_CELL_SIZE, radius: 34 },
     {
@@ -227,13 +228,8 @@ export function generateTacticalArena(seed: number): TacticalArenaLayout {
       y: (TACTICAL_ROWS - 1.5) * TACTICAL_CELL_SIZE,
       radius: 34
     },
-    {
-      id: 3,
-      team: null,
-      x: TACTICAL_WIDTH * 0.5,
-      y: TACTICAL_HEIGHT * 0.5,
-      radius: 34
-    }
+    { id: 3, team: null, x: 5.5 * TACTICAL_CELL_SIZE, y: 3.5 * TACTICAL_CELL_SIZE, radius: 34 },
+    { id: 4, team: null, x: 6.5 * TACTICAL_CELL_SIZE, y: 4.5 * TACTICAL_CELL_SIZE, radius: 34 }
   ];
 
   return {

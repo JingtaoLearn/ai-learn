@@ -160,43 +160,45 @@ export function renderTacticalFrame(
     ctx.save();
     ctx.translate(d.x, d.y);
 
-    // Ground concrete pad
-    const padGrad = ctx.createRadialGradient(0, 0, 4, 0, 0, d.radius);
-    padGrad.addColorStop(0, isSomeoneReloading ? "rgba(255, 206, 84, 0.36)" : "rgba(235, 179, 52, 0.20)");
-    padGrad.addColorStop(1, "rgba(235, 179, 52, 0.05)");
+    // Ground concrete pad with clear beacon glow
+    const pulse = isSomeoneReloading ? 0.5 + 0.5 * Math.sin(clampedFloat * 0.45) : 0;
+    const padGrad = ctx.createRadialGradient(0, 0, 4, 0, 0, d.radius + 4);
+    padGrad.addColorStop(0, isSomeoneReloading ? "rgba(255, 218, 92, 0.52)" : "rgba(245, 190, 56, 0.30)");
+    padGrad.addColorStop(0.75, "rgba(235, 179, 52, 0.16)");
+    padGrad.addColorStop(1, "rgba(235, 179, 52, 0.02)");
     ctx.fillStyle = padGrad;
     ctx.beginPath();
-    ctx.arc(0, 0, d.radius, 0, Math.PI * 2);
+    ctx.arc(0, 0, d.radius + pulse * 4, 0, Math.PI * 2);
     ctx.fill();
 
     // Dashed industrial hazard ring
-    ctx.strokeStyle = isSomeoneReloading ? "#ffd86b" : "rgba(242, 193, 78, 0.85)";
-    ctx.lineWidth = isSomeoneReloading ? 3 : 2;
-    ctx.setLineDash([7, 5]);
+    ctx.strokeStyle = isSomeoneReloading ? "#ffe484" : "#f5c445";
+    ctx.lineWidth = isSomeoneReloading ? 3.2 : 2.3;
+    ctx.setLineDash([7, 4]);
     ctx.beginPath();
     ctx.arc(0, 0, d.radius - 1, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
 
     // Stylized ammo crate icon in center
-    ctx.fillStyle = "rgba(38, 30, 16, 0.82)";
-    ctx.strokeStyle = "rgba(245, 204, 96, 0.9)";
-    ctx.lineWidth = 1.4;
+    ctx.fillStyle = "rgba(32, 24, 10, 0.9)";
+    ctx.strokeStyle = "#ffd966";
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.roundRect(-14, -10, 28, 20, 4);
+    ctx.roundRect(-15, -11, 30, 20, 4);
     ctx.fill();
     ctx.stroke();
 
-    // 3 miniature shells inside crate
-    ctx.fillStyle = "#ffda75";
-    for (const sx of [-6, 0, 6]) {
-      ctx.fillRect(sx - 1.5, -5, 3, 10);
+    // 3 miniature brass shells inside crate
+    ctx.fillStyle = "#ffe37a";
+    for (const sx of [-7, 0, 7]) {
+      ctx.fillRect(sx - 1.7, -6, 3.4, 10);
     }
 
-    ctx.fillStyle = "rgba(255, 232, 160, 0.95)";
-    ctx.font = "700 9px JetBrains Mono, monospace";
+    ctx.fillStyle = "#fff0b3";
+    ctx.font = "800 9.5px JetBrains Mono, monospace";
     ctx.textAlign = "center";
-    ctx.fillText("AMMO", 0, 22);
+    ctx.fillText("AMMO+", 0, 21);
     ctx.restore();
   }
 
