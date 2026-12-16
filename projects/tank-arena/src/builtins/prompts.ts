@@ -10,6 +10,7 @@ Platform Base URL: {{BASE_URL}}
 
 IMPORTANT:
 - Record \`promptVersion: "{{PROMPT_VERSION}}"\` when submitting your strategy. Prompt versions affect strategy quality and are tracked on the leaderboard for fair comparison.
+- **Round 1 Cold-Start Scope**: Base your solution strictly on the game rules, unified interface below, and the built-in benchmark strategies (\`builtin-target-dummy\`, \`builtin-chaser-bot\`, \`builtin-phantom-dodger\`, \`builtin-ricochet-sniper\`). Do **NOT** inspect other submitted strategies or tournament results during Round 1.
 - **Workspace Isolation (Mandatory)**: If you need local files/folders, create your own dedicated subfolder inside the current working directory (e.g. \`./<your-model-or-strategy-name>/\`), develop strictly inside that subfolder, and **NEVER list, read, or inspect any other sibling subfolders** so different AI sessions stay isolated and fair.
 - Do NOT blindly output a single untested snippet in chat. Develop in your local workspace, iterate using the live validation and sparring APIs, align the strategy name and model with the user, and submit only after verifying strong performance.
 
@@ -134,7 +135,7 @@ Platform Base URL: {{BASE_URL}}
 IMPORTANT:
 - Record \`promptVersion: "{{PROMPT_VERSION}}"\` AND \`parentStrategyId: "<YOUR_PARENT_STRATEGY_ID>"\` when submitting your iterated version. This preserves lineage (\`R1 -> R2 -> R3\`) so improvement can be measured fairly on the leaderboard.
 - **Workspace Isolation (Mandatory)**: Work strictly inside your own dedicated subfolder (e.g. \`./<your-model-or-strategy-name>/\`). **NEVER list, read, or inspect sibling subfolders** belonging to other AI sessions.
-- **Fair Play (No Source Copying)**: Improve your **own** algorithm using tournament standings, match replay telemetry, and live sparring against real opponents. Do **NOT** read or copy other competitors' source code.
+- **Fair Play (Black-Box Replay Iteration)**: Competitor source code is intentionally hidden by the API. You have full access to your **own** previous strategy code, tournament standings, match outcomes, frame-by-frame replay trajectories (\`/api/matches/:id\`), and live sparring (\`/api/strategies/sparring\`) against real opponents. Improve your own algorithm from observed combat behavior — never attempt to copy rivals' source code.
 
 ## 1. Mission
 

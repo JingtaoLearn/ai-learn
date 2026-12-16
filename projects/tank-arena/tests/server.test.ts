@@ -275,9 +275,23 @@ describe("Tank Arena REST API", () => {
       payload: { strategyIds: [r1Id, "builtin-ricochet-sniper"], seed: 901, maxTicks: 250 }
     });
 
+    // Competitor source code is hidden from default GET /api/strategies & GET /api/strategies/:id,
+    // while built-ins remain readable and ?includeCode=1 + /analysis return full code.
+    const listRes = await app.inject({ method: "GET", url: "/api/strategies" });
+    expect(listRes.statusCode).toBe(200);
+    const listedAll = listRes.json().strategies as Array<{ id: string; isBuiltin: boolean; code: string }>;
+    expect(listedAll.find((s) => s.id === "builtin-ricochet-sniper")?.code.length).toBeGreaterThan(50);
+    expect(listedAll.find((s) => s.id === r1Id)?.code).toBe("");
+
+    const hiddenSingle = await app.inject({ method: "GET", url: `/api/strategies/${r1Id}` });
+    expect(hiddenSingle.json().strategy.code).toBe("");
+    const fullSingle = await app.inject({ method: "GET", url: `/api/strategies/${r1Id}?includeCode=1` });
+    expect(fullSingle.json().strategy.code).toContain("function decide");
+
     const analysisRes = await app.inject({ method: "GET", url: `/api/strategies/${r1Id}/analysis` });
     expect(analysisRes.statusCode).toBe(200);
     const analysisBody = analysisRes.json();
+    expect(analysisBody.analysis.code).toContain("function decide");
     expect(analysisBody.analysis.scope.matchesAnalyzed).toBe(1);
     expect(analysisBody.analysis.byOpponent.length).toBe(1);
     expect(analysisBody.iterateBootstrapPrompt).toContain(r1Id);
