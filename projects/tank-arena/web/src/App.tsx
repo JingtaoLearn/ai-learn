@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import type {
+  ComputeStatusResponse,
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
@@ -10,6 +11,7 @@ import type {
 } from "../../src/shared/types";
 import { api, type ApiSpec } from "./api";
 import { navigateTo, parseRoute, type AppRoute } from "./router";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ArenaTab } from "./components/ArenaTab";
 import { SubmitTab } from "./components/SubmitTab";
 import { TournamentTab } from "./components/TournamentTab";
@@ -28,12 +30,14 @@ export const App: React.FC = () => {
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [matches, setMatches] = useState<MatchSummary[]>([]);
   const [tournaments, setTournaments] = useState<TournamentSummary[]>([]);
+  const [computeStatus, setComputeStatus] = useState<ComputeStatusResponse | null>(null);
   const [standings, setStandings] = useState<RatingEntry[]>([]);
   const [matrix, setMatrix] = useState<Record<string, Record<string, HeadToHeadCell>>>({});
   const [totalMatches, setTotalMatches] = useState(0);
   const [availablePromptVersions, setAvailablePromptVersions] = useState<string[]>([]);
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
+  const [loadingReplay, setLoadingReplay] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -44,13 +48,14 @@ export const App: React.FC = () => {
 
   const refreshAll = useCallback(async () => {
     try {
-      const [sp, pr, st, ms, ts, lb] = await Promise.all([
+      const [sp, pr, st, ms, ts, lb, cs] = await Promise.all([
         api.getSpec(),
         api.listPrompts(),
         api.listStrategies(),
         api.listMatches(30),
         api.listTournaments(),
-        api.getLeaderboard(route.promptVersion)
+        api.getLeaderboard(route.promptVersion),
+        api.getComputeStatus()
       ]);
       setSpec(sp);
       setPrompts(pr.prompts);
@@ -64,6 +69,7 @@ export const App: React.FC = () => {
       setMatrix(lb.matrix);
       setTotalMatches(lb.totalMatches);
       setAvailablePromptVersions(lb.availablePromptVersions);
+      setComputeStatus(cs);
       setLoadError(null);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
@@ -74,19 +80,37 @@ export const App: React.FC = () => {
     refreshAll();
   }, [refreshAll]);
 
-  // Load match automatically when visiting /matches/:id
+  // Load match automatically when visiting /matches/:id (with stale-fetch cancellation)
   useEffect(() => {
-    if (!route.matchId) return;
-    if (activeMatchId === route.matchId && activeReplay) return;
+    if (!route.matchId) {
+      setLoadingReplay(false);
+      return;
+    }
+    if (activeMatchId === route.matchId && activeReplay) {
+      setLoadingReplay(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingReplay(true);
+    setLoadError(null);
+
     api
       .getMatch(route.matchId)
       .then((res) => {
+        if (cancelled) return;
         setActiveMatchId(res.summary.id);
         setActiveReplay(res.replay);
+        setLoadingReplay(false);
       })
       .catch((err) => {
+        if (cancelled) return;
+        setLoadingReplay(false);
         setLoadError(err instanceof Error ? err.message : String(err));
       });
+
+    return () => {
+      cancelled = true;
+    };
   }, [route.matchId, activeMatchId, activeReplay]);
 
   const handleNavClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
@@ -139,62 +163,66 @@ export const App: React.FC = () => {
 
       {loadError && <div className="alert alert-err">API Error: {loadError}</div>}
 
-      {route.tab === "arena" && (
-        <ArenaTab
-          strategies={strategies}
-          matches={matches}
-          activeMatchId={activeMatchId}
-          activeReplay={activeReplay}
-          onSelectReplay={(id, rep) => {
-            setActiveMatchId(id);
-            setActiveReplay(rep);
-          }}
-          onMatchCreated={refreshAll}
-        />
-      )}
+      <ErrorBoundary>
+        {route.tab === "arena" && (
+          <ArenaTab
+            strategies={strategies}
+            matches={matches}
+            activeMatchId={activeMatchId}
+            activeReplay={activeReplay}
+            loadingReplay={loadingReplay}
+            onSelectReplay={(id, rep) => {
+              setActiveMatchId(id);
+              setActiveReplay(rep);
+            }}
+            onMatchCreated={refreshAll}
+          />
+        )}
 
-      {route.tab === "submit" && (
-        <SubmitTab
-          spec={spec}
-          prompts={prompts}
-          strategies={strategies}
-          initialStrategyId={route.strategyId}
-          onStrategiesChanged={refreshAll}
-        />
-      )}
+        {route.tab === "submit" && (
+          <SubmitTab
+            spec={spec}
+            prompts={prompts}
+            strategies={strategies}
+            initialStrategyId={route.strategyId}
+            onStrategiesChanged={refreshAll}
+          />
+        )}
 
-      {route.tab === "tournament" && (
-        <TournamentTab
-          strategies={strategies}
-          tournaments={tournaments}
-          initialTournamentId={route.tournamentId}
-          onTournamentCreated={refreshAll}
-        />
-      )}
+        {route.tab === "tournament" && (
+          <TournamentTab
+            strategies={strategies}
+            tournaments={tournaments}
+            computeStatus={computeStatus}
+            initialTournamentId={route.tournamentId}
+            onTournamentCreated={refreshAll}
+          />
+        )}
 
-      {route.tab === "leaderboard" && (
-        <LeaderboardTab
-          standings={standings}
-          matrix={matrix}
-          totalMatches={totalMatches}
-          selectedPromptVersion={route.promptVersion || ""}
-          availablePromptVersions={availablePromptVersions}
-          onChangePromptVersion={(pv) => {
-            navigateTo(pv ? `/leaderboard?promptVersion=${encodeURIComponent(pv)}` : "/leaderboard");
-          }}
-          onRefresh={refreshAll}
-        />
-      )}
+        {route.tab === "leaderboard" && (
+          <LeaderboardTab
+            standings={standings}
+            matrix={matrix}
+            totalMatches={totalMatches}
+            selectedPromptVersion={route.promptVersion || ""}
+            availablePromptVersions={availablePromptVersions}
+            onChangePromptVersion={(pv) => {
+              navigateTo(pv ? `/leaderboard?promptVersion=${encodeURIComponent(pv)}` : "/leaderboard");
+            }}
+            onRefresh={refreshAll}
+          />
+        )}
 
-      {route.tab === "prompts" && (
-        <PromptsTab
-          prompts={prompts}
-          activeVersion={activePromptVersion}
-          llmsTxtUrl={llmsTxtUrl}
-          bootstrapPrompt={bootstrapPrompt}
-          onPromptsChanged={refreshAll}
-        />
-      )}
+        {route.tab === "prompts" && (
+          <PromptsTab
+            prompts={prompts}
+            activeVersion={activePromptVersion}
+            llmsTxtUrl={llmsTxtUrl}
+            bootstrapPrompt={bootstrapPrompt}
+            onPromptsChanged={refreshAll}
+          />
+        )}
+      </ErrorBoundary>
     </div>
   );
 };

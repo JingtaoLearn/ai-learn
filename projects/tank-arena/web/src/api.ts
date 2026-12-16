@@ -1,5 +1,6 @@
 import type {
   ArenaRules,
+  ComputeStatusResponse,
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
@@ -161,6 +162,7 @@ export const api = {
     request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(
       `/api/tournaments/${encodeURIComponent(id)}`
     ),
+  getComputeStatus: () => request<ComputeStatusResponse>("/api/compute/status"),
   getLeaderboard: (promptVersion?: string) => {
     const qs = promptVersion ? `?promptVersion=${encodeURIComponent(promptVersion)}` : "";
     return request<{

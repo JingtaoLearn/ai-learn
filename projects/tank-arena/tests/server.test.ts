@@ -213,12 +213,25 @@ describe("Tank Arena REST API", () => {
         swapSeats: true
       }
     });
-    expect(tourRes.statusCode).toBe(201);
+    expect(tourRes.statusCode).toBe(202);
     const tourId = tourRes.json().tournament.id;
+    expect(tourRes.json().tournament.computeTarget).toBe("local");
 
-    const tourDetail = await app.inject({ method: "GET", url: `/api/tournaments/${tourId}` });
-    expect(tourDetail.statusCode).toBe(200);
-    expect(tourDetail.json().matches.length).toBe(2);
+    // Poll until async tournament completes
+    let completed = false;
+    let matchesCount = 0;
+    for (let i = 0; i < 40; i++) {
+      await new Promise((r) => setTimeout(r, 150));
+      const detail = await app.inject({ method: "GET", url: `/api/tournaments/${tourId}` });
+      expect(detail.statusCode).toBe(200);
+      if (detail.json().tournament.status === "completed") {
+        completed = true;
+        matchesCount = detail.json().matches.length;
+        break;
+      }
+    }
+    expect(completed).toBe(true);
+    expect(matchesCount).toBe(2);
 
     const lb = await app.inject({
       method: "GET",

@@ -315,6 +315,30 @@ export interface HeadToHeadCell {
   games: number;
 }
 
+export interface TournamentPlanItem {
+  index: number;
+  seed: number;
+  mode: string;
+  strategyIds: string[];
+}
+
+export interface ComputeWorkerInfo {
+  workerId: string;
+  hostname: string;
+  cores: number;
+  memoryMb: number;
+  busy: boolean;
+  activeJobId: string | null;
+  lastSeenAt: string;
+  online: boolean;
+}
+
+export interface ComputeStatusResponse {
+  heavyThreshold: number;
+  remoteOnline: boolean;
+  workers: ComputeWorkerInfo[];
+}
+
 export interface TournamentSummary {
   id: string;
   name: string;
@@ -322,10 +346,15 @@ export interface TournamentSummary {
   strategyIds: string[];
   seeds: number[];
   swapSeats: boolean;
-  status: "completed" | "running" | "failed";
+  status: "queued" | "running" | "completed" | "failed";
   totalMatches: number;
+  completedMatches: number;
+  computeTarget: "local" | "feng-learn";
+  workerId?: string | null;
+  errorMessage?: string | null;
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
   matchIds: string[];
   createdAt: string;
+  updatedAt?: string;
 }

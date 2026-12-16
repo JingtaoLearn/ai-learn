@@ -9,6 +9,7 @@
     "build:web": "vite build",
     "build": "npm run build:server && npm run build:web",
     "start": "node dist/server/index.js",
+    "worker": "node dist/worker/remoteWorker.js",
     "dev:web": "vite",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit"

@@ -1,11 +1,17 @@
 import React, { useEffect, useState } from "react";
-import type { MatchSummary, StrategyRecord, TournamentSummary } from "../../../src/shared/types";
+import type {
+  ComputeStatusResponse,
+  MatchSummary,
+  StrategyRecord,
+  TournamentSummary
+} from "../../../src/shared/types";
 import { api } from "../api";
 import { navigateTo } from "../router";
 
 interface Props {
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
+  computeStatus: ComputeStatusResponse | null;
   initialTournamentId?: string;
   onTournamentCreated: () => void;
 }
@@ -13,6 +19,7 @@ interface Props {
 export const TournamentTab: React.FC<Props> = ({
   strategies,
   tournaments,
+  computeStatus,
   initialTournamentId,
   onTournamentCreated
 }) => {
@@ -22,7 +29,7 @@ export const TournamentTab: React.FC<Props> = ({
   const [seedCount, setSeedCount] = useState(3);
   const [baseSeed, setBaseSeed] = useState("");
   const [swapSeats, setSwapSeats] = useState(true);
-  const [running, setRunning] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTour, setActiveTour] = useState<TournamentSummary | null>(null);
@@ -34,21 +41,55 @@ export const TournamentTab: React.FC<Props> = ({
     }
   }, [strategies, selectedIds.length]);
 
+  // Initial load or route change for /tournaments/:id
   useEffect(() => {
     const targetId = initialTournamentId || (!activeTour && tournaments[0]?.id);
     if (!targetId) return;
-    if (activeTour?.id === targetId && activeMatches.length > 0) return;
+    if (activeTour?.id === targetId && (activeMatches.length > 0 || activeTour.status === "queued")) return;
+    let cancelled = false;
     api
       .getTournament(targetId)
       .then((res) => {
+        if (cancelled) return;
         setActiveTour(res.tournament);
         setActiveMatches(res.matches);
       })
       .catch(() => {
+        if (cancelled) return;
         const local = tournaments.find((t) => t.id === targetId);
         if (local) setActiveTour(local);
       });
-  }, [initialTournamentId, tournaments, activeTour?.id, activeMatches.length]);
+    return () => {
+      cancelled = true;
+    };
+  }, [initialTournamentId, tournaments, activeTour?.id, activeMatches.length, activeTour?.status]);
+
+  // Live polling while active tournament is queued or running
+  useEffect(() => {
+    if (!activeTour) return;
+    if (activeTour.status !== "queued" && activeTour.status !== "running") return;
+
+    const id = activeTour.id;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      api
+        .getTournament(id)
+        .then((res) => {
+          if (cancelled) return;
+          setActiveTour(res.tournament);
+          setActiveMatches(res.matches);
+          if (res.tournament.status === "completed" || res.tournament.status === "failed") {
+            onTournamentCreated();
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeTour?.id, activeTour?.status, onTournamentCreated]);
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -58,6 +99,10 @@ export const TournamentTab: React.FC<Props> = ({
     mode === "1v1"
       ? ((selectedIds.length * (selectedIds.length - 1)) / 2) * seedCount * (swapSeats ? 2 : 1)
       : seedCount * (swapSeats ? selectedIds.length : 1);
+
+  const heavyThreshold = computeStatus?.heavyThreshold ?? 8;
+  const isHeavy = estimatedGames > heavyThreshold;
+  const willUseFeng = isHeavy && Boolean(computeStatus?.remoteOnline);
 
   const handleRun = async () => {
     setError(null);
@@ -69,7 +114,7 @@ export const TournamentTab: React.FC<Props> = ({
       setError("Free-for-all mode supports at most 4 strategies per map.");
       return;
     }
-    setRunning(true);
+    setSubmitting(true);
     try {
       const res = await api.runTournament({
         name: name.trim() || undefined,
@@ -80,13 +125,13 @@ export const TournamentTab: React.FC<Props> = ({
         swapSeats
       });
       setActiveTour(res.tournament);
-      setActiveMatches(res.matches);
+      setActiveMatches(res.matches || []);
       navigateTo(`/tournaments/${res.tournament.id}`);
       onTournamentCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setRunning(false);
+      setSubmitting(false);
     }
   };
 
@@ -111,13 +156,37 @@ export const TournamentTab: React.FC<Props> = ({
       )
     : [];
 
+  const progressPct =
+    activeTour && activeTour.totalMatches > 0
+      ? Math.min(100, Math.round((activeTour.completedMatches / activeTour.totalMatches) * 100))
+      : 0;
+
+  const onlineWorker = computeStatus?.workers.find((w) => w.online);
+
   return (
     <div>
       <div className="card">
         <div className="card-title">
-          <span>Launch Round-Robin / Multi-Tank Tournament</span>
-          <span className="badge badge-blue mono">Est. {Math.max(0, estimatedGames)} matches</span>
+          <span>Launch Async Round-Robin / Multi-Tank Tournament</span>
+          <div className="row" style={{ gap: 6 }}>
+            {computeStatus?.remoteOnline ? (
+              <span className="badge badge-green">
+                feng-learn online ({onlineWorker?.cores ?? "?"} cores)
+              </span>
+            ) : (
+              <span className="badge badge-neutral">feng-learn offline · local async</span>
+            )}
+            <span className="badge badge-blue mono">
+              Est. {Math.max(0, estimatedGames)} matches → {willUseFeng ? "feng-learn" : "local"}
+            </span>
+          </div>
         </div>
+
+        <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
+          All tournaments run asynchronously with live progress (no 60s timeout). Light cups (&le; {heavyThreshold}{" "}
+          matches) always stay on local <code>ailearn</code>; heavy cups (&gt; {heavyThreshold} matches) automatically
+          offload to <code>feng-learn</code> whenever it is online and gracefully fall back to local if it powers off.
+        </p>
 
         {error && <div className="alert alert-err">{error}</div>}
 
@@ -141,7 +210,7 @@ export const TournamentTab: React.FC<Props> = ({
           </div>
         </div>
 
-        <div className="row" style={{ marginBottom: 12 }}>
+        <div className="row" style={{ marginBottom: 4 }}>
           <div style={{ width: 200 }}>
             <input
               type="text"
@@ -175,10 +244,10 @@ export const TournamentTab: React.FC<Props> = ({
           </div>
           <label className="row" style={{ gap: 6, fontSize: 13, cursor: "pointer" }}>
             <input type="checkbox" checked={swapSeats} onChange={(e) => setSwapSeats(e.target.checked)} />
-            Swap Seats (fair spawns)
+            Swap Seats
           </label>
-          <button className="btn btn-primary" disabled={running} onClick={handleRun}>
-            {running ? "Running Tournament..." : "Run Tournament"}
+          <button className="btn btn-primary" disabled={submitting} onClick={handleRun}>
+            {submitting ? "Queueing..." : "Run Tournament"}
           </button>
         </div>
       </div>
@@ -192,14 +261,48 @@ export const TournamentTab: React.FC<Props> = ({
                 {distinctCustomPrompts.length > 1 && (
                   <span className="badge badge-amber">Mixed Prompt Versions</span>
                 )}
-                <span className="badge badge-green">
-                  {activeTour.totalMatches} matches · {activeTour.mode.toUpperCase()}
+                <span
+                  className={`badge ${
+                    activeTour.status === "completed"
+                      ? "badge-green"
+                      : activeTour.status === "failed"
+                        ? "badge-red"
+                        : "badge-amber"
+                  }`}
+                >
+                  {activeTour.status.toUpperCase()} · {activeTour.completedMatches}/{activeTour.totalMatches}
+                </span>
+                <span className="badge badge-blue mono">
+                  {activeTour.computeTarget === "feng-learn" ? "feng-learn" : "local"}
                 </span>
                 <button className="btn btn-sm" onClick={handleCopyTourLink}>
                   {copiedLink ? "Link Copied!" : "Copy Link"}
                 </button>
               </div>
             </div>
+
+            {(activeTour.status === "queued" || activeTour.status === "running") && (
+              <div className="alert alert-info">
+                <div>
+                  <strong>
+                    {activeTour.status === "queued" ? "Queued" : "Running"} on{" "}
+                    <code>{activeTour.workerId || activeTour.computeTarget}</code>
+                  </strong>{" "}
+                  — {activeTour.completedMatches} of {activeTour.totalMatches} matches completed ({progressPct}%).
+                  Standings update live automatically.
+                </div>
+                <div className="progress-track">
+                  <div className="progress-fill" style={{ width: `${progressPct}%` }} />
+                </div>
+              </div>
+            )}
+
+            {activeTour.errorMessage && (
+              <div className={`alert ${activeTour.status === "failed" ? "alert-err" : "alert-info"}`}>
+                {activeTour.errorMessage}
+              </div>
+            )}
+
             <div className="table-wrap">
               <table>
                 <thead>
@@ -220,7 +323,7 @@ export const TournamentTab: React.FC<Props> = ({
                         <strong>{i + 1}</strong>
                       </td>
                       <td>
-                        <strong>{r.name}</strong>{" "}
+                        <strong>{r.name}</strong>
                         <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
                           {r.version}
                         </div>
@@ -295,7 +398,7 @@ export const TournamentTab: React.FC<Props> = ({
             {activeMatches.length > 0 && (
               <div style={{ marginBottom: 14 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
-                  Click any match to open 2D Replay
+                  Click any match to open 2D Replay ({activeMatches.length})
                 </div>
                 <div className="event-feed" style={{ maxHeight: 260 }}>
                   {activeMatches.map((m) => (
@@ -340,10 +443,20 @@ export const TournamentTab: React.FC<Props> = ({
                   <div>
                     <strong>{t.name}</strong>
                     <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
-                      {t.totalMatches} matches · Leader: {t.standings[0]?.name || "—"}
+                      {t.completedMatches}/{t.totalMatches} · {t.computeTarget} · Leader: {t.standings[0]?.name || "—"}
                     </div>
                   </div>
-                  <span className="badge badge-neutral">{t.mode}</span>
+                  <span
+                    className={`badge ${
+                      t.status === "completed"
+                        ? "badge-green"
+                        : t.status === "failed"
+                          ? "badge-red"
+                          : "badge-amber"
+                    }`}
+                  >
+                    {t.status}
+                  </span>
                 </div>
               ))}
             </div>
