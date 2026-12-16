@@ -15,6 +15,7 @@ import type {
   TournamentSummary,
   ValidationReport
 } from "../../src/shared/types";
+import { hydrateMatchReplay } from "../../src/engine/hydrateReplay";
 
 export interface ApiSpec {
   version: string;
@@ -199,10 +200,13 @@ export const api = {
       `/api/games/${encodeURIComponent(variant)}/matches?limit=${limit}`,
       { signal }
     ),
-  getMatch: (id: string, signal?: AbortSignal) =>
-    request<{ summary: MatchSummary; replay: MatchReplay }>(`/api/matches/${encodeURIComponent(id)}`, {
-      signal
-    }),
+  getMatch: async (id: string, signal?: AbortSignal) => {
+    const res = await request<{ summary: MatchSummary; replay: MatchReplay }>(
+      `/api/matches/${encodeURIComponent(id)}?compact=1`,
+      { signal }
+    );
+    return { summary: res.summary, replay: hydrateMatchReplay(res.replay) };
+  },
   runTournament: (input: {
     name?: string;
     strategyIds: string[];

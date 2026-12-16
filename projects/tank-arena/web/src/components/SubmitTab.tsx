@@ -70,6 +70,15 @@ export const SubmitTab: React.FC<Props> = ({
     builderRelevantTours.find((rt) => rt.tournament.id === builderTournamentId) || null;
 
   useEffect(() => {
+    setBuilderStrategyId("");
+    setBuilderTournamentId("");
+    setAnalysis(null);
+    setSparring(null);
+    setReport(null);
+    setStatusMsg(null);
+  }, [variant]);
+
+  useEffect(() => {
     if (!showIterBuilder) return;
     if (!builderStrategyId && customStrategies.length > 0) {
       const preferred =

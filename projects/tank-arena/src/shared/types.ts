@@ -394,6 +394,24 @@ export interface TacticalReplayFrame {
   events: TacticalEvent[];
 }
 
+export interface ClassicActionTape {
+  variant: "classic";
+  /** Per tick: [drive, turn, fire(0|1)] per seat, or null when dead/idle. */
+  ticks: Array<Array<[number, number, 0 | 1] | null>>;
+  /** Sparse VM fault/DQ events (tick = -1 indicates init-time boot fault). */
+  faults: Array<{ tick: number; seat: number; reason: string; disqualified: boolean }>;
+}
+
+export interface TacticalActionTape {
+  variant: "tactical-fog";
+  /** Per tick: [drive, turn, turretTurn, fire(0|1)] for tanks 0..3, or null when dead/idle. */
+  ticks: Array<Array<[number, number, number, 0 | 1] | null>>;
+  /** Sparse VM fault/DQ events (tick = -1 indicates init-time boot fault). */
+  faults: Array<{ tick: number; team: number; reason: string; disqualified: boolean }>;
+}
+
+export type MatchActionTape = ClassicActionTape | TacticalActionTape;
+
 export interface MatchReplay {
   variant?: GameVariant;
   seed: number;
@@ -404,6 +422,8 @@ export interface MatchReplay {
   tacticalArena?: TacticalArenaLayout;
   tacticalRules?: TacticalRules;
   tacticalFrames?: TacticalReplayFrame[];
+  /** Compact action-sequence tape allowing deterministic frontend/backend frame hydration. */
+  actionTape?: MatchActionTape;
   winnerSeat: number | null;
   winnerStrategyId: string | null;
   outcome: "win" | "draw";

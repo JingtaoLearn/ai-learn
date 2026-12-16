@@ -106,19 +106,40 @@ export async function runSparring(
       let matchRicochetKills = 0;
       let killNote = "";
 
-      for (const frame of replay.frames) {
-        for (const ev of frame.events) {
-          if (ev.type === "fire" && ev.tankId === candidateSeat) shotsFired++;
-          if (ev.type === "bounce" && ev.ownerId === candidateSeat) bouncesTriggered++;
-          if (ev.type === "kill") {
-            if (ev.victimId === candidateSeat && ev.selfKill) {
-              selfKilled = true;
-              killNote = `Self-killed by own reflected shell at tick ${ev.tick}`;
-            } else if (ev.victimId === candidateSeat) {
-              killNote = `Eliminated by ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
-            } else if (ev.killerId === candidateSeat && !ev.selfKill) {
-              if (ev.ricochet) matchRicochetKills++;
-              killNote = `Defeated ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
+      if (replay.variant === "tactical-fog" && replay.tacticalFrames) {
+        const myTankIds = new Set(candidateSeat === 0 ? [0, 1] : [2, 3]);
+        for (const frame of replay.tacticalFrames) {
+          for (const ev of frame.events) {
+            if (ev.type === "fire" && myTankIds.has(ev.tankId)) shotsFired++;
+            if (ev.type === "bounce" && myTankIds.has(ev.ownerId)) bouncesTriggered++;
+            if (ev.type === "kill") {
+              if (myTankIds.has(ev.victimId) && (ev.selfKill || ev.friendlyFire)) {
+                selfKilled = true;
+                killNote = `${ev.selfKill ? "Self-killed" : "Friendly-fire eliminated"} Tank #${ev.victimId} at tick ${ev.tick}`;
+              } else if (myTankIds.has(ev.victimId)) {
+                killNote = `Tank #${ev.victimId} destroyed (${ev.cause}${ev.ricochet ? ", ricochet" : ""}) vs ${opp.name} at tick ${ev.tick}`;
+              } else if (ev.killerId !== null && myTankIds.has(ev.killerId) && !ev.selfKill && !ev.friendlyFire) {
+                if (ev.ricochet) matchRicochetKills++;
+                killNote = `Destroyed enemy Tank #${ev.victimId} (${ev.cause}${ev.ricochet ? ", ricochet" : ""}) at tick ${ev.tick}`;
+              }
+            }
+          }
+        }
+      } else {
+        for (const frame of replay.frames) {
+          for (const ev of frame.events) {
+            if (ev.type === "fire" && ev.tankId === candidateSeat) shotsFired++;
+            if (ev.type === "bounce" && ev.ownerId === candidateSeat) bouncesTriggered++;
+            if (ev.type === "kill") {
+              if (ev.victimId === candidateSeat && ev.selfKill) {
+                selfKilled = true;
+                killNote = `Self-killed by own reflected shell at tick ${ev.tick}`;
+              } else if (ev.victimId === candidateSeat) {
+                killNote = `Eliminated by ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
+              } else if (ev.killerId === candidateSeat && !ev.selfKill) {
+                if (ev.ricochet) matchRicochetKills++;
+                killNote = `Defeated ${opp.name}${ev.ricochet ? " via ricochet bank-shot" : ""} at tick ${ev.tick}`;
+              }
             }
           }
         }

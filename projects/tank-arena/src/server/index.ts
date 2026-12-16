@@ -12,7 +12,7 @@ import {
   isGameVariant,
   parseGameVariant
 } from "../shared/variants.js";
-import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
+import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import {
@@ -613,11 +613,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { matches: db.listMatches(limit, variant) };
   });
 
-  app.get<{ Params: { id: string } }>("/api/matches/:id", async (req, reply) => {
-    const found = db.getMatch(req.params.id);
-    if (!found) return reply.code(404).send({ error: "Match not found." });
-    return sendJsonCompressed(req, reply, found);
-  });
+  app.get<{ Params: { id: string }; Querystring: { compact?: string } }>(
+    "/api/matches/:id",
+    async (req, reply) => {
+      const found = db.getMatch(req.params.id);
+      if (!found) return reply.code(404).send({ error: "Match not found." });
+      const wantCompact = req.query.compact === "1" || req.query.compact === "true";
+      const replay = wantCompact ? found.replay : hydrateMatchReplay(found.replay);
+      return sendJsonCompressed(req, reply, { summary: found.summary, replay });
+    }
+  );
 
   // Path-scoped Game Variant REST aliases (/api/games/:variant/...)
   app.get<{ Params: { variant: string } }>("/api/games/:variant/spec", async (req, reply) => {

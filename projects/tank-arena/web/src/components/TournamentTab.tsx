@@ -51,6 +51,7 @@ export const TournamentTab: React.FC<Props> = ({
     setSelectionInitialized(false);
     setActiveTour(null);
     setActiveMatches([]);
+    if (variant === "tactical-fog") setMode("1v1");
   }, [variant]);
 
   useEffect(() => {
@@ -360,11 +361,17 @@ export const TournamentTab: React.FC<Props> = ({
               onChange={(e) => setName(e.target.value)}
             />
           </div>
-          <div style={{ width: 150 }}>
-            <select value={mode} onChange={(e) => setMode(e.target.value as "1v1" | "ffa")}>
-              <option value="1v1">1v1 Round-Robin</option>
-              <option value="ffa">Multi-Tank FFA</option>
-            </select>
+          <div style={{ width: 170 }}>
+            {variant === "tactical-fog" ? (
+              <select value="1v1" disabled aria-label="Tournament mode">
+                <option value="1v1">2v2 Squad Round-Robin</option>
+              </select>
+            ) : (
+              <select value={mode} onChange={(e) => setMode(e.target.value as "1v1" | "ffa")}>
+                <option value="1v1">1v1 Round-Robin</option>
+                <option value="ffa">Multi-Tank FFA</option>
+              </select>
+            )}
           </div>
           <div style={{ width: 140 }}>
             <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>

@@ -3,6 +3,8 @@ import type {
   StrategyAnalysisReport,
   StrategyRecord
 } from "../shared/types.js";
+import { getGameVariantMeta } from "../shared/variants.js";
+import { hydrateMatchReplay } from "../engine/hydrateReplay.js";
 import type { ArenaDatabase } from "./db.js";
 
 /**
@@ -18,7 +20,7 @@ export function buildStrategyAnalysis(
 ): StrategyAnalysisReport {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   const matches = db.listMatchesForStrategy(strategy.id, tournamentId, 200);
-  const allStrategies = db.listStrategies();
+  const allStrategies = db.listStrategies({ gameVariant: strategy.gameVariant });
   const stratMap = new Map<string, StrategyRecord>();
   for (const s of allStrategies) stratMap.set(s.id, s);
 
@@ -51,7 +53,8 @@ export function buildStrategyAnalysis(
   const lossAndDrawSamples: StrategyAnalysisMatchSample[] = [];
 
   for (const full of matches) {
-    const { summary, replay } = full;
+    const { summary } = full;
+    const replay = hydrateMatchReplay(full.replay);
     const mePart = replay.participants.find((p) => p.strategyId === strategy.id);
     if (!mePart) continue;
     const mySeat = mePart.seat;
@@ -200,7 +203,7 @@ export function buildStrategyAnalysis(
         bouncesTriggered,
         avgTickMs: mePart.avgTickMs,
         replayApiUrl: `${cleanBase}/api/matches/${summary.id}`,
-        replayWebUrl: `${cleanBase}/matches/${summary.id}`
+        replayWebUrl: `${cleanBase}/games/${strategy.gameVariant}/matches/${summary.id}`
       });
     }
   }
@@ -213,14 +216,15 @@ export function buildStrategyAnalysis(
     }))
     .sort((a, b) => a.winRate - b.winRate || b.losses - a.losses);
 
-  // Recommend sparring against the toughest opponents that actually exist in DB
+  // Recommend sparring against the toughest opponents that actually exist in DB for this variant
   const recommendedSparringOpponents = byOpponent
     .filter((o) => stratMap.has(o.opponentId) && o.opponentId !== strategy.id)
     .slice(0, 3)
     .map((o) => o.opponentId);
 
   if (recommendedSparringOpponents.length === 0) {
-    recommendedSparringOpponents.push("builtin-ricochet-sniper", "builtin-phantom-dodger");
+    const defaults = getGameVariantMeta(strategy.gameVariant).defaultSparringOpponents;
+    recommendedSparringOpponents.push(...defaults.slice(0, 2));
   }
 
   // Walk lineage chain (ancestors + direct children)
@@ -239,8 +243,8 @@ export function buildStrategyAnalysis(
     }
   }
 
-  // Tournament placements for this strategy
-  const allTournaments = db.listTournaments(30);
+  // Tournament placements for this strategy (scoped to same gameVariant)
+  const allTournaments = db.listTournaments(30, strategy.gameVariant);
   const tourEntries = [];
   for (const t of allTournaments) {
     const idx = t.standings.findIndex((r) => r.strategyId === strategy.id);

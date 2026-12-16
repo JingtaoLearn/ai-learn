@@ -1,5 +1,6 @@
 import vm from "node:vm";
 import type {
+  ClassicActionTape,
   MatchEvent,
   MatchParticipant,
   MatchReplay,
@@ -137,6 +138,8 @@ export function executeMatchInProcess(
   const disqualifiedReason = new Array<string | undefined>(strategies.length).fill(undefined);
 
   const bootEvents: MatchEvent[] = [];
+  const tapeTicks: ClassicActionTape["ticks"] = [];
+  const tapeFaults: ClassicActionTape["faults"] = [];
 
   for (let i = 0; i < strategies.length; i++) {
     const strat = strategies[i];
@@ -178,6 +181,7 @@ export function executeMatchInProcess(
       disqualifiedReason[i] = reason;
       sim.tanks[i].faults++;
       sim.disqualifyTank(i, reason, bootEvents);
+      tapeFaults.push({ tick: -1, seat: i, reason, disqualified: true });
     }
   }
 
@@ -280,8 +284,8 @@ export function executeMatchInProcess(
           } else {
             strikes[i] = 0;
             actions[i] = {
-              drive: Math.max(-1, Math.min(1, drive)),
-              turn: Math.max(-1, Math.min(1, turn)),
+              drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
+              turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,
               fire
             };
           }
@@ -295,6 +299,7 @@ export function executeMatchInProcess(
           disqualifiedReason[i] = errMsg;
           sandboxes[i] = null;
           sim.disqualifyTank(i, errMsg, preEvents);
+          tapeFaults.push({ tick: sim.tick, seat: i, reason: errMsg, disqualified: true });
         } else {
           preEvents.push({
             type: "fault",
@@ -303,11 +308,15 @@ export function executeMatchInProcess(
             reason: errMsg,
             disqualified: false
           });
+          tapeFaults.push({ tick: sim.tick, seat: i, reason: errMsg, disqualified: false });
           actions[i] = { drive: 0, turn: 0, fire: false };
         }
       }
     }
 
+    tapeTicks.push(
+      actions.map((a) => (a ? [a.drive, a.turn, a.fire ? 1 : 0] : null))
+    );
     frames.push(sim.step(actions, preEvents));
   }
 
@@ -328,11 +337,17 @@ export function executeMatchInProcess(
   }));
 
   const replay: MatchReplay = {
+    variant: "classic",
     seed,
     arena: sim.arena,
     rules: sim.rules,
     participants,
     frames,
+    actionTape: {
+      variant: "classic",
+      ticks: tapeTicks,
+      faults: tapeFaults
+    },
     winnerSeat: sim.winnerSeat,
     winnerStrategyId: sim.winnerSeat !== null ? strategies[sim.winnerSeat].id : null,
     outcome: sim.outcome,

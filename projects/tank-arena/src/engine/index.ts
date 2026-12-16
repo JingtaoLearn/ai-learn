@@ -28,3 +28,4 @@ export {
   classifyArmorArc,
   TacticalFogSimulation
 } from "./tacticalFog.js";
+export { compactReplayForStorage, hydrateMatchReplay } from "./hydrateReplay.js";

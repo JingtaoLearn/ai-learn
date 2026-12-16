@@ -49,6 +49,11 @@ export const PromptsTab: React.FC<Props> = ({
   const [iterTournamentId, setIterTournamentId] = useState("");
 
   useEffect(() => {
+    setIterStrategyId("");
+    setIterTournamentId("");
+  }, [variant]);
+
+  useEffect(() => {
     if (!iterStrategyId && customStrategies.length > 0) {
       setIterStrategyId(customStrategies[0].id);
     }
