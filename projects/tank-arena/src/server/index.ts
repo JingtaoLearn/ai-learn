@@ -4,14 +4,19 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
-import type { MatchReplay, StrategyRecord } from "../shared/types.js";
+import type { MatchReplay, PromptKind, StrategyRecord } from "../shared/types.js";
 import { DEFAULT_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
-import { buildBootstrapInstruction, renderPromptContent } from "../builtins/prompts.js";
+import {
+  buildBootstrapInstruction,
+  buildIterateBootstrapInstruction,
+  renderPromptContent
+} from "../builtins/prompts.js";
 import { validateStrategyCode } from "../sandbox/validator.js";
 import { runMatch } from "../sandbox/runner.js";
 import { runSparring } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
+import { buildStrategyAnalysis } from "./analysis.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
 
@@ -51,34 +56,47 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   });
 
   app.get("/api/health", async () => {
-    const activePrompt = db.getActivePrompt();
+    const activeInitial = db.getActivePrompt("initial");
+    const activeIterate = db.getActivePrompt("iterate");
     const compute = coordinator.getComputeStatus();
     return {
       status: "ok",
       strategies: db.listStrategies().length,
-      activePromptVersion: activePrompt.version,
+      activePromptVersion: activeInitial.version,
+      activeIteratePromptVersion: activeIterate.version,
       remoteComputeOnline: compute.remoteOnline,
       heavyThreshold: compute.heavyThreshold,
       timestamp: new Date().toISOString()
     };
   });
 
-  // Agent-friendly plain-text prompt entry point
-  app.get("/llms.txt", async (req, reply) => {
-    const active = db.getActivePrompt();
+  // Agent-friendly plain-text prompt entry points (initial & iterative)
+  app.get<{ Querystring: { mode?: string } }>("/llms.txt", async (req, reply) => {
+    const kind: PromptKind = req.query.mode === "iterate" ? "iterate" : "initial";
+    const active = db.getActivePrompt(kind);
+    const baseUrl = resolveBaseUrl(req);
+    const rendered = renderPromptContent(active.content, baseUrl, active.version);
+    return reply.type("text/plain; charset=utf-8").send(rendered);
+  });
+
+  app.get("/llms-iterate.txt", async (req, reply) => {
+    const active = db.getActivePrompt("iterate");
     const baseUrl = resolveBaseUrl(req);
     const rendered = renderPromptContent(active.content, baseUrl, active.version);
     return reply.type("text/plain; charset=utf-8").send(rendered);
   });
 
   app.get("/api/spec", async (req) => {
-    const active = db.getActivePrompt();
+    const active = db.getActivePrompt("initial");
+    const activeIterate = db.getActivePrompt("iterate");
     const baseUrl = resolveBaseUrl(req);
     return {
       version: "v1",
       versionFormat: "YYYYMMDD-HHMMSS",
       activePromptVersion: active.version,
+      activeIteratePromptVersion: activeIterate.version,
       llmsTxtUrl: `${baseUrl}/llms.txt`,
+      llmsIterateTxtUrl: `${baseUrl}/llms-iterate.txt`,
       bootstrapPrompt: buildBootstrapInstruction(baseUrl),
       requiredFunction: "function decide(state, memory) -> { drive, turn, fire }",
       optionalFunction: "function init(meta, memory) -> void",
@@ -96,20 +114,27 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // ---- Prompt Version Registry ----
 
-  app.get("/api/prompts", async (req) => {
+  app.get<{ Querystring: { kind?: string } }>("/api/prompts", async (req) => {
     const baseUrl = resolveBaseUrl(req);
-    const prompts = db.listPrompts();
-    const active = db.getActivePrompt();
+    const kindFilter: PromptKind | undefined =
+      req.query.kind === "initial" || req.query.kind === "iterate" ? req.query.kind : undefined;
+    const prompts = db.listPrompts(kindFilter);
+    const activeInitial = db.getActivePrompt("initial");
+    const activeIterate = db.getActivePrompt("iterate");
     return {
-      activeVersion: active.version,
+      activeVersion: activeInitial.version,
+      activeInitialVersion: activeInitial.version,
+      activeIterateVersion: activeIterate.version,
       llmsTxtUrl: `${baseUrl}/llms.txt`,
+      llmsIterateTxtUrl: `${baseUrl}/llms-iterate.txt`,
       bootstrapPrompt: buildBootstrapInstruction(baseUrl),
       prompts
     };
   });
 
-  app.get<{ Querystring: { format?: string } }>("/api/prompts/latest", async (req, reply) => {
-    const active = db.getActivePrompt();
+  app.get<{ Querystring: { format?: string; kind?: string } }>("/api/prompts/latest", async (req, reply) => {
+    const kind: PromptKind = req.query.kind === "iterate" ? "iterate" : "initial";
+    const active = db.getActivePrompt(kind);
     const baseUrl = resolveBaseUrl(req);
     const renderedContent = renderPromptContent(active.content, baseUrl, active.version);
     if (req.query.format === "text") {
@@ -118,7 +143,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return {
       prompt: active,
       renderedContent,
-      llmsTxtUrl: `${baseUrl}/llms.txt`,
+      llmsTxtUrl: kind === "iterate" ? `${baseUrl}/llms-iterate.txt` : `${baseUrl}/llms.txt`,
       bootstrapPrompt: buildBootstrapInstruction(baseUrl)
     };
   });
@@ -138,8 +163,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   );
 
   app.post<{
-    Body: { title?: string; changelog?: string; content?: string; activate?: boolean };
+    Body: { kind?: PromptKind; title?: string; changelog?: string; content?: string; activate?: boolean };
   }>("/api/prompts", async (req, reply) => {
+    const kind: PromptKind = req.body?.kind === "iterate" ? "iterate" : "initial";
     const title = (req.body?.title || "").trim();
     const changelog = (req.body?.changelog || "").trim();
     const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
@@ -152,6 +178,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
 
     const prompt = db.createPrompt({
+      kind,
       title,
       changelog: changelog || "Prompt update",
       content,
@@ -180,6 +207,26 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
     return { strategy };
   });
+
+  app.get<{ Params: { id: string }; Querystring: { tournamentId?: string } }>(
+    "/api/strategies/:id/analysis",
+    async (req, reply) => {
+      const strategy = db.getStrategy(req.params.id);
+      if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
+      const baseUrl = resolveBaseUrl(req);
+      const tournamentId = req.query.tournamentId?.trim() || undefined;
+      const analysis = buildStrategyAnalysis(db, strategy, baseUrl, tournamentId);
+      return {
+        analysis,
+        iterateBootstrapPrompt: buildIterateBootstrapInstruction(
+          baseUrl,
+          strategy.id,
+          strategy.name,
+          tournamentId
+        )
+      };
+    }
+  );
 
   app.post<{ Body: { code?: string } }>("/api/strategies/validate", async (req, reply) => {
     const code = typeof req.body?.code === "string" ? req.body.code : "";
@@ -233,6 +280,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       author?: string;
       agentHarness?: string;
       promptVersion?: string;
+      parentStrategyId?: string;
+      basedOnTournamentId?: string;
+      iterationNotes?: string;
       description?: string;
       code?: string;
     };
@@ -242,6 +292,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const author = (req.body?.author || "Anonymous").trim();
     const agentHarness = (req.body?.agentHarness || "api").trim();
     const promptVersion = (req.body?.promptVersion || "").trim();
+    const parentStrategyId = (req.body?.parentStrategyId || "").trim() || null;
+    const basedOnTournamentId = (req.body?.basedOnTournamentId || "").trim() || null;
+    const iterationNotes = (req.body?.iterationNotes || "").trim();
     const description = (req.body?.description || "").trim();
     const code = typeof req.body?.code === "string" ? req.body.code : "";
 
@@ -264,6 +317,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         error: `Unknown promptVersion '${promptVersion}'. Fetch valid versions from GET /api/prompts or use 'manual'.`
       });
     }
+    if (parentStrategyId && !db.getStrategy(parentStrategyId)) {
+      return reply.code(400).send({
+        error: `Unknown parentStrategyId '${parentStrategyId}'.`
+      });
+    }
 
     const report = await validateStrategyCode(code);
     if (!report.valid) {
@@ -279,6 +337,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       author,
       agentHarness,
       promptVersion,
+      parentStrategyId,
+      basedOnTournamentId,
+      iterationNotes,
       description,
       code,
       validation: report
@@ -293,6 +354,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         id: record.id,
         name: record.name,
         version: record.version,
+        iterationRound: record.iterationRound,
+        parentStrategyId: record.parentStrategyId,
+        basedOnTournamentId: record.basedOnTournamentId,
         model: record.model,
         author: record.author,
         agentHarness: record.agentHarness,
@@ -312,6 +376,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       author?: string;
       agentHarness?: string;
       description?: string;
+      iterationNotes?: string;
     };
   }>("/api/strategies/:id", async (req, reply) => {
     const res = db.updateStrategyMetadata(req.params.id, {
@@ -319,7 +384,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       model: req.body?.model,
       author: req.body?.author,
       agentHarness: req.body?.agentHarness,
-      description: req.body?.description
+      description: req.body?.description,
+      iterationNotes: req.body?.iterationNotes
     });
     if (!res.record) {
       return reply.code(res.error?.includes("not found") ? 404 : 400).send({ error: res.error });
@@ -508,15 +574,23 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { tournament: t, matches };
   });
 
-  app.get<{ Querystring: { promptVersion?: string } }>("/api/leaderboard", async (req) => {
+  app.get<{ Querystring: { promptVersion?: string; round?: string } }>("/api/leaderboard", async (req) => {
     const allStrategies = db.listStrategies();
     const allMatches = db.listAllMatchesForRatings();
     const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
 
     const filterPv = req.query.promptVersion?.trim() || "";
-    const standings = filterPv
-      ? fullStandings.filter((r) => r.promptVersion === filterPv || r.isBuiltin)
-      : fullStandings;
+    const filterRound = req.query.round?.trim() || "all";
+
+    let standings = fullStandings;
+    if (filterPv) {
+      standings = standings.filter((r) => r.promptVersion === filterPv || r.isBuiltin);
+    }
+    if (filterRound === "initial") {
+      standings = standings.filter((r) => r.iterationRound <= 1 || r.isBuiltin);
+    } else if (filterRound === "iterated") {
+      standings = standings.filter((r) => r.iterationRound >= 2 || r.isBuiltin);
+    }
 
     const availablePromptVersions = Array.from(
       new Set(allStrategies.map((s) => s.promptVersion).filter((v) => v && v !== "builtin"))
@@ -527,6 +601,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       matrix,
       totalMatches: allMatches.length,
       promptVersion: filterPv || null,
+      round: filterRound,
       availablePromptVersions
     };
   });

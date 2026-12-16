@@ -209,8 +209,11 @@ export interface ValidationReport {
   };
 }
 
+export type PromptKind = "initial" | "iterate";
+
 export interface PromptRecord {
   version: string;
+  kind: PromptKind;
   title: string;
   changelog: string;
   content: string;
@@ -228,12 +231,101 @@ export interface StrategyRecord {
   agentHarness: string;
   promptVersion: string;
   version: string;
+  parentStrategyId: string | null;
+  iterationRound: number;
+  basedOnTournamentId: string | null;
+  iterationNotes: string;
   description: string;
   code: string;
   codeHash: string;
   isBuiltin: boolean;
   validation: ValidationReport;
   createdAt: string;
+}
+
+export interface StrategyAnalysisMatchSample {
+  matchId: string;
+  tournamentId: string | null;
+  seed: number;
+  opponents: Array<{ strategyId: string; name: string; model: string }>;
+  outcome: "win" | "loss" | "draw";
+  ticks: number;
+  cause: string;
+  selfKilled: boolean;
+  killedByRicochet: boolean;
+  ricochetKills: number;
+  shotsFired: number;
+  bouncesTriggered: number;
+  avgTickMs: number;
+  replayApiUrl: string;
+  replayWebUrl: string;
+}
+
+export interface StrategyAnalysisReport {
+  strategy: {
+    id: string;
+    name: string;
+    version: string;
+    model: string;
+    promptVersion: string;
+    iterationRound: number;
+    parentStrategyId: string | null;
+    basedOnTournamentId: string | null;
+    iterationNotes: string;
+    description: string;
+  };
+  code: string;
+  scope: {
+    tournamentId: string | null;
+    matchesAnalyzed: number;
+  };
+  summary: {
+    wins: number;
+    draws: number;
+    losses: number;
+    winRate: number;
+    kills: number;
+    ricochetKills: number;
+    selfKills: number;
+    deathsByDirect: number;
+    deathsByRicochet: number;
+    faults: number;
+    avgSurvivalTicks: number;
+    avgTickMs: number;
+    maxTickMs: number;
+  };
+  byOpponent: Array<{
+    opponentId: string;
+    opponentName: string;
+    opponentModel: string;
+    wins: number;
+    draws: number;
+    losses: number;
+    games: number;
+    winRate: number;
+  }>;
+  lineage: Array<{
+    id: string;
+    name: string;
+    version: string;
+    iterationRound: number;
+    promptVersion: string;
+    iterationNotes: string;
+    createdAt: string;
+  }>;
+  tournaments: Array<{
+    id: string;
+    name: string;
+    rank: number;
+    totalCompetitors: number;
+    rating: number;
+    wins: number;
+    draws: number;
+    losses: number;
+    createdAt: string;
+  }>;
+  sampleLossesAndDraws: StrategyAnalysisMatchSample[];
+  recommendedSparringOpponents: string[];
 }
 
 export interface SparringMatchDiagnostic {
@@ -297,6 +389,9 @@ export interface RatingEntry {
   version: string;
   model: string;
   promptVersion: string;
+  iterationRound: number;
+  parentStrategyId: string | null;
+  ratingDelta: number | null;
   isBuiltin: boolean;
   rating: number;
   wins: number;

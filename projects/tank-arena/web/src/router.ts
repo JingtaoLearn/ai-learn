@@ -7,6 +7,7 @@ export interface AppRoute {
   strategyId?: string;
   tournamentId?: string;
   promptVersion?: string;
+  round?: "all" | "initial" | "iterated";
 }
 
 export function parseRoute(pathname: string, search: string): AppRoute {
@@ -32,10 +33,12 @@ export function parseRoute(pathname: string, search: string): AppRoute {
     return { tab: "tournament", path: clean, tournamentId };
   }
   if (clean === "/leaderboard") {
+    const r = params.get("round");
     return {
       tab: "leaderboard",
       path: clean,
-      promptVersion: params.get("promptVersion") || undefined
+      promptVersion: params.get("promptVersion") || undefined,
+      round: r === "initial" || r === "iterated" ? r : "all"
     };
   }
   if (clean === "/prompts") {
