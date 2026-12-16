@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import os from 'node:os';
+import { describe, it } from 'node:test';
+import {
+  inferWireApi,
+  normalizeRunOptions,
+  resolveAllowedModels,
+  resolveImageName,
+} from '../src/config.mjs';
+import { buildDockerRunArgs } from '../src/docker.mjs';
+
+describe('Sandbox config & Docker hardening', () => {
+  it('resolves model allowlist securely (defaults to primary model only)', () => {
+    const single = resolveAllowedModels('gpt-6.1-sol');
+    assert.equal(single.allowAllModels, false);
+    assert.deepEqual(single.allowedList, ['gpt-6.1-sol']);
+
+    const multi = resolveAllowedModels('gpt-6.1-sol', 'gemini-4-neon, mai-code-2-flash');
+    assert.equal(multi.allowAllModels, false);
+    assert.deepEqual(multi.allowedList, ['gpt-6.1-sol', 'gemini-4-neon', 'mai-code-2-flash']);
+
+    const wildcard = resolveAllowedModels('gpt-6.1-sol', '*');
+    assert.equal(wildcard.allowAllModels, true);
+    assert.deepEqual(wildcard.allowedList, ['*']);
+  });
+
+  it('infers wire API per CLI and model naming convention', () => {
+    assert.equal(inferWireApi('claude', 'gpt-6.1-sol'), 'messages');
+    assert.equal(inferWireApi('codex', 'gpt-6.1-sol'), 'responses');
+    assert.equal(inferWireApi('copilot', 'gpt-6.1-sol-chat'), 'completions');
+    assert.equal(inferWireApi('pi', 'mai-code-2-flash'), 'responses');
+    assert.equal(inferWireApi('pi', 'mai-code-2-flash-chat'), 'completions');
+  });
+
+  it('resolves separate per-CLI images consistently', () => {
+    assert.equal(resolveImageName('claude', {}, {}), 'ai-sandbox-claude:latest');
+    assert.equal(resolveImageName('codex', { imagePrefix: 'registry.jingtao.fun' }, {}), 'registry.jingtao.fun/ai-sandbox-codex:latest');
+    assert.equal(resolveImageName('copilot', { imageTag: 'v1' }, {}), 'ai-sandbox-copilot:v1');
+    assert.equal(resolveImageName('pi', {}, { AI_SANDBOX_IMAGE_PREFIX: 'registry.jingtao.fun/' }), 'registry.jingtao.fun/ai-sandbox-pi:latest');
+  });
+
+  it('rejects conflicting allowAll + readOnly flags', () => {
+    assert.throws(
+      () =>
+        normalizeRunOptions(
+          {
+            cli: 'codex',
+            model: 'gpt-6.1-sol',
+            allowAll: true,
+            readOnly: true,
+            workspace: os.tmpdir(),
+          },
+          {
+            S_LITELLM_API_URL: 'https://litellm.example.com',
+            S_LITELLM_API_KEY: 'sk-test-placeholder',
+          }
+        ),
+      /cannot be enabled together/
+    );
+  });
+
+  it('builds hardened docker run args with zero real upstream secrets', () => {
+    const args = buildDockerRunArgs({
+      image: 'ai-sandbox-codex:latest',
+      containerName: 'ai-sandbox-codex-test',
+      workspace: '/tmp/work',
+      allowAll: true,
+      model: 'gpt-6.1-sol',
+      allowedList: ['gpt-6.1-sol'],
+      proxyUrl: 'http://172.18.0.1:45678',
+      sessionToken: 'sbx_ephemeral_token',
+    });
+
+    const joined = args.join(' ');
+    assert.ok(joined.includes('--cap-drop=ALL'));
+    assert.ok(joined.includes('no-new-privileges:true'));
+    assert.ok(joined.includes('--rm'));
+    assert.ok(joined.includes('--init'));
+    assert.ok(joined.includes('SANDBOX_ALLOW_ALL=true'));
+    assert.ok(joined.includes('LLM_SESSION_TOKEN=sbx_ephemeral_token'));
+    assert.ok(!joined.includes('LITELLM_API_KEY'));
+    assert.ok(!joined.includes('S_LITELLM_API_KEY'));
+  });
+});

@@ -1,0 +1,222 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  PROJECT_ROOT,
+  SUPPORTED_CLIS,
+  normalizeRunOptions,
+  resolveImageName,
+  resolveLiteLLMConfig,
+} from './config.mjs';
+import { startLlmProxy } from './proxy.mjs';
+import { listModels } from './models.mjs';
+import {
+  buildDockerRunArgs,
+  dockerImageExists,
+  executeDockerRun,
+  resolveProxyBinding,
+} from './docker.mjs';
+
+export {
+  SUPPORTED_CLIS,
+  normalizeRunOptions,
+  resolveImageName,
+  resolveLiteLLMConfig,
+  startLlmProxy,
+  listModels,
+};
+
+/**
+ * Run an AI coding CLI inside an isolated Docker sandbox connected to LiteLLM
+ * via an ephemeral host-side credential-injecting proxy.
+ */
+export async function runSandbox(rawOptions = {}) {
+  const opts = normalizeRunOptions(rawOptions);
+  const runId = crypto.randomUUID();
+  const containerName = `ai-sandbox-${opts.cli}-${runId.slice(0, 8)}`;
+
+  if (!dockerImageExists(opts.image)) {
+    throw new Error(
+      `Docker image "${opts.image}" not found locally. Build it first with: ai-sandbox build ${opts.cli}`
+    );
+  }
+
+  let dockerNetwork = 'bridge';
+  let socketDir = '';
+  let socketPath = '';
+  let proxy = null;
+  const startedAt = Date.now();
+
+  try {
+    let containerProxyUrl = '';
+    let addHostGateway = false;
+
+    if (opts.network === 'llm-only') {
+      dockerNetwork = 'none';
+      socketDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-sandbox-sock-'));
+      fs.chmodSync(socketDir, 0o755);
+      socketPath = path.join(socketDir, 'llm-proxy.sock');
+
+      proxy = await startLlmProxy({
+        litellmBaseUrl: opts.litellm.baseUrl,
+        litellmApiKey: opts.litellm.apiKey,
+        allowedModels: opts.allowedModels,
+        allowAllModels: opts.allowAllModels,
+        cli: opts.cli,
+        tags: opts.tags,
+        runId,
+        socketPath,
+      });
+      fs.chmodSync(socketPath, 0o666);
+      containerProxyUrl = 'http://127.0.0.1:4141';
+    } else {
+      const binding = resolveProxyBinding(dockerNetwork);
+      addHostGateway = binding.addHostGateway;
+      proxy = await startLlmProxy({
+        litellmBaseUrl: opts.litellm.baseUrl,
+        litellmApiKey: opts.litellm.apiKey,
+        allowedModels: opts.allowedModels,
+        allowAllModels: opts.allowAllModels,
+        cli: opts.cli,
+        tags: opts.tags,
+        runId,
+        bindHost: binding.bindHost,
+      });
+      containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
+    }
+
+    const dockerArgs = buildDockerRunArgs({
+      image: opts.image,
+      containerName,
+      workspace: opts.workspace,
+      readOnly: opts.readOnly,
+      allowAll: opts.allowAll,
+      model: opts.model,
+      allowedList: opts.allowedList,
+      wireApi: opts.wireApi,
+      prompt: opts.prompt,
+      reasoningEffort: opts.reasoningEffort,
+      extraArgs: opts.extraArgs,
+      passthroughArgs: opts.passthroughArgs,
+      proxyUrl: containerProxyUrl,
+      proxySocketHostPath: socketPath,
+      sessionToken: proxy.sessionToken,
+      dockerNetwork,
+      addHostGateway,
+      memory: opts.memory,
+      cpus: opts.cpus,
+      pidsLimit: opts.pidsLimit,
+      tmpfsSize: opts.tmpfsSize,
+      keepContainer: opts.keepContainer,
+      interactive: opts.interactive,
+    });
+
+    const execResult = await executeDockerRun(dockerArgs, {
+      containerName,
+      interactive: opts.interactive,
+      timeoutMs: opts.timeoutMs,
+      captureOutput: opts.captureOutput,
+    });
+
+    const proxyMetrics = proxy.getMetrics();
+    const summary = {
+      runId,
+      cli: opts.cli,
+      image: opts.image,
+      model: opts.model,
+      allowedModels: opts.allowedList,
+      wireApi: opts.wireApi,
+      allowAll: opts.allowAll,
+      readOnly: opts.readOnly,
+      network: opts.network,
+      workspace: opts.workspace,
+      exitCode: execResult.exitCode,
+      timedOut: execResult.timedOut,
+      durationMs: Date.now() - startedAt,
+      proxy: proxyMetrics,
+    };
+
+    if (opts.summaryOut) {
+      fs.mkdirSync(path.dirname(opts.summaryOut), { recursive: true });
+      fs.writeFileSync(opts.summaryOut, `${JSON.stringify(summary, null, 2)}\n`);
+    }
+
+    return {
+      ...summary,
+      stdout: execResult.stdout,
+      stderr: execResult.stderr,
+    };
+  } finally {
+    if (proxy) {
+      await proxy.close().catch(() => {});
+    }
+    if (socketDir) {
+      fs.rmSync(socketDir, { recursive: true, force: true });
+    }
+  }
+}
+
+/**
+ * Build one or all sandbox Docker images.
+ */
+export function buildImages(targets = ['all'], options = {}) {
+  const scriptPath = path.join(PROJECT_ROOT, 'scripts', 'build-images.sh');
+  const env = { ...process.env };
+  if (options.imagePrefix) env.AI_SANDBOX_IMAGE_PREFIX = options.imagePrefix;
+  if (options.imageTag) env.AI_SANDBOX_IMAGE_TAG = options.imageTag;
+
+  const args = Array.isArray(targets) && targets.length > 0 ? targets : ['all'];
+  const res = spawnSync(scriptPath, args, {
+    cwd: PROJECT_ROOT,
+    env,
+    stdio: 'inherit',
+  });
+  if (res.status !== 0) {
+    throw new Error(`Image build failed with exit code ${res.status ?? 1}`);
+  }
+}
+
+/**
+ * Verify host readiness (Docker daemon, images, LiteLLM connectivity) without printing secrets.
+ */
+export async function runDoctor(options = {}) {
+  const report = {
+    docker: { ok: false, version: null, error: null },
+    litellm: { ok: false, baseUrl: null, modelCount: 0, error: null },
+    images: {},
+  };
+
+  try {
+    report.docker.version = execFileSync('docker', ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    }).trim();
+    report.docker.ok = true;
+  } catch (err) {
+    report.docker.error = err.message;
+  }
+
+  for (const target of ['base', ...SUPPORTED_CLIS]) {
+    const prefix = (options.imagePrefix ?? process.env.AI_SANDBOX_IMAGE_PREFIX ?? '').trim().replace(/\/+$/, '');
+    const tag = (options.imageTag ?? process.env.AI_SANDBOX_IMAGE_TAG ?? 'latest').trim() || 'latest';
+    const image = prefix ? `${prefix}/ai-sandbox-${target}:${tag}` : `ai-sandbox-${target}:${tag}`;
+    report.images[target] = {
+      image,
+      present: report.docker.ok ? dockerImageExists(image) : false,
+    };
+  }
+
+  try {
+    const cfg = resolveLiteLLMConfig(options);
+    report.litellm.baseUrl = cfg.baseUrl;
+    const models = await listModels(options);
+    report.litellm.ok = true;
+    report.litellm.modelCount = models.length;
+  } catch (err) {
+    report.litellm.error = err.message;
+  }
+
+  return report;
+}

@@ -1,0 +1,199 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import { fileURLToPath } from 'node:url';
+
+export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi']);
+export const SUPPORTED_NETWORKS = Object.freeze(['open', 'llm-only']);
+export const SUPPORTED_WIRE_APIS = Object.freeze(['auto', 'responses', 'completions', 'messages']);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+/**
+ * Resolve LiteLLM base URL and API key from options or host environment.
+ * Real credentials are kept strictly on the host and NEVER forwarded into containers.
+ */
+export function resolveLiteLLMConfig(options = {}, env = process.env) {
+  const rawBaseUrl =
+    options.litellmBaseUrl ||
+    env.LITELLM_BASE_URL ||
+    env.S_LITELLM_API_URL ||
+    '';
+  const apiKey =
+    options.litellmApiKey ||
+    env.LITELLM_API_KEY ||
+    env.S_LITELLM_API_KEY ||
+    '';
+
+  const baseUrl = rawBaseUrl.trim().replace(/\/+$/, '');
+  if (!baseUrl) {
+    throw new Error(
+      'Missing LiteLLM base URL. Set LITELLM_BASE_URL or S_LITELLM_API_URL (or pass --litellm-url).'
+    );
+  }
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error(`Invalid LiteLLM base URL: ${baseUrl}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`LiteLLM base URL must use http or https: ${baseUrl}`);
+  }
+  if (!apiKey || !apiKey.trim()) {
+    throw new Error(
+      'Missing LiteLLM API key. Set LITELLM_API_KEY or S_LITELLM_API_KEY on the host.'
+    );
+  }
+
+  return {
+    baseUrl,
+    apiKey: apiKey.trim(),
+  };
+}
+
+/**
+ * Parse comma-separated or array allowedModels specification.
+ * - Omitted/empty => only primary `model` is allowed.
+ * - Includes "*" => all models visible to the LiteLLM key are allowed.
+ * - Otherwise => explicit allowlist always including primary `model`.
+ */
+export function resolveAllowedModels(model, allowedModels) {
+  const primary = typeof model === 'string' ? model.trim() : '';
+  if (!primary) {
+    throw new Error('A primary --model is required.');
+  }
+
+  let list = [];
+  if (Array.isArray(allowedModels)) {
+    list = allowedModels.flatMap((item) => String(item).split(','));
+  } else if (typeof allowedModels === 'string' && allowedModels.trim().length > 0) {
+    list = allowedModels.split(',');
+  }
+
+  const cleaned = list.map((s) => s.trim()).filter(Boolean);
+  if (cleaned.includes('*')) {
+    return {
+      allowAllModels: true,
+      allowedModels: new Set([primary]),
+      allowedList: ['*'],
+    };
+  }
+
+  const set = new Set([primary, ...cleaned]);
+  return {
+    allowAllModels: false,
+    allowedModels: set,
+    allowedList: Array.from(set),
+  };
+}
+
+/**
+ * Resolve Docker image name for a CLI.
+ */
+export function resolveImageName(cli, options = {}, env = process.env) {
+  if (!SUPPORTED_CLIS.includes(cli)) {
+    throw new Error(`Unsupported CLI "${cli}". Supported: ${SUPPORTED_CLIS.join(', ')}`);
+  }
+  if (options.image) {
+    return options.image;
+  }
+  const prefix = (options.imagePrefix ?? env.AI_SANDBOX_IMAGE_PREFIX ?? '').trim().replace(/\/+$/, '');
+  const tag = (options.imageTag ?? env.AI_SANDBOX_IMAGE_TAG ?? 'latest').trim() || 'latest';
+  const baseName = `ai-sandbox-${cli}:${tag}`;
+  return prefix ? `${prefix}/${baseName}` : baseName;
+}
+
+/**
+ * Infer recommended OpenAI wire API for a model ID on LiteLLM.
+ */
+export function inferWireApi(cli, model, override = 'auto') {
+  if (override && override !== 'auto') {
+    if (!SUPPORTED_WIRE_APIS.includes(override)) {
+      throw new Error(`Unsupported wire API "${override}". Supported: ${SUPPORTED_WIRE_APIS.join(', ')}`);
+    }
+    return override;
+  }
+  if (cli === 'claude') return 'messages';
+  if (model.endsWith('-chat')) return 'completions';
+  return 'responses';
+}
+
+/**
+ * Normalize and validate sandbox run options.
+ */
+export function normalizeRunOptions(raw = {}, env = process.env) {
+  const cli = String(raw.cli || '').trim().toLowerCase();
+  if (!SUPPORTED_CLIS.includes(cli)) {
+    throw new Error(`Invalid --cli "${raw.cli ?? ''}". Must be one of: ${SUPPORTED_CLIS.join(', ')}`);
+  }
+
+  const model = String(raw.model || env.AI_SANDBOX_DEFAULT_MODEL || '').trim();
+  if (!model) {
+    throw new Error('Missing --model. Run "ai-sandbox models" to inspect available LiteLLM models.');
+  }
+
+  const allowAll = Boolean(raw.allowAll);
+  const readOnly = Boolean(raw.readOnly);
+  if (allowAll && readOnly) {
+    throw new Error('--allow-all and --read-only cannot be enabled together.');
+  }
+
+  const network = String(raw.network || 'open').trim().toLowerCase();
+  if (!SUPPORTED_NETWORKS.includes(network)) {
+    throw new Error(`Invalid --network "${network}". Must be one of: ${SUPPORTED_NETWORKS.join(', ')}`);
+  }
+
+  const workspace = path.resolve(raw.workspace || process.cwd());
+  if (!fs.existsSync(workspace)) {
+    throw new Error(`Workspace directory does not exist: ${workspace}`);
+  }
+  if (!fs.statSync(workspace).isDirectory()) {
+    throw new Error(`Workspace path is not a directory: ${workspace}`);
+  }
+
+  const wireApi = inferWireApi(cli, model, raw.wireApi || 'auto');
+  const modelPolicy = resolveAllowedModels(model, raw.allowedModels);
+  const litellm = resolveLiteLLMConfig(raw, env);
+  const image = resolveImageName(cli, raw, env);
+
+  const tags = Array.isArray(raw.tags)
+    ? raw.tags.map((t) => String(t).trim()).filter(Boolean)
+    : typeof raw.tags === 'string' && raw.tags.trim()
+      ? raw.tags.split(',').map((t) => t.trim()).filter(Boolean)
+      : [];
+
+  const timeoutMs = raw.timeoutSec ? Number(raw.timeoutSec) * 1000 : 0;
+  if (Number.isNaN(timeoutMs) || timeoutMs < 0) {
+    throw new Error(`Invalid --timeout "${raw.timeoutSec}"`);
+  }
+
+  return {
+    cli,
+    image,
+    model,
+    wireApi,
+    allowAll,
+    readOnly,
+    network,
+    workspace,
+    prompt: raw.prompt != null ? String(raw.prompt) : '',
+    reasoningEffort: raw.reasoningEffort ? String(raw.reasoningEffort).trim() : '',
+    extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],
+    passthroughArgs: Array.isArray(raw.passthroughArgs) ? raw.passthroughArgs.map(String) : [],
+    tags,
+    memory: String(raw.memory || '2g'),
+    cpus: String(raw.cpus || '2'),
+    pidsLimit: String(raw.pidsLimit || '512'),
+    tmpfsSize: String(raw.tmpfsSize || '1g'),
+    keepContainer: Boolean(raw.keepContainer),
+    summaryOut: raw.summaryOut ? path.resolve(raw.summaryOut) : '',
+    interactive: raw.interactive !== undefined ? Boolean(raw.interactive) : !raw.prompt,
+    timeoutMs,
+    captureOutput: Boolean(raw.captureOutput),
+    ...modelPolicy,
+    litellm,
+  };
+}

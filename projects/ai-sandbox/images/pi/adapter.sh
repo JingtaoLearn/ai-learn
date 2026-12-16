@@ -1,0 +1,86 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "${1:-}" == "--version" ]]; then
+  exec pi --version
+fi
+
+mkdir -p "${HOME}/.pi/agent"
+
+# Generate ephemeral models.json exposing only allowed models via the host credential proxy
+node -e '
+const fs = require("node:fs");
+const path = require("node:path");
+const baseUrl = process.env.LLM_PROXY_URL.replace(/\/+$/, "") + "/v1";
+const primary = process.env.SANDBOX_MODEL;
+const rawAllowed = (process.env.SANDBOX_ALLOWED_MODELS || primary)
+  .split(",")
+  .map((s) => s.trim())
+  .filter(Boolean);
+const modelSet = new Set([primary, ...rawAllowed.filter((m) => m !== "*")]);
+const wireOverride = process.env.SANDBOX_WIRE_API || "auto";
+
+const inferApi = (id) => {
+  if (wireOverride === "completions") return "openai-completions";
+  if (wireOverride === "responses") return "openai-responses";
+  if (id.endsWith("-chat")) return "openai-completions";
+  return "openai-responses";
+};
+
+// Group by wire API so each model uses the right LiteLLM endpoint
+const byApi = new Map();
+for (const id of modelSet) {
+  const api = inferApi(id);
+  if (!byApi.has(api)) byApi.set(api, []);
+  byApi.get(api).push({
+    id,
+    name: id,
+    reasoning: !id.endsWith("-chat"),
+    input: ["text"],
+    contextWindow: 200000,
+    maxTokens: 16384,
+  });
+}
+
+const primaryApi = inferApi(primary);
+const providers = {};
+for (const [api, models] of byApi.entries()) {
+  const providerName = api === primaryApi ? "litellm" : `litellm-${api}`;
+  providers[providerName] = {
+    baseUrl,
+    api,
+    apiKey: "$LLM_SESSION_TOKEN",
+    authHeader: true,
+    models,
+  };
+}
+
+const config = { providers };
+fs.writeFileSync(path.join(process.env.HOME, ".pi", "agent", "models.json"), JSON.stringify(config, null, 2));
+'
+
+ARGS=(--provider litellm --model "${SANDBOX_MODEL}")
+
+if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
+  ARGS+=(--thinking "${SANDBOX_REASONING_EFFORT}")
+fi
+
+if [[ "${SANDBOX_READ_ONLY}" == "true" ]]; then
+  ARGS+=(--tools read,grep,find,ls)
+elif [[ "${SANDBOX_ALLOW_ALL}" == "true" ]]; then
+  ARGS+=(--tools read,bash,edit,write,grep,find,ls)
+else
+  ARGS+=(--tools read,edit,write,grep,find,ls)
+fi
+
+if [[ -n "${SANDBOX_EXTRA_ARGS:-}" ]]; then
+  while IFS= read -r -d '' arg; do
+    ARGS+=("$arg")
+  done < <(node -e 'const a = JSON.parse(process.env.SANDBOX_EXTRA_ARGS || "[]"); for (const x of a) process.stdout.write(String(x) + "\0");')
+fi
+
+if [[ -n "${SANDBOX_PROMPT:-}" ]]; then
+  ARGS+=(--no-session -p "${SANDBOX_PROMPT}")
+fi
+
+exec pi "${ARGS[@]}" "$@"
