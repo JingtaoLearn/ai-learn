@@ -1,8 +1,21 @@
 import crypto from 'node:crypto';
 import http from 'node:http';
 import https from 'node:https';
+import {
+  calculateTokenCost,
+  fetchLiteLLMPricing,
+  lookupModelPricing,
+} from './pricing.mjs';
+import {
+  addUsage,
+  computeCacheHitRate,
+  createEmptyUsage,
+  createResponseTelemetryTap,
+  extractRequestEffort,
+} from './telemetry.mjs';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB safety limit for inference payloads
+const MAX_TRACE_ENTRIES = 500;
 
 const ALLOWED_GET_PATHS = new Set(['/v1/models', '/models']);
 const ALLOWED_POST_PATHS = new Set([
@@ -109,6 +122,14 @@ function isAnthropicPath(pathname) {
   return pathname.endsWith('/messages') || pathname.endsWith('/messages/count_tokens');
 }
 
+function isChatCompletionsPath(pathname) {
+  return pathname.endsWith('/chat/completions');
+}
+
+function roundUsd(value) {
+  return Number((Number.isFinite(value) ? value : 0).toFixed(8));
+}
+
 /**
  * Start a host-side ephemeral credential-injecting reverse proxy for LiteLLM.
  *
@@ -117,7 +138,8 @@ function isAnthropicPath(pathname) {
  * - Requires a cryptographically random per-run session token (timing-safe).
  * - Blocks all LiteLLM admin / spend / key management endpoints with 403.
  * - Enforces strict model allowlist on both GET /v1/models and POST inference requests.
- * - Streams SSE responses directly without buffering.
+ * - Streams SSE responses directly without buffering while extracting token, cache,
+ *   reasoning, effort, model, and live USD cost telemetry.
  */
 export async function startLlmProxy({
   litellmBaseUrl,
@@ -131,6 +153,7 @@ export async function startLlmProxy({
   port = 0,
   socketPath = '',
   upstreamTimeoutMs = 600_000,
+  pricingMap = null,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
   const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
@@ -142,38 +165,120 @@ export async function startLlmProxy({
     tags,
   });
 
+  // Load live LiteLLM model pricing once on proxy start (non-fatal if endpoint unavailable)
+  const livePricing =
+    pricingMap instanceof Map
+      ? pricingMap
+      : await fetchLiteLLMPricing(litellmBaseUrl, litellmApiKey);
+
+  const costSourcesSeen = new Set();
+  const modelsUsedSet = new Set();
+  const effortsObservedSet = new Set();
+  let traceSeq = 0;
+
   const metrics = {
     runId,
     cli,
     startedAt: new Date().toISOString(),
     endedAt: null,
+    pricingLoadedModels: livePricing.size,
     totalRequests: 0,
     allowedRequests: 0,
     blockedAuthRequests: 0,
     blockedPathRequests: 0,
     blockedModelRequests: 0,
     upstreamErrors: 0,
+    usage: createEmptyUsage(),
+    cost: {
+      totalUsd: 0,
+      inputUsd: 0,
+      cacheReadUsd: 0,
+      cacheWriteUsd: 0,
+      outputUsd: 0,
+      source: 'unavailable',
+    },
     estimatedCostUsd: 0,
     byModel: {},
+    requests: [],
   };
 
-  function recordModelStat(model, { latencyMs = 0, status = 0, costUsd = 0 } = {}) {
-    const key = model || 'unknown';
-    if (!metrics.byModel[key]) {
-      metrics.byModel[key] = {
+  function recordInference({
+    pathname,
+    stream,
+    requestedModel,
+    responseModel,
+    requestedEffort,
+    responseEffort,
+    status,
+    latencyMs,
+    usage,
+    costBreakdown,
+    costSource,
+  }) {
+    const modelKey = responseModel || requestedModel || 'unknown';
+    modelsUsedSet.add(modelKey);
+
+    const effectiveEffort = responseEffort || requestedEffort || null;
+    if (effectiveEffort) effortsObservedSet.add(effectiveEffort);
+
+    if (costSource && costSource !== 'unavailable') {
+      costSourcesSeen.add(costSource);
+    }
+
+    if (!metrics.byModel[modelKey]) {
+      metrics.byModel[modelKey] = {
         requests: 0,
         errors: 0,
         totalLatencyMs: 0,
+        efforts: [],
+        usage: createEmptyUsage(),
+        costUsd: 0,
         estimatedCostUsd: 0,
       };
     }
-    const entry = metrics.byModel[key];
+
+    const entry = metrics.byModel[modelKey];
     entry.requests += 1;
     if (status >= 400 || status === 0) entry.errors += 1;
     entry.totalLatencyMs += latencyMs;
-    if (Number.isFinite(costUsd) && costUsd > 0) {
-      entry.estimatedCostUsd += costUsd;
-      metrics.estimatedCostUsd += costUsd;
+    if (effectiveEffort && !entry.efforts.includes(effectiveEffort)) {
+      entry.efforts.push(effectiveEffort);
+    }
+
+    addUsage(entry.usage, usage);
+    addUsage(metrics.usage, usage);
+
+    const totalUsd = costBreakdown?.totalUsd || 0;
+    if (Number.isFinite(totalUsd) && totalUsd > 0) {
+      entry.costUsd += totalUsd;
+      entry.estimatedCostUsd += totalUsd;
+      metrics.cost.totalUsd += totalUsd;
+      metrics.cost.inputUsd += costBreakdown.inputUsd || 0;
+      metrics.cost.cacheReadUsd += costBreakdown.cacheReadUsd || 0;
+      metrics.cost.cacheWriteUsd += costBreakdown.cacheWriteUsd || 0;
+      metrics.cost.outputUsd += costBreakdown.outputUsd || 0;
+      metrics.estimatedCostUsd += totalUsd;
+    }
+
+    traceSeq += 1;
+    if (metrics.requests.length < MAX_TRACE_ENTRIES) {
+      metrics.requests.push({
+        seq: traceSeq,
+        pathname,
+        stream: Boolean(stream),
+        requestedModel,
+        responseModel: responseModel || requestedModel,
+        requestedEffort: requestedEffort || null,
+        responseEffort: responseEffort || null,
+        status,
+        latencyMs,
+        usage: {
+          ...usage,
+          cacheHitRate: computeCacheHitRate(usage),
+        },
+        costUsd: roundUsd(totalUsd),
+        costSource: costSource || 'unavailable',
+      });
     }
   }
 
@@ -304,10 +409,32 @@ export async function startLlmProxy({
       return;
     }
 
+    const requestedEffort = extractRequestEffort(parsedBody);
+    const isStreamRequest = Boolean(parsedBody?.stream);
+
+    // Ensure OpenAI Chat Completions streaming emits final usage chunk
+    let forwardBuf = bodyBuf;
+    if (
+      isChatCompletionsPath(parsedUrl.pathname) &&
+      isStreamRequest &&
+      !parsedBody?.stream_options?.include_usage
+    ) {
+      const patched = {
+        ...parsedBody,
+        stream_options: {
+          ...(parsedBody.stream_options && typeof parsedBody.stream_options === 'object'
+            ? parsedBody.stream_options
+            : {}),
+          include_usage: true,
+        },
+      };
+      forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
+    }
+
     metrics.allowedRequests += 1;
     const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, parsedUrl.search);
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
-    const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, bodyBuf.length);
+    const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
 
     return new Promise((resolve) => {
       const upstreamReq = transport.request(
@@ -315,8 +442,16 @@ export async function startLlmProxy({
         { method: 'POST', headers, timeout: upstreamTimeoutMs },
         (upstreamRes) => {
           const status = upstreamRes.statusCode || 502;
-          const costHeader = upstreamRes.headers['x-litellm-response-cost'];
-          const costUsd = costHeader ? Number(costHeader) : 0;
+          const contentType = String(upstreamRes.headers['content-type'] || '');
+          const headerCostRaw = Number(upstreamRes.headers['x-litellm-response-cost']);
+          const headerCostUsd = Number.isFinite(headerCostRaw) && headerCostRaw > 0 ? headerCostRaw : 0;
+          const headerInputCost = Number(upstreamRes.headers['x-litellm-response-cost-input']) || 0;
+          const headerOutputCost = Number(upstreamRes.headers['x-litellm-response-cost-output']) || 0;
+
+          const tap = createResponseTelemetryTap({
+            pathname: parsedUrl.pathname,
+            contentType,
+          });
 
           const resHeaders = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
@@ -330,22 +465,70 @@ export async function startLlmProxy({
           }
 
           res.writeHead(status, resHeaders);
+          upstreamRes.on('data', (chunk) => {
+            tap.push(chunk);
+          });
           upstreamRes.pipe(res);
 
           upstreamRes.on('end', () => {
-            recordModelStat(requestedModel, {
-              latencyMs: Date.now() - startMs,
+            const tapped = tap.finish();
+            const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
+            let costBreakdown;
+            let costSource = 'unavailable';
+
+            if (headerCostUsd > 0) {
+              costSource = 'header';
+              const calc = tapped.hasUsage && pricing ? calculateTokenCost(tapped.usage, pricing) : null;
+              costBreakdown = {
+                totalUsd: headerCostUsd,
+                inputUsd: headerInputCost || calc?.inputUsd || 0,
+                cacheReadUsd: calc?.cacheReadUsd || 0,
+                cacheWriteUsd: calc?.cacheWriteUsd || 0,
+                outputUsd: headerOutputCost || calc?.outputUsd || 0,
+              };
+            } else if (tapped.hasUsage && pricing) {
+              costSource = 'litellm_model_info';
+              costBreakdown = calculateTokenCost(tapped.usage, pricing);
+            } else {
+              costBreakdown = {
+                totalUsd: 0,
+                inputUsd: 0,
+                cacheReadUsd: 0,
+                cacheWriteUsd: 0,
+                outputUsd: 0,
+              };
+            }
+
+            recordInference({
+              pathname: parsedUrl.pathname,
+              stream: isStreamRequest,
+              requestedModel,
+              responseModel: tapped.responseModel,
+              requestedEffort,
+              responseEffort: tapped.responseEffort,
               status,
-              costUsd,
+              latencyMs: Date.now() - startMs,
+              usage: tapped.usage,
+              costBreakdown,
+              costSource,
             });
             resolve();
           });
 
           upstreamRes.on('error', () => {
             metrics.upstreamErrors += 1;
-            recordModelStat(requestedModel, {
-              latencyMs: Date.now() - startMs,
+            recordInference({
+              pathname: parsedUrl.pathname,
+              stream: isStreamRequest,
+              requestedModel,
+              responseModel: null,
+              requestedEffort,
+              responseEffort: null,
               status: 502,
+              latencyMs: Date.now() - startMs,
+              usage: createEmptyUsage(),
+              costBreakdown: null,
+              costSource: 'unavailable',
             });
             if (!res.writableEnded) res.end();
             resolve();
@@ -365,9 +548,18 @@ export async function startLlmProxy({
 
       upstreamReq.on('error', (err) => {
         metrics.upstreamErrors += 1;
-        recordModelStat(requestedModel, {
-          latencyMs: Date.now() - startMs,
+        recordInference({
+          pathname: parsedUrl.pathname,
+          stream: isStreamRequest,
+          requestedModel,
+          responseModel: null,
+          requestedEffort,
+          responseEffort: null,
           status: 502,
+          latencyMs: Date.now() - startMs,
+          usage: createEmptyUsage(),
+          costBreakdown: null,
+          costSource: 'unavailable',
         });
         if (!res.headersSent) {
           sendJson(res, 502, {
@@ -382,7 +574,7 @@ export async function startLlmProxy({
         resolve();
       });
 
-      upstreamReq.end(bodyBuf);
+      upstreamReq.end(forwardBuf);
     });
   }
 
@@ -471,10 +663,45 @@ export async function startLlmProxy({
     listenUrl,
     sessionToken,
     getMetrics() {
+      const costSource =
+        costSourcesSeen.size === 0
+          ? 'unavailable'
+          : costSourcesSeen.size === 1
+            ? Array.from(costSourcesSeen)[0]
+            : 'mixed';
+
+      const byModelOut = {};
+      for (const [modelName, entry] of Object.entries(metrics.byModel)) {
+        byModelOut[modelName] = {
+          ...entry,
+          usage: {
+            ...entry.usage,
+            cacheHitRate: computeCacheHitRate(entry.usage),
+          },
+          costUsd: roundUsd(entry.costUsd),
+          estimatedCostUsd: roundUsd(entry.estimatedCostUsd),
+        };
+      }
+
       return {
         ...metrics,
         endedAt: metrics.endedAt || new Date().toISOString(),
-        estimatedCostUsd: Number(metrics.estimatedCostUsd.toFixed(6)),
+        modelsUsed: Array.from(modelsUsedSet),
+        effortsObserved: Array.from(effortsObservedSet),
+        usage: {
+          ...metrics.usage,
+          cacheHitRate: computeCacheHitRate(metrics.usage),
+        },
+        cost: {
+          totalUsd: roundUsd(metrics.cost.totalUsd),
+          inputUsd: roundUsd(metrics.cost.inputUsd),
+          cacheReadUsd: roundUsd(metrics.cost.cacheReadUsd),
+          cacheWriteUsd: roundUsd(metrics.cost.cacheWriteUsd),
+          outputUsd: roundUsd(metrics.cost.outputUsd),
+          source: costSource,
+        },
+        estimatedCostUsd: roundUsd(metrics.estimatedCostUsd),
+        byModel: byModelOut,
       };
     },
     async close() {

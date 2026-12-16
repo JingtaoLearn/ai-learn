@@ -12,7 +12,10 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - `ai-sandbox-codex` — `@openai/codex`
   - `ai-sandbox-copilot` — `@github/copilot` (runs in `COPILOT_OFFLINE=true` BYOK mode — no GitHub login required)
   - `ai-sandbox-pi` — `@earendil-works/pi-coding-agent`
-- **Uniform parameters across all 4 CLIs**: `--cli`, `--model`, `--allowed-models`, `--allow-all`, `--read-only`, `--workspace`, `--prompt`, `--network`, `--timeout`, `--summary-out`.
+- **Uniform parameters across all 4 CLIs**: `--cli`, `--model`, `--allowed-models`, `--reasoning-effort`, `--allow-all`, `--read-only`, `--workspace`, `--state-dir`, `--prompt`, `--network`, `--timeout`, `--summary-out`, `--quiet`.
+- **Full Streaming & Non-Streaming Telemetry**:
+  - Automatically queries LiteLLM `/model/info` on proxy startup and taps SSE/JSON responses across `/v1/responses`, `/v1/chat/completions` (auto-injecting `stream_options.include_usage: true`), and `/v1/messages`.
+  - Records exact `modelsUsed`, `effortsObserved` (requested & response-confirmed), `inputTokens`, `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheHitRate`, `outputTokens`, `reasoningTokens`, per-request trace, and exact USD cost (`cost.totalUsd`) in `summary.json`, `runSandbox()` return value, and the post-run stderr banner.
 - **Zero-key-in-container secret security**:
   - Real `LITELLM_API_KEY` / `S_LITELLM_API_KEY` stays strictly in the host launcher process and **never enters the container** (absent from container `env`, mounted files, and `docker inspect`).
   - Each run starts an ephemeral host-side credential-injecting reverse proxy authenticated with a 256-bit per-session random token (`sbx_<hex>`).
@@ -87,10 +90,11 @@ node ./bin/ai-sandbox.mjs run \
 
 Switch `--cli` to `codex`, `copilot`, or `pi` with the **exact same flags**. Omit `-p` for an interactive TTY session.
 
-### 4. Network Modes
+### 4. Network & State Modes
 
 - `--network open` *(default)*: Container has normal outbound network access (e.g., calling Tank Arena APIs, fetching docs, installing packages) plus access to the host LLM proxy bound strictly to the Docker bridge gateway IP.
 - `--network llm-only`: Container runs with `--network none` (zero internet or LAN access) and reaches the host LLM proxy exclusively through an ephemeral Unix domain socket relay.
+- `--state-dir <dir>` *(optional)*: Bind-mounts a persistent host directory at `/home/sandbox` instead of ephemeral tmpfs so CLI sessions can `--resume` across timeouts or multi-turn workflows (real LiteLLM keys still never enter the container).
 
 ## Permission Mapping Across CLIs
 
@@ -128,12 +132,12 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 ## Testing
 
 ```bash
-# Unit tests (proxy security, model allowlist, config & Docker hardening)
+# Unit tests (proxy security, model allowlist, SSE/JSON telemetry, pricing & Docker hardening)
 npm test
 
 # Live Docker E2E verification (secret isolation, llm-only socket relay, read-only)
 node ./scripts/verify-e2e.mjs
 
-# Full 4-CLI live inference matrix against your LiteLLM gateway
-node ./scripts/verify-e2e.mjs --all-clis
+# Comprehensive 12-combination live matrix (4 CLIs x multiple models x efforts x permissions x network x state-dir + token/cache/cost checks)
+node ./scripts/verify-matrix.mjs
 ```

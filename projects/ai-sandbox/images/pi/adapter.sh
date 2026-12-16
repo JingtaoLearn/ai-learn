@@ -62,7 +62,11 @@ fs.writeFileSync(path.join(process.env.HOME, ".pi", "agent", "models.json"), JSO
 ARGS=(--provider litellm --model "${SANDBOX_MODEL}")
 
 if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
-  ARGS+=(--thinking "${SANDBOX_REASONING_EFFORT}")
+  PI_THINKING="${SANDBOX_REASONING_EFFORT}"
+  if [[ "${PI_THINKING}" == "none" ]]; then
+    PI_THINKING="off"
+  fi
+  ARGS+=(--thinking "${PI_THINKING}")
 fi
 
 if [[ "${SANDBOX_READ_ONLY}" == "true" ]]; then

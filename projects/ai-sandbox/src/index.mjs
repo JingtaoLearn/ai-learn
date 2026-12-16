@@ -12,6 +12,7 @@ import {
 } from './config.mjs';
 import { startLlmProxy } from './proxy.mjs';
 import { listModels } from './models.mjs';
+import { formatRunTelemetry } from './telemetry.mjs';
 import {
   buildDockerRunArgs,
   dockerImageExists,
@@ -26,6 +27,7 @@ export {
   resolveLiteLLMConfig,
   startLlmProxy,
   listModels,
+  formatRunTelemetry,
 };
 
 /**
@@ -91,6 +93,7 @@ export async function runSandbox(rawOptions = {}) {
       image: opts.image,
       containerName,
       workspace: opts.workspace,
+      stateDir: opts.stateDir,
       readOnly: opts.readOnly,
       allowAll: opts.allowAll,
       model: opts.model,
@@ -126,15 +129,21 @@ export async function runSandbox(rawOptions = {}) {
       cli: opts.cli,
       image: opts.image,
       model: opts.model,
+      modelsUsed: proxyMetrics.modelsUsed,
       allowedModels: opts.allowedList,
       wireApi: opts.wireApi,
+      reasoningEffort: opts.reasoningEffort || null,
+      effortsObserved: proxyMetrics.effortsObserved,
       allowAll: opts.allowAll,
       readOnly: opts.readOnly,
       network: opts.network,
       workspace: opts.workspace,
+      stateDir: opts.stateDir || null,
       exitCode: execResult.exitCode,
       timedOut: execResult.timedOut,
       durationMs: Date.now() - startedAt,
+      usage: proxyMetrics.usage,
+      cost: proxyMetrics.cost,
       proxy: proxyMetrics,
     };
 

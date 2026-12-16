@@ -30,6 +30,10 @@ fi
 
 ARGS=(--model "${SANDBOX_MODEL}")
 
+if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
+  ARGS+=(--effort "${SANDBOX_REASONING_EFFORT}")
+fi
+
 if [[ "${SANDBOX_READ_ONLY}" == "true" ]]; then
   ARGS+=(--permission-mode plan --allowedTools "Read,Glob,Grep")
 elif [[ "${SANDBOX_ALLOW_ALL}" == "true" ]]; then

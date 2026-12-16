@@ -76,6 +76,7 @@ export function buildDockerRunArgs({
   image,
   containerName,
   workspace,
+  stateDir = '',
   readOnly = false,
   allowAll = false,
   model,
@@ -119,7 +120,9 @@ export function buildDockerRunArgs({
     '--pids-limit', String(pidsLimit),
     '--memory', String(memory),
     '--cpus', String(cpus),
-    '--tmpfs', `/home/sandbox:rw,exec,nosuid,nodev,size=${tmpfsSize},mode=1777`,
+    ...(stateDir
+      ? ['-v', `${stateDir}:/home/sandbox:rw`]
+      : ['--tmpfs', `/home/sandbox:rw,exec,nosuid,nodev,size=${tmpfsSize},mode=1777`]),
     '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=512m',
     '--network', dockerNetwork,
     '-w', '/workspace',
