@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ComputeStatusResponse,
   GameVariant,
@@ -10,8 +10,16 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../src/shared/types";
+import { GAME_VARIANT_LIST, getGameVariantMeta } from "../../src/shared/variants";
 import { api, type ApiSpec } from "./api";
-import { navigateTo, parseRoute, withVariant, type AppRoute } from "./router";
+import {
+  gamePath,
+  navigateTo,
+  parseRoute,
+  replaceTo,
+  tabToSegment,
+  type AppRoute
+} from "./router";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ArenaTab } from "./components/ArenaTab";
 import { SubmitTab } from "./components/SubmitTab";
@@ -41,7 +49,13 @@ export const App: React.FC = () => {
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
   const [loadingReplay, setLoadingReplay] = useState(false);
+  const [replayError, setReplayError] = useState<string | null>(null);
+  const [replayRetryNonce, setReplayRetryNonce] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
+
+  const prevVariantRef = useRef<GameVariant>(route.variant);
+  const refreshSeqRef = useRef(0);
+  const matchCacheRef = useRef<Map<string, { summary: MatchSummary; replay: MatchReplay }>>(new Map());
 
   useEffect(() => {
     const onPop = () => setRoute(parseRoute(window.location.pathname, window.location.search));
@@ -50,8 +64,46 @@ export const App: React.FC = () => {
   }, []);
 
   const variant = route.variant;
+  const variantMeta = getGameVariantMeta(variant);
+
+  // Auto-canonicalize bare legacy paths (/, /arena, /submit, /tournaments, /leaderboard, /prompts)
+  // to clean `/games/:variant/...` paths. Legacy `/matches/:id` and `/tournaments/:id` canonicalize
+  // after reading their authoritative gameVariant from the server.
+  useEffect(() => {
+    if (!route.isLegacyPath) return;
+    if (route.matchId || route.tournamentId) return;
+    let target = gamePath(route.variant, tabToSegment(route.tab));
+    const q = new URLSearchParams();
+    if (route.strategyId) q.set("strategy", route.strategyId);
+    if (route.promptVersion) q.set("promptVersion", route.promptVersion);
+    if (route.round && route.round !== "all") q.set("round", route.round);
+    const qs = q.toString();
+    if (qs) target += `?${qs}`;
+    replaceTo(target);
+  }, [route]);
+
+  // Immediately wipe variant-scoped collections on variant change so zero stale cross-variant data flashes
+  useEffect(() => {
+    if (prevVariantRef.current === variant) return;
+    prevVariantRef.current = variant;
+    setSpec(null);
+    setPrompts([]);
+    setStrategies([]);
+    setMatches([]);
+    setTournaments([]);
+    setStandings([]);
+    setMatrix({});
+    setTotalMatches(0);
+    setAvailablePromptVersions([]);
+    if (!route.matchId) {
+      setActiveMatchId(null);
+      setActiveReplay(null);
+      setReplayError(null);
+    }
+  }, [variant, route.matchId]);
 
   const refreshAll = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
       const [sp, pr, st, ms, ts, lb, cs] = await Promise.all([
         api.getSpec(variant),
@@ -62,12 +114,13 @@ export const App: React.FC = () => {
         api.getLeaderboard(variant, route.promptVersion, route.round),
         api.getComputeStatus()
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setSpec(sp);
       setPrompts(pr.prompts);
       setActivePromptVersion(pr.activeInitialVersion || pr.activeVersion);
       setActiveIterateVersion(pr.activeIterateVersion || "");
       setLlmsTxtUrl(pr.llmsTxtUrl);
-      setLlmsIterateTxtUrl(pr.llmsIterateTxtUrl || "/llms-iterate.txt");
+      setLlmsIterateTxtUrl(pr.llmsIterateTxtUrl || variantMeta.llmsIteratePath);
       setBootstrapPrompt(pr.bootstrapPrompt);
       setStrategies(st.strategies);
       setMatches(ms.matches);
@@ -79,83 +132,105 @@ export const App: React.FC = () => {
       setComputeStatus(cs);
       setLoadError(null);
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [variant, route.promptVersion, route.round]);
+  }, [variant, variantMeta.llmsIteratePath, route.promptVersion, route.round]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
 
-  // Load match automatically when visiting /matches/:id
+  // Bulletproof Watch Replay Loader:
+  // - Keyed ONLY on [route.matchId, replayRetryNonce] so state updates never cancel in-flight fetches
+  // - Aborts stale requests cleanly via AbortController
+  // - Auto-canonicalizes URL to match's authoritative gameVariant (/games/:variant/matches/:id)
   useEffect(() => {
-    if (!route.matchId) {
+    const targetMatchId = route.matchId;
+    if (!targetMatchId) {
       setLoadingReplay(false);
+      setReplayError(null);
       return;
     }
-    if (activeMatchId === route.matchId && activeReplay) {
+
+    const cached = matchCacheRef.current.get(targetMatchId);
+    if (cached) {
+      setActiveMatchId(cached.summary.id);
+      setActiveReplay(cached.replay);
       setLoadingReplay(false);
+      setReplayError(null);
+      const canonical = gamePath(cached.summary.gameVariant, `matches/${cached.summary.id}`);
+      if (window.location.pathname !== canonical) replaceTo(canonical);
       return;
     }
-    let cancelled = false;
+
+    const ac = new AbortController();
+    setActiveMatchId(targetMatchId);
+    setActiveReplay(null);
     setLoadingReplay(true);
-    setLoadError(null);
+    setReplayError(null);
 
     api
-      .getMatch(route.matchId)
+      .getMatch(targetMatchId, ac.signal)
       .then((res) => {
-        if (cancelled) return;
+        if (ac.signal.aborted) return;
+        if (matchCacheRef.current.size >= 12) {
+          const oldest = matchCacheRef.current.keys().next().value;
+          if (oldest) matchCacheRef.current.delete(oldest);
+        }
+        matchCacheRef.current.set(res.summary.id, res);
         setActiveMatchId(res.summary.id);
         setActiveReplay(res.replay);
         setLoadingReplay(false);
+        setReplayError(null);
+
+        const canonical = gamePath(res.summary.gameVariant, `matches/${res.summary.id}`);
+        if (window.location.pathname !== canonical) {
+          replaceTo(canonical);
+        }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (ac.signal.aborted) return;
         setLoadingReplay(false);
-        setLoadError(err instanceof Error ? err.message : String(err));
+        setReplayError(err instanceof Error ? err.message : String(err));
       });
 
     return () => {
-      cancelled = true;
+      ac.abort();
     };
-  }, [route.matchId, activeMatchId, activeReplay]);
+  }, [route.matchId, replayRetryNonce]);
 
-  const handleNavClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+  const handleNavClick = (subPath: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
-    navigateTo(withVariant(url, variant));
+    navigateTo(gamePath(variant, subPath));
   };
 
   const handleSwitchVariant = (nextVariant: GameVariant) => {
     if (nextVariant === variant) return;
-    setActiveMatchId(null);
-    setActiveReplay(null);
-    const targetPath = route.tab === "arena" ? "/arena" : route.path;
-    navigateTo(withVariant(targetPath, nextVariant));
+    navigateTo(gamePath(nextVariant, tabToSegment(route.tab)));
   };
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <a
-          href={withVariant("/", variant)}
+          href={gamePath(variant, "arena")}
           className="brand"
           style={{ textDecoration: "none", color: "inherit" }}
-          onClick={handleNavClick("/")}
+          onClick={handleNavClick("arena")}
         >
-          <div className="brand-mark">{variant === "tactical-fog" ? "TF" : "TA"}</div>
+          <div className="brand-mark">{variantMeta.shortMark}</div>
           <div>
             <h1>Tank Arena</h1>
-            <p>
-              {variant === "tactical-fog"
-                ? "Tactical Fog 2v2 · Unknown Map, Finite Ammo, Armor, Bushes, Wreck Smoke & Ramming"
-                : "2D Ricochet Maze · Agent-Native Strategy Validation, Sparring & Competition"}
-            </p>
+            <p>{variantMeta.tagline}</p>
           </div>
         </a>
 
         <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
           <div
+            role="tablist"
+            aria-label="Game Variant Switcher"
             style={{
               display: "inline-flex",
               padding: 3,
@@ -165,53 +240,52 @@ export const App: React.FC = () => {
               gap: 4
             }}
           >
-            <button
-              className={`btn btn-sm ${variant === "classic" ? "btn-primary" : ""}`}
-              onClick={() => handleSwitchVariant("classic")}
-            >
-              Classic Ricochet
-            </button>
-            <button
-              className={`btn btn-sm ${variant === "tactical-fog" ? "btn-primary" : ""}`}
-              onClick={() => handleSwitchVariant("tactical-fog")}
-            >
-              Tactical Fog 2v2
-            </button>
+            {GAME_VARIANT_LIST.map((gv) => (
+              <button
+                key={gv.id}
+                role="tab"
+                aria-selected={variant === gv.id}
+                className={`btn btn-sm ${variant === gv.id ? "btn-primary" : ""}`}
+                onClick={() => handleSwitchVariant(gv.id)}
+              >
+                {gv.label}
+              </button>
+            ))}
           </div>
 
           <nav className="nav-tabs">
             <a
-              href={withVariant("/arena", variant)}
+              href={gamePath(variant, "arena")}
               className={`nav-btn ${route.tab === "arena" ? "active" : ""}`}
-              onClick={handleNavClick("/arena")}
+              onClick={handleNavClick("arena")}
             >
               Arena &amp; Replay
             </a>
             <a
-              href={withVariant("/submit", variant)}
+              href={gamePath(variant, "submit")}
               className={`nav-btn ${route.tab === "submit" ? "active" : ""}`}
-              onClick={handleNavClick("/submit")}
+              onClick={handleNavClick("submit")}
             >
               Submit &amp; Validate
             </a>
             <a
-              href={withVariant("/tournaments", variant)}
+              href={gamePath(variant, "tournaments")}
               className={`nav-btn ${route.tab === "tournament" ? "active" : ""}`}
-              onClick={handleNavClick("/tournaments")}
+              onClick={handleNavClick("tournaments")}
             >
               Tournaments
             </a>
             <a
-              href={withVariant("/leaderboard", variant)}
+              href={gamePath(variant, "leaderboard")}
               className={`nav-btn ${route.tab === "leaderboard" ? "active" : ""}`}
-              onClick={handleNavClick("/leaderboard")}
+              onClick={handleNavClick("leaderboard")}
             >
               Leaderboard
             </a>
             <a
-              href={withVariant("/prompts", variant)}
+              href={gamePath(variant, "prompts")}
               className={`nav-btn ${route.tab === "prompts" ? "active" : ""}`}
-              onClick={handleNavClick("/prompts")}
+              onClick={handleNavClick("prompts")}
             >
               Prompts &amp; API
             </a>
@@ -221,7 +295,7 @@ export const App: React.FC = () => {
 
       {loadError && <div className="alert alert-err">API Error: {loadError}</div>}
 
-      <ErrorBoundary>
+      <ErrorBoundary key={variant}>
         {route.tab === "arena" && (
           <ArenaTab
             variant={variant}
@@ -230,9 +304,13 @@ export const App: React.FC = () => {
             activeMatchId={activeMatchId}
             activeReplay={activeReplay}
             loadingReplay={loadingReplay}
-            onSelectReplay={(id, rep) => {
-              setActiveMatchId(id);
+            replayError={replayError}
+            onRetryReplay={() => setReplayRetryNonce((n) => n + 1)}
+            onSelectReplay={(summary, rep) => {
+              matchCacheRef.current.set(summary.id, { summary, replay: rep });
+              setActiveMatchId(summary.id);
               setActiveReplay(rep);
+              setReplayError(null);
             }}
             onMatchCreated={refreshAll}
           />
@@ -263,6 +341,7 @@ export const App: React.FC = () => {
 
         {route.tab === "leaderboard" && (
           <LeaderboardTab
+            variant={variant}
             standings={standings}
             strategies={strategies}
             matrix={matrix}
@@ -272,11 +351,10 @@ export const App: React.FC = () => {
             availablePromptVersions={availablePromptVersions}
             onChangeFilter={(pv, round) => {
               const q = new URLSearchParams();
-              if (variant === "tactical-fog") q.set("variant", "tactical-fog");
               if (pv) q.set("promptVersion", pv);
               if (round && round !== "all") q.set("round", round);
               const qs = q.toString();
-              navigateTo(qs ? `/leaderboard?${qs}` : "/leaderboard");
+              navigateTo(gamePath(variant, qs ? `leaderboard?${qs}` : "leaderboard"));
             }}
             onRefresh={refreshAll}
           />

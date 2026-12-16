@@ -1,3 +1,4 @@
+import zlib from "node:zlib";
 import { describe, expect, it } from "vitest";
 import { TACTICAL_RULES, TacticalFogSimulation, classifyArmorArc } from "../src/engine/tacticalFog.js";
 import {
@@ -174,6 +175,58 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
       expect(matchJson.summary.gameVariant).toBe("tactical-fog");
       expect(matchJson.replay.variant).toBe("tactical-fog");
       expect(matchJson.replay.tacticalFrames.length).toBeGreaterThan(5);
+
+      // Path-scoped /api/games/:variant/* endpoints
+      const gamesRes = await app.inject({ method: "GET", url: "/api/games" });
+      expect(gamesRes.statusCode).toBe(200);
+      expect(gamesRes.json().variants.map((v: { id: string }) => v.id)).toEqual(["classic", "tactical-fog"]);
+
+      const scopedTac = await app.inject({ method: "GET", url: "/api/games/tactical-fog/strategies" });
+      expect(scopedTac.statusCode).toBe(200);
+      expect(scopedTac.json().strategies.length).toBe(3);
+
+      const scopedLlms = await app.inject({ method: "GET", url: "/api/games/tactical-fog/llms.txt" });
+      expect(scopedLlms.statusCode).toBe(200);
+      expect(scopedLlms.body).toContain("decideSquad");
+
+      // Cross-variant guard on sparring opponents
+      const badSpar = await app.inject({
+        method: "POST",
+        url: "/api/strategies/sparring",
+        payload: {
+          gameVariant: "tactical-fog",
+          code: TACTICAL_STARTER_TEMPLATE_CODE,
+          opponentIds: [classicList[0].id]
+        }
+      });
+      expect(badSpar.statusCode).toBe(400);
+
+      // Cross-variant guard on parentStrategyId
+      const badParent = await app.inject({
+        method: "POST",
+        url: "/api/strategies",
+        payload: {
+          gameVariant: "tactical-fog",
+          name: "CrossCheck-01",
+          model: "test-model",
+          promptVersion: "manual",
+          parentStrategyId: classicList[0].id,
+          code: TACTICAL_STARTER_TEMPLATE_CODE
+        }
+      });
+      expect(badParent.statusCode).toBe(400);
+
+      // Gzip compression on GET /api/matches/:id
+      const gzRes = await app.inject({
+        method: "GET",
+        url: `/api/matches/${matchJson.summary.id}`,
+        headers: { "accept-encoding": "gzip" }
+      });
+      expect(gzRes.statusCode).toBe(200);
+      expect(gzRes.headers["content-encoding"]).toBe("gzip");
+      const decoded = JSON.parse(zlib.gunzipSync(gzRes.rawPayload).toString("utf8"));
+      expect(decoded.summary.id).toBe(matchJson.summary.id);
+      expect(decoded.replay.variant).toBe("tactical-fog");
     } finally {
       await app.close();
     }
