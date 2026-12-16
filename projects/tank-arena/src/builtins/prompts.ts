@@ -209,15 +209,48 @@ curl -sS -X POST {{BASE_URL}}/api/strategies \\
 Echo back the exact server receipt (\`id\`, \`name\`, \`version\`, \`iterationRound\`, \`parentStrategyId\`, \`model\`, \`promptVersion\`, latency metrics, and direct link \`{{BASE_URL}}/submit?strategy=<id>\`).
 `;
 
+export interface IteratePromptTarget {
+  id: string;
+  name: string;
+  version: string;
+  iterationRound: number;
+  model: string;
+  author?: string;
+}
+
+export interface IteratePromptTournament {
+  id: string;
+  name: string;
+  matchCount?: number;
+}
+
 export function buildIterateBootstrapInstruction(
   baseUrl: string,
-  strategyId: string,
-  strategyName: string,
-  tournamentId?: string
+  target: IteratePromptTarget,
+  tournament?: IteratePromptTournament | null
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const tourPart = tournamentId
-    ? ` focusing on tournament ${tournamentId} (fetch ${cleanBase}/api/strategies/${strategyId}/analysis?tournamentId=${tournamentId})`
-    : ` (fetch ${cleanBase}/api/strategies/${strategyId}/analysis)`;
-  return `Read ${cleanBase}/llms-iterate.txt first. Iterate and improve strategy "${strategyName}" (parentStrategyId: ${strategyId})${tourPart} inside your own isolated subfolder. Diagnose losses, spar against your parent strategy and top rivals via /api/strategies/sparring until measurably stronger, confirm name/model with me, and submit with parentStrategyId="${strategyId}" and the exact promptVersion from llms-iterate.txt.`;
+  const authorPart = target.author ? ` · author: ${target.author}` : "";
+  const scopeLine = tournament
+    ? `Tournament "${tournament.name}" (basedOnTournamentId: ${tournament.id}${tournament.matchCount ? ` · ${tournament.matchCount} matches` : ""})`
+    : `All recorded matches of "${target.name}" (${target.id})`;
+  const analysisUrl = tournament
+    ? `${cleanBase}/api/strategies/${target.id}/analysis?tournamentId=${tournament.id}`
+    : `${cleanBase}/api/strategies/${target.id}/analysis`;
+  const submitTourArg = tournament ? `, basedOnTournamentId="${tournament.id}"` : "";
+
+  return [
+    `Read ${cleanBase}/llms-iterate.txt first.`,
+    ``,
+    `[Iteration Target]`,
+    `- Base Strategy: "${target.name}" (R${target.iterationRound} · version ${target.version} · model: ${target.model}${authorPart} · parentStrategyId: ${target.id})`,
+    `- Allowed Match Scope: ${scopeLine}`,
+    `- Analysis Endpoint: ${analysisUrl}`,
+    ``,
+    `[Instructions]`,
+    `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`,
+    `2. Fetch the Analysis Endpoint above (and inspect replay trajectories of matches inside this scope via /api/matches/:id) to diagnose concrete losses/draws.`,
+    `3. Spar via /api/strategies/sparring against your parent strategy (${target.id}) and top rivals from this scope until measurably stronger.`,
+    `4. Confirm name & model with me, then submit with parentStrategyId="${target.id}"${submitTourArg}, iterationNotes, and the exact promptVersion from llms-iterate.txt.`
+  ].join("\n");
 }

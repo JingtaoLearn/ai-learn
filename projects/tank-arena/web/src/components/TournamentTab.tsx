@@ -33,6 +33,7 @@ export const TournamentTab: React.FC<Props> = ({
   const [submitting, setSubmitting] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [copiedIterId, setCopiedIterId] = useState<string | null>(null);
+  const [copiedIterNotice, setCopiedIterNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [activeTour, setActiveTour] = useState<TournamentSummary | null>(null);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
@@ -164,12 +165,30 @@ export const TournamentTab: React.FC<Props> = ({
     }
   };
 
-  const handleCopyIterateForRow = async (strategyId: string, strategyName: string) => {
+  const handleCopyIterateForRow = async (r: TournamentSummary["standings"][number]) => {
     if (!activeTour) return;
-    const text = buildClientIteratePrompt(strategyId, strategyName, activeTour.id);
+    const strat = strategies.find((s) => s.id === r.strategyId);
+    const text = buildClientIteratePrompt(
+      {
+        id: r.strategyId,
+        name: r.name,
+        version: r.version,
+        iterationRound: r.iterationRound,
+        model: r.model,
+        author: strat?.author
+      },
+      {
+        id: activeTour.id,
+        name: activeTour.name,
+        matchCount: r.games
+      }
+    );
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedIterId(strategyId);
+      setCopiedIterId(r.strategyId);
+      setCopiedIterNotice(
+        `Copied R2+ prompt — Base: "${r.name}" R${r.iterationRound} (${r.version}, ${r.model}) · Scope: Tournament "${activeTour.name}" (${activeTour.id}, ${r.games} games)`
+      );
       window.setTimeout(() => setCopiedIterId(null), 2000);
     } catch {
       // ignore
@@ -409,6 +428,12 @@ export const TournamentTab: React.FC<Props> = ({
               </div>
             )}
 
+            {copiedIterNotice && (
+              <div className="alert alert-ok">
+                {copiedIterNotice}
+              </div>
+            )}
+
             <div className="table-wrap">
               <table>
                 <thead>
@@ -438,6 +463,23 @@ export const TournamentTab: React.FC<Props> = ({
                         <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
                           {r.version}
                         </div>
+                        {r.parentStrategyId && (() => {
+                          const parent = strategies.find((s) => s.id === r.parentStrategyId);
+                          return (
+                            <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                              ↳ from{" "}
+                              <a
+                                href={`/submit?strategy=${r.parentStrategyId}`}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  navigateTo(`/submit?strategy=${r.parentStrategyId}`);
+                                }}
+                              >
+                                {parent ? `${parent.name} R${parent.iterationRound} (${parent.version})` : r.parentStrategyId}
+                              </a>
+                            </div>
+                          );
+                        })()}
                       </td>
                       <td className="mono" style={{ fontSize: 11.5 }}>
                         <div>{r.model}</div>
@@ -461,7 +503,7 @@ export const TournamentTab: React.FC<Props> = ({
                         {!r.isBuiltin ? (
                           <button
                             className="btn btn-secondary btn-sm"
-                            onClick={() => handleCopyIterateForRow(r.strategyId, r.name)}
+                            onClick={() => handleCopyIterateForRow(r)}
                           >
                             {copiedIterId === r.strategyId ? "Copied!" : "Copy Iterate"}
                           </button>

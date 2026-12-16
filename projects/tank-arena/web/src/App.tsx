@@ -207,6 +207,7 @@ export const App: React.FC = () => {
         {route.tab === "leaderboard" && (
           <LeaderboardTab
             standings={standings}
+            strategies={strategies}
             matrix={matrix}
             totalMatches={totalMatches}
             selectedPromptVersion={route.promptVersion || ""}

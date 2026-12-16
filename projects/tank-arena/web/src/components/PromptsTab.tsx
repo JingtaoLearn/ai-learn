@@ -6,7 +6,7 @@ import type {
   TournamentSummary
 } from "../../../src/shared/types";
 import { api } from "../api";
-import { buildClientIteratePrompt } from "../iteratePrompt";
+import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
 
 interface Props {
   prompts: PromptRecord[];
@@ -52,12 +52,6 @@ export const PromptsTab: React.FC<Props> = ({
   }, [customStrategies, iterStrategyId]);
 
   useEffect(() => {
-    if (!iterTournamentId && tournaments.length > 0) {
-      setIterTournamentId(tournaments[0].id);
-    }
-  }, [tournaments, iterTournamentId]);
-
-  useEffect(() => {
     const matching = prompts.filter((p) => p.kind === editorKind);
     if (matching.length > 0) {
       const current = matching.find((p) => p.isActive) || matching[0];
@@ -69,8 +63,37 @@ export const PromptsTab: React.FC<Props> = ({
   const selectedIterStrategy =
     customStrategies.find((s) => s.id === iterStrategyId) || strategies.find((s) => s.id === iterStrategyId);
 
+  const relevantTours = selectedIterStrategy
+    ? getRelevantTournaments(tournaments, selectedIterStrategy.id)
+    : [];
+
+  // Keep selected tournament valid whenever strategy changes
+  useEffect(() => {
+    if (!selectedIterStrategy) return;
+    if (iterTournamentId && relevantTours.some((rt) => rt.tournament.id === iterTournamentId)) return;
+    setIterTournamentId(relevantTours[0]?.tournament.id || "");
+  }, [selectedIterStrategy?.id, tournaments]);
+
+  const selectedTourEntry = relevantTours.find((rt) => rt.tournament.id === iterTournamentId);
+
   const generatedIteratePrompt = selectedIterStrategy
-    ? buildClientIteratePrompt(selectedIterStrategy.id, selectedIterStrategy.name, iterTournamentId || undefined)
+    ? buildClientIteratePrompt(
+        {
+          id: selectedIterStrategy.id,
+          name: selectedIterStrategy.name,
+          version: selectedIterStrategy.version,
+          iterationRound: selectedIterStrategy.iterationRound,
+          model: selectedIterStrategy.model,
+          author: selectedIterStrategy.author
+        },
+        selectedTourEntry
+          ? {
+              id: selectedTourEntry.tournament.id,
+              name: selectedTourEntry.tournament.name,
+              matchCount: selectedTourEntry.games
+            }
+          : null
+      )
     : "Submit at least one Round 1 strategy first to generate a targeted Round 2+ iteration prompt.";
 
   const copyText = async (key: string, text: string) => {
@@ -166,23 +189,23 @@ export const PromptsTab: React.FC<Props> = ({
           </p>
           <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
             <div className="field" style={{ marginBottom: 0 }}>
-              <label>Strategy to Iterate</label>
+              <label>Base Strategy (Exact Version)</label>
               <select value={iterStrategyId} onChange={(e) => setIterStrategyId(e.target.value)}>
                 {customStrategies.length === 0 && <option value="">No custom strategies yet</option>}
                 {customStrategies.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.name} R{s.iterationRound} [{s.model}]
+                    {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}
                   </option>
                 ))}
               </select>
             </div>
             <div className="field" style={{ marginBottom: 0 }}>
-              <label>Focus Tournament (optional)</label>
+              <label>Allowed Match Scope ({relevantTours.length} tournaments)</label>
               <select value={iterTournamentId} onChange={(e) => setIterTournamentId(e.target.value)}>
-                <option value="">All recorded matches</option>
-                {tournaments.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name} ({t.completedMatches} games)
+                <option value="">All recorded matches of this strategy</option>
+                {relevantTours.map((rt) => (
+                  <option key={rt.tournament.id} value={rt.tournament.id}>
+                    {rt.tournament.name} (#{rt.rank} · {rt.wdl} · {rt.games}g)
                   </option>
                 ))}
               </select>
