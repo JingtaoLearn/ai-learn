@@ -1,6 +1,668 @@
 {
   "_comment": "EXAMPLE CONFIG - For reference only. Actual config is at ~/.openclaw/openclaw.json. Sensitive values use ${ENV_VAR} placeholders.",
+  "browser": {
+    "enabled": true,
+    "executablePath": "/home/jingtao/.cache/ms-playwright/chromium-1217/chrome-linux64/chrome",
+    "headless": true,
+    "noSandbox": true,
+    "defaultProfile": "openclaw"
+  },
+  "auth": {
+    "profiles": {
+      "litellm:default": {
+        "provider": "litellm",
+        "mode": "api_key"
+      },
+      "openai-codex:qfpppp@gmail.com": {
+        "provider": "openai-codex",
+        "mode": "oauth"
+      }
+    }
+  },
+  "models": {
+    "providers": {
+      "litellm": {
+        "baseUrl": "https://litellm.jingtao.fun/",
+        "apiKey": "${S_LITELLM_API_KEY}",
+        "api": "openai-completions",
+        "models": [
+          {
+            "id": "github-copilot/claude-opus-4.7-1m-internal",
+            "name": "Claude Opus 4.7 (1M Internal)",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "cost": {
+              "input": 5,
+              "output": 25,
+              "cacheRead": 0.5,
+              "cacheWrite": 6.25
+            },
+            "contextWindow": 1000000,
+            "maxTokens": 64000
+          },
+          {
+            "id": "github-copilot/claude-opus-4.6",
+            "name": "Claude Opus 4.6",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "cost": {
+              "input": 5,
+              "output": 25,
+              "cacheRead": 0.5,
+              "cacheWrite": 6.25
+            },
+            "contextWindow": 200000,
+            "maxTokens": 64000
+          },
+          {
+            "id": "github-copilot/claude-sonnet-4.6",
+            "name": "Claude Sonnet 4.6",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "cost": {
+              "input": 3,
+              "output": 15,
+              "cacheRead": 0.3,
+              "cacheWrite": 3.75
+            },
+            "contextWindow": 200000,
+            "maxTokens": 64000
+          },
+          {
+            "id": "github-copilot/claude-opus-4.6-1m",
+            "name": "Claude Opus 4.6 (1M)",
+            "reasoning": true,
+            "input": [
+              "text",
+              "image"
+            ],
+            "cost": {
+              "input": 5,
+              "output": 25,
+              "cacheRead": 0.5,
+              "cacheWrite": 6.25
+            },
+            "contextWindow": 1000000,
+            "maxTokens": 64000
+          }
+        ]
+      },
+      "openai": {
+        "apiKey": "${S_LITELLM_API_KEY}",
+        "baseUrl": "https://litellm.jingtao.fun/v1",
+        "models": []
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "litellm/github-copilot/claude-opus-4.7-1m-internal",
+        "fallbacks": [
+          "litellm/github-copilot/claude-opus-4.6-1m"
+        ]
+      },
+      "models": {
+        "litellm/github-copilot/claude-opus-4.7-1m-internal": {},
+        "litellm/github-copilot/claude-opus-4.6": {},
+        "litellm/github-copilot/claude-sonnet-4.6": {},
+        "litellm/github-copilot/claude-opus-4.6-1m": {},
+        "openai/gpt-5.4": {
+          "agentRuntime": {
+            "id": "codex"
+          }
+        },
+        "openai/gpt-5.3-codex": {
+          "agentRuntime": {
+            "id": "codex"
+          }
+        }
+      },
+      "workspace": "/home/jingtao/.openclaw/workspace",
+      "memorySearch": {
+        "sources": [
+          "memory",
+          "sessions"
+        ],
+        "experimental": {
+          "sessionMemory": true
+        },
+        "provider": "openai",
+        "remote": {
+          "baseUrl": "https://litellm.jingtao.fun/v1/",
+          "apiKey": "${S_LITELLM_API_KEY}"
+        },
+        "model": "text-embedding-3-large",
+        "sync": {
+          "watch": true,
+          "sessions": {
+            "deltaBytes": 100000,
+            "deltaMessages": 50
+          }
+        },
+        "query": {
+          "hybrid": {
+            "enabled": true,
+            "vectorWeight": 0.7,
+            "textWeight": 0.3,
+            "candidateMultiplier": 4,
+            "mmr": {
+              "enabled": true,
+              "lambda": 0.7
+            },
+            "temporalDecay": {
+              "enabled": true,
+              "halfLifeDays": 30
+            }
+          }
+        },
+        "cache": {
+          "enabled": true,
+          "maxEntries": 50000
+        }
+      },
+      "compaction": {
+        "mode": "safeguard"
+      },
+      "maxConcurrent": 4,
+      "subagents": {
+        "maxConcurrent": 8
+      },
+      "userTimezone": "Asia/Shanghai",
+      "timeFormat": "24"
+    },
+    "list": [
+      {
+        "id": "main",
+        "subagents": {
+          "allowAgents": [
+            "worker",
+            "worker-leader",
+            "dev-planner",
+            "dev-coder-1",
+            "debate-child-a",
+            "debate-child-b"
+          ]
+        }
+      },
+      {
+        "id": "codex",
+        "name": "codex",
+        "workspace": "/home/jingtao/.openclaw/workspace",
+        "agentDir": "/home/jingtao/.openclaw/agents/codex/agent",
+        "model": {
+          "primary": "openai/gpt-5.4",
+          "fallbacks": []
+        },
+        "models": {
+          "openai/gpt-5.4": {
+            "agentRuntime": {
+              "id": "codex"
+            }
+          }
+        }
+      },
+      {
+        "id": "opus",
+        "name": "opus",
+        "workspace": "/home/jingtao/.openclaw/workspace",
+        "agentDir": "/home/jingtao/.openclaw/agents/opus/agent",
+        "model": {
+          "primary": "litellm/github-copilot/claude-opus-4.6",
+          "fallbacks": []
+        }
+      },
+      {
+        "id": "worker-leader",
+        "name": "worker-leader",
+        "workspace": "/home/jingtao/.openclaw/workspace-worker-leader",
+        "agentDir": "/home/jingtao/.openclaw/agents/worker-leader/agent",
+        "model": {
+          "primary": "litellm/github-copilot/claude-sonnet-4.6",
+          "fallbacks": []
+        },
+        "subagents": {
+          "allowAgents": [
+            "worker"
+          ]
+        }
+      },
+      {
+        "id": "worker",
+        "name": "worker",
+        "workspace": "/home/jingtao/.openclaw/workspace-worker",
+        "agentDir": "/home/jingtao/.openclaw/agents/worker/agent",
+        "model": "litellm/github-copilot/claude-haiku-4.5"
+      }
+    ]
+  },
+  "tools": {
+    "allow": [
+      "exec",
+      "process",
+      "read",
+      "write",
+      "edit",
+      "browser",
+      "web_fetch",
+      "web_search",
+      "memory_search",
+      "memory_get",
+      "tts",
+      "sessions_spawn",
+      "sessions_send",
+      "sessions_list",
+      "sessions_history"
+    ],
+    "deny": [],
+    "media": {
+      "audio": {
+        "enabled": true,
+        "models": [
+          {
+            "provider": "openai",
+            "model": "gpt-4o-transcribe"
+          }
+        ],
+        "timeoutSeconds": 60,
+        "echoTranscript": true
+      }
+    },
+    "sessions": {
+      "visibility": "all"
+    },
+    "agentToAgent": {
+      "enabled": true
+    },
+    "exec": {
+      "security": "full",
+      "ask": "off"
+    }
+  },
+  "bindings": [
+    {
+      "type": "route",
+      "agentId": "codex",
+      "match": {
+        "channel": "discord",
+        "peer": {
+          "kind": "channel",
+          "id": "1488351896249827438"
+        }
+      }
+    },
+    {
+      "type": "route",
+      "agentId": "codex",
+      "match": {
+        "channel": "discord",
+        "peer": {
+          "kind": "channel",
+          "id": "1505576420834017400"
+        }
+      }
+    },
+    {
+      "type": "route",
+      "agentId": "opus",
+      "match": {
+        "channel": "discord",
+        "peer": {
+          "kind": "channel",
+          "id": "1488351898187862038"
+        }
+      }
+    },
+    {
+      "type": "route",
+      "agentId": "worker-leader",
+      "match": {
+        "channel": "discord",
+        "peer": {
+          "kind": "channel",
+          "id": "1488680941495914496"
+        }
+      }
+    }
+  ],
+  "messages": {
+    "ackReactionScope": "group-mentions",
+    "tts": {
+      "auto": "tagged",
+      "mode": "final",
+      "provider": "openai",
+      "modelOverrides": {
+        "enabled": true,
+        "allowText": true,
+        "allowVoice": true
+      },
+      "providers": {
+        "openai": {
+          "apiKey": "${S_LITELLM_API_KEY}",
+          "model": "gpt-4o-mini-tts",
+          "voice": "alloy",
+          "baseUrl": "https://litellm.jingtao.fun/v1"
+        }
+      },
+      "maxTextLength": 4000,
+      "timeoutMs": 30000
+    },
+    "groupChat": {
+      "visibleReplies": "message_tool"
+    }
+  },
+  "commands": {
+    "native": "auto",
+    "nativeSkills": "auto",
+    "restart": true,
+    "ownerDisplay": "raw"
+  },
+  "session": {
+    "dmScope": "per-channel-peer",
+    "maintenance": {
+      "mode": "enforce",
+      "pruneDays": 7,
+      "maxEntries": 100
+    }
+  },
+  "hooks": {
+    "enabled": true,
+    "path": "/hooks",
+    "token": "${OPENCLAW_HOOKS_TOKEN}",
+    "allowRequestSessionKey": true,
+    "allowedSessionKeyPrefixes": [
+      "hook:",
+      "cc-task:"
+    ]
+  },
+  "channels": {
+    "discord": {
+      "name": "Discord",
+      "enabled": true,
+      "token": "${S_DISCORD_BOT_TOKEN}",
+      "allowBots": true,
+      "groupPolicy": "open",
+      "streaming": {
+        "mode": "off"
+      },
+      "dmPolicy": "open",
+      "allowFrom": [
+        "*"
+      ],
+      "guilds": {
+        "1471415768955490418": {
+          "requireMention": false,
+          "users": [
+            "1471352977691250891",
+            "1471678943999426643",
+            "1471680872607518932"
+          ],
+          "channels": {
+            "*": {
+              "enabled": true
+            },
+            "1471752874982768794": {
+              "requireMention": true,
+              "enabled": true
+            }
+          }
+        }
+      },
+      "threadBindings": {
+        "enabled": true,
+        "spawnSessions": true
+      }
+    }
+  },
   "gateway": {
-    "mode": "local"
+    "port": 18789,
+    "mode": "local",
+    "bind": "loopback",
+    "auth": {
+      "mode": "token",
+      "token": "${OPENCLAW_GATEWAY_TOKEN}"
+    },
+    "tailscale": {
+      "mode": "off",
+      "resetOnExit": false
+    },
+    "remote": {
+      "token": "${OPENCLAW_GATEWAY_TOKEN}"
+    }
+  },
+  "memory": {
+    "citations": "auto"
+  },
+  "skills": {
+    "install": {
+      "nodeManager": "npm"
+    },
+    "entries": {
+      "agentmail": {
+        "enabled": true,
+        "env": {
+          "AGENTMAIL_API_KEY": "${S_AGENTMAIL_API_KEY}"
+        }
+      },
+      "clawhub": {
+        "enabled": true
+      },
+      "coding-agent": {
+        "enabled": false
+      },
+      "claude-code-supervisor": {
+        "enabled": false
+      },
+      "1password": {
+        "enabled": false
+      },
+      "apple-notes": {
+        "enabled": false
+      },
+      "apple-reminders": {
+        "enabled": false
+      },
+      "bear-notes": {
+        "enabled": false
+      },
+      "blogwatcher": {
+        "enabled": false
+      },
+      "blucli": {
+        "enabled": false
+      },
+      "bluebubbles": {
+        "enabled": false
+      },
+      "camsnap": {
+        "enabled": false
+      },
+      "eightctl": {
+        "enabled": false
+      },
+      "gemini": {
+        "enabled": false
+      },
+      "gifgrep": {
+        "enabled": false
+      },
+      "gog": {
+        "enabled": false
+      },
+      "goplaces": {
+        "enabled": false
+      },
+      "himalaya": {
+        "enabled": false
+      },
+      "imsg": {
+        "enabled": false
+      },
+      "mcporter": {
+        "enabled": false
+      },
+      "model-usage": {
+        "enabled": false
+      },
+      "nano-pdf": {
+        "enabled": false
+      },
+      "notion": {
+        "enabled": false
+      },
+      "obsidian": {
+        "enabled": false
+      },
+      "openai-whisper-api": {
+        "enabled": false
+      },
+      "openhue": {
+        "enabled": false
+      },
+      "oracle": {
+        "enabled": false
+      },
+      "ordercli": {
+        "enabled": false
+      },
+      "peekaboo": {
+        "enabled": false
+      },
+      "sag": {
+        "enabled": false
+      },
+      "session-logs": {
+        "enabled": false
+      },
+      "sherpa-onnx-tts": {
+        "enabled": false
+      },
+      "slack": {
+        "enabled": false
+      },
+      "songsee": {
+        "enabled": false
+      },
+      "sonoscli": {
+        "enabled": false
+      },
+      "spotify-player": {
+        "enabled": false
+      },
+      "summarize": {
+        "enabled": false
+      },
+      "things-mac": {
+        "enabled": false
+      },
+      "trello": {
+        "enabled": false
+      },
+      "voice-call": {
+        "enabled": false
+      },
+      "wacli": {
+        "enabled": false
+      },
+      "xurl": {
+        "enabled": false
+      }
+    }
+  },
+  "acp": {
+    "allowedAgents": [
+      "codex"
+    ],
+    "defaultAgent": "codex"
+  },
+  "plugins": {
+    "slots": {
+      "memory": "memory-core",
+      "contextEngine": "openviking"
+    },
+    "entries": {
+      "memory-core": {
+        "enabled": true,
+        "config": {
+          "dreaming": {
+            "enabled": true
+          }
+        }
+      },
+      "discord": {
+        "enabled": true,
+        "config": {}
+      },
+      "bonjour": {
+        "enabled": false
+      },
+      "xai": {
+        "enabled": false
+      },
+      "litellm": {
+        "enabled": true
+      },
+      "openai": {
+        "enabled": true
+      },
+      "browser": {
+        "enabled": true
+      },
+      "memory-wiki": {
+        "enabled": true,
+        "config": {
+          "vaultMode": "isolated",
+          "vault": {
+            "path": "/home/jingtao/.openclaw/wiki/main",
+            "renderMode": "native"
+          },
+          "bridge": {
+            "enabled": false,
+            "readMemoryArtifacts": true,
+            "indexDailyNotes": true,
+            "indexMemoryRoot": true,
+            "followMemoryEvents": true,
+            "indexDreamReports": false
+          },
+          "search": {
+            "backend": "shared",
+            "corpus": "wiki"
+          },
+          "context": {
+            "includeCompiledDigestPrompt": true
+          },
+          "render": {
+            "preserveHumanBlocks": true,
+            "createBacklinks": true,
+            "createDashboards": true
+          }
+        }
+      },
+      "codex": {
+        "enabled": true
+      },
+      "openviking": {
+        "enabled": true,
+        "config": {
+          "mode": "remote",
+          "baseUrl": "https://ov.jingtao.fun",
+          "apiKey": "${S_OPENVIKING_API_KEY}"
+        }
+      }
+    },
+    "allow": [
+      "openviking",
+      "discord",
+      "memory-wiki"
+    ]
   }
 }
