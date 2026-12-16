@@ -1,5 +1,6 @@
 import os from "node:os";
 import type {
+  GameVariant,
   SparringMatchDiagnostic,
   SparringReport,
   StrategyRecord,
@@ -7,8 +8,10 @@ import type {
 } from "../shared/types.js";
 import { runMatch } from "./runner.js";
 import { validateStrategyCode } from "./validator.js";
+import { validateTacticalStrategyCode } from "./tacticalRunner.js";
 
 export interface SparringOptions {
+  variant?: GameVariant;
   seeds?: number[];
   swapSeats?: boolean;
   maxTicks?: number;
@@ -26,7 +29,9 @@ export async function runSparring(
   opponents: StrategyRecord[],
   options: SparringOptions = {}
 ): Promise<{ ok: true; report: SparringReport } | { ok: false; validation: ValidationReport }> {
-  const validation = await validateStrategyCode(code);
+  const variant: GameVariant = options.variant || opponents[0]?.gameVariant || "classic";
+  const validation =
+    variant === "tactical-fog" ? await validateTacticalStrategyCode(code) : await validateStrategyCode(code);
   if (!validation.valid) {
     return { ok: false, validation };
   }
@@ -43,6 +48,7 @@ export async function runSparring(
 
   const candidateRecord: StrategyRecord = {
     id: "sparring-candidate",
+    gameVariant: variant,
     name: "Candidate",
     model: "draft",
     author: "local",

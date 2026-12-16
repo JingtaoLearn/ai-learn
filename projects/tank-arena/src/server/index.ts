@@ -4,15 +4,17 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
-import type { MatchReplay, PromptKind, StrategyRecord } from "../shared/types.js";
-import { DEFAULT_RULES } from "../engine/index.js";
+import type { GameVariant, MatchReplay, PromptKind, StrategyRecord } from "../shared/types.js";
+import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
+import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import {
   buildBootstrapInstruction,
   buildIterateBootstrapInstruction,
   renderPromptContent
 } from "../builtins/prompts.js";
 import { validateStrategyCode } from "../sandbox/validator.js";
+import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { runSparring } from "../sandbox/sparring.js";
@@ -20,6 +22,10 @@ import { ArenaDatabase } from "./db.js";
 import { buildStrategyAnalysis } from "./analysis.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
+
+function parseVariant(raw?: string): GameVariant {
+  return raw === "tactical-fog" ? "tactical-fog" : "classic";
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
@@ -57,12 +63,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   });
 
   app.get("/api/health", async () => {
-    const activeInitial = db.getActivePrompt("initial");
-    const activeIterate = db.getActivePrompt("iterate");
+    const activeInitial = db.getActivePrompt("initial", "classic");
+    const activeIterate = db.getActivePrompt("iterate", "classic");
     const compute = coordinator.getComputeStatus();
+    const classicCount = db.listStrategies({ gameVariant: "classic" }).length;
+    const tacticalCount = db.listStrategies({ gameVariant: "tactical-fog" }).length;
     return {
       status: "ok",
-      strategies: db.listStrategies().length,
+      strategies: classicCount,
+      tacticalStrategies: tacticalCount,
+      totalStrategies: classicCount + tacticalCount,
       activePromptVersion: activeInitial.version,
       activeIteratePromptVersion: activeIterate.version,
       remoteComputeOnline: compute.remoteOnline,
@@ -81,73 +91,107 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   });
 
   app.get("/llms-iterate.txt", async (req, reply) => {
-    const active = db.getActivePrompt("iterate");
+    const active = db.getActivePrompt("iterate", "classic");
     const baseUrl = resolveBaseUrl(req);
     const rendered = renderPromptContent(active.content, baseUrl, active.version);
     return reply.type("text/plain; charset=utf-8").send(rendered);
   });
 
-  app.get("/api/spec", async (req) => {
-    const active = db.getActivePrompt("initial");
-    const activeIterate = db.getActivePrompt("iterate");
+  app.get("/llms-tactical.txt", async (req, reply) => {
+    const active = db.getActivePrompt("initial", "tactical-fog");
     const baseUrl = resolveBaseUrl(req);
+    const rendered = renderPromptContent(active.content, baseUrl, active.version);
+    return reply.type("text/plain; charset=utf-8").send(rendered);
+  });
+
+  app.get("/llms-tactical-iterate.txt", async (req, reply) => {
+    const active = db.getActivePrompt("iterate", "tactical-fog");
+    const baseUrl = resolveBaseUrl(req);
+    const rendered = renderPromptContent(active.content, baseUrl, active.version);
+    return reply.type("text/plain; charset=utf-8").send(rendered);
+  });
+
+  app.get<{ Querystring: { variant?: string } }>("/api/spec", async (req) => {
+    const variant = parseVariant(req.query.variant);
+    const active = db.getActivePrompt("initial", variant);
+    const activeIterate = db.getActivePrompt("iterate", variant);
+    const baseUrl = resolveBaseUrl(req);
+    const isTactical = variant === "tactical-fog";
     return {
       version: "v1",
+      gameVariant: variant,
       versionFormat: "YYYYMMDD-HHMMSS",
       activePromptVersion: active.version,
       activeIteratePromptVersion: activeIterate.version,
-      llmsTxtUrl: `${baseUrl}/llms.txt`,
-      llmsIterateTxtUrl: `${baseUrl}/llms-iterate.txt`,
-      bootstrapPrompt: buildBootstrapInstruction(baseUrl),
-      requiredFunction: "function decide(state, memory) -> { drive, turn, fire }",
+      llmsTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical.txt" : "llms.txt"}`,
+      llmsIterateTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical-iterate.txt" : "llms-iterate.txt"}`,
+      bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
+      requiredFunction: isTactical
+        ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
+        : "function decide(state, memory) -> { drive, turn, fire }",
       optionalFunction: "function init(meta, memory) -> void",
       limits: {
         maxCodeBytes: 65536,
-        avgTickMs: 8,
-        peakTickMs: 25,
+        avgTickMs: isTactical ? 12 : 8,
+        peakTickMs: isTactical ? 30 : 25,
         maxStrikes: 3
       },
-      rules: DEFAULT_RULES,
-      starterTemplate: STARTER_TEMPLATE_CODE,
+      rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
+      starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
       aiPrompt: renderPromptContent(active.content, baseUrl, active.version)
     };
   });
 
   // ---- Prompt Version Registry ----
 
-  app.get<{ Querystring: { kind?: string } }>("/api/prompts", async (req) => {
+  app.get<{ Querystring: { kind?: string; variant?: string } }>("/api/prompts", async (req) => {
     const baseUrl = resolveBaseUrl(req);
+    const variant = parseVariant(req.query.variant);
+    const isTactical = variant === "tactical-fog";
     const kindFilter: PromptKind | undefined =
       req.query.kind === "initial" || req.query.kind === "iterate" ? req.query.kind : undefined;
-    const prompts = db.listPrompts(kindFilter);
-    const activeInitial = db.getActivePrompt("initial");
-    const activeIterate = db.getActivePrompt("iterate");
+    const prompts = db.listPrompts(kindFilter, variant);
+    const activeInitial = db.getActivePrompt("initial", variant);
+    const activeIterate = db.getActivePrompt("iterate", variant);
     return {
+      gameVariant: variant,
       activeVersion: activeInitial.version,
       activeInitialVersion: activeInitial.version,
       activeIterateVersion: activeIterate.version,
-      llmsTxtUrl: `${baseUrl}/llms.txt`,
-      llmsIterateTxtUrl: `${baseUrl}/llms-iterate.txt`,
-      bootstrapPrompt: buildBootstrapInstruction(baseUrl),
+      llmsTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical.txt" : "llms.txt"}`,
+      llmsIterateTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical-iterate.txt" : "llms-iterate.txt"}`,
+      bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
       prompts
     };
   });
 
-  app.get<{ Querystring: { format?: string; kind?: string } }>("/api/prompts/latest", async (req, reply) => {
-    const kind: PromptKind = req.query.kind === "iterate" ? "iterate" : "initial";
-    const active = db.getActivePrompt(kind);
-    const baseUrl = resolveBaseUrl(req);
-    const renderedContent = renderPromptContent(active.content, baseUrl, active.version);
-    if (req.query.format === "text") {
-      return reply.type("text/plain; charset=utf-8").send(renderedContent);
+  app.get<{ Querystring: { format?: string; kind?: string; variant?: string } }>(
+    "/api/prompts/latest",
+    async (req, reply) => {
+      const variant = parseVariant(req.query.variant);
+      const isTactical = variant === "tactical-fog";
+      const kind: PromptKind = req.query.kind === "iterate" ? "iterate" : "initial";
+      const active = db.getActivePrompt(kind, variant);
+      const baseUrl = resolveBaseUrl(req);
+      const renderedContent = renderPromptContent(active.content, baseUrl, active.version);
+      if (req.query.format === "text") {
+        return reply.type("text/plain; charset=utf-8").send(renderedContent);
+      }
+      const llmsPath = isTactical
+        ? kind === "iterate"
+          ? "llms-tactical-iterate.txt"
+          : "llms-tactical.txt"
+        : kind === "iterate"
+          ? "llms-iterate.txt"
+          : "llms.txt";
+      return {
+        prompt: active,
+        renderedContent,
+        llmsTxtUrl: `${baseUrl}/${llmsPath}`,
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant)
+      };
     }
-    return {
-      prompt: active,
-      renderedContent,
-      llmsTxtUrl: kind === "iterate" ? `${baseUrl}/llms-iterate.txt` : `${baseUrl}/llms.txt`,
-      bootstrapPrompt: buildBootstrapInstruction(baseUrl)
-    };
-  });
+  );
 
   app.get<{ Params: { version: string }; Querystring: { format?: string } }>(
     "/api/prompts/:version",
@@ -164,8 +208,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   );
 
   app.post<{
-    Body: { kind?: PromptKind; title?: string; changelog?: string; content?: string; activate?: boolean };
+    Body: {
+      gameVariant?: GameVariant;
+      kind?: PromptKind;
+      title?: string;
+      changelog?: string;
+      content?: string;
+      activate?: boolean;
+    };
   }>("/api/prompts", async (req, reply) => {
+    const gameVariant = parseVariant(req.body?.gameVariant);
     const kind: PromptKind = req.body?.kind === "iterate" ? "iterate" : "initial";
     const title = (req.body?.title || "").trim();
     const changelog = (req.body?.changelog || "").trim();
@@ -179,6 +231,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
 
     const prompt = db.createPrompt({
+      gameVariant,
       kind,
       title,
       changelog: changelog || "Prompt update",
@@ -196,22 +249,19 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // ---- Strategies: Validate, Sparring, CRUD ----
 
-  app.get<{ Querystring: { promptVersion?: string; model?: string; includeCode?: string } }>(
-    "/api/strategies",
-    async (req) => {
-      const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
-      const rows = db.listStrategies({
-        promptVersion: req.query.promptVersion?.trim() || undefined,
-        model: req.query.model?.trim() || undefined
-      });
-      // Built-in strategies remain readable as Round 1 reference; custom competitors' source code
-      // is hidden from list responses by default so AI agents cannot peek at rivals' code.
-      const strategies = includeCode
-        ? rows
-        : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
-      return { strategies };
-    }
-  );
+  app.get<{
+    Querystring: { variant?: string; promptVersion?: string; model?: string; includeCode?: string };
+  }>("/api/strategies", async (req) => {
+    const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
+    const variant = req.query.variant ? parseVariant(req.query.variant) : "classic";
+    const rows = db.listStrategies({
+      gameVariant: variant,
+      promptVersion: req.query.promptVersion?.trim() || undefined,
+      model: req.query.model?.trim() || undefined
+    });
+    const strategies = includeCode ? rows : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
+    return { strategies };
+  });
 
   app.get<{ Params: { id: string }; Querystring: { includeCode?: string } }>(
     "/api/strategies/:id",
@@ -240,6 +290,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           baseUrl,
           {
             id: strategy.id,
+            gameVariant: strategy.gameVariant,
             name: strategy.name,
             version: strategy.version,
             iterationRound: strategy.iterationRound,
@@ -260,14 +311,22 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
   );
 
-  app.post<{ Body: { code?: string } }>("/api/strategies/validate", async (req, reply) => {
-    const code = typeof req.body?.code === "string" ? req.body.code : "";
-    const report = await validateStrategyCode(code);
-    return reply.code(200).send({ report });
-  });
+  app.post<{ Body: { code?: string; gameVariant?: GameVariant } }>(
+    "/api/strategies/validate",
+    async (req, reply) => {
+      const code = typeof req.body?.code === "string" ? req.body.code : "";
+      const variant = parseVariant(req.body?.gameVariant);
+      const report =
+        variant === "tactical-fog"
+          ? await validateTacticalStrategyCode(code)
+          : await validateStrategyCode(code);
+      return reply.code(200).send({ report });
+    }
+  );
 
   app.post<{
     Body: {
+      gameVariant?: GameVariant;
       code?: string;
       opponentIds?: string[];
       seeds?: number[];
@@ -276,11 +335,17 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/strategies/sparring", async (req, reply) => {
     const code = typeof req.body?.code === "string" ? req.body.code : "";
+    const variant = parseVariant(req.body?.gameVariant);
+
+    const defaultOpps =
+      variant === "tactical-fog"
+        ? ["builtin-tac-frontier-recruits", "builtin-tac-iron-vanguard", "builtin-tac-shadow-pincer"]
+        : ["builtin-chaser-bot", "builtin-phantom-dodger", "builtin-ricochet-sniper"];
 
     const requestedIds =
       Array.isArray(req.body?.opponentIds) && req.body.opponentIds.length > 0
         ? req.body.opponentIds.slice(0, 4)
-        : ["builtin-chaser-bot", "builtin-phantom-dodger", "builtin-ricochet-sniper"];
+        : defaultOpps;
 
     const opponents: StrategyRecord[] = [];
     for (const id of requestedIds) {
@@ -290,6 +355,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
 
     const res = await runSparring(code, opponents, {
+      variant,
       seeds: Array.isArray(req.body?.seeds) ? req.body.seeds : undefined,
       swapSeats: req.body?.swapSeats,
       maxTicks: req.body?.maxTicks
@@ -307,6 +373,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Body: {
+      gameVariant?: GameVariant;
       name?: string;
       model?: string;
       author?: string;
@@ -319,6 +386,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       code?: string;
     };
   }>("/api/strategies", async (req, reply) => {
+    const gameVariant = parseVariant(req.body?.gameVariant);
     const name = (req.body?.name || "").trim();
     const model = (req.body?.model || "").trim();
     const author = (req.body?.author || "Anonymous").trim();
@@ -355,7 +423,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       });
     }
 
-    const report = await validateStrategyCode(code);
+    const report =
+      gameVariant === "tactical-fog"
+        ? await validateTacticalStrategyCode(code)
+        : await validateStrategyCode(code);
     if (!report.valid) {
       return reply.code(422).send({
         error: "Strategy failed unified interface validation.",
@@ -364,6 +435,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
 
     const { record, duplicate } = db.createStrategy({
+      gameVariant,
       name,
       model,
       author,
@@ -378,12 +450,14 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     });
 
     const baseUrl = resolveBaseUrl(req);
+    const variantQs = gameVariant === "tactical-fog" ? "&variant=tactical-fog" : "";
     return reply.code(duplicate ? 200 : 201).send({
       strategy: record,
       duplicate,
       report,
       receipt: {
         id: record.id,
+        gameVariant: record.gameVariant,
         name: record.name,
         version: record.version,
         iterationRound: record.iterationRound,
@@ -395,7 +469,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         promptVersion: record.promptVersion,
         avgTickMs: report.metrics.avgTickMs,
         maxTickMs: report.metrics.maxTickMs,
-        viewUrl: `${baseUrl}/submit?strategy=${record.id}`
+        viewUrl: `${baseUrl}/submit?strategy=${record.id}${variantQs}`
       }
     });
   });
@@ -450,6 +524,14 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       strategies.push(s);
     }
 
+    const variant = strategies[0].gameVariant;
+    if (strategies.some((s) => s.gameVariant !== variant)) {
+      return reply.code(400).send({ error: "All strategies in a match must belong to the same game variant." });
+    }
+    if (variant === "tactical-fog" && strategies.length !== 2) {
+      return reply.code(400).send({ error: "Tactical Fog 2v2 matches require exactly 2 squad strategies." });
+    }
+
     const seed =
       typeof req.body?.seed === "number" && Number.isFinite(req.body.seed)
         ? Math.floor(Math.abs(req.body.seed)) % 1000000
@@ -457,18 +539,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const maxTicks =
       typeof req.body?.maxTicks === "number" && req.body.maxTicks >= 100 && req.body.maxTicks <= 4800
         ? Math.floor(req.body.maxTicks)
-        : DEFAULT_RULES.maxTicks;
+        : variant === "tactical-fog"
+          ? TACTICAL_RULES.maxTicks
+          : DEFAULT_RULES.maxTicks;
 
     const { replay, durationMs } = await runMatch(strategies, seed, maxTicks);
-    const mode = strategies.length === 2 ? "1v1" : `ffa-${strategies.length}`;
-    const summary = db.saveMatch({ mode, replay, durationMs });
+    const mode = variant === "tactical-fog" ? "2v2-fog" : strategies.length === 2 ? "1v1" : `ffa-${strategies.length}`;
+    const summary = db.saveMatch({ gameVariant: variant, mode, replay, durationMs });
 
     return reply.code(201).send({ summary, replay });
   });
 
-  app.get<{ Querystring: { limit?: string } }>("/api/matches", async (req) => {
+  app.get<{ Querystring: { limit?: string; variant?: string } }>("/api/matches", async (req) => {
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 30));
-    return { matches: db.listMatches(limit) };
+    const variant = req.query.variant ? parseVariant(req.query.variant) : undefined;
+    return { matches: db.listMatches(limit, variant) };
   });
 
   app.get<{ Params: { id: string } }>("/api/matches/:id", async (req, reply) => {
@@ -503,6 +588,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       strategies.push(s);
     }
 
+    const variant = strategies[0].gameVariant;
+    if (strategies.some((s) => s.gameVariant !== variant)) {
+      return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
+    }
+    const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
+
     const seedCount = Math.min(10, Math.max(1, Math.floor(Number(req.body?.seedCount) || 3)));
     const baseSeed =
       typeof req.body?.baseSeed === "number" && Number.isFinite(req.body.baseSeed)
@@ -518,8 +609,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const tournamentId = `tour-${crypto.randomUUID().slice(0, 8)}`;
     const summary = coordinator.enqueueTournament({
       id: tournamentId,
-      name: (req.body?.name || "").trim() || `Arena Cup #${baseSeed}`,
-      mode,
+      gameVariant: variant,
+      name: (req.body?.name || "").trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`,
+      mode: effectiveMode,
       strategies,
       seeds,
       swapSeats
@@ -599,9 +691,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { ok: true, tournament };
   });
 
-  app.get("/api/tournaments", async () => ({
-    tournaments: db.listTournaments(25)
-  }));
+  app.get<{ Querystring: { variant?: string } }>("/api/tournaments", async (req) => {
+    const variant = req.query.variant ? parseVariant(req.query.variant) : undefined;
+    return { tournaments: db.listTournaments(25, variant) };
+  });
 
   app.get<{ Params: { id: string } }>("/api/tournaments/:id", async (req, reply) => {
     const t = db.getTournament(req.params.id);
@@ -610,10 +703,13 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { tournament: t, matches };
   });
 
-  app.get<{ Querystring: { promptVersion?: string; round?: string } }>("/api/leaderboard", async (req) => {
-    const allStrategies = db.listStrategies();
-    const allMatches = db.listAllMatchesForRatings();
-    const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
+  app.get<{ Querystring: { variant?: string; promptVersion?: string; round?: string } }>(
+    "/api/leaderboard",
+    async (req) => {
+      const variant = parseVariant(req.query.variant);
+      const allStrategies = db.listStrategies({ gameVariant: variant });
+      const allMatches = db.listAllMatchesForRatings(variant);
+      const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
 
     const filterPv = req.query.promptVersion?.trim() || "";
     const filterRound = req.query.round?.trim() || "all";

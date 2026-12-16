@@ -2,6 +2,7 @@ import vm from "node:vm";
 import { parentPort } from "node:worker_threads";
 import type { StrategyRecord } from "../shared/types.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
+import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
 
 const scriptCache = new Map<string, vm.Script>();
 
@@ -15,7 +16,10 @@ interface RunMatchMsg {
 if (parentPort) {
   parentPort.on("message", (msg: RunMatchMsg) => {
     try {
-      const result = executeMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache);
+      const isTactical = msg.strategies[0]?.gameVariant === "tactical-fog";
+      const result = isTactical
+        ? executeTacticalMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache)
+        : executeMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache);
       parentPort!.postMessage({
         id: msg.id,
         ok: true,

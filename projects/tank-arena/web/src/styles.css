@@ -514,6 +514,303 @@ tr:last-child td {
   transition: width 0.25s ease;
 }
 
+/* Tactical Fog Visual Legend & Scrubber Markers */
+.tactical-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.tactical-legend.dark {
+  background: rgba(255, 255, 255, 0.04);
+  border-color: rgba(255, 255, 255, 0.1);
+  color: #cfd7e3;
+  margin-top: 8px;
+  padding: 6px 10px;
+}
+
+.legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.legend-chip small {
+  opacity: 0.72;
+  font-size: 10.5px;
+}
+
+.legend-swatch {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  flex-shrink: 0;
+  display: inline-block;
+}
+
+.scrubber-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 180px;
+  display: flex;
+  align-items: center;
+}
+
+.scrubber-wrap input[type="range"] {
+  width: 100%;
+}
+
+.scrubber-markers {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: -4px;
+  height: 5px;
+  pointer-events: none;
+}
+
+.scrubber-dot {
+  position: absolute;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  transform: translateX(-50%);
+}
+
+.scrubber-dot.kill {
+  background: #ff5b4d;
+}
+
+.scrubber-dot.ram {
+  background: #58e8ff;
+}
+
+/* Fullscreen Synchronized 3-View War Room Modal */
+.warroom-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  background: rgba(6, 9, 14, 0.92);
+  backdrop-filter: blur(6px);
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  padding: 12px;
+}
+
+.warroom-modal {
+  width: 100%;
+  height: 100%;
+  max-width: 2400px;
+  background: #10141b;
+  border: 1px solid #283140;
+  border-radius: 12px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.warroom-hotkey-hint {
+  font-size: 11.5px;
+  color: #8e9aa8;
+}
+
+.mobile-legend-btn {
+  display: none;
+}
+
+.warroom-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px;
+  background: #161b24;
+  border-bottom: 1px solid #263040;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.warroom-grid {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
+  gap: 10px;
+  padding: 10px 14px;
+  overflow: hidden;
+}
+
+/* Ultrawide / 2K desktop 3-column equal layout */
+.warroom-grid.layout-columns {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+}
+
+.warroom-grid.layout-columns .warroom-side-stack {
+  grid-template-rows: 1fr;
+  grid-template-columns: 1fr 1fr;
+}
+
+.warroom-side-stack {
+  display: grid;
+  grid-template-rows: 1fr 1fr;
+  gap: 10px;
+  min-height: 0;
+}
+
+.warroom-pane {
+  background: #151a22;
+  border: 1px solid #263040;
+  border-radius: 9px;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.warroom-pane-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #e4eaf2;
+  background: #1b222d;
+  border-bottom: 1px solid #263040;
+  flex-shrink: 0;
+}
+
+.warroom-canvas-box {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px;
+  background: #0d1117;
+}
+
+.warroom-canvas {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 5px;
+}
+
+.warroom-footer {
+  padding: 8px 16px 10px;
+  background: #161b24;
+  border-top: 1px solid #263040;
+  flex-shrink: 0;
+}
+
+.playback-bar.dark {
+  margin-top: 0;
+}
+
+/* Tablet layout */
+@media (max-width: 1080px) {
+  .warroom-grid,
+  .warroom-grid.layout-columns {
+    grid-template-columns: 1fr;
+    grid-template-rows: minmax(0, 1.25fr) minmax(0, 1fr);
+  }
+  .warroom-side-stack,
+  .warroom-grid.layout-columns .warroom-side-stack {
+    grid-template-columns: 1fr 1fr;
+    grid-template-rows: 1fr;
+  }
+  .warroom-layout-switch,
+  .warroom-hotkey-hint {
+    display: none;
+  }
+}
+
+/* Mobile portrait & narrow screens: full-width scrollable multi-view stack + sticky bottom deck */
+@media (max-width: 720px) {
+  .warroom-backdrop {
+    padding: 0;
+  }
+  .warroom-modal {
+    border-radius: 0;
+    border: 0;
+    height: 100dvh;
+  }
+  .warroom-header {
+    padding: 8px 10px;
+  }
+  .warroom-grid,
+  .warroom-grid.layout-columns {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+    gap: 8px;
+    padding: 8px;
+  }
+  .warroom-side-stack,
+  .warroom-grid.layout-columns .warroom-side-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .warroom-pane {
+    flex-shrink: 0;
+  }
+  .warroom-canvas-box {
+    padding: 4px;
+  }
+  .warroom-canvas {
+    width: 100%;
+    height: auto;
+    max-height: none;
+  }
+  .warroom-footer {
+    padding: 8px 10px env(safe-area-inset-bottom, 10px);
+  }
+  .mobile-legend-btn {
+    display: inline-flex;
+  }
+  .warroom-legend-wrap {
+    display: none;
+  }
+  .warroom-legend-wrap.mobile-open {
+    display: block;
+    max-height: 130px;
+    overflow-y: auto;
+  }
+  .hud-row {
+    gap: 6px;
+  }
+  .tank-pill {
+    width: 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    font-size: 12px;
+  }
+  .tactical-legend {
+    gap: 4px;
+    padding: 6px 8px;
+  }
+  .legend-chip {
+    font-size: 11px;
+    padding: 2px 5px;
+  }
+}
+
 @media (max-width: 920px) {
   .grid-main, .grid-2 {
     grid-template-columns: 1fr;

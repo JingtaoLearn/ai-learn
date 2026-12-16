@@ -232,6 +232,7 @@ export class TournamentCoordinator {
 
   enqueueTournament(input: {
     id: string;
+    gameVariant: "classic" | "tactical-fog";
     name: string;
     mode: "1v1" | "ffa";
     strategies: StrategyRecord[];
@@ -278,6 +279,7 @@ export class TournamentCoordinator {
 
     const summary: TournamentSummary = {
       id: input.id,
+      gameVariant: input.gameVariant,
       name: input.name,
       mode: input.mode,
       strategyIds,
@@ -387,6 +389,7 @@ export class TournamentCoordinator {
       rt.completedIndices.add(input.planIndex);
       rt.lastProgressMs = Date.now();
       this.db.saveMatch({
+        gameVariant: t.gameVariant,
         tournamentId,
         mode: input.mode,
         replay: input.replay,
@@ -539,6 +542,7 @@ export class TournamentCoordinator {
             rt.completedIndices.add(item.index);
             rt.lastProgressMs = Date.now();
             this.db.saveMatch({
+              gameVariant: t.gameVariant,
               tournamentId,
               mode: item.mode,
               replay,

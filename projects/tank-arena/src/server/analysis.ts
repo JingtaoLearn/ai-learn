@@ -77,31 +77,67 @@ export function buildStrategyAnalysis(
     let deathTick = replay.totalTicks;
     let cause = "";
 
-    for (const f of replay.frames) {
-      for (const ev of f.events) {
-        if (ev.type === "fire" && ev.tankId === mySeat) shotsFired++;
-        if (ev.type === "bounce" && ev.ownerId === mySeat) bouncesTriggered++;
-        if (ev.type === "kill") {
-          if (ev.victimId === mySeat) {
-            deathTick = ev.tick;
-            if (ev.selfKill) {
-              matchSelfKilled = true;
-              selfKills++;
-              cause = `Self-killed by own reflected shell at tick ${ev.tick}`;
-            } else {
-              const killer = replay.participants[ev.killerId]?.name || `Seat ${ev.killerId}`;
-              if (ev.ricochet) {
+    if (replay.variant === "tactical-fog" && replay.tacticalFrames) {
+      const myTankIds = new Set(mySeat === 0 ? [0, 1] : [2, 3]);
+      for (const f of replay.tacticalFrames) {
+        for (const ev of f.events) {
+          if (ev.type === "fire" && myTankIds.has(ev.tankId)) shotsFired++;
+          if (ev.type === "bounce" && myTankIds.has(ev.ownerId)) bouncesTriggered++;
+          if (ev.type === "kill") {
+            if (myTankIds.has(ev.victimId)) {
+              deathTick = ev.tick;
+              if (ev.selfKill || ev.friendlyFire) {
+                matchSelfKilled = true;
+                selfKills++;
+                cause = `${ev.selfKill ? "Self-killed" : "Friendly-fire eliminated"} Tank #${ev.victimId} at tick ${ev.tick}`;
+              } else if (ev.cause === "ram") {
+                deathsByDirect++;
+                cause = `Tank #${ev.victimId} destroyed by ramming collision at tick ${ev.tick}`;
+              } else if (ev.cause === "zone") {
+                deathsByDirect++;
+                cause = `Tank #${ev.victimId} burned outside safe zone at tick ${ev.tick}`;
+              } else if (ev.ricochet) {
                 matchKilledByRicochet = true;
                 deathsByRicochet++;
-                cause = `Eliminated by ${killer} via ricochet bank-shot at tick ${ev.tick}`;
+                cause = `Tank #${ev.victimId} eliminated via ricochet bank-shot at tick ${ev.tick}`;
               } else {
                 deathsByDirect++;
-                cause = `Eliminated by ${killer} via direct shot at tick ${ev.tick}`;
+                cause = `Tank #${ev.victimId} eliminated via direct fire at tick ${ev.tick}`;
               }
+            } else if (ev.killerId !== null && myTankIds.has(ev.killerId) && !ev.selfKill && !ev.friendlyFire && ev.ricochet) {
+              matchRicochetKills++;
+              ricochetKills++;
             }
-          } else if (ev.killerId === mySeat && !ev.selfKill && ev.ricochet) {
-            matchRicochetKills++;
-            ricochetKills++;
+          }
+        }
+      }
+    } else {
+      for (const f of replay.frames) {
+        for (const ev of f.events) {
+          if (ev.type === "fire" && ev.tankId === mySeat) shotsFired++;
+          if (ev.type === "bounce" && ev.ownerId === mySeat) bouncesTriggered++;
+          if (ev.type === "kill") {
+            if (ev.victimId === mySeat) {
+              deathTick = ev.tick;
+              if (ev.selfKill) {
+                matchSelfKilled = true;
+                selfKills++;
+                cause = `Self-killed by own reflected shell at tick ${ev.tick}`;
+              } else {
+                const killer = replay.participants[ev.killerId]?.name || `Seat ${ev.killerId}`;
+                if (ev.ricochet) {
+                  matchKilledByRicochet = true;
+                  deathsByRicochet++;
+                  cause = `Eliminated by ${killer} via ricochet bank-shot at tick ${ev.tick}`;
+                } else {
+                  deathsByDirect++;
+                  cause = `Eliminated by ${killer} via direct shot at tick ${ev.tick}`;
+                }
+              }
+            } else if (ev.killerId === mySeat && !ev.selfKill && ev.ricochet) {
+              matchRicochetKills++;
+              ricochetKills++;
+            }
           }
         }
       }

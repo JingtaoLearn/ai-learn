@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import type {
   ComputeStatusResponse,
+  GameVariant,
   MatchSummary,
   StrategyRecord,
   TournamentSummary
@@ -10,6 +11,7 @@ import { buildClientIteratePrompt } from "../iteratePrompt";
 import { navigateTo } from "../router";
 
 interface Props {
+  variant: GameVariant;
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
   computeStatus: ComputeStatusResponse | null;
@@ -18,6 +20,7 @@ interface Props {
 }
 
 export const TournamentTab: React.FC<Props> = ({
+  variant,
   strategies,
   tournaments,
   computeStatus,
@@ -43,6 +46,12 @@ export const TournamentTab: React.FC<Props> = ({
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
+
+  useEffect(() => {
+    setSelectionInitialized(false);
+    setActiveTour(null);
+    setActiveMatches([]);
+  }, [variant]);
 
   useEffect(() => {
     if (selectionInitialized || strategies.length < 2) return;
@@ -171,6 +180,7 @@ export const TournamentTab: React.FC<Props> = ({
     const text = buildClientIteratePrompt(
       {
         id: r.strategyId,
+        gameVariant: variant,
         name: r.name,
         version: r.version,
         iterationRound: r.iterationRound,
