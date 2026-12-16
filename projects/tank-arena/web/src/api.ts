@@ -25,9 +25,13 @@ export interface ApiSpec {
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init
+    ...init,
+    headers: { ...headers, ...(init?.headers || {}) }
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
