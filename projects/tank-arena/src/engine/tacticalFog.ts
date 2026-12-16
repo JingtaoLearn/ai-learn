@@ -50,7 +50,7 @@ export const TACTICAL_RULES: TacticalRules = {
   wreckSmokeDuration: 10.0,
   wreckSmokeRadius: 52,
   soundPingDuration: 0.6,
-  ramMinClosingSpeed: 40,
+  ramMinClosingSpeed: 75,
   ramCooldownSeconds: 0.8
 };
 
@@ -392,12 +392,12 @@ export class TacticalFogSimulation {
 
     const cs = this.arena.cellSize;
     const spawns: Array<{ team: number; x: number; y: number; angle: number }> = [
-      // Team 0 (Red) — top-left corner pair
-      { team: 0, x: 0.5 * cs, y: 0.5 * cs, angle: 0.35 },
-      { team: 0, x: 0.5 * cs, y: 1.5 * cs, angle: 0.15 },
-      // Team 1 (Blue) — bottom-right mirror pair
-      { team: 1, x: (TACTICAL_COLS - 0.5) * cs, y: (TACTICAL_ROWS - 0.5) * cs, angle: Math.PI + 0.35 },
-      { team: 1, x: (TACTICAL_COLS - 0.5) * cs, y: (TACTICAL_ROWS - 1.5) * cs, angle: Math.PI + 0.15 }
+      // Team 0 (Red) — separated upper-left & mid-left spawns so allies never collide at tick 1
+      { team: 0, x: 0.5 * cs, y: 0.5 * cs, angle: 0.25 },
+      { team: 0, x: 0.5 * cs, y: 2.5 * cs, angle: 0.1 },
+      // Team 1 (Blue) — mirror lower-right & mid-right spawns
+      { team: 1, x: (TACTICAL_COLS - 0.5) * cs, y: (TACTICAL_ROWS - 0.5) * cs, angle: Math.PI + 0.25 },
+      { team: 1, x: (TACTICAL_COLS - 0.5) * cs, y: (TACTICAL_ROWS - 2.5) * cs, angle: Math.PI + 0.1 }
     ];
 
     this.tanks = spawns.map((sp, id) => ({

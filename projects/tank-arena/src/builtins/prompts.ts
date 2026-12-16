@@ -141,7 +141,7 @@ IMPORTANT:
 - **Independent Finite Ammo & Stationary Reload**: Each tank carries \`24\` rounds (**NOT shared between allies**). Park stationary (\`|drive| < 0.05\`) inside a depot to reload \`1\` round every \`1.5s\` — moving cancels reload immediately!
 - **Independent Hull & Turret**: Control chassis with \`drive\`/\`turn\` and gun independently with \`turretTurn\`.
 - **Directional Armor (3 HP)**: Front (\`<= 50 deg\`) = \`1\` dmg, Side = \`2\` dmg, Rear (\`>= 130 deg\`) = \`3\` dmg; ricochet hits add \`+1\` bonus! Friendly fire is ON.
-- **Ramming Mutual Damage**: Colliding at closing speed \`>= 40 px/s\` damages both tanks by impact arc (front = \`1\`, side/rear = \`2\`).
+- **Ramming Mutual Damage**: High-speed collisions (\`closingSpeed >= 75 px/s\`) damage both tanks by impact arc (front = \`1\`, side/rear = \`2\`).
 - **Shrinking Safe Zone**: Shrinks inward after \`75s\` (max \`120s\` / \`2400 ticks\`).
 
 ## 2. Unified Interface (\`decideSquad\`)
