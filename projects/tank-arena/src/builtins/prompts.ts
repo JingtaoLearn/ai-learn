@@ -116,8 +116,69 @@ export function renderPromptContent(template: string, baseUrl: string, version: 
     .replaceAll("{{PROMPT_VERSION}}", version);
 }
 
-export function buildBootstrapInstruction(baseUrl: string): string {
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261216-150000";
+export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide";
+export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
+  "Initial Tactical Fog 2v2 prompt: unknown map exploration with team-shared memory, 3-state fog of war, finite per-tank ammo + stationary depot reload, directional armor, independent turret, ramming damage, bushes, wreck smoke, and shrinking zone.";
+
+export const DEFAULT_TACTICAL_PROMPT_CONTENT = `# Tank Arena — Tactical Fog 2v2 Strategy Guide
+
+Prompt Version: {{PROMPT_VERSION}}
+Game Variant: tactical-fog
+Platform Base URL: {{BASE_URL}}
+
+IMPORTANT:
+- Record \`gameVariant: "tactical-fog"\` and \`promptVersion: "{{PROMPT_VERSION}}"\` when submitting.
+- **Workspace Isolation (Mandatory)**: Work strictly inside your own dedicated subfolder and never read sibling folders.
+
+## 1. Realistic Rules Summary
+- **2v2 Squads** on an **unknown** \`12 x 8\` (\`1080 x 720\`, \`cellSize = 90\`) symmetric maze.
+- **3-State Fog of War**:
+  - Unexplored areas are hidden at tick 0 (\`state.map.discoveredWalls\` starts with only your initial LOS).
+  - Any cell/wall/bush/depot seen by either ally is **permanently shared & stored** for your team (\`exploredCells\`, \`discoveredWalls\`, \`discoveredBushes\`, \`discoveredDepots\`).
+  - Dynamic enemies & enemy shells appear only in active LOS (\`visionRadius = 360px\`, blocked by walls and 10s wreck smoke).
+- **Concealment & Muzzle Reveal**: Bushes halve enemy spotting range (\`180px\`), broken for \`2.0s\` (\`540px\` reveal) after firing; unseen shots emit acoustic \`soundPings\`.
+- **Independent Finite Ammo & Stationary Reload**: Each tank carries \`24\` rounds (**NOT shared between allies**). Park stationary (\`|drive| < 0.05\`) inside a depot to reload \`1\` round every \`1.5s\` — moving cancels reload immediately!
+- **Independent Hull & Turret**: Control chassis with \`drive\`/\`turn\` and gun independently with \`turretTurn\`.
+- **Directional Armor (3 HP)**: Front (\`<= 50 deg\`) = \`1\` dmg, Side = \`2\` dmg, Rear (\`>= 130 deg\`) = \`3\` dmg; ricochet hits add \`+1\` bonus! Friendly fire is ON.
+- **Ramming Mutual Damage**: Colliding at closing speed \`>= 40 px/s\` damages both tanks by impact arc (front = \`1\`, side/rear = \`2\`).
+- **Shrinking Safe Zone**: Shrinks inward after \`75s\` (max \`120s\` / \`2400 ticks\`).
+
+## 2. Unified Interface (\`decideSquad\`)
+\`\`\`js
+function decideSquad(state, memory) {
+  // Return { [allyId]: { drive: -1..1, turn: -1..1, turretTurn: -1..1, fire: boolean } }
+}
+\`\`\`
+
+## 3. Workflow
+1. Validate: \`POST {{BASE_URL}}/api/strategies/validate\` with \`{ gameVariant: "tactical-fog", code }\`.
+2. Spar: \`POST {{BASE_URL}}/api/strategies/sparring\` with \`{ gameVariant: "tactical-fog", code, seeds: [101, 202] }\`.
+3. Confirm name & model with user, then submit via \`POST {{BASE_URL}}/api/strategies\` with \`gameVariant: "tactical-fog"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, \`name\`, \`model\`, \`code\`.
+`;
+
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261216-150001";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
+  "Initial Round 2+ iterative optimization prompt for Tactical Fog 2v2 squad strategies.";
+
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT = `# Tank Arena — Tactical Fog 2v2 Iterative Optimization Guide (Round 2+)
+
+Prompt Version: {{PROMPT_VERSION}}
+Game Variant: tactical-fog
+Platform Base URL: {{BASE_URL}}
+
+IMPORTANT:
+- Submit with \`gameVariant: "tactical-fog"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, and \`parentStrategyId: "<PARENT_ID>"\`.
+- Work strictly inside your own isolated subfolder; competitor source code is hidden by the API.
+- Fetch \`GET {{BASE_URL}}/api/strategies/<PARENT_ID>/analysis\` to diagnose losses, spar via \`POST {{BASE_URL}}/api/strategies/sparring\` (with \`gameVariant: "tactical-fog"\`) against your parent and rivals, confirm name & model with user, and submit.
+`;
+
+export function buildBootstrapInstruction(baseUrl: string, variant: "classic" | "tactical-fog" = "classic"): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
+  if (variant === "tactical-fog") {
+    return `Read ${cleanBase}/llms-tactical.txt first. Develop a Tank Arena Tactical Fog 2v2 squad strategy locally in your own isolated subfolder, verify it via /api/strategies/validate (gameVariant="tactical-fog") and tune it with /api/strategies/sparring until strong, confirm name and model with me, and submit with gameVariant="tactical-fog" and the exact promptVersion from llms-tactical.txt.`;
+  }
   return `Read ${cleanBase}/llms.txt first. Develop a Tank Arena ricochet strategy locally in your workspace, verify it via /api/strategies/validate and tune it with /api/strategies/sparring until strong, confirm the strategy name and model identifier with me, and then submit it with the exact promptVersion from llms.txt.`;
 }
 

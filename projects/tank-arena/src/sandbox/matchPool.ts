@@ -6,6 +6,7 @@ import { Worker } from "node:worker_threads";
 import type { MatchReplay, StrategyRecord } from "../shared/types.js";
 import { DEFAULT_RULES } from "../engine/index.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
+import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_JS_PATH = path.resolve(__dirname, "matchWorker.js");
@@ -58,7 +59,12 @@ export class MatchWorkerPool {
       return new Promise((resolve, reject) => {
         setImmediate(() => {
           try {
-            resolve(executeMatchInProcess(strategies, seed, maxTicks));
+            const isTactical = strategies[0]?.gameVariant === "tactical-fog";
+            resolve(
+              isTactical
+                ? executeTacticalMatchInProcess(strategies, seed, maxTicks)
+                : executeMatchInProcess(strategies, seed, maxTicks)
+            );
           } catch (err) {
             reject(err instanceof Error ? err : new Error(String(err)));
           }

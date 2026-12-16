@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type {
+  GameVariant,
   PromptKind,
   PromptRecord,
   StrategyRecord,
@@ -9,6 +10,7 @@ import { api } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
 
 interface Props {
+  variant: GameVariant;
   prompts: PromptRecord[];
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
@@ -21,6 +23,7 @@ interface Props {
 }
 
 export const PromptsTab: React.FC<Props> = ({
+  variant,
   prompts,
   strategies,
   tournaments,
@@ -115,6 +118,7 @@ export const PromptsTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.createPrompt({
+        gameVariant: variant,
         kind: editorKind,
         title: title.trim(),
         changelog: changelog.trim() || "Updated agent instructions",

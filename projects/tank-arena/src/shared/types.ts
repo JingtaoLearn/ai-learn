@@ -1,3 +1,5 @@
+export type GameVariant = "classic" | "tactical-fog";
+
 export interface WallSegment {
   x1: number;
   y1: number;
@@ -174,12 +176,234 @@ export interface MatchParticipant {
   disqualifiedReason?: string;
 }
 
+export interface TacticalBush {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface TacticalDepot {
+  id: number;
+  team: number | null;
+  x: number;
+  y: number;
+  radius: number;
+}
+
+export interface TacticalSmoke {
+  id: number;
+  x: number;
+  y: number;
+  radius: number;
+  ttl: number;
+}
+
+export interface TacticalSafeZone {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+export interface TacticalSoundPing {
+  x: number;
+  y: number;
+  tick: number;
+  kind: "fire" | "ram";
+}
+
+export interface TacticalRules {
+  dt: number;
+  maxTicks: number;
+  shrinkStartTick: number;
+  squadSize: number;
+  tankRadius: number;
+  tankSpeed: number;
+  reverseScale: number;
+  turnSpeed: number;
+  turretSpeed: number;
+  maxHp: number;
+  maxAmmo: number;
+  maxActiveShells: number;
+  fireCooldown: number;
+  reloadSecondsPerShell: number;
+  shellRadius: number;
+  shellSpeed: number;
+  maxBounces: number;
+  shellTtl: number;
+  selfDamageGrace: number;
+  wallThickness: number;
+  visionRadius: number;
+  bushSpotFactor: number;
+  muzzleRevealRadius: number;
+  muzzleRevealSeconds: number;
+  wreckSmokeDuration: number;
+  wreckSmokeRadius: number;
+  soundPingDuration: number;
+  ramMinClosingSpeed: number;
+  ramCooldownSeconds: number;
+}
+
+export interface TacticalArenaLayout {
+  seed: number;
+  width: number;
+  height: number;
+  cols: number;
+  rows: number;
+  cellSize: number;
+  walls: WallSegment[];
+  bushes: TacticalBush[];
+  depots: TacticalDepot[];
+}
+
+export interface TacticalTankAction {
+  drive: number;
+  turn: number;
+  turretTurn: number;
+  fire: boolean;
+}
+
+export type TacticalSquadAction = Record<string, TacticalTankAction>;
+
+export interface TacticalStrategyState {
+  tick: number;
+  dt: number;
+  time: number;
+  team: number;
+  allies: Array<{
+    id: number;
+    x: number;
+    y: number;
+    hullAngle: number;
+    turretAngle: number;
+    radius: number;
+    hp: number;
+    maxHp: number;
+    alive: boolean;
+    ammo: number;
+    maxAmmo: number;
+    activeShells: number;
+    maxShells: number;
+    cooldown: number;
+    reloadingProgress: number;
+    inBush: boolean;
+    concealmentBroken: boolean;
+  }>;
+  visibleEnemies: Array<{
+    id: number;
+    x: number;
+    y: number;
+    hullAngle: number;
+    turretAngle: number;
+    radius: number;
+    hp: number;
+    maxHp: number;
+    inBush: boolean;
+  }>;
+  visibleShells: Array<{
+    id: number;
+    ownerId: number;
+    ownerTeam: number;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    bouncesLeft: number;
+    ttl: number;
+  }>;
+  visibleSmokes: TacticalSmoke[];
+  soundPings: TacticalSoundPing[];
+  map: {
+    width: number;
+    height: number;
+    cols: number;
+    rows: number;
+    cellSize: number;
+    safeZone: TacticalSafeZone;
+    exploredCells: number[];
+    discoveredWalls: WallSegment[];
+    discoveredBushes: TacticalBush[];
+    discoveredDepots: TacticalDepot[];
+  };
+  rules: TacticalRules;
+}
+
+export type TacticalEvent =
+  | { type: "fire"; tick: number; tankId: number; team: number; shellId: number; x: number; y: number }
+  | { type: "bounce"; tick: number; shellId: number; ownerId: number; x: number; y: number; bouncesLeft: number }
+  | {
+      type: "hit";
+      tick: number;
+      shooterId: number;
+      victimId: number;
+      damage: number;
+      arc: "front" | "side" | "rear";
+      ricochet: boolean;
+      friendlyFire: boolean;
+      x: number;
+      y: number;
+    }
+  | {
+      type: "ram";
+      tick: number;
+      tankA: number;
+      tankB: number;
+      dmgA: number;
+      dmgB: number;
+      arcA: "front" | "side" | "rear";
+      arcB: "front" | "side" | "rear";
+      x: number;
+      y: number;
+    }
+  | { type: "kill"; tick: number; killerId: number | null; victimId: number; cause: "shell" | "ram" | "zone"; selfKill: boolean; friendlyFire: boolean; ricochet: boolean; x: number; y: number }
+  | { type: "reload"; tick: number; tankId: number; ammo: number; x: number; y: number }
+  | { type: "zone_burn"; tick: number; tankId: number; hp: number; x: number; y: number }
+  | { type: "fault"; tick: number; team: number; reason: string; disqualified: boolean };
+
+export interface TacticalReplayFrame {
+  tick: number;
+  tanks: Array<{
+    id: number;
+    team: number;
+    x: number;
+    y: number;
+    hullAngle: number;
+    turretAngle: number;
+    hp: number;
+    ammo: number;
+    reloadingProgress: number;
+    alive: boolean;
+    inBush: boolean;
+  }>;
+  shells: Array<{
+    id: number;
+    ownerId: number;
+    ownerTeam: number;
+    x: number;
+    y: number;
+    vx: number;
+    vy: number;
+    bouncesLeft: number;
+  }>;
+  smokes: TacticalSmoke[];
+  safeZone: TacticalSafeZone;
+  soundPings: Array<TacticalSoundPing & { targetTeam: number }>;
+  exploredCells: [number[], number[]];
+  visibleCells: [number[], number[]];
+  events: TacticalEvent[];
+}
+
 export interface MatchReplay {
+  variant?: GameVariant;
   seed: number;
   arena: ArenaLayout;
   rules: ArenaRules;
   participants: MatchParticipant[];
   frames: ReplayFrame[];
+  tacticalArena?: TacticalArenaLayout;
+  tacticalRules?: TacticalRules;
+  tacticalFrames?: TacticalReplayFrame[];
   winnerSeat: number | null;
   winnerStrategyId: string | null;
   outcome: "win" | "draw";
@@ -213,6 +437,7 @@ export type PromptKind = "initial" | "iterate";
 
 export interface PromptRecord {
   version: string;
+  gameVariant: GameVariant;
   kind: PromptKind;
   title: string;
   changelog: string;
@@ -225,6 +450,7 @@ export interface PromptRecord {
 
 export interface StrategyRecord {
   id: string;
+  gameVariant: GameVariant;
   name: string;
   model: string;
   author: string;
@@ -371,6 +597,7 @@ export interface SparringReport {
 
 export interface MatchSummary {
   id: string;
+  gameVariant: GameVariant;
   tournamentId: string | null;
   seed: number;
   mode: string;
@@ -444,6 +671,7 @@ export interface ComputeStatusResponse {
 
 export interface TournamentSummary {
   id: string;
+  gameVariant: GameVariant;
   name: string;
   mode: "1v1" | "ffa";
   strategyIds: string[];

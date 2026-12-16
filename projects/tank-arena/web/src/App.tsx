@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import type {
   ComputeStatusResponse,
+  GameVariant,
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
@@ -10,7 +11,7 @@ import type {
   TournamentSummary
 } from "../../src/shared/types";
 import { api, type ApiSpec } from "./api";
-import { navigateTo, parseRoute, type AppRoute } from "./router";
+import { navigateTo, parseRoute, withVariant, type AppRoute } from "./router";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ArenaTab } from "./components/ArenaTab";
 import { SubmitTab } from "./components/SubmitTab";
@@ -48,15 +49,17 @@ export const App: React.FC = () => {
     return () => window.removeEventListener("popstate", onPop);
   }, []);
 
+  const variant = route.variant;
+
   const refreshAll = useCallback(async () => {
     try {
       const [sp, pr, st, ms, ts, lb, cs] = await Promise.all([
-        api.getSpec(),
-        api.listPrompts(),
-        api.listStrategies(),
-        api.listMatches(30),
-        api.listTournaments(),
-        api.getLeaderboard(route.promptVersion, route.round),
+        api.getSpec(variant),
+        api.listPrompts(variant),
+        api.listStrategies({ variant }),
+        api.listMatches(30, variant),
+        api.listTournaments(variant),
+        api.getLeaderboard(variant, route.promptVersion, route.round),
         api.getComputeStatus()
       ]);
       setSpec(sp);
@@ -78,13 +81,13 @@ export const App: React.FC = () => {
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [route.promptVersion, route.round]);
+  }, [variant, route.promptVersion, route.round]);
 
   useEffect(() => {
     refreshAll();
   }, [refreshAll]);
 
-  // Load match automatically when visiting /matches/:id (with stale-fetch cancellation)
+  // Load match automatically when visiting /matches/:id
   useEffect(() => {
     if (!route.matchId) {
       setLoadingReplay(false);
@@ -120,49 +123,100 @@ export const App: React.FC = () => {
   const handleNavClick = (url: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
-    navigateTo(url);
+    navigateTo(withVariant(url, variant));
+  };
+
+  const handleSwitchVariant = (nextVariant: GameVariant) => {
+    if (nextVariant === variant) return;
+    setActiveMatchId(null);
+    setActiveReplay(null);
+    const targetPath = route.tab === "arena" ? "/arena" : route.path;
+    navigateTo(withVariant(targetPath, nextVariant));
   };
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a href="/" className="brand" style={{ textDecoration: "none", color: "inherit" }} onClick={handleNavClick("/")}>
-          <div className="brand-mark">TA</div>
+        <a
+          href={withVariant("/", variant)}
+          className="brand"
+          style={{ textDecoration: "none", color: "inherit" }}
+          onClick={handleNavClick("/")}
+        >
+          <div className="brand-mark">{variant === "tactical-fog" ? "TF" : "TA"}</div>
           <div>
             <h1>Tank Arena</h1>
-            <p>2D Ricochet Maze · Agent-Native Strategy Validation, Sparring &amp; Competition</p>
+            <p>
+              {variant === "tactical-fog"
+                ? "Tactical Fog 2v2 · Unknown Map, Finite Ammo, Armor, Bushes, Wreck Smoke & Ramming"
+                : "2D Ricochet Maze · Agent-Native Strategy Validation, Sparring & Competition"}
+            </p>
           </div>
         </a>
 
-        <nav className="nav-tabs">
-          <a href="/arena" className={`nav-btn ${route.tab === "arena" ? "active" : ""}`} onClick={handleNavClick("/arena")}>
-            Arena &amp; Replay
-          </a>
-          <a href="/submit" className={`nav-btn ${route.tab === "submit" ? "active" : ""}`} onClick={handleNavClick("/submit")}>
-            Submit &amp; Validate
-          </a>
-          <a
-            href="/tournaments"
-            className={`nav-btn ${route.tab === "tournament" ? "active" : ""}`}
-            onClick={handleNavClick("/tournaments")}
+        <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <div
+            style={{
+              display: "inline-flex",
+              padding: 3,
+              borderRadius: 10,
+              background: "var(--surface-2, rgba(255,255,255,0.06))",
+              border: "1px solid var(--border)",
+              gap: 4
+            }}
           >
-            Tournaments
-          </a>
-          <a
-            href="/leaderboard"
-            className={`nav-btn ${route.tab === "leaderboard" ? "active" : ""}`}
-            onClick={handleNavClick("/leaderboard")}
-          >
-            Leaderboard
-          </a>
-          <a
-            href="/prompts"
-            className={`nav-btn ${route.tab === "prompts" ? "active" : ""}`}
-            onClick={handleNavClick("/prompts")}
-          >
-            Prompts &amp; API
-          </a>
-        </nav>
+            <button
+              className={`btn btn-sm ${variant === "classic" ? "btn-primary" : ""}`}
+              onClick={() => handleSwitchVariant("classic")}
+            >
+              Classic Ricochet
+            </button>
+            <button
+              className={`btn btn-sm ${variant === "tactical-fog" ? "btn-primary" : ""}`}
+              onClick={() => handleSwitchVariant("tactical-fog")}
+            >
+              Tactical Fog 2v2
+            </button>
+          </div>
+
+          <nav className="nav-tabs">
+            <a
+              href={withVariant("/arena", variant)}
+              className={`nav-btn ${route.tab === "arena" ? "active" : ""}`}
+              onClick={handleNavClick("/arena")}
+            >
+              Arena &amp; Replay
+            </a>
+            <a
+              href={withVariant("/submit", variant)}
+              className={`nav-btn ${route.tab === "submit" ? "active" : ""}`}
+              onClick={handleNavClick("/submit")}
+            >
+              Submit &amp; Validate
+            </a>
+            <a
+              href={withVariant("/tournaments", variant)}
+              className={`nav-btn ${route.tab === "tournament" ? "active" : ""}`}
+              onClick={handleNavClick("/tournaments")}
+            >
+              Tournaments
+            </a>
+            <a
+              href={withVariant("/leaderboard", variant)}
+              className={`nav-btn ${route.tab === "leaderboard" ? "active" : ""}`}
+              onClick={handleNavClick("/leaderboard")}
+            >
+              Leaderboard
+            </a>
+            <a
+              href={withVariant("/prompts", variant)}
+              className={`nav-btn ${route.tab === "prompts" ? "active" : ""}`}
+              onClick={handleNavClick("/prompts")}
+            >
+              Prompts &amp; API
+            </a>
+          </nav>
+        </div>
       </header>
 
       {loadError && <div className="alert alert-err">API Error: {loadError}</div>}
@@ -170,6 +224,7 @@ export const App: React.FC = () => {
       <ErrorBoundary>
         {route.tab === "arena" && (
           <ArenaTab
+            variant={variant}
             strategies={strategies}
             matches={matches}
             activeMatchId={activeMatchId}
@@ -185,6 +240,7 @@ export const App: React.FC = () => {
 
         {route.tab === "submit" && (
           <SubmitTab
+            variant={variant}
             spec={spec}
             prompts={prompts}
             strategies={strategies}
@@ -196,6 +252,7 @@ export const App: React.FC = () => {
 
         {route.tab === "tournament" && (
           <TournamentTab
+            variant={variant}
             strategies={strategies}
             tournaments={tournaments}
             computeStatus={computeStatus}
@@ -215,6 +272,7 @@ export const App: React.FC = () => {
             availablePromptVersions={availablePromptVersions}
             onChangeFilter={(pv, round) => {
               const q = new URLSearchParams();
+              if (variant === "tactical-fog") q.set("variant", "tactical-fog");
               if (pv) q.set("promptVersion", pv);
               if (round && round !== "all") q.set("round", round);
               const qs = q.toString();
@@ -226,6 +284,7 @@ export const App: React.FC = () => {
 
         {route.tab === "prompts" && (
           <PromptsTab
+            variant={variant}
             prompts={prompts}
             strategies={strategies}
             tournaments={tournaments}

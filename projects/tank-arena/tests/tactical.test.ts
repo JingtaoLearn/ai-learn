@@ -1,0 +1,181 @@
+import { describe, expect, it } from "vitest";
+import { TACTICAL_RULES, TacticalFogSimulation, classifyArmorArc } from "../src/engine/tacticalFog.js";
+import {
+  BUILTIN_TACTICAL_STRATEGIES,
+  TACTICAL_STARTER_TEMPLATE_CODE
+} from "../src/builtins/tacticalStrategies.js";
+import { executeTacticalMatchInProcess, validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
+import { createServer } from "../src/server/index.js";
+
+describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
+  it("hides full map at tick 0 and permanently shares explored cells across squad", () => {
+    const sim = new TacticalFogSimulation(42);
+    const s0 = sim.buildStateForTeam(0);
+
+    // At tick 0, team 0 must NOT know all 96 cells or all walls!
+    expect(s0.map.exploredCells.length).toBeGreaterThan(0);
+    expect(s0.map.exploredCells.length).toBeLessThan(96);
+    expect(s0.map.discoveredWalls.length).toBeLessThan(sim.arena.walls.length);
+
+    const initialExplored = new Set(s0.map.exploredCells);
+
+    // Drive forward for 40 ticks -> exploredCells must never shrink (permanent storage)
+    for (let i = 0; i < 40; i++) {
+      sim.step([
+        {
+          "0": { drive: 1, turn: 0.1, turretTurn: 0.3, fire: false },
+          "1": { drive: 1, turn: -0.1, turretTurn: -0.2, fire: false }
+        },
+        {
+          "2": { drive: 0, turn: 0, turretTurn: 0, fire: false },
+          "3": { drive: 0, turn: 0, turretTurn: 0, fire: false }
+        }
+      ]);
+    }
+    const s40 = sim.buildStateForTeam(0);
+    for (const c of initialExplored) {
+      expect(s40.map.exploredCells).toContain(c);
+    }
+    expect(s40.map.exploredCells.length).toBeGreaterThanOrEqual(initialExplored.size);
+  });
+
+  it("enforces independent per-tank ammo and stationary-only depot reload (moving cancels reload)", () => {
+    const sim = new TacticalFogSimulation(77);
+    const depot0 = sim.arena.depots[0];
+    const t0 = sim.tanks[0];
+    const t1 = sim.tanks[1];
+
+    // Place tank 0 inside depot with reduced ammo; tank 1 elsewhere with full ammo
+    t0.x = depot0.x;
+    t0.y = depot0.y;
+    t0.ammo = 10;
+    t1.ammo = 24;
+
+    // Remain stationary for 20 ticks (< 30 required for 1.5s) -> reload in progress, not yet +1
+    for (let i = 0; i < 20; i++) {
+      sim.step([{ "0": { drive: 0, turn: 0, turretTurn: 0, fire: false }, "1": { drive: 0, turn: 0, turretTurn: 0, fire: false } }, null]);
+    }
+    expect(t0.ammo).toBe(10);
+    expect(t0.reloadTicks).toBe(20);
+
+    // Move slightly -> reload MUST reset to 0 immediately!
+    sim.step([{ "0": { drive: 0.5, turn: 0, turretTurn: 0, fire: false }, "1": { drive: 0, turn: 0, turretTurn: 0, fire: false } }, null]);
+    expect(t0.reloadTicks).toBe(0);
+
+    // Re-center in depot and remain strictly stationary for 30 ticks (1.5s) -> +1 shell for t0 only!
+    t0.x = depot0.x;
+    t0.y = depot0.y;
+    for (let i = 0; i < 30; i++) {
+      sim.step([{ "0": { drive: 0, turn: 0, turretTurn: 0, fire: false }, "1": { drive: 0, turn: 0, turretTurn: 0, fire: false } }, null]);
+    }
+    expect(t0.ammo).toBe(11);
+    expect(t1.ammo).toBe(24); // Independent per tank, never shared
+  });
+
+  it("classifies directional armor arcs accurately and applies mutual arc-based ramming damage", () => {
+    expect(classifyArmorArc(0, 0)).toBe("front");
+    expect(classifyArmorArc(0, Math.PI / 2)).toBe("side");
+    expect(classifyArmorArc(0, Math.PI)).toBe("rear");
+
+    const sim = new TacticalFogSimulation(99);
+    // Position tank 0 facing east (hullAngle = 0) charging directly into tank 2's SIDE (hullAngle = PI/2)!
+    const a = sim.tanks[0];
+    const b = sim.tanks[2];
+    a.x = 400;
+    a.y = 300;
+    a.hullAngle = 0;
+    b.x = 429; // just outside 2*14=28
+    b.y = 300;
+    b.hullAngle = Math.PI / 2;
+
+    const frame = sim.step([
+      { "0": { drive: 1, turn: 0, turretTurn: 0, fire: false }, "1": { drive: 0, turn: 0, turretTurn: 0, fire: false } },
+      { "2": { drive: 0, turn: 0, turretTurn: 0, fire: false }, "3": { drive: 0, turn: 0, turretTurn: 0, fire: false } }
+    ]);
+
+    const ramEv = frame.events.find((e) => e.type === "ram");
+    expect(ramEv).toBeDefined();
+    if (ramEv && ramEv.type === "ram") {
+      expect(ramEv.arcA).toBe("front");
+      expect(ramEv.dmgA).toBe(1);
+      expect(ramEv.arcB).toBe("side");
+      expect(ramEv.dmgB).toBe(2);
+    }
+    expect(a.hp).toBe(2);
+    expect(b.hp).toBe(1);
+  });
+
+  it("validates starter template and built-in tactical squads and runs a full 2v2 fog match", async () => {
+    const starterRep = await validateTacticalStrategyCode(TACTICAL_STARTER_TEMPLATE_CODE);
+    expect(starterRep.valid).toBe(true);
+
+    for (const spec of BUILTIN_TACTICAL_STRATEGIES) {
+      const rep = await validateTacticalStrategyCode(spec.code);
+      expect(rep.valid, `${spec.name} should pass validation`).toBe(true);
+    }
+
+    const mkStrat = (spec: (typeof BUILTIN_TACTICAL_STRATEGIES)[number]) => ({
+      id: spec.id,
+      gameVariant: "tactical-fog" as const,
+      name: spec.name,
+      model: "builtin",
+      author: spec.author,
+      agentHarness: "builtin",
+      promptVersion: "builtin",
+      version: "20261216-000000",
+      parentStrategyId: null,
+      iterationRound: 1,
+      basedOnTournamentId: null,
+      iterationNotes: "",
+      description: spec.description,
+      code: spec.code,
+      codeHash: spec.id,
+      isBuiltin: true,
+      validation: starterRep,
+      createdAt: new Date().toISOString()
+    });
+
+    const { replay } = executeTacticalMatchInProcess(
+      [mkStrat(BUILTIN_TACTICAL_STRATEGIES[2]), mkStrat(BUILTIN_TACTICAL_STRATEGIES[1])],
+      101,
+      400
+    );
+    expect(replay.variant).toBe("tactical-fog");
+    expect(replay.tacticalFrames && replay.tacticalFrames.length).toBeGreaterThan(10);
+    expect(replay.tacticalRules?.maxAmmo).toBe(TACTICAL_RULES.maxAmmo);
+  });
+
+  it("isolates classic and tactical-fog variants across REST API endpoints", async () => {
+    const app = await createServer(":memory:");
+    try {
+      const classicRes = await app.inject({ method: "GET", url: "/api/strategies?variant=classic" });
+      expect(classicRes.statusCode).toBe(200);
+      const classicList = classicRes.json().strategies;
+      expect(classicList.length).toBe(4);
+      expect(classicList.every((s: { gameVariant: string }) => s.gameVariant === "classic")).toBe(true);
+
+      const tacRes = await app.inject({ method: "GET", url: "/api/strategies?variant=tactical-fog" });
+      expect(tacRes.statusCode).toBe(200);
+      const tacList = tacRes.json().strategies;
+      expect(tacList.length).toBe(3);
+      expect(tacList.every((s: { gameVariant: string }) => s.gameVariant === "tactical-fog")).toBe(true);
+
+      const llmsTac = await app.inject({ method: "GET", url: "/llms-tactical.txt" });
+      expect(llmsTac.statusCode).toBe(200);
+      expect(llmsTac.body).toContain("decideSquad");
+
+      const matchRes = await app.inject({
+        method: "POST",
+        url: "/api/matches",
+        payload: { strategyIds: [tacList[0].id, tacList[1].id], seed: 101, maxTicks: 300 }
+      });
+      expect(matchRes.statusCode).toBe(201);
+      const matchJson = matchRes.json();
+      expect(matchJson.summary.gameVariant).toBe("tactical-fog");
+      expect(matchJson.replay.variant).toBe("tactical-fog");
+      expect(matchJson.replay.tacticalFrames.length).toBeGreaterThan(5);
+    } finally {
+      await app.close();
+    }
+  });
+});

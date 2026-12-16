@@ -16,3 +16,15 @@ export {
   normalizeAngle,
   intersectRaySegment
 } from "./physics.js";
+export {
+  TACTICAL_COLS,
+  TACTICAL_ROWS,
+  TACTICAL_CELL_SIZE,
+  TACTICAL_WIDTH,
+  TACTICAL_HEIGHT,
+  TACTICAL_RULES,
+  TEAM_COLORS,
+  generateTacticalArena,
+  classifyArmorArc,
+  TacticalFogSimulation
+} from "./tacticalFog.js";

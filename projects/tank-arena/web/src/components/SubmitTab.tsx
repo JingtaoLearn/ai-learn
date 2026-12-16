@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import type {
+  GameVariant,
   PromptRecord,
   SparringReport,
   StrategyAnalysisReport,
@@ -9,9 +10,10 @@ import type {
 } from "../../../src/shared/types";
 import { api, type ApiSpec } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
-import { navigateTo } from "../router";
+import { navigateTo, withVariant } from "../router";
 
 interface Props {
+  variant: GameVariant;
   spec: ApiSpec | null;
   prompts: PromptRecord[];
   strategies: StrategyRecord[];
@@ -28,6 +30,7 @@ function decide(state, memory) {
 `;
 
 export const SubmitTab: React.FC<Props> = ({
+  variant,
   spec,
   prompts,
   strategies,
@@ -90,10 +93,10 @@ export const SubmitTab: React.FC<Props> = ({
   const [editDesc, setEditDesc] = useState("");
 
   useEffect(() => {
-    if (spec && !code && !initialStrategyId) {
+    if (spec && !initialStrategyId) {
       setCode(spec.starterTemplate);
     }
-  }, [spec, code, initialStrategyId]);
+  }, [spec?.gameVariant, spec?.starterTemplate, initialStrategyId]);
 
   useEffect(() => {
     if (!initialStrategyId || strategies.length === 0) return;
@@ -137,7 +140,7 @@ export const SubmitTab: React.FC<Props> = ({
     setBusy("validate");
     setStatusMsg(null);
     try {
-      const res = await api.validateStrategy(code);
+      const res = await api.validateStrategy(code, variant);
       setReport(res.report);
       setStatusMsg({
         kind: res.report.valid ? "ok" : "err",
@@ -156,7 +159,7 @@ export const SubmitTab: React.FC<Props> = ({
     setBusy("sparring");
     setStatusMsg(null);
     try {
-      const res = await api.runSparring({ code, seeds: [101, 202], swapSeats: true });
+      const res = await api.runSparring({ gameVariant: variant, code, seeds: [101, 202], swapSeats: true });
       setReport(res.report.validation);
       setSparring(res.report);
       setStatusMsg({
@@ -185,6 +188,7 @@ export const SubmitTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.createStrategy({
+        gameVariant: variant,
         name: name.trim(),
         model: model.trim(),
         author: author.trim() || "Anonymous",
@@ -203,7 +207,7 @@ export const SubmitTab: React.FC<Props> = ({
           ? `Identical code already registered as ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}).`
           : `Submitted ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
       });
-      navigateTo(`/submit?strategy=${res.strategy.id}`);
+      navigateTo(withVariant(`/submit?strategy=${res.strategy.id}`, variant));
       onStrategiesChanged();
     } catch (err) {
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
