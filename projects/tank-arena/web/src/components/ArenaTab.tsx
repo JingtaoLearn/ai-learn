@@ -1,19 +1,22 @@
 import React, { useEffect, useState } from "react";
 import type { MatchReplay, MatchSummary, StrategyRecord } from "../../../src/shared/types";
 import { api } from "../api";
+import { navigateTo } from "../router";
 import { ArenaCanvas } from "./ArenaCanvas";
 
 interface Props {
   strategies: StrategyRecord[];
   matches: MatchSummary[];
+  activeMatchId: string | null;
   activeReplay: MatchReplay | null;
-  onSelectReplay: (replay: MatchReplay) => void;
+  onSelectReplay: (matchId: string, replay: MatchReplay) => void;
   onMatchCreated: () => void;
 }
 
 export const ArenaTab: React.FC<Props> = ({
   strategies,
   matches,
+  activeMatchId,
   activeReplay,
   onSelectReplay,
   onMatchCreated
@@ -22,22 +25,21 @@ export const ArenaTab: React.FC<Props> = ({
   const [seats, setSeats] = useState<string[]>([]);
   const [seedInput, setSeedInput] = useState<string>("");
   const [running, setRunning] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     if (strategies.length >= 2 && seats.length === 0) {
-      // Default showcase: RicochetSniper vs PhantomDodger (or top 2 available)
       const sniper = strategies.find((s) => s.name === "RicochetSniper");
       const dodger = strategies.find((s) => s.name === "PhantomDodger");
       const chaser = strategies.find((s) => s.name === "ChaserBot");
       const dummy = strategies.find((s) => s.name === "TargetDummy");
-      const defaults = [
+      setSeats([
         sniper?.id || strategies[0].id,
         dodger?.id || strategies[1].id,
         chaser?.id || strategies[0].id,
         dummy?.id || strategies[1].id
-      ];
-      setSeats(defaults);
+      ]);
     }
   }, [strategies, seats.length]);
 
@@ -52,7 +54,8 @@ export const ArenaTab: React.FC<Props> = ({
     try {
       const seed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
       const res = await api.runMatch({ strategyIds: chosen, seed });
-      onSelectReplay(res.replay);
+      onSelectReplay(res.summary.id, res.replay);
+      navigateTo(`/matches/${res.summary.id}`);
       onMatchCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -61,13 +64,14 @@ export const ArenaTab: React.FC<Props> = ({
     }
   };
 
-  const handleLoadMatch = async (id: string) => {
-    setError(null);
+  const handleCopyMatchLink = async () => {
+    if (!activeMatchId) return;
     try {
-      const res = await api.getMatch(id);
-      onSelectReplay(res.replay);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      await navigator.clipboard.writeText(`${window.location.origin}/matches/${activeMatchId}`);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // ignore clipboard errors
     }
   };
 
@@ -106,7 +110,7 @@ export const ArenaTab: React.FC<Props> = ({
                 >
                   {strategies.map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} v{s.version} {s.isBuiltin ? "(Built-in)" : `(${s.author})`}
+                      {s.name} [{s.model}] ({s.version})
                     </option>
                   ))}
                 </select>
@@ -130,11 +134,9 @@ export const ArenaTab: React.FC<Props> = ({
               <button
                 className="btn"
                 disabled={running}
-                onClick={() => {
-                  setSeedInput(String(activeReplay.seed));
-                }}
+                onClick={() => setSeedInput(String(activeReplay.seed))}
               >
-                Use Current Seed (#{activeReplay.seed})
+                Use Seed #{activeReplay.seed}
               </button>
             )}
           </div>
@@ -142,7 +144,15 @@ export const ArenaTab: React.FC<Props> = ({
 
         <div className="card">
           <div className="card-title">
-            <span>2D Ricochet Arena & Replay</span>
+            <span>2D Ricochet Arena &amp; Replay</span>
+            {activeMatchId && (
+              <div className="row" style={{ gap: 6 }}>
+                <span className="badge badge-neutral mono">{activeMatchId}</span>
+                <button className="btn btn-sm" onClick={handleCopyMatchLink}>
+                  {copiedLink ? "Link Copied!" : "Copy Match Link"}
+                </button>
+              </div>
+            )}
           </div>
           <ArenaCanvas replay={activeReplay} />
         </div>
@@ -186,9 +196,16 @@ export const ArenaTab: React.FC<Props> = ({
                       )}
                     </td>
                     <td>
-                      <button className="btn btn-sm" onClick={() => handleLoadMatch(m.id)}>
+                      <a
+                        className="btn btn-sm"
+                        href={`/matches/${m.id}`}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          navigateTo(`/matches/${m.id}`);
+                        }}
+                      >
                         Watch
-                      </button>
+                      </a>
                     </td>
                   </tr>
                 ))}

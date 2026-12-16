@@ -162,7 +162,9 @@ export interface MatchParticipant {
   seat: number;
   strategyId: string;
   name: string;
-  version: number;
+  version: string;
+  model: string;
+  promptVersion: string;
   color: string;
   alive: boolean;
   kills: number;
@@ -207,17 +209,72 @@ export interface ValidationReport {
   };
 }
 
+export interface PromptRecord {
+  version: string;
+  title: string;
+  changelog: string;
+  content: string;
+  contentHash: string;
+  isActive: boolean;
+  strategyCount: number;
+  createdAt: string;
+}
+
 export interface StrategyRecord {
   id: string;
   name: string;
+  model: string;
   author: string;
-  version: number;
+  agentHarness: string;
+  promptVersion: string;
+  version: string;
   description: string;
   code: string;
   codeHash: string;
   isBuiltin: boolean;
   validation: ValidationReport;
   createdAt: string;
+}
+
+export interface SparringMatchDiagnostic {
+  opponentId: string;
+  opponentName: string;
+  seed: number;
+  candidateSeat: number;
+  outcome: "win" | "loss" | "draw";
+  ticks: number;
+  kills: number;
+  selfKilled: boolean;
+  ricochetKills: number;
+  bouncesTriggered: number;
+  shotsFired: number;
+  faults: number;
+  avgTickMs: number;
+  maxTickMs: number;
+  summary: string;
+}
+
+export interface SparringReport {
+  validation: ValidationReport;
+  totalGames: number;
+  wins: number;
+  draws: number;
+  losses: number;
+  winRate: number;
+  selfKills: number;
+  ricochetKills: number;
+  avgTickMs: number;
+  maxTickMs: number;
+  byOpponent: Array<{
+    opponentId: string;
+    opponentName: string;
+    wins: number;
+    draws: number;
+    losses: number;
+    games: number;
+    winRate: number;
+  }>;
+  matches: SparringMatchDiagnostic[];
 }
 
 export interface MatchSummary {
@@ -237,7 +294,9 @@ export interface MatchSummary {
 export interface RatingEntry {
   strategyId: string;
   name: string;
-  version: number;
+  version: string;
+  model: string;
+  promptVersion: string;
   isBuiltin: boolean;
   rating: number;
   wins: number;

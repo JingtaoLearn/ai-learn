@@ -2,13 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import Fastify from "fastify";
+import Fastify, { type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
 import type { MatchSummary, StrategyRecord, TournamentSummary } from "../shared/types.js";
 import { DEFAULT_RULES } from "../engine/index.js";
-import { AI_PROMPT_SPEC, STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
+import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
+import { buildBootstrapInstruction, renderPromptContent } from "../builtins/prompts.js";
 import { validateStrategyCode } from "../sandbox/validator.js";
 import { runMatch } from "../sandbox/runner.js";
+import { runSparring } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { computeRatings } from "./rating.js";
 
@@ -16,6 +18,18 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = process.env.DB_PATH || path.resolve(process.cwd(), "data/tank-arena.db");
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
+
+function resolveBaseUrl(req: FastifyRequest): string {
+  if (process.env.PUBLIC_BASE_URL) {
+    return process.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
+  }
+  const host = req.headers["x-forwarded-host"] || req.headers.host;
+  const proto = req.headers["x-forwarded-proto"] || (String(host || "").includes("localhost") ? "http" : "https");
+  if (host) {
+    return `${Array.isArray(proto) ? proto[0] : proto}://${Array.isArray(host) ? host[0] : host}`;
+  }
+  return "https://tank.ai.jingtao.fun";
+}
 
 export async function createServer(dbPath = DB_PATH) {
   const db = new ArenaDatabase(dbPath);
@@ -26,29 +40,126 @@ export async function createServer(dbPath = DB_PATH) {
     bodyLimit: 256 * 1024
   });
 
-  app.get("/api/health", async () => ({
-    status: "ok",
-    strategies: db.listStrategies().length,
-    timestamp: new Date().toISOString()
-  }));
+  app.get("/api/health", async () => {
+    const activePrompt = db.getActivePrompt();
+    return {
+      status: "ok",
+      strategies: db.listStrategies().length,
+      activePromptVersion: activePrompt.version,
+      timestamp: new Date().toISOString()
+    };
+  });
 
-  app.get("/api/spec", async () => ({
-    version: "v1",
-    requiredFunction: "function decide(state, memory) -> { drive, turn, fire }",
-    optionalFunction: "function init(meta, memory) -> void",
-    limits: {
-      maxCodeBytes: 65536,
-      avgTickMs: 8,
-      peakTickMs: 25,
-      maxStrikes: 3
-    },
-    rules: DEFAULT_RULES,
-    starterTemplate: STARTER_TEMPLATE_CODE,
-    aiPrompt: AI_PROMPT_SPEC
-  }));
+  // Agent-friendly plain-text prompt entry point
+  app.get("/llms.txt", async (req, reply) => {
+    const active = db.getActivePrompt();
+    const baseUrl = resolveBaseUrl(req);
+    const rendered = renderPromptContent(active.content, baseUrl, active.version);
+    return reply.type("text/plain; charset=utf-8").send(rendered);
+  });
 
-  app.get("/api/strategies", async () => ({
-    strategies: db.listStrategies()
+  app.get("/api/spec", async (req) => {
+    const active = db.getActivePrompt();
+    const baseUrl = resolveBaseUrl(req);
+    return {
+      version: "v1",
+      versionFormat: "YYYYMMDD-HHMMSS",
+      activePromptVersion: active.version,
+      llmsTxtUrl: `${baseUrl}/llms.txt`,
+      bootstrapPrompt: buildBootstrapInstruction(baseUrl),
+      requiredFunction: "function decide(state, memory) -> { drive, turn, fire }",
+      optionalFunction: "function init(meta, memory) -> void",
+      limits: {
+        maxCodeBytes: 65536,
+        avgTickMs: 8,
+        peakTickMs: 25,
+        maxStrikes: 3
+      },
+      rules: DEFAULT_RULES,
+      starterTemplate: STARTER_TEMPLATE_CODE,
+      aiPrompt: renderPromptContent(active.content, baseUrl, active.version)
+    };
+  });
+
+  // ---- Prompt Version Registry ----
+
+  app.get("/api/prompts", async (req) => {
+    const baseUrl = resolveBaseUrl(req);
+    const prompts = db.listPrompts();
+    const active = db.getActivePrompt();
+    return {
+      activeVersion: active.version,
+      llmsTxtUrl: `${baseUrl}/llms.txt`,
+      bootstrapPrompt: buildBootstrapInstruction(baseUrl),
+      prompts
+    };
+  });
+
+  app.get<{ Querystring: { format?: string } }>("/api/prompts/latest", async (req, reply) => {
+    const active = db.getActivePrompt();
+    const baseUrl = resolveBaseUrl(req);
+    const renderedContent = renderPromptContent(active.content, baseUrl, active.version);
+    if (req.query.format === "text") {
+      return reply.type("text/plain; charset=utf-8").send(renderedContent);
+    }
+    return {
+      prompt: active,
+      renderedContent,
+      llmsTxtUrl: `${baseUrl}/llms.txt`,
+      bootstrapPrompt: buildBootstrapInstruction(baseUrl)
+    };
+  });
+
+  app.get<{ Params: { version: string }; Querystring: { format?: string } }>(
+    "/api/prompts/:version",
+    async (req, reply) => {
+      const found = db.getPrompt(req.params.version);
+      if (!found) return reply.code(404).send({ error: `Prompt version not found: ${req.params.version}` });
+      const baseUrl = resolveBaseUrl(req);
+      const renderedContent = renderPromptContent(found.content, baseUrl, found.version);
+      if (req.query.format === "text") {
+        return reply.type("text/plain; charset=utf-8").send(renderedContent);
+      }
+      return { prompt: found, renderedContent };
+    }
+  );
+
+  app.post<{
+    Body: { title?: string; changelog?: string; content?: string; activate?: boolean };
+  }>("/api/prompts", async (req, reply) => {
+    const title = (req.body?.title || "").trim();
+    const changelog = (req.body?.changelog || "").trim();
+    const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
+
+    if (!title || title.length > 100) {
+      return reply.code(400).send({ error: "Prompt title is required (1-100 characters)." });
+    }
+    if (!content || content.length < 40) {
+      return reply.code(400).send({ error: "Prompt content must be at least 40 characters." });
+    }
+
+    const prompt = db.createPrompt({
+      title,
+      changelog: changelog || "Prompt update",
+      content,
+      activate: req.body?.activate !== false
+    });
+    return reply.code(201).send({ prompt });
+  });
+
+  app.post<{ Params: { version: string } }>("/api/prompts/:version/activate", async (req, reply) => {
+    const prompt = db.activatePrompt(req.params.version);
+    if (!prompt) return reply.code(404).send({ error: `Prompt version not found: ${req.params.version}` });
+    return { prompt };
+  });
+
+  // ---- Strategies: Validate, Sparring, CRUD ----
+
+  app.get<{ Querystring: { promptVersion?: string; model?: string } }>("/api/strategies", async (req) => ({
+    strategies: db.listStrategies({
+      promptVersion: req.query.promptVersion?.trim() || undefined,
+      model: req.query.model?.trim() || undefined
+    })
   }));
 
   app.get<{ Params: { id: string } }>("/api/strategies/:id", async (req, reply) => {
@@ -64,15 +175,81 @@ export async function createServer(dbPath = DB_PATH) {
   });
 
   app.post<{
-    Body: { name?: string; author?: string; description?: string; code?: string };
+    Body: {
+      code?: string;
+      opponentIds?: string[];
+      seeds?: number[];
+      swapSeats?: boolean;
+      maxTicks?: number;
+    };
+  }>("/api/strategies/sparring", async (req, reply) => {
+    const code = typeof req.body?.code === "string" ? req.body.code : "";
+
+    const requestedIds =
+      Array.isArray(req.body?.opponentIds) && req.body.opponentIds.length > 0
+        ? req.body.opponentIds.slice(0, 4)
+        : ["builtin-chaser-bot", "builtin-phantom-dodger", "builtin-ricochet-sniper"];
+
+    const opponents: StrategyRecord[] = [];
+    for (const id of requestedIds) {
+      const s = db.getStrategy(id);
+      if (!s) return reply.code(404).send({ error: `Opponent strategy not found: ${id}` });
+      opponents.push(s);
+    }
+
+    const res = await runSparring(code, opponents, {
+      seeds: Array.isArray(req.body?.seeds) ? req.body.seeds : undefined,
+      swapSeats: req.body?.swapSeats,
+      maxTicks: req.body?.maxTicks
+    });
+
+    if (!res.ok) {
+      return reply.code(422).send({
+        error: "Strategy failed validation before sparring.",
+        report: res.validation
+      });
+    }
+
+    return reply.code(200).send({ report: res.report });
+  });
+
+  app.post<{
+    Body: {
+      name?: string;
+      model?: string;
+      author?: string;
+      agentHarness?: string;
+      promptVersion?: string;
+      description?: string;
+      code?: string;
+    };
   }>("/api/strategies", async (req, reply) => {
     const name = (req.body?.name || "").trim();
+    const model = (req.body?.model || "").trim();
     const author = (req.body?.author || "Anonymous").trim();
+    const agentHarness = (req.body?.agentHarness || "api").trim();
+    const promptVersion = (req.body?.promptVersion || "").trim();
     const description = (req.body?.description || "").trim();
     const code = typeof req.body?.code === "string" ? req.body.code : "";
 
     if (!name || name.length > 48) {
       return reply.code(400).send({ error: "Strategy name is required (1-48 characters)." });
+    }
+    if (!model || model.length > 64) {
+      return reply
+        .code(400)
+        .send({ error: "Field 'model' is required (e.g. 'claude-opus-4-6', 'gpt-5.4', or 'human')." });
+    }
+    if (!promptVersion) {
+      return reply.code(400).send({
+        error:
+          "Field 'promptVersion' is required (use the active YYYYMMDD-HHMMSS version from /api/prompts/latest, or 'manual' for hand-written code)."
+      });
+    }
+    if (promptVersion !== "manual" && !db.getPrompt(promptVersion)) {
+      return reply.code(400).send({
+        error: `Unknown promptVersion '${promptVersion}'. Fetch valid versions from GET /api/prompts or use 'manual'.`
+      });
     }
 
     const report = await validateStrategyCode(code);
@@ -85,17 +262,56 @@ export async function createServer(dbPath = DB_PATH) {
 
     const { record, duplicate } = db.createStrategy({
       name,
+      model,
       author,
+      agentHarness,
+      promptVersion,
       description,
       code,
       validation: report
     });
 
+    const baseUrl = resolveBaseUrl(req);
     return reply.code(duplicate ? 200 : 201).send({
       strategy: record,
       duplicate,
-      report
+      report,
+      receipt: {
+        id: record.id,
+        name: record.name,
+        version: record.version,
+        model: record.model,
+        author: record.author,
+        agentHarness: record.agentHarness,
+        promptVersion: record.promptVersion,
+        avgTickMs: report.metrics.avgTickMs,
+        maxTickMs: report.metrics.maxTickMs,
+        viewUrl: `${baseUrl}/submit?strategy=${record.id}`
+      }
     });
+  });
+
+  app.patch<{
+    Params: { id: string };
+    Body: {
+      name?: string;
+      model?: string;
+      author?: string;
+      agentHarness?: string;
+      description?: string;
+    };
+  }>("/api/strategies/:id", async (req, reply) => {
+    const res = db.updateStrategyMetadata(req.params.id, {
+      name: req.body?.name,
+      model: req.body?.model,
+      author: req.body?.author,
+      agentHarness: req.body?.agentHarness,
+      description: req.body?.description
+    });
+    if (!res.record) {
+      return reply.code(res.error?.includes("not found") ? 404 : 400).send({ error: res.error });
+    }
+    return { strategy: res.record };
   });
 
   app.delete<{ Params: { id: string } }>("/api/strategies/:id", async (req, reply) => {
@@ -105,6 +321,8 @@ export async function createServer(dbPath = DB_PATH) {
     }
     return { ok: true };
   });
+
+  // ---- Matches & Tournaments ----
 
   app.post<{
     Body: { strategyIds?: string[]; seed?: number; maxTicks?: number };
@@ -190,7 +408,6 @@ export async function createServer(dbPath = DB_PATH) {
     const matchSummaries: MatchSummary[] = [];
 
     if (mode === "1v1") {
-      // Round-robin pairs across all seeds, with optional seat swap to eliminate spawn bias
       for (let i = 0; i < strategies.length; i++) {
         for (let j = i + 1; j < strategies.length; j++) {
           for (const seed of seeds) {
@@ -208,7 +425,6 @@ export async function createServer(dbPath = DB_PATH) {
         }
       }
     } else {
-      // Multi-player FFA with seat rotation per seed
       for (const seed of seeds) {
         const rotations = swapSeats ? strategies.length : 1;
         for (let rot = 0; rot < rotations; rot++) {
@@ -253,14 +469,31 @@ export async function createServer(dbPath = DB_PATH) {
   app.get<{ Params: { id: string } }>("/api/tournaments/:id", async (req, reply) => {
     const t = db.getTournament(req.params.id);
     if (!t) return reply.code(404).send({ error: "Tournament not found." });
-    return { tournament: t };
+    const matches = db.listMatchesByTournament(t.id);
+    return { tournament: t, matches };
   });
 
-  app.get("/api/leaderboard", async () => {
-    const strategies = db.listStrategies();
-    const matches = db.listAllMatchesForRatings();
-    const { standings, matrix } = computeRatings(strategies, matches);
-    return { standings, matrix, totalMatches: matches.length };
+  app.get<{ Querystring: { promptVersion?: string } }>("/api/leaderboard", async (req) => {
+    const allStrategies = db.listStrategies();
+    const allMatches = db.listAllMatchesForRatings();
+    const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
+
+    const filterPv = req.query.promptVersion?.trim() || "";
+    const standings = filterPv
+      ? fullStandings.filter((r) => r.promptVersion === filterPv || r.isBuiltin)
+      : fullStandings;
+
+    const availablePromptVersions = Array.from(
+      new Set(allStrategies.map((s) => s.promptVersion).filter((v) => v && v !== "builtin"))
+    ).sort((a, b) => b.localeCompare(a));
+
+    return {
+      standings,
+      matrix,
+      totalMatches: allMatches.length,
+      promptVersion: filterPv || null,
+      availablePromptVersions
+    };
   });
 
   // Serve built Vite SPA in production
@@ -284,7 +517,6 @@ export async function createServer(dbPath = DB_PATH) {
   return app;
 }
 
-// Start HTTP server when executed directly
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const app = await createServer();
   await app.listen({ port: PORT, host: "0.0.0.0" });

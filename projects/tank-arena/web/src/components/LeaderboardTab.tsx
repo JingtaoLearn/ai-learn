@@ -5,22 +5,54 @@ interface Props {
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
   totalMatches: number;
+  selectedPromptVersion: string;
+  availablePromptVersions: string[];
+  onChangePromptVersion: (pv: string) => void;
   onRefresh: () => void;
 }
 
-export const LeaderboardTab: React.FC<Props> = ({ standings, matrix, totalMatches, onRefresh }) => {
+export const LeaderboardTab: React.FC<Props> = ({
+  standings,
+  matrix,
+  totalMatches,
+  selectedPromptVersion,
+  availablePromptVersions,
+  onChangePromptVersion,
+  onRefresh
+}) => {
   return (
     <div>
       <div className="card">
         <div className="card-title">
           <span>Global Bradley-Terry Leaderboard</span>
           <div className="row" style={{ gap: 8 }}>
-            <span className="badge badge-blue">{totalMatches} matches indexed</span>
+            <div style={{ width: 230 }}>
+              <select
+                value={selectedPromptVersion}
+                onChange={(e) => onChangePromptVersion(e.target.value)}
+                aria-label="Filter by prompt version"
+              >
+                <option value="">All Prompt Versions</option>
+                {availablePromptVersions.map((pv) => (
+                  <option key={pv} value={pv}>
+                    Prompt: {pv} (+ Built-ins)
+                  </option>
+                ))}
+              </select>
+            </div>
+            <span className="badge badge-blue">{totalMatches} matches</span>
             <button className="btn btn-sm" onClick={onRefresh}>
               Refresh
             </button>
           </div>
         </div>
+
+        {selectedPromptVersion && (
+          <div className="alert alert-info">
+            Filtered to strategies generated under prompt version <code className="mono">{selectedPromptVersion}</code>{" "}
+            (plus built-in benchmark opponents for cross-version reference).
+          </div>
+        )}
 
         <div className="table-wrap">
           <table>
@@ -28,11 +60,12 @@ export const LeaderboardTab: React.FC<Props> = ({ standings, matrix, totalMatche
               <tr>
                 <th>Rank</th>
                 <th>Strategy</th>
+                <th>Model</th>
+                <th>Prompt Version</th>
                 <th>BT Rating</th>
-                <th>Games</th>
                 <th>W-D-L</th>
                 <th>Score %</th>
-                <th>Total Kills</th>
+                <th>Kills</th>
                 <th>Faults</th>
               </tr>
             </thead>
@@ -43,13 +76,19 @@ export const LeaderboardTab: React.FC<Props> = ({ standings, matrix, totalMatche
                     <strong>#{idx + 1}</strong>
                   </td>
                   <td>
-                    <strong>{r.name}</strong> <span className="badge badge-neutral mono">v{r.version}</span>{" "}
+                    <strong>{r.name}</strong>{" "}
+                    <span className="badge badge-neutral mono">{r.version}</span>{" "}
                     {r.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                  </td>
+                  <td className="mono" style={{ fontSize: 12 }}>
+                    {r.model}
+                  </td>
+                  <td className="mono" style={{ fontSize: 12 }}>
+                    <span className="badge badge-neutral">{r.promptVersion}</span>
                   </td>
                   <td className="mono">
                     <strong>{r.rating}</strong>
                   </td>
-                  <td className="mono">{r.games}</td>
                   <td className="mono">
                     {r.wins}-{r.draws}-{r.losses}
                   </td>

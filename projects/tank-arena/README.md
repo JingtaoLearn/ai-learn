@@ -5,15 +5,20 @@
 ## Features
 
 - **Deterministic 2D Ricochet Physics**: Symmetric loop-preserving obstacle mazes (`900 x 630`), smooth tank wall-sliding, swept ray-segment shell reflection (up to 3 wall bounces), one-hit kills, and self-damage after a `0.22s` muzzle grace period.
-- **Unified Strategy Interface (`v1`) & 4-Stage Validator**:
-  1. Static security & JavaScript syntax audit (blocks `require`, `import`, `process`, `fetch`, `eval`, timers, prototype escapes).
-  2. Unified contract verification (`decide(state, memory)` + optional `init(meta, memory)`).
-  3. 120-tick real physics smoke simulation across 2 deterministic ricochet maps inside an isolated `worker_threads` + `node:vm` sandbox.
-  4. Per-tick latency budget verification (`<= 8ms` avg, `<= 25ms` peak).
-- **Interactive Web Platform**:
-  - **Arena & Replay**: Launch 1v1 duels or 3-4 tank free-for-all matches with fixed or random seeds, and inspect Canvas playback (shell trails, wall-bounce sparks, kill blasts, timeline scrubbing, speed control).
-  - **Submit & Validate**: Online code editor, one-click starter template, one-click AI prompt copy, live 4-stage validation diagnostics, immutable version history, and duplicate-code deduplication.
-  - **Tournaments & Bradley-Terry Leaderboard**: Multi-seed round-robin and FFA tournaments with automatic seat swapping to eliminate spawn bias, Bradley-Terry ratings, and head-to-head win matrices.
+- **Direct URL Routes (Deep Links)**:
+  - `/` & `/arena` — Arena launcher & live 2D Canvas replay
+  - `/matches/:id` — Direct shareable link to any match replay
+  - `/submit` & `/submit?strategy=:id` — Strategy editor, 4-stage validation, sparring benchmark, and metadata editing
+  - `/tournaments` & `/tournaments/:id` — Multi-seed seat-swapped round-robin / FFA tournaments
+  - `/leaderboard` & `/leaderboard?promptVersion=...` — Global Bradley-Terry leaderboard with prompt-version filtering
+  - `/prompts` — Versioned AI prompt registry & stable agent quickstart
+- **Agent-Native Closed-Loop API**:
+  - `GET /llms.txt` & `GET /api/prompts/latest` — Fetch the live versioned agent development guide (`YYYYMMDD-HHMMSS`)
+  - `GET /api/prompts` / `POST /api/prompts` / `POST /api/prompts/:version/activate` — Immutable prompt version registry
+  - `POST /api/strategies/validate` — 4-stage contract, security, 120-tick smoke simulation, and latency check (no DB write)
+  - `POST /api/strategies/sparring` — Ephemeral sparring benchmark against built-in bots with kill/self-kill/ricochet diagnostics (no DB write)
+  - `POST /api/strategies` — Validates and registers immutable `YYYYMMDD-HHMMSS` strategy versions with required `name`, `model`, and `promptVersion`
+  - `PATCH /api/strategies/:id` — Adjust strategy `name`, `model`, `author`, `agentHarness`, or `description` without altering immutable code
 
 ## Unified Strategy Contract (`v1`)
 

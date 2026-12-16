@@ -1,19 +1,20 @@
 import React, { useEffect, useState } from "react";
 import type { MatchSummary, StrategyRecord, TournamentSummary } from "../../../src/shared/types";
 import { api } from "../api";
+import { navigateTo } from "../router";
 
 interface Props {
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
+  initialTournamentId?: string;
   onTournamentCreated: () => void;
-  onWatchMatch: (matchId: string) => void;
 }
 
 export const TournamentTab: React.FC<Props> = ({
   strategies,
   tournaments,
-  onTournamentCreated,
-  onWatchMatch
+  initialTournamentId,
+  onTournamentCreated
 }) => {
   const [name, setName] = useState("");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -22,6 +23,7 @@ export const TournamentTab: React.FC<Props> = ({
   const [baseSeed, setBaseSeed] = useState("");
   const [swapSeats, setSwapSeats] = useState(true);
   const [running, setRunning] = useState(false);
+  const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activeTour, setActiveTour] = useState<TournamentSummary | null>(null);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
@@ -33,10 +35,20 @@ export const TournamentTab: React.FC<Props> = ({
   }, [strategies, selectedIds.length]);
 
   useEffect(() => {
-    if (!activeTour && tournaments.length > 0) {
-      setActiveTour(tournaments[0]);
-    }
-  }, [tournaments, activeTour]);
+    const targetId = initialTournamentId || (!activeTour && tournaments[0]?.id);
+    if (!targetId) return;
+    if (activeTour?.id === targetId && activeMatches.length > 0) return;
+    api
+      .getTournament(targetId)
+      .then((res) => {
+        setActiveTour(res.tournament);
+        setActiveMatches(res.matches);
+      })
+      .catch(() => {
+        const local = tournaments.find((t) => t.id === targetId);
+        if (local) setActiveTour(local);
+      });
+  }, [initialTournamentId, tournaments, activeTour?.id, activeMatches.length]);
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
@@ -69,6 +81,7 @@ export const TournamentTab: React.FC<Props> = ({
       });
       setActiveTour(res.tournament);
       setActiveMatches(res.matches);
+      navigateTo(`/tournaments/${res.tournament.id}`);
       onTournamentCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -76,6 +89,27 @@ export const TournamentTab: React.FC<Props> = ({
       setRunning(false);
     }
   };
+
+  const handleCopyTourLink = async () => {
+    if (!activeTour) return;
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/tournaments/${activeTour.id}`);
+      setCopiedLink(true);
+      window.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const distinctCustomPrompts = activeTour
+    ? Array.from(
+        new Set(
+          activeTour.standings
+            .filter((s) => !s.isBuiltin && s.promptVersion)
+            .map((s) => s.promptVersion)
+        )
+      )
+    : [];
 
   return (
     <div>
@@ -96,7 +130,10 @@ export const TournamentTab: React.FC<Props> = ({
                 <label key={s.id} className={`check-card ${checked ? "selected" : ""}`}>
                   <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
                   <span>
-                    <strong>{s.name}</strong> <span className="mono">v{s.version}</span>
+                    <strong>{s.name}</strong>{" "}
+                    <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
+                      [{s.model}]
+                    </span>
                   </span>
                 </label>
               );
@@ -151,9 +188,17 @@ export const TournamentTab: React.FC<Props> = ({
           <div className="card">
             <div className="card-title">
               <span>{activeTour.name} — Bradley-Terry Standings</span>
-              <span className="badge badge-green">
-                {activeTour.totalMatches} matches · {activeTour.mode.toUpperCase()}
-              </span>
+              <div className="row" style={{ gap: 6 }}>
+                {distinctCustomPrompts.length > 1 && (
+                  <span className="badge badge-amber">Mixed Prompt Versions</span>
+                )}
+                <span className="badge badge-green">
+                  {activeTour.totalMatches} matches · {activeTour.mode.toUpperCase()}
+                </span>
+                <button className="btn btn-sm" onClick={handleCopyTourLink}>
+                  {copiedLink ? "Link Copied!" : "Copy Link"}
+                </button>
+              </div>
             </div>
             <div className="table-wrap">
               <table>
@@ -161,11 +206,11 @@ export const TournamentTab: React.FC<Props> = ({
                   <tr>
                     <th>#</th>
                     <th>Strategy</th>
+                    <th>Model / Prompt</th>
                     <th>BT Rating</th>
                     <th>W-D-L</th>
                     <th>Score %</th>
                     <th>Kills</th>
-                    <th>Faults</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -175,7 +220,14 @@ export const TournamentTab: React.FC<Props> = ({
                         <strong>{i + 1}</strong>
                       </td>
                       <td>
-                        <strong>{r.name}</strong> <span className="mono">v{r.version}</span>
+                        <strong>{r.name}</strong>{" "}
+                        <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
+                          {r.version}
+                        </div>
+                      </td>
+                      <td className="mono" style={{ fontSize: 11.5 }}>
+                        <div>{r.model}</div>
+                        <span className="badge badge-neutral">{r.promptVersion}</span>
                       </td>
                       <td className="mono">
                         <strong>{r.rating}</strong>
@@ -185,7 +237,6 @@ export const TournamentTab: React.FC<Props> = ({
                       </td>
                       <td className="mono">{r.winRate}%</td>
                       <td className="mono">{r.kills}</td>
-                      <td className="mono">{r.faults}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -239,7 +290,7 @@ export const TournamentTab: React.FC<Props> = ({
 
           <div className="card">
             <div className="card-title">
-              <span>Tournament Matches & History</span>
+              <span>Tournament Matches &amp; History</span>
             </div>
             {activeMatches.length > 0 && (
               <div style={{ marginBottom: 14 }}>
@@ -259,9 +310,16 @@ export const TournamentTab: React.FC<Props> = ({
                           seed #{m.seed} · {m.outcome === "win" ? `Won by ${m.winnerName}` : "Draw"}
                         </div>
                       </div>
-                      <button className="btn btn-sm" onClick={() => onWatchMatch(m.id)}>
+                      <a
+                        className="btn btn-sm"
+                        href={`/matches/${m.id}`}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          navigateTo(`/matches/${m.id}`);
+                        }}
+                      >
                         Replay
-                      </button>
+                      </a>
                     </div>
                   ))}
                 </div>
@@ -277,10 +335,7 @@ export const TournamentTab: React.FC<Props> = ({
                   key={t.id}
                   className="event-row row"
                   style={{ justifyContent: "space-between", cursor: "pointer" }}
-                  onClick={() => {
-                    setActiveTour(t);
-                    setActiveMatches([]);
-                  }}
+                  onClick={() => navigateTo(`/tournaments/${t.id}`)}
                 >
                   <div>
                     <strong>{t.name}</strong>
