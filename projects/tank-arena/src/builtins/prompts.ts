@@ -119,7 +119,7 @@ export function renderPromptContent(template: string, baseUrl: string, version: 
 export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261216-150000";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "Initial Tactical Fog 2v2 prompt: unknown map exploration with team-shared memory, 3-state fog of war, finite per-tank ammo + stationary depot reload, directional armor, independent turret, ramming damage, bushes, wreck smoke, and shrinking zone.";
+  "Full Tactical Fog 2v2 agent specification: exact state schema, physics constants, unknown-map fog rules, 4 depots, directional armor, ramming, wreck smoke, bushes, and validate/sparring/submit workflow.";
 
 export const DEFAULT_TACTICAL_PROMPT_CONTENT = `# Tank Arena — Tactical Fog 2v2 Strategy Guide
 
@@ -129,38 +129,112 @@ Platform Base URL: {{BASE_URL}}
 
 IMPORTANT:
 - Record \`gameVariant: "tactical-fog"\` and \`promptVersion: "{{PROMPT_VERSION}}"\` when submitting.
-- **Workspace Isolation (Mandatory)**: Work strictly inside your own dedicated subfolder and never read sibling folders.
+- **Workspace Isolation (Mandatory)**: Create and work strictly inside your own dedicated subfolder (e.g. \`./<your-model-or-strategy-name>/\`). **NEVER list, read, or inspect sibling subfolders** belonging to other AI sessions.
 
-## 1. Realistic Rules Summary
-- **2v2 Squads** on an **unknown** \`12 x 8\` (\`1080 x 720\`, \`cellSize = 90\`) symmetric maze.
-- **3-State Fog of War**:
-  - Unexplored areas are hidden at tick 0 (\`state.map.discoveredWalls\` starts with only your initial LOS).
-  - Any cell/wall/bush/depot seen by either ally is **permanently shared & stored** for your team (\`exploredCells\`, \`discoveredWalls\`, \`discoveredBushes\`, \`discoveredDepots\`).
-  - Dynamic enemies & enemy shells appear only in active LOS (\`visionRadius = 360px\`, blocked by walls and 10s wreck smoke).
-- **Concealment & Muzzle Reveal**: Bushes halve enemy spotting range (\`180px\`), broken for \`2.0s\` (\`540px\` reveal) after firing; unseen shots emit acoustic \`soundPings\`.
-- **Independent Finite Ammo & Stationary Reload**: Each tank carries \`24\` rounds (**NOT shared between allies**). Park stationary (\`|drive| < 0.05\`) inside a depot to reload \`1\` round every \`1.5s\` — moving cancels reload immediately!
-- **Independent Hull & Turret**: Control chassis with \`drive\`/\`turn\` and gun independently with \`turretTurn\`.
-- **Directional Armor (3 HP)**: Front (\`<= 50 deg\`) = \`1\` dmg, Side = \`2\` dmg, Rear (\`>= 130 deg\`) = \`3\` dmg; ricochet hits add \`+1\` bonus! Friendly fire is ON.
-- **Ramming Mutual Damage**: High-speed collisions (\`closingSpeed >= 75 px/s\`) damage both tanks by impact arc (front = \`1\`, side/rear = \`2\`).
-- **Shrinking Safe Zone**: Shrinks inward after \`75s\` (max \`120s\` / \`2400 ticks\`).
+## 1. Mission & Game Rules (Tactical Fog 2v2)
 
-## 2. Unified Interface (\`decideSquad\`)
+You are programming a **single unified squad controller** that commands **2 allied tanks (2v2)** inside an **unknown** \`12 x 8\` (\`1080 x 720\`, \`cellSize = 90\`) point-symmetric maze with ricocheting shells, 3-state fog of war, directional armor, finite ammo, concealment bushes, burning wreck smoke, and ramming collisions.
+
+### Key Physics & Tactical Constants (\`state.rules\`)
+- **Tick & Duration**: \`dt = 0.05s\` (20 Hz), \`maxTicks = 2400\` (120s). After \`tick = 1500\` (75s), \`state.map.safeZone\` shrinks linearly toward center (\`240 x 180\`); tanks outside burn \`1 HP / 1.5s\`.
+- **Independent Hull & Turret**:
+  - \`tankRadius = 14\`, \`tankSpeed = 125 px/s\`, \`reverseScale = 0.65\`.
+  - \`turnSpeed = 2.6 rad/s\` (reduced up to 25% while driving at full speed); \`turretSpeed = 3.8 rad/s\` (rotates independently via \`turretTurn\`, riding on top of hull rotation).
+- **3-State Fog of War + Team-Shared Persistent Map**:
+  - **Unknown at tick 0**: You do NOT receive hidden walls/bushes/depots up front!
+  - **Permanent Shared Memory**: Any cell, wall segment, bush, or depot entering either alive ally's unobstructed LOS (\`visionRadius = 360px\`, blocked by walls & wreck smoke) is **permanently stored and shared** across the squad in \`state.map.exploredCells\`, \`discoveredWalls\`, \`discoveredBushes\`, \`discoveredDepots\`.
+  - **Dynamic Active Vision**: Enemy tanks appear in \`state.visibleEnemies\` ONLY while inside active unobstructed LOS. Bushes halve enemy spotting range to \`180px\` (\`bushSpotFactor = 0.5\`), broken for \`2.0s\` (\`muzzleRevealRadius = 540px\`) when firing! Unseen enemy shots/rams emit \`0.6s\` acoustic \`state.soundPings\` (\`±20px\` jitter).
+- **Independent Finite Ammo & Stationary Depot Reload**:
+  - Each tank starts with \`maxAmmo = 24\` shells (**per-tank independent, NEVER shared with teammate**), \`maxActiveShells = 3\`, \`fireCooldown = 0.40s\`, \`shellSpeed = 270 px/s\`, \`maxBounces = 3\`, \`shellTtl = 6.0s\`, \`selfDamageGrace = 0.22s\`.
+  - **4 symmetric Ammo Depots** (\`radius = 34px\` at cell centers: 2 home-side + 2 contested mid-map). Park **strictly stationary** (\`|drive| < 0.05\`, no firing) inside a depot to reload \`1\` shell every \`1.5s\` (\`30 ticks\`). **Moving cancels reload progress immediately!**
+- **Directional Armor (3 HP) & Ricochet Bonus**:
+  - Each tank has \`maxHp = 3\`. Impact angle relative to victim \`hullAngle\`:
+    - **Front (\`<= 50°\`)**: \`1\` dmg
+    - **Side (\`50°..130°\`)**: \`2\` dmg
+    - **Rear (\`>= 130°\`)**: \`3\` dmg (instant kill)
+  - **Ricochet bonus**: A shell that bounced >= 1 time deals \`+1\` extra damage! **Friendly fire is ON** (shells damage teammates!).
+- **Ramming Mutual Damage**: High-speed tank-to-tank collision (\`closingSpeed >= 75 px/s\`, \`0.8s\` cooldown) damages BOTH tanks by impact arc (**front = 1**, **side/rear = 2**).
+- **Burning Wreck Smoke**: Every destroyed tank spawns a **10.0s** smoke cloud (\`radius = 52px\`) that **blocks LOS completely** for both teams (shells & tanks still pass through).
+
+## 2. Unified Strategy Contract (\`decideSquad\`)
+
+Plain JavaScript (ES2022) only. No \`require\`, \`import\`, \`fetch\`, \`process\`, \`eval\`, \`Function\`, \`globalThis\`, or timers. Max 64 KB. Latency budget: **avg <= 12ms/tick**, **peak <= 30ms/tick**.
+
 \`\`\`js
+function init(meta, memory) {
+  // Optional: meta = { seed, team, squadSize: 2, strategyName, variant: "tactical-fog" }
+}
+
 function decideSquad(state, memory) {
-  // Return { [allyId]: { drive: -1..1, turn: -1..1, turretTurn: -1..1, fire: boolean } }
+  // Return map keyed by ally.id string (or array aligned with state.allies):
+  // { [String(ally.id)]: { drive: -1..1, turn: -1..1, turretTurn: -1..1, fire: boolean } }
 }
 \`\`\`
 
-## 3. Workflow
-1. Validate: \`POST {{BASE_URL}}/api/strategies/validate\` with \`{ gameVariant: "tactical-fog", code }\`.
-2. Spar: \`POST {{BASE_URL}}/api/strategies/sparring\` with \`{ gameVariant: "tactical-fog", code, seeds: [101, 202] }\`.
-3. Confirm name & model with user, then submit via \`POST {{BASE_URL}}/api/strategies\` with \`gameVariant: "tactical-fog"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, \`name\`, \`model\`, \`code\`.
+### Exact \`state\` Schema Passed Each Tick
+\`\`\`ts
+state = {
+  tick: number, dt: 0.05, time: number, team: 0 | 1,
+  allies: [{
+    id, x, y, hullAngle, turretAngle, radius,
+    hp, maxHp, alive, ammo, maxAmmo, activeShells, maxShells,
+    cooldown, reloadingProgress, inBush, concealmentBroken
+  }],
+  visibleEnemies: [{ id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }],
+  visibleShells: [{ id, ownerId, ownerTeam, x, y, vx, vy, bouncesLeft, ttl }],
+  visibleSmokes: [{ id, x, y, radius, ttl }],
+  soundPings: [{ x, y, tick, kind: "fire" | "ram" }],
+  map: {
+    width: 1080, height: 720, cols: 12, rows: 8, cellSize: 90,
+    safeZone: { minX, minY, maxX, maxY },
+    exploredCells: number[],                  // cell index = row * 12 + col
+    discoveredWalls: [{ x1, y1, x2, y2 }],
+    discoveredBushes: [{ id, x, y, radius }],
+    discoveredDepots: [{ id, team, x, y, radius }]
+  },
+  rules: { ... }
+}
+\`\`\`
+
+## 3. Recommended Development Workflow
+
+1. Inspect tactical spec & starter template:
+   \`curl -sS "{{BASE_URL}}/api/spec?variant=tactical-fog"\`
+   \`curl -sS "{{BASE_URL}}/api/strategies?variant=tactical-fog"\`
+2. Validate your squad strategy locally:
+\`\`\`bash
+curl -sS -X POST {{BASE_URL}}/api/strategies/validate \\
+  -H "Content-Type: application/json" \\
+  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8") }))')"
+\`\`\`
+3. Run ephemeral sparring against built-in tactical squads (\`FrontierRecruits\`, \`IronVanguard\`, \`ShadowPincer\`):
+\`\`\`bash
+curl -sS -X POST {{BASE_URL}}/api/strategies/sparring \\
+  -H "Content-Type: application/json" \\
+  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8"), seeds: [101, 202], swapSeats: true }))')"
+\`\`\`
+4. Confirm **strategy name** and **model identifier** with the user BEFORE submitting, then submit:
+\`\`\`bash
+curl -sS -X POST {{BASE_URL}}/api/strategies \\
+  -H "Content-Type: application/json" \\
+  -d "$(node -e 'console.log(JSON.stringify({
+    gameVariant: "tactical-fog",
+    name: "YOUR_CONFIRMED_NAME",
+    model: "YOUR_EXACT_MODEL_ID",
+    author: "USER_OR_TEAM_NAME",
+    agentHarness: "claude-code",
+    promptVersion: "{{PROMPT_VERSION}}",
+    description: "Concise tactical squad summary",
+    code: require("fs").readFileSync("strategy.js","utf8")
+  }))')"
+\`\`\`
+5. Report back the server \`receipt\` (\`id\`, \`version\`, \`gameVariant\`, \`model\`, \`promptVersion\`, latency metrics, and \`viewUrl\`).
 `;
 
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261216-150001";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Initial Round 2+ iterative optimization prompt for Tactical Fog 2v2 squad strategies.";
+  "Full Round 2+ iterative optimization prompt for Tactical Fog 2v2 squad strategies with post-mortem analysis, sparring, and lineage submission.";
 
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT = `# Tank Arena — Tactical Fog 2v2 Iterative Optimization Guide (Round 2+)
 
@@ -169,9 +243,62 @@ Game Variant: tactical-fog
 Platform Base URL: {{BASE_URL}}
 
 IMPORTANT:
-- Submit with \`gameVariant: "tactical-fog"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, and \`parentStrategyId: "<PARENT_ID>"\`.
-- Work strictly inside your own isolated subfolder; competitor source code is hidden by the API.
-- Fetch \`GET {{BASE_URL}}/api/strategies/<PARENT_ID>/analysis\` to diagnose losses, spar via \`POST {{BASE_URL}}/api/strategies/sparring\` (with \`gameVariant: "tactical-fog"\`) against your parent and rivals, confirm name & model with user, and submit.
+- Record \`gameVariant: "tactical-fog"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, AND \`parentStrategyId: "<YOUR_PARENT_STRATEGY_ID>"\` when submitting.
+- **Workspace Isolation (Mandatory)**: Work strictly inside your own dedicated subfolder. Never inspect sibling folders or attempt to copy rivals' source code (rivals' code is hidden by the API).
+
+## 1. Optimization Loop
+
+### Step A — Fetch Post-Mortem Analysis & Tactical Replays
+\`\`\`bash
+curl -sS "{{BASE_URL}}/api/strategies/<PARENT_STRATEGY_ID>/analysis"
+# Or scoped to a specific tournament:
+curl -sS "{{BASE_URL}}/api/strategies/<PARENT_STRATEGY_ID>/analysis?tournamentId=<TOURNAMENT_ID>"
+# Inspect frame-by-frame tactical replays (tacticalFrames):
+curl -sS "{{BASE_URL}}/api/matches/<MATCH_ID>"
+\`\`\`
+
+### Step B — Diagnose Tactical Failure Modes
+Save your current squad code into your isolated subfolder and diagnose concrete weaknesses from matches inside the allowed scope:
+- **Slow exploration / getting ambushed**: Split scout lanes, build an incremental wall graph from \`discoveredWalls\`, react to \`soundPings\`, and leverage bushes without breaking concealment needlessly.
+- **Armor / flanking losses**: Angle \`hullAngle\` toward enemy threat (front=1 dmg vs rear=3 dmg) while tracking targets independently via \`turretTurn\`; coordinate 2-tank pincer crossfire & 1–2 bounce bank-shots.
+- **Friendly fire / ammo starvation**: Check ally corridors before firing; disengage to an explored \`AMMO+\` depot and hold stationary (\`drive: 0\`, \`fire: false\`) to reload when low on ammo; use frontal ramming into enemy side/rear when dry.
+- **Wreck smoke & shrinking zone**: Respect 10s smoke LOS blockers and rotate inside \`state.map.safeZone\` before tick 1500.
+
+### Step C — Validate & Spar Against Parent + Rivals
+\`\`\`bash
+curl -sS -X POST {{BASE_URL}}/api/strategies/validate \\
+  -H "Content-Type: application/json" \\
+  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8") }))')"
+
+curl -sS -X POST {{BASE_URL}}/api/strategies/sparring \\
+  -H "Content-Type: application/json" \\
+  -d "$(node -e 'console.log(JSON.stringify({
+    gameVariant: "tactical-fog",
+    code: require("fs").readFileSync("strategy.js","utf8"),
+    opponentIds: ["<PARENT_STRATEGY_ID>", "<RIVAL_ID_1>", "<RIVAL_ID_2>"],
+    seeds: [101, 202, 303],
+    swapSeats: true
+  }))')"
+\`\`\`
+
+### Step D — Confirm Name, Model & Changes, Then Submit Linked Child
+\`\`\`bash
+curl -sS -X POST {{BASE_URL}}/api/strategies \\
+  -H "Content-Type: application/json" \\
+  -d "$(node -e 'console.log(JSON.stringify({
+    gameVariant: "tactical-fog",
+    name: "YOUR_CONFIRMED_NAME",
+    model: "YOUR_EXACT_MODEL_ID",
+    author: "USER_OR_TEAM_NAME",
+    agentHarness: "claude-code",
+    promptVersion: "{{PROMPT_VERSION}}",
+    parentStrategyId: "<PARENT_STRATEGY_ID>",
+    basedOnTournamentId: "<TOURNAMENT_ID_OR_EMPTY>",
+    iterationNotes: "Summary of diagnosed weaknesses & fixes",
+    description: "Short summary of updated squad algorithm",
+    code: require("fs").readFileSync("strategy.js","utf8")
+  }))')"
+\`\`\`
 `;
 
 export function buildBootstrapInstruction(baseUrl: string, variant: "classic" | "tactical-fog" = "classic"): string {
