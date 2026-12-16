@@ -272,6 +272,7 @@ Echo back the exact server receipt (\`id\`, \`name\`, \`version\`, \`iterationRo
 
 export interface IteratePromptTarget {
   id: string;
+  gameVariant?: "classic" | "tactical-fog";
   name: string;
   version: string;
   iterationRound: number;
@@ -291,6 +292,9 @@ export function buildIterateBootstrapInstruction(
   tournament?: IteratePromptTournament | null
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
+  const isTactical = target.gameVariant === "tactical-fog";
+  const guidePath = isTactical ? "llms-tactical-iterate.txt" : "llms-iterate.txt";
+  const variantArg = isTactical ? `, gameVariant="tactical-fog"` : "";
   const authorPart = target.author ? ` · author: ${target.author}` : "";
   const scopeLine = tournament
     ? `Tournament "${tournament.name}" (basedOnTournamentId: ${tournament.id}${tournament.matchCount ? ` · ${tournament.matchCount} matches` : ""})`
@@ -301,9 +305,10 @@ export function buildIterateBootstrapInstruction(
   const submitTourArg = tournament ? `, basedOnTournamentId="${tournament.id}"` : "";
 
   return [
-    `Read ${cleanBase}/llms-iterate.txt first.`,
+    `Read ${cleanBase}/${guidePath} first.`,
     ``,
     `[Iteration Target]`,
+    `- Game Variant: ${isTactical ? "tactical-fog (Tactical Fog 2v2)" : "classic (Classic Ricochet)"}`,
     `- Base Strategy: "${target.name}" (R${target.iterationRound} · version ${target.version} · model: ${target.model}${authorPart} · parentStrategyId: ${target.id})`,
     `- Allowed Match Scope: ${scopeLine}`,
     `- Analysis Endpoint: ${analysisUrl}`,
@@ -311,7 +316,7 @@ export function buildIterateBootstrapInstruction(
     `[Instructions]`,
     `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`,
     `2. Fetch the Analysis Endpoint above (and inspect replay trajectories of matches inside this scope via /api/matches/:id) to diagnose concrete losses/draws.`,
-    `3. Spar via /api/strategies/sparring against your parent strategy (${target.id}) and top rivals from this scope until measurably stronger.`,
-    `4. Confirm name & model with me, then submit with parentStrategyId="${target.id}"${submitTourArg}, iterationNotes, and the exact promptVersion from llms-iterate.txt.`
+    `3. Spar via /api/strategies/sparring${isTactical ? ` (with gameVariant="tactical-fog")` : ""} against your parent strategy (${target.id}) and top rivals from this scope until measurably stronger.`,
+    `4. Confirm name & model with me, then submit with parentStrategyId="${target.id}"${variantArg}${submitTourArg}, iterationNotes, and the exact promptVersion from ${guidePath}.`
   ].join("\n");
 }

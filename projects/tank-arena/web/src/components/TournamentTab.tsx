@@ -180,6 +180,7 @@ export const TournamentTab: React.FC<Props> = ({
     const text = buildClientIteratePrompt(
       {
         id: r.strategyId,
+        gameVariant: variant,
         name: r.name,
         version: r.version,
         iterationRound: r.iterationRound,

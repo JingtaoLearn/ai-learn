@@ -245,6 +245,7 @@ export const SubmitTab: React.FC<Props> = ({
     const text = buildClientIteratePrompt(
       {
         id: builderStrategy.id,
+        gameVariant: builderStrategy.gameVariant,
         name: builderStrategy.name,
         version: builderStrategy.version,
         iterationRound: builderStrategy.iterationRound,
@@ -311,6 +312,7 @@ export const SubmitTab: React.FC<Props> = ({
     const text = buildClientIteratePrompt(
       {
         id: s.id,
+        gameVariant: s.gameVariant,
         name: s.name,
         version: s.version,
         iterationRound: s.iterationRound,
@@ -425,6 +427,7 @@ export const SubmitTab: React.FC<Props> = ({
                 {buildClientIteratePrompt(
                   {
                     id: builderStrategy.id,
+                    gameVariant: builderStrategy.gameVariant,
                     name: builderStrategy.name,
                     version: builderStrategy.version,
                     iterationRound: builderStrategy.iterationRound,

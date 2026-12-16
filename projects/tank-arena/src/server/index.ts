@@ -290,6 +290,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           baseUrl,
           {
             id: strategy.id,
+            gameVariant: strategy.gameVariant,
             name: strategy.name,
             version: strategy.version,
             iterationRound: strategy.iterationRound,

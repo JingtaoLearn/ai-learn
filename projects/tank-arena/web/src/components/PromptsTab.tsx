@@ -83,6 +83,7 @@ export const PromptsTab: React.FC<Props> = ({
     ? buildClientIteratePrompt(
         {
           id: selectedIterStrategy.id,
+          gameVariant: selectedIterStrategy.gameVariant,
           name: selectedIterStrategy.name,
           version: selectedIterStrategy.version,
           iterationRound: selectedIterStrategy.iterationRound,
