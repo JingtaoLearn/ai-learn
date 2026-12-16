@@ -13,7 +13,7 @@ import { generateArena, getSpawnPoints } from "./maze.js";
 
 export const DEFAULT_RULES: ArenaRules = {
   dt: 0.05,
-  maxTicks: 1200,
+  maxTicks: 2400,
   tankRadius: 14,
   tankSpeed: 135,
   reverseScale: 0.72,

@@ -52,7 +52,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   const app = Fastify({
     logger: process.env.NODE_ENV !== "test",
-    bodyLimit: 4 * 1024 * 1024
+    bodyLimit: 8 * 1024 * 1024
   });
 
   app.get("/api/health", async () => {
@@ -454,7 +454,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         ? Math.floor(Math.abs(req.body.seed)) % 1000000
         : Math.floor(Math.random() * 900000) + 1000;
     const maxTicks =
-      typeof req.body?.maxTicks === "number" && req.body.maxTicks >= 100 && req.body.maxTicks <= 2400
+      typeof req.body?.maxTicks === "number" && req.body.maxTicks >= 100 && req.body.maxTicks <= 4800
         ? Math.floor(req.body.maxTicks)
         : DEFAULT_RULES.maxTicks;
 

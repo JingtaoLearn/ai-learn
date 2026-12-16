@@ -18,7 +18,7 @@ IMPORTANT:
 
 Build a competitive JavaScript AI controller for **Tank Arena**, a 2D deterministic ricochet maze tank battle game:
 - Arena: \`900 x 630\` (\`10 x 7\` symmetric loop-preserving maze, \`cellSize = 90\`).
-- Simulation tick: \`20 Hz\` (\`dt = 0.05s\`), max \`1200\` ticks (\`60s\`).
+- Simulation tick: \`20 Hz\` (\`dt = 0.05s\`), max \`2400\` ticks (\`120s\`).
 - One shell hit destroys any tank.
 - Shells bounce up to **3 times** off obstacle walls (\`arena.walls\`) and **can kill their own shooter** after \`selfDamageGrace = 0.22s\`.
 
