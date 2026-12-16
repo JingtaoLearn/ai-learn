@@ -75,6 +75,14 @@ describe("Tank Arena REST API", () => {
     });
     expect(ok2.statusCode).toBe(201);
     expect(ok2.json().strategy.version).toBe(2);
+
+    // Custom strategy deletion succeeds without JSON body
+    const del = await app.inject({
+      method: "DELETE",
+      url: `/api/strategies/${ok2.json().strategy.id}`
+    });
+    expect(del.statusCode).toBe(200);
+    expect(del.json().ok).toBe(true);
   });
 
   it("runs a 1v1 match and a seat-swapped round-robin tournament", async () => {
