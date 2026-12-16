@@ -78,11 +78,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getSpec: (variant: GameVariant = "classic") =>
-    request<ApiSpec>(`/api/spec?variant=${encodeURIComponent(variant)}`),
-  listPrompts: (variant: GameVariant = "classic", kind?: PromptKind) => {
-    const q = new URLSearchParams({ variant });
-    if (kind) q.set("kind", kind);
+  getSpec: (variant: GameVariant = "classic", signal?: AbortSignal) =>
+    request<ApiSpec>(`/api/games/${encodeURIComponent(variant)}/spec`, { signal }),
+  listPrompts: (variant: GameVariant = "classic", kind?: PromptKind, signal?: AbortSignal) => {
+    const qs = kind ? `?kind=${encodeURIComponent(kind)}` : "";
     return request<{
       gameVariant: GameVariant;
       activeVersion: string;
@@ -92,10 +91,10 @@ export const api = {
       llmsIterateTxtUrl: string;
       bootstrapPrompt: string;
       prompts: PromptRecord[];
-    }>(`/api/prompts?${q.toString()}`);
+    }>(`/api/games/${encodeURIComponent(variant)}/prompts${qs}`, { signal });
   },
   createPrompt: (input: {
-    gameVariant?: GameVariant;
+    gameVariant: GameVariant;
     kind: PromptKind;
     title: string;
     changelog: string;
@@ -110,12 +109,19 @@ export const api = {
     request<{ prompt: PromptRecord }>(`/api/prompts/${encodeURIComponent(version)}/activate`, {
       method: "POST"
     }),
-  listStrategies: (filters?: { variant?: GameVariant; promptVersion?: string; model?: string }) => {
+  listStrategies: (
+    filters?: { variant?: GameVariant; promptVersion?: string; model?: string },
+    signal?: AbortSignal
+  ) => {
+    const variant = filters?.variant || "classic";
     const q = new URLSearchParams();
-    q.set("variant", filters?.variant || "classic");
     if (filters?.promptVersion) q.set("promptVersion", filters.promptVersion);
     if (filters?.model) q.set("model", filters.model);
-    return request<{ strategies: StrategyRecord[] }>(`/api/strategies?${q.toString()}`);
+    const qs = q.toString();
+    return request<{ strategies: StrategyRecord[] }>(
+      `/api/games/${encodeURIComponent(variant)}/strategies${qs ? `?${qs}` : ""}`,
+      { signal }
+    );
   },
   getStrategy: (id: string, includeCode = true) =>
     request<{ strategy: StrategyRecord }>(
@@ -133,7 +139,7 @@ export const api = {
       body: JSON.stringify({ code, gameVariant })
     }),
   runSparring: (input: {
-    gameVariant?: GameVariant;
+    gameVariant: GameVariant;
     code: string;
     opponentIds?: string[];
     seeds?: number[];
@@ -145,7 +151,7 @@ export const api = {
       body: JSON.stringify(input)
     }),
   createStrategy: (input: {
-    gameVariant?: GameVariant;
+    gameVariant: GameVariant;
     name: string;
     model: string;
     author: string;
@@ -188,10 +194,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  listMatches: (limit = 30, variant: GameVariant = "classic") =>
-    request<{ matches: MatchSummary[] }>(`/api/matches?limit=${limit}&variant=${encodeURIComponent(variant)}`),
-  getMatch: (id: string) =>
-    request<{ summary: MatchSummary; replay: MatchReplay }>(`/api/matches/${encodeURIComponent(id)}`),
+  listMatches: (limit = 30, variant: GameVariant = "classic", signal?: AbortSignal) =>
+    request<{ matches: MatchSummary[] }>(
+      `/api/games/${encodeURIComponent(variant)}/matches?limit=${limit}`,
+      { signal }
+    ),
+  getMatch: (id: string, signal?: AbortSignal) =>
+    request<{ summary: MatchSummary; replay: MatchReplay }>(`/api/matches/${encodeURIComponent(id)}`, {
+      signal
+    }),
   runTournament: (input: {
     name?: string;
     strategyIds: string[];
@@ -204,21 +215,28 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  listTournaments: (variant: GameVariant = "classic") =>
-    request<{ tournaments: TournamentSummary[] }>(`/api/tournaments?variant=${encodeURIComponent(variant)}`),
-  getTournament: (id: string) =>
-    request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(
-      `/api/tournaments/${encodeURIComponent(id)}`
+  listTournaments: (variant: GameVariant = "classic", signal?: AbortSignal) =>
+    request<{ tournaments: TournamentSummary[] }>(
+      `/api/games/${encodeURIComponent(variant)}/tournaments`,
+      { signal }
     ),
-  getComputeStatus: () => request<ComputeStatusResponse>("/api/compute/status"),
+  getTournament: (id: string, signal?: AbortSignal) =>
+    request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(
+      `/api/tournaments/${encodeURIComponent(id)}`,
+      { signal }
+    ),
+  getComputeStatus: (signal?: AbortSignal) =>
+    request<ComputeStatusResponse>("/api/compute/status", { signal }),
   getLeaderboard: (
     variant: GameVariant = "classic",
     promptVersion?: string,
-    round?: "all" | "initial" | "iterated"
+    round?: "all" | "initial" | "iterated",
+    signal?: AbortSignal
   ) => {
-    const q = new URLSearchParams({ variant });
+    const q = new URLSearchParams();
     if (promptVersion) q.set("promptVersion", promptVersion);
     if (round && round !== "all") q.set("round", round);
+    const qs = q.toString();
     return request<{
       standings: RatingEntry[];
       matrix: Record<string, Record<string, HeadToHeadCell>>;
@@ -226,6 +244,6 @@ export const api = {
       promptVersion: string | null;
       round: string;
       availablePromptVersions: string[];
-    }>(`/api/leaderboard?${q.toString()}`);
+    }>(`/api/games/${encodeURIComponent(variant)}/leaderboard${qs ? `?${qs}` : ""}`, { signal });
   }
 };

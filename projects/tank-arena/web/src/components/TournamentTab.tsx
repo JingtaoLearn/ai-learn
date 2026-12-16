@@ -8,7 +8,7 @@ import type {
 } from "../../../src/shared/types";
 import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
-import { navigateTo } from "../router";
+import { gamePath, navigateTo, replaceTo } from "../router";
 
 interface Props {
   variant: GameVariant;
@@ -81,6 +81,10 @@ export const TournamentTab: React.FC<Props> = ({
         if (cancelled) return;
         setActiveTour(res.tournament);
         setActiveMatches(res.matches);
+        if (initialTournamentId) {
+          const canonical = gamePath(res.tournament.gameVariant, `tournaments/${res.tournament.id}`);
+          if (window.location.pathname !== canonical) replaceTo(canonical);
+        }
       })
       .catch(() => {
         if (cancelled) return;
@@ -154,7 +158,7 @@ export const TournamentTab: React.FC<Props> = ({
       });
       setActiveTour(res.tournament);
       setActiveMatches(res.matches || []);
-      navigateTo(`/tournaments/${res.tournament.id}`);
+      navigateTo(gamePath(res.tournament.gameVariant, `tournaments/${res.tournament.id}`));
       onTournamentCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -166,7 +170,9 @@ export const TournamentTab: React.FC<Props> = ({
   const handleCopyTourLink = async () => {
     if (!activeTour) return;
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}/tournaments/${activeTour.id}`);
+      await navigator.clipboard.writeText(
+        `${window.location.origin}${gamePath(activeTour.gameVariant, `tournaments/${activeTour.id}`)}`
+      );
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1800);
     } catch {
@@ -482,10 +488,10 @@ export const TournamentTab: React.FC<Props> = ({
                             <div style={{ fontSize: 11, color: "var(--ink-muted)" }}>
                               ↳ from{" "}
                               <a
-                                href={`/submit?strategy=${r.parentStrategyId}`}
+                                href={gamePath(variant, `submit?strategy=${r.parentStrategyId}`)}
                                 onClick={(e) => {
                                   e.preventDefault();
-                                  navigateTo(`/submit?strategy=${r.parentStrategyId}`);
+                                  navigateTo(gamePath(variant, `submit?strategy=${r.parentStrategyId}`));
                                 }}
                               >
                                 {parent ? `${parent.name} R${parent.iterationRound} (${parent.version})` : r.parentStrategyId}
@@ -599,10 +605,10 @@ export const TournamentTab: React.FC<Props> = ({
                       </div>
                       <a
                         className="btn btn-sm"
-                        href={`/matches/${m.id}`}
+                        href={gamePath(m.gameVariant || variant, `matches/${m.id}`)}
                         onClick={(e) => {
                           e.preventDefault();
-                          navigateTo(`/matches/${m.id}`);
+                          navigateTo(gamePath(m.gameVariant || variant, `matches/${m.id}`));
                         }}
                       >
                         Replay
@@ -622,7 +628,7 @@ export const TournamentTab: React.FC<Props> = ({
                   key={t.id}
                   className="event-row row"
                   style={{ justifyContent: "space-between", cursor: "pointer" }}
-                  onClick={() => navigateTo(`/tournaments/${t.id}`)}
+                  onClick={() => navigateTo(gamePath(t.gameVariant || variant, `tournaments/${t.id}`))}
                 >
                   <div>
                     <strong>{t.name}</strong>

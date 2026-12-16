@@ -1,10 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import Fastify, { type FastifyRequest } from "fastify";
+import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
 import type { GameVariant, MatchReplay, PromptKind, StrategyRecord } from "../shared/types.js";
+import {
+  GAME_VARIANT_LIST,
+  getGameVariantMeta,
+  isGameVariant,
+  parseGameVariant
+} from "../shared/variants.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -24,7 +31,25 @@ import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
 
 function parseVariant(raw?: string): GameVariant {
-  return raw === "tactical-fog" ? "tactical-fog" : "classic";
+  return parseGameVariant(raw);
+}
+
+/**
+ * Sends JSON with automatic gzip compression when the client advertises gzip support
+ * and the payload is large (turns 3MB Tactical Fog replays into ~95KB over the wire).
+ */
+function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
+  const jsonStr = JSON.stringify(payload);
+  const acceptEncoding = String(req.headers["accept-encoding"] || "");
+  if (jsonStr.length >= 16384 && acceptEncoding.includes("gzip")) {
+    const gz = zlib.gzipSync(jsonStr, { level: 6 });
+    return reply
+      .header("Content-Type", "application/json; charset=utf-8")
+      .header("Content-Encoding", "gzip")
+      .header("Vary", "Accept-Encoding")
+      .send(gz);
+  }
+  return reply.type("application/json; charset=utf-8").send(jsonStr);
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -79,6 +104,29 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       heavyThreshold: compute.heavyThreshold,
       timestamp: new Date().toISOString()
     };
+  });
+
+  // Authoritative registry of available game variants & path-scoped agent guides
+  app.get("/api/games", async () => ({
+    variants: GAME_VARIANT_LIST
+  }));
+
+  app.get<{ Params: { variant: string } }>("/api/games/:variant/llms.txt", async (req, reply) => {
+    if (!isGameVariant(req.params.variant)) {
+      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+    }
+    const active = db.getActivePrompt("initial", req.params.variant);
+    const rendered = renderPromptContent(active.content, resolveBaseUrl(req), active.version);
+    return reply.type("text/plain; charset=utf-8").send(rendered);
+  });
+
+  app.get<{ Params: { variant: string } }>("/api/games/:variant/llms-iterate.txt", async (req, reply) => {
+    if (!isGameVariant(req.params.variant)) {
+      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+    }
+    const active = db.getActivePrompt("iterate", req.params.variant);
+    const rendered = renderPromptContent(active.content, resolveBaseUrl(req), active.version);
+    return reply.type("text/plain; charset=utf-8").send(rendered);
   });
 
   // Agent-friendly plain-text prompt entry points (initial & iterative)
@@ -337,10 +385,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const code = typeof req.body?.code === "string" ? req.body.code : "";
     const variant = parseVariant(req.body?.gameVariant);
 
-    const defaultOpps =
-      variant === "tactical-fog"
-        ? ["builtin-tac-frontier-recruits", "builtin-tac-iron-vanguard", "builtin-tac-shadow-pincer"]
-        : ["builtin-chaser-bot", "builtin-phantom-dodger", "builtin-ricochet-sniper"];
+    const defaultOpps = getGameVariantMeta(variant).defaultSparringOpponents;
 
     const requestedIds =
       Array.isArray(req.body?.opponentIds) && req.body.opponentIds.length > 0
@@ -351,6 +396,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     for (const id of requestedIds) {
       const s = db.getStrategy(id);
       if (!s) return reply.code(404).send({ error: `Opponent strategy not found: ${id}` });
+      if (s.gameVariant !== variant) {
+        return reply.code(400).send({
+          error: `Opponent strategy '${s.name}' belongs to variant '${s.gameVariant}', not '${variant}'.`
+        });
+      }
       opponents.push(s);
     }
 
@@ -417,10 +467,18 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         error: `Unknown promptVersion '${promptVersion}'. Fetch valid versions from GET /api/prompts or use 'manual'.`
       });
     }
-    if (parentStrategyId && !db.getStrategy(parentStrategyId)) {
-      return reply.code(400).send({
-        error: `Unknown parentStrategyId '${parentStrategyId}'.`
-      });
+    if (parentStrategyId) {
+      const parent = db.getStrategy(parentStrategyId);
+      if (!parent) {
+        return reply.code(400).send({
+          error: `Unknown parentStrategyId '${parentStrategyId}'.`
+        });
+      }
+      if (parent.gameVariant !== gameVariant) {
+        return reply.code(400).send({
+          error: `Parent strategy '${parent.name}' belongs to '${parent.gameVariant}', cannot iterate under '${gameVariant}'.`
+        });
+      }
     }
 
     const report =
@@ -450,7 +508,6 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     });
 
     const baseUrl = resolveBaseUrl(req);
-    const variantQs = gameVariant === "tactical-fog" ? "&variant=tactical-fog" : "";
     return reply.code(duplicate ? 200 : 201).send({
       strategy: record,
       duplicate,
@@ -469,7 +526,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         promptVersion: record.promptVersion,
         avgTickMs: report.metrics.avgTickMs,
         maxTickMs: report.metrics.maxTickMs,
-        viewUrl: `${baseUrl}/submit?strategy=${record.id}${variantQs}`
+        viewUrl: `${baseUrl}/games/${record.gameVariant}/submit?strategy=${record.id}`
       }
     });
   });
@@ -559,7 +616,138 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.get<{ Params: { id: string } }>("/api/matches/:id", async (req, reply) => {
     const found = db.getMatch(req.params.id);
     if (!found) return reply.code(404).send({ error: "Match not found." });
-    return found;
+    return sendJsonCompressed(req, reply, found);
+  });
+
+  // Path-scoped Game Variant REST aliases (/api/games/:variant/...)
+  app.get<{ Params: { variant: string } }>("/api/games/:variant/spec", async (req, reply) => {
+    if (!isGameVariant(req.params.variant)) {
+      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+    }
+    const variant = req.params.variant;
+    const meta = getGameVariantMeta(variant);
+    const active = db.getActivePrompt("initial", variant);
+    const activeIterate = db.getActivePrompt("iterate", variant);
+    const baseUrl = resolveBaseUrl(req);
+    const isTactical = variant === "tactical-fog";
+    return {
+      version: "v1",
+      gameVariant: variant,
+      versionFormat: "YYYYMMDD-HHMMSS",
+      activePromptVersion: active.version,
+      activeIteratePromptVersion: activeIterate.version,
+      llmsTxtUrl: `${baseUrl}${meta.llmsPath}`,
+      llmsIterateTxtUrl: `${baseUrl}${meta.llmsIteratePath}`,
+      bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
+      requiredFunction: isTactical
+        ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
+        : "function decide(state, memory) -> { drive, turn, fire }",
+      optionalFunction: "function init(meta, memory) -> void",
+      limits: meta.limits,
+      rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
+      starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
+      aiPrompt: renderPromptContent(active.content, baseUrl, active.version)
+    };
+  });
+
+  app.get<{ Params: { variant: string }; Querystring: { kind?: string } }>(
+    "/api/games/:variant/prompts",
+    async (req, reply) => {
+      if (!isGameVariant(req.params.variant)) {
+        return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+      }
+      const variant = req.params.variant;
+      const meta = getGameVariantMeta(variant);
+      const baseUrl = resolveBaseUrl(req);
+      const kindFilter: PromptKind | undefined =
+        req.query.kind === "initial" || req.query.kind === "iterate" ? req.query.kind : undefined;
+      const prompts = db.listPrompts(kindFilter, variant);
+      const activeInitial = db.getActivePrompt("initial", variant);
+      const activeIterate = db.getActivePrompt("iterate", variant);
+      return {
+        gameVariant: variant,
+        activeVersion: activeInitial.version,
+        activeInitialVersion: activeInitial.version,
+        activeIterateVersion: activeIterate.version,
+        llmsTxtUrl: `${baseUrl}${meta.llmsPath}`,
+        llmsIterateTxtUrl: `${baseUrl}${meta.llmsIteratePath}`,
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
+        prompts
+      };
+    }
+  );
+
+  app.get<{
+    Params: { variant: string };
+    Querystring: { promptVersion?: string; model?: string; includeCode?: string };
+  }>("/api/games/:variant/strategies", async (req, reply) => {
+    if (!isGameVariant(req.params.variant)) {
+      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+    }
+    const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
+    const rows = db.listStrategies({
+      gameVariant: req.params.variant,
+      promptVersion: req.query.promptVersion?.trim() || undefined,
+      model: req.query.model?.trim() || undefined
+    });
+    return { strategies: includeCode ? rows : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" })) };
+  });
+
+  app.get<{ Params: { variant: string }; Querystring: { limit?: string } }>(
+    "/api/games/:variant/matches",
+    async (req, reply) => {
+      if (!isGameVariant(req.params.variant)) {
+        return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+      }
+      const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 30));
+      return { matches: db.listMatches(limit, req.params.variant) };
+    }
+  );
+
+  app.get<{ Params: { variant: string } }>("/api/games/:variant/tournaments", async (req, reply) => {
+    if (!isGameVariant(req.params.variant)) {
+      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+    }
+    return { tournaments: db.listTournaments(25, req.params.variant) };
+  });
+
+  app.get<{
+    Params: { variant: string };
+    Querystring: { promptVersion?: string; round?: string };
+  }>("/api/games/:variant/leaderboard", async (req, reply) => {
+    if (!isGameVariant(req.params.variant)) {
+      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
+    }
+    const variant = req.params.variant;
+    const allStrategies = db.listStrategies({ gameVariant: variant });
+    const allMatches = db.listAllMatchesForRatings(variant);
+    const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
+    const filterPv = req.query.promptVersion?.trim() || "";
+    const filterRound = req.query.round?.trim() || "all";
+
+    let standings = fullStandings;
+    if (filterPv) {
+      standings = standings.filter((r) => r.promptVersion === filterPv || r.isBuiltin);
+    }
+    if (filterRound === "initial") {
+      standings = standings.filter((r) => r.iterationRound <= 1 || r.isBuiltin);
+    } else if (filterRound === "iterated") {
+      standings = standings.filter((r) => r.iterationRound >= 2 || r.isBuiltin);
+    }
+
+    const availablePromptVersions = Array.from(
+      new Set(allStrategies.map((s) => s.promptVersion).filter((v) => v && v !== "builtin"))
+    ).sort((a, b) => b.localeCompare(a));
+
+    return {
+      gameVariant: variant,
+      standings,
+      matrix,
+      totalMatches: allMatches.length,
+      promptVersion: filterPv || null,
+      round: filterRound,
+      availablePromptVersions
+    };
   });
 
   app.post<{

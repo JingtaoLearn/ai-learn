@@ -1,8 +1,9 @@
 import React from "react";
-import type { HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
-import { navigateTo } from "../router";
+import type { GameVariant, HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
+import { gamePath, navigateTo } from "../router";
 
 interface Props {
+  variant: GameVariant;
   standings: RatingEntry[];
   strategies: StrategyRecord[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
@@ -15,6 +16,7 @@ interface Props {
 }
 
 export const LeaderboardTab: React.FC<Props> = ({
+  variant,
   standings,
   strategies,
   matrix,
@@ -120,10 +122,10 @@ export const LeaderboardTab: React.FC<Props> = ({
                         <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
                           ↳ from{" "}
                           <a
-                            href={`/submit?strategy=${r.parentStrategyId}`}
+                            href={gamePath(variant, `submit?strategy=${r.parentStrategyId}`)}
                             onClick={(e) => {
                               e.preventDefault();
-                              navigateTo(`/submit?strategy=${r.parentStrategyId}`);
+                              navigateTo(gamePath(variant, `submit?strategy=${r.parentStrategyId}`));
                             }}
                           >
                             {parent ? `${parent.name} R${parent.iterationRound} (${parent.version})` : r.parentStrategyId}

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import type { GameVariant, MatchReplay, MatchSummary, StrategyRecord } from "../../../src/shared/types";
+import { getGameVariantMeta } from "../../../src/shared/variants";
 import { api } from "../api";
-import { navigateTo, withVariant } from "../router";
+import { gamePath, navigateTo } from "../router";
 import { ArenaCanvas } from "./ArenaCanvas";
 import { TacticalCanvas } from "./TacticalCanvas";
 
@@ -12,7 +13,9 @@ interface Props {
   activeMatchId: string | null;
   activeReplay: MatchReplay | null;
   loadingReplay: boolean;
-  onSelectReplay: (matchId: string, replay: MatchReplay) => void;
+  replayError: string | null;
+  onRetryReplay: () => void;
+  onSelectReplay: (summary: MatchSummary, replay: MatchReplay) => void;
   onMatchCreated: () => void;
 }
 
@@ -23,9 +26,12 @@ export const ArenaTab: React.FC<Props> = ({
   activeMatchId,
   activeReplay,
   loadingReplay,
+  replayError,
+  onRetryReplay,
   onSelectReplay,
   onMatchCreated
 }) => {
+  const meta = getGameVariantMeta(variant);
   const isTactical = variant === "tactical-fog";
   const [seatCount, setSeatCount] = useState<2 | 3 | 4>(2);
   const [seats, setSeats] = useState<string[]>([]);
@@ -34,9 +40,9 @@ export const ArenaTab: React.FC<Props> = ({
   const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Reset seats whenever variant changes or strategies load for that variant
+  // Reset seats cleanly whenever variant or its strategies list changes
   useEffect(() => {
-    if (isTactical) setSeatCount(2);
+    if (!meta.supportsFfa) setSeatCount(2);
     if (strategies.length < 2) {
       setSeats([]);
       return;
@@ -70,9 +76,9 @@ export const ArenaTab: React.FC<Props> = ({
       chaser?.id || strategies[0].id,
       dummy?.id || strategies[1].id
     ]);
-  }, [strategies, isTactical, seats]);
+  }, [strategies, isTactical, meta.supportsFfa, seats]);
 
-  const effectiveSeats = isTactical ? 2 : seatCount;
+  const effectiveSeats = meta.supportsFfa ? seatCount : 2;
 
   const handleRun = async () => {
     setError(null);
@@ -85,8 +91,8 @@ export const ArenaTab: React.FC<Props> = ({
     try {
       const seed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
       const res = await api.runMatch({ strategyIds: chosen, seed });
-      onSelectReplay(res.summary.id, res.replay);
-      navigateTo(withVariant(`/matches/${res.summary.id}`, variant));
+      onSelectReplay(res.summary, res.replay);
+      navigateTo(gamePath(res.summary.gameVariant, `matches/${res.summary.id}`));
       onMatchCreated();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -97,9 +103,10 @@ export const ArenaTab: React.FC<Props> = ({
 
   const handleCopyMatchLink = async () => {
     if (!activeMatchId) return;
+    const replayVariant = activeReplay?.variant || variant;
     try {
       await navigator.clipboard.writeText(
-        `${window.location.origin}${withVariant(`/matches/${activeMatchId}`, variant)}`
+        `${window.location.origin}${gamePath(replayVariant, `matches/${activeMatchId}`)}`
       );
       setCopiedLink(true);
       window.setTimeout(() => setCopiedLink(false), 1800);
@@ -108,7 +115,8 @@ export const ArenaTab: React.FC<Props> = ({
     }
   };
 
-  const showTacticalCanvas = isTactical || activeReplay?.variant === "tactical-fog";
+  const effectiveReplayVariant: GameVariant = activeReplay?.variant || variant;
+  const showTacticalCanvas = effectiveReplayVariant === "tactical-fog";
 
   return (
     <div className="grid-main">
@@ -116,7 +124,7 @@ export const ArenaTab: React.FC<Props> = ({
         <div className="card">
           <div className="card-title">
             <span>{isTactical ? "Tactical Fog 2v2 Squad Match Launcher" : "Quick Match Launcher"}</span>
-            {!isTactical ? (
+            {meta.supportsFfa ? (
               <div className="row" style={{ gap: 6 }}>
                 {([2, 3, 4] as const).map((n) => (
                   <button
@@ -195,7 +203,14 @@ export const ArenaTab: React.FC<Props> = ({
           </div>
           {loadingReplay ? (
             <div className="canvas-wrap" style={{ padding: 48, textAlign: "center", color: "#d9d4c5" }}>
-              Loading match replay...
+              Loading match replay {activeMatchId ? `(${activeMatchId})` : ""}...
+            </div>
+          ) : replayError ? (
+            <div className="canvas-wrap" style={{ padding: 36, textAlign: "center", color: "#ffb4aa" }}>
+              <div style={{ marginBottom: 10 }}>Failed to load replay: {replayError}</div>
+              <button className="btn btn-sm btn-primary" onClick={onRetryReplay}>
+                Retry Watch
+              </button>
             </div>
           ) : showTacticalCanvas ? (
             <TacticalCanvas key={activeMatchId || "tac-empty"} replay={activeReplay} />
@@ -212,7 +227,7 @@ export const ArenaTab: React.FC<Props> = ({
         </div>
         {matches.length === 0 ? (
           <p style={{ color: "var(--ink-muted)", fontSize: 13 }}>
-            No {isTactical ? "Tactical Fog 2v2" : "Classic"} matches recorded yet. Launch a match on the left to watch.
+            No {meta.label} matches recorded yet. Launch a match on the left to watch.
           </p>
         ) : (
           <div className="table-wrap">
@@ -245,10 +260,10 @@ export const ArenaTab: React.FC<Props> = ({
                     <td>
                       <a
                         className="btn btn-sm"
-                        href={withVariant(`/matches/${m.id}`, variant)}
+                        href={gamePath(m.gameVariant, `matches/${m.id}`)}
                         onClick={(e) => {
                           e.preventDefault();
-                          navigateTo(withVariant(`/matches/${m.id}`, variant));
+                          navigateTo(gamePath(m.gameVariant, `matches/${m.id}`));
                         }}
                       >
                         Watch

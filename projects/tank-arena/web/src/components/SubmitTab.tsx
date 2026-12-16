@@ -10,7 +10,7 @@ import type {
 } from "../../../src/shared/types";
 import { api, type ApiSpec } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
-import { navigateTo, withVariant } from "../router";
+import { gamePath, navigateTo } from "../router";
 
 interface Props {
   variant: GameVariant;
@@ -207,7 +207,7 @@ export const SubmitTab: React.FC<Props> = ({
           ? `Identical code already registered as ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}).`
           : `Submitted ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
       });
-      navigateTo(withVariant(`/submit?strategy=${res.strategy.id}`, variant));
+      navigateTo(gamePath(variant, `submit?strategy=${res.strategy.id}`));
       onStrategiesChanged();
     } catch (err) {
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
@@ -763,10 +763,10 @@ export const SubmitTab: React.FC<Props> = ({
                         </span>
                         <a
                           className="btn btn-sm"
-                          href={`/matches/${m.matchId}`}
+                          href={gamePath(variant, `matches/${m.matchId}`)}
                           onClick={(e) => {
                             e.preventDefault();
-                            navigateTo(`/matches/${m.matchId}`);
+                            navigateTo(gamePath(variant, `matches/${m.matchId}`));
                           }}
                         >
                           Watch
@@ -784,22 +784,22 @@ export const SubmitTab: React.FC<Props> = ({
               <span>Agent API Endpoints</span>
               <a
                 className="btn btn-sm"
-                href="/prompts"
+                href={gamePath(variant, "prompts")}
                 onClick={(e) => {
                   e.preventDefault();
-                  navigateTo("/prompts");
+                  navigateTo(gamePath(variant, "prompts"));
                 }}
               >
                 Manage Prompts
               </a>
             </div>
-            <pre className="spec-pre">{`GET  /llms.txt                      # Round 1 initial prompt
-GET  /llms-iterate.txt              # Round 2+ iterate prompt
-GET  /api/strategies/:id/analysis   # Post-mortem diagnostics
-POST /api/strategies/validate       # 4-stage check (no save)
-POST /api/strategies/sparring       # Spar vs any rival IDs
-POST /api/strategies                # Submit (parentStrategyId)
-PATCH /api/strategies/:id           # Fix name/model metadata`}</pre>
+            <pre className="spec-pre">{`GET  /api/games/${variant}/llms.txt          # Round 1 initial prompt
+GET  /api/games/${variant}/llms-iterate.txt  # Round 2+ iterate prompt
+GET  /api/strategies/:id/analysis            # Post-mortem diagnostics
+POST /api/strategies/validate                # 4-stage check (no save)
+POST /api/strategies/sparring                # Spar vs any rival IDs
+POST /api/strategies                         # Submit (gameVariant="${variant}")
+PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
           </div>
         </div>
       </div>
@@ -860,10 +860,10 @@ PATCH /api/strategies/:id           # Fix name/model metadata`}</pre>
                             <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
                               ↳ from{" "}
                               <a
-                                href={`/submit?strategy=${s.parentStrategyId}`}
+                                href={gamePath(variant, `submit?strategy=${s.parentStrategyId}`)}
                                 onClick={(e) => {
                                   e.preventDefault();
-                                  navigateTo(`/submit?strategy=${s.parentStrategyId}`);
+                                  navigateTo(gamePath(variant, `submit?strategy=${s.parentStrategyId}`));
                                 }}
                               >
                                 {parent ? `${parent.name} R${parent.iterationRound} (${parent.version})` : s.parentStrategyId}
@@ -872,10 +872,10 @@ PATCH /api/strategies/:id           # Fix name/model metadata`}</pre>
                                 <>
                                   {" · on "}
                                   <a
-                                    href={`/tournaments/${s.basedOnTournamentId}`}
+                                    href={gamePath(variant, `tournaments/${s.basedOnTournamentId}`)}
                                     onClick={(e) => {
                                       e.preventDefault();
-                                      navigateTo(`/tournaments/${s.basedOnTournamentId}`);
+                                      navigateTo(gamePath(variant, `tournaments/${s.basedOnTournamentId}`));
                                     }}
                                   >
                                     {srcTour ? srcTour.name : s.basedOnTournamentId}
@@ -935,10 +935,10 @@ PATCH /api/strategies/:id           # Fix name/model metadata`}</pre>
                         <>
                           <a
                             className="btn btn-sm"
-                            href={`/submit?strategy=${s.id}`}
+                            href={gamePath(variant, `submit?strategy=${s.id}`)}
                             onClick={(e) => {
                               e.preventDefault();
-                              navigateTo(`/submit?strategy=${s.id}`);
+                              navigateTo(gamePath(variant, `submit?strategy=${s.id}`));
                               window.scrollTo({ top: 0, behavior: "smooth" });
                             }}
                           >
