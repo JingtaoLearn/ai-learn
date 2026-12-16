@@ -8,7 +8,7 @@ import type {
   ValidationReport
 } from "../../../src/shared/types";
 import { api, type ApiSpec } from "../api";
-import { buildClientIteratePrompt } from "../iteratePrompt";
+import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
 import { navigateTo } from "../router";
 
 interface Props {
@@ -51,6 +51,37 @@ export const SubmitTab: React.FC<Props> = ({
   const [busy, setBusy] = useState<false | "validate" | "sparring" | "submit" | "analyze">(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+
+  // Interactive R2+ Iteration Prompt Builder (never blind-copies an arbitrary strategy!)
+  const [showIterBuilder, setShowIterBuilder] = useState(false);
+  const [builderStrategyId, setBuilderStrategyId] = useState("");
+  const [builderTournamentId, setBuilderTournamentId] = useState("");
+
+  const customStrategies = strategies.filter((s) => !s.isBuiltin);
+  const builderStrategy =
+    customStrategies.find((s) => s.id === builderStrategyId) || null;
+  const builderRelevantTours = builderStrategy
+    ? getRelevantTournaments(tournaments, builderStrategy.id)
+    : [];
+  const builderSelectedTour =
+    builderRelevantTours.find((rt) => rt.tournament.id === builderTournamentId) || null;
+
+  useEffect(() => {
+    if (!showIterBuilder) return;
+    if (!builderStrategyId && customStrategies.length > 0) {
+      const preferred =
+        (initialStrategyId ? customStrategies.find((s) => s.id === initialStrategyId) : null) ||
+        (parentStrategyId ? customStrategies.find((s) => s.id === parentStrategyId) : null) ||
+        customStrategies[0];
+      if (preferred) setBuilderStrategyId(preferred.id);
+    }
+  }, [showIterBuilder, builderStrategyId, customStrategies, initialStrategyId, parentStrategyId]);
+
+  useEffect(() => {
+    if (!builderStrategy) return;
+    if (builderTournamentId && builderRelevantTours.some((rt) => rt.tournament.id === builderTournamentId)) return;
+    setBuilderTournamentId(builderRelevantTours[0]?.tournament.id || "");
+  }, [builderStrategy?.id, tournaments]);
 
   // Inline metadata edit state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -194,34 +225,50 @@ export const SubmitTab: React.FC<Props> = ({
     }
   };
 
-  const handleCopyIterateTop = async () => {
-    const customList = strategies.filter((s) => !s.isBuiltin);
-    const target =
-      (initialStrategyId ? customList.find((s) => s.id === initialStrategyId) : null) ||
-      (parentStrategyId ? customList.find((s) => s.id === parentStrategyId) : null) ||
-      customList[0];
-    if (!target) {
+  const handleToggleIterBuilder = () => {
+    if (customStrategies.length === 0) {
       setStatusMsg({
         kind: "info",
-        text: "Submit at least one Round 1 strategy first, or open /prompts to view /llms-iterate.txt."
+        text: "Submit at least one Round 1 strategy first before creating a Round 2+ iteration prompt."
       });
       return;
     }
+    setShowIterBuilder((v) => !v);
+  };
+
+  const handleCopyBuilderPrompt = async () => {
+    if (!builderStrategy) return;
     const text = buildClientIteratePrompt(
-      target.id,
-      target.name,
-      basedOnTournamentId || tournaments[0]?.id || undefined
+      {
+        id: builderStrategy.id,
+        name: builderStrategy.name,
+        version: builderStrategy.version,
+        iterationRound: builderStrategy.iterationRound,
+        model: builderStrategy.model,
+        author: builderStrategy.author
+      },
+      builderSelectedTour
+        ? {
+            id: builderSelectedTour.tournament.id,
+            name: builderSelectedTour.tournament.name,
+            matchCount: builderSelectedTour.games
+          }
+        : null
     );
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedKey("boot-r2");
+      setCopiedKey("builder-r2");
       setStatusMsg({
-        kind: "info",
-        text: `Copied Round 2+ Iterate prompt targeting "${target.name}" R${target.iterationRound}. You can also copy per-strategy prompts in the table below or on /prompts.`
+        kind: "ok",
+        text: `Copied R2+ prompt — Base: "${builderStrategy.name}" R${builderStrategy.iterationRound} (${builderStrategy.version}, ${builderStrategy.model}) · Scope: ${
+          builderSelectedTour
+            ? `Tournament "${builderSelectedTour.tournament.name}" (${builderSelectedTour.games} games)`
+            : "All recorded matches"
+        }.`
       });
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 2+ prompt." });
+      setStatusMsg({ kind: "info", text: "Clipboard unavailable; copy the preview text manually." });
     }
   };
 
@@ -255,9 +302,36 @@ export const SubmitTab: React.FC<Props> = ({
   };
 
   const handleCopyIterate = async (s: StrategyRecord) => {
+    const rel = getRelevantTournaments(tournaments, s.id);
+    const latestTour = rel[0] || null;
+    const text = buildClientIteratePrompt(
+      {
+        id: s.id,
+        name: s.name,
+        version: s.version,
+        iterationRound: s.iterationRound,
+        model: s.model,
+        author: s.author
+      },
+      latestTour
+        ? {
+            id: latestTour.tournament.id,
+            name: latestTour.tournament.name,
+            matchCount: latestTour.games
+          }
+        : null
+    );
     try {
-      await navigator.clipboard.writeText(buildClientIteratePrompt(s.id, s.name));
+      await navigator.clipboard.writeText(text);
       setCopiedKey(`iter-${s.id}`);
+      setStatusMsg({
+        kind: "ok",
+        text: `Copied R2+ prompt — Base: "${s.name}" R${s.iterationRound} (${s.version}, ${s.model}) · Scope: ${
+          latestTour
+            ? `Tournament "${latestTour.tournament.name}" (${latestTour.games} games)`
+            : "All recorded matches"
+        }.`
+      });
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
       setStatusMsg({ kind: "info", text: "Visit /prompts to copy the iteration prompt." });
@@ -306,11 +380,77 @@ export const SubmitTab: React.FC<Props> = ({
               <button className="btn btn-secondary btn-sm" onClick={handleCopyBootstrap}>
                 {copiedKey === "boot" ? "Copied R1!" : "Copy R1 Prompt (Initial)"}
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={handleCopyIterateTop}>
-                {copiedKey === "boot-r2" ? "Copied R2+!" : "Copy R2+ Prompt (Iterate)"}
+              <button className="btn btn-secondary btn-sm" onClick={handleToggleIterBuilder}>
+                {showIterBuilder ? "Hide R2+ Builder" : "Build R2+ Prompt (Iterate)"}
               </button>
             </div>
           </div>
+
+          {showIterBuilder && builderStrategy && (
+            <div className="alert alert-info" style={{ marginBottom: 14 }}>
+              <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                <strong>Round 2+ Iteration Prompt Builder (Explicit Base Version &amp; Match Scope)</strong>
+                <button className="btn btn-sm" onClick={() => setShowIterBuilder(false)}>
+                  Close
+                </button>
+              </div>
+              <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>Base Strategy (Exact Version)</label>
+                  <select value={builderStrategyId} onChange={(e) => setBuilderStrategyId(e.target.value)}>
+                    {customStrategies.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label>Allowed Match Scope ({builderRelevantTours.length} tournaments played)</label>
+                  <select value={builderTournamentId} onChange={(e) => setBuilderTournamentId(e.target.value)}>
+                    <option value="">All recorded matches of this strategy</option>
+                    {builderRelevantTours.map((rt) => (
+                      <option key={rt.tournament.id} value={rt.tournament.id}>
+                        {rt.tournament.name} (#{rt.rank} · {rt.wdl} · {rt.games}g)
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <pre className="spec-pre" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
+                {buildClientIteratePrompt(
+                  {
+                    id: builderStrategy.id,
+                    name: builderStrategy.name,
+                    version: builderStrategy.version,
+                    iterationRound: builderStrategy.iterationRound,
+                    model: builderStrategy.model,
+                    author: builderStrategy.author
+                  },
+                  builderSelectedTour
+                    ? {
+                        id: builderSelectedTour.tournament.id,
+                        name: builderSelectedTour.tournament.name,
+                        matchCount: builderSelectedTour.games
+                      }
+                    : null
+                )}
+              </pre>
+              <div className="row" style={{ marginTop: 8 }}>
+                <button className="btn btn-primary btn-sm" onClick={handleCopyBuilderPrompt}>
+                  {copiedKey === "builder-r2" ? "Copied Tailored R2+ Prompt!" : "Copy Tailored R2+ Prompt"}
+                </button>
+                <a
+                  className="btn btn-sm"
+                  href={`/api/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Inspect /analysis JSON
+                </a>
+              </div>
+            </div>
+          )}
 
           {statusMsg && (
             <div
@@ -704,6 +844,40 @@ PATCH /api/strategies/:id           # Fix name/model metadata`}</pre>
                         )}{" "}
                         <span className="badge badge-neutral mono">{s.version}</span>{" "}
                         {s.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                        {s.parentStrategyId && (() => {
+                          const parent = strategies.find((p) => p.id === s.parentStrategyId);
+                          const srcTour = s.basedOnTournamentId
+                            ? tournaments.find((t) => t.id === s.basedOnTournamentId)
+                            : null;
+                          return (
+                            <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                              ↳ from{" "}
+                              <a
+                                href={`/submit?strategy=${s.parentStrategyId}`}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  navigateTo(`/submit?strategy=${s.parentStrategyId}`);
+                                }}
+                              >
+                                {parent ? `${parent.name} R${parent.iterationRound} (${parent.version})` : s.parentStrategyId}
+                              </a>
+                              {s.basedOnTournamentId && (
+                                <>
+                                  {" · on "}
+                                  <a
+                                    href={`/tournaments/${s.basedOnTournamentId}`}
+                                    onClick={(e) => {
+                                      e.preventDefault();
+                                      navigateTo(`/tournaments/${s.basedOnTournamentId}`);
+                                    }}
+                                  >
+                                    {srcTour ? srcTour.name : s.basedOnTournamentId}
+                                  </a>
+                                </>
+                              )}
+                            </div>
+                          );
+                        })()}
                         {s.description && (
                           <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>{s.description}</div>
                         )}

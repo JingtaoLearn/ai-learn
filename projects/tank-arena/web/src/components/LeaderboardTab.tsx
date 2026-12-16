@@ -1,8 +1,10 @@
 import React from "react";
-import type { HeadToHeadCell, RatingEntry } from "../../../src/shared/types";
+import type { HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
+import { navigateTo } from "../router";
 
 interface Props {
   standings: RatingEntry[];
+  strategies: StrategyRecord[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
   totalMatches: number;
   selectedPromptVersion: string;
@@ -14,6 +16,7 @@ interface Props {
 
 export const LeaderboardTab: React.FC<Props> = ({
   standings,
+  strategies,
   matrix,
   totalMatches,
   selectedPromptVersion,
@@ -111,6 +114,23 @@ export const LeaderboardTab: React.FC<Props> = ({
                     )}{" "}
                     <span className="badge badge-neutral mono">{r.version}</span>{" "}
                     {r.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                    {r.parentStrategyId && (() => {
+                      const parent = strategies.find((s) => s.id === r.parentStrategyId);
+                      return (
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                          ↳ from{" "}
+                          <a
+                            href={`/submit?strategy=${r.parentStrategyId}`}
+                            onClick={(e) => {
+                              e.preventDefault();
+                              navigateTo(`/submit?strategy=${r.parentStrategyId}`);
+                            }}
+                          >
+                            {parent ? `${parent.name} R${parent.iterationRound} (${parent.version})` : r.parentStrategyId}
+                          </a>
+                        </div>
+                      );
+                    })()}
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>
                     {r.model}

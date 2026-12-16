@@ -231,14 +231,29 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
       const baseUrl = resolveBaseUrl(req);
       const tournamentId = req.query.tournamentId?.trim() || undefined;
+      const tournamentRecord = tournamentId ? db.getTournament(tournamentId) : null;
       const analysis = buildStrategyAnalysis(db, strategy, baseUrl, tournamentId);
       return {
         analysis,
         iterateBootstrapPrompt: buildIterateBootstrapInstruction(
           baseUrl,
-          strategy.id,
-          strategy.name,
-          tournamentId
+          {
+            id: strategy.id,
+            name: strategy.name,
+            version: strategy.version,
+            iterationRound: strategy.iterationRound,
+            model: strategy.model,
+            author: strategy.author
+          },
+          tournamentRecord
+            ? {
+                id: tournamentRecord.id,
+                name: tournamentRecord.name,
+                matchCount: analysis.scope.matchesAnalyzed
+              }
+            : tournamentId
+              ? { id: tournamentId, name: tournamentId }
+              : null
         )
       };
     }
