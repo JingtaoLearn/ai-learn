@@ -207,7 +207,9 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
           return (
             <div key={p.seat} className={`tank-pill ${live?.alive ? "" : "dead"}`}>
               <span className="color-dot" style={{ background: p.color }} />
-              <strong>{p.name}</strong>
+              <span className="tank-pill-name" title={p.name}>
+                {p.name}
+              </span>
               <span className="badge badge-blue mono">{p.model || "bot"}</span>
               <span className="badge badge-neutral mono">{p.avgTickMs}ms</span>
               {p.kills > 0 && <span className="badge badge-green">{p.kills} kill</span>}

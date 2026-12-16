@@ -1,6 +1,7 @@
 import React from "react";
 import type { GameVariant, HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
 import { gamePath, navigateTo } from "../router";
+import { shortStrategyName } from "../format";
 
 interface Props {
   variant: GameVariant;
@@ -107,8 +108,8 @@ export const LeaderboardTab: React.FC<Props> = ({
                   <td className="mono">
                     <strong>#{idx + 1}</strong>
                   </td>
-                  <td>
-                    <strong>{r.name}</strong>{" "}
+                  <td className="name-wrap" style={{ minWidth: 190 }}>
+                    <strong title={r.name}>{r.name}</strong>{" "}
                     {!r.isBuiltin && (
                       <span className={`badge ${r.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
                         R{r.iterationRound}
@@ -170,14 +171,18 @@ export const LeaderboardTab: React.FC<Props> = ({
             <span>Global Head-to-Head Matrix</span>
           </div>
           <div className="table-wrap">
-            <table>
+            <table className="matrix-table">
               <thead>
                 <tr>
-                  <th>Strategy</th>
+                  <th className="matrix-row-head">Strategy</th>
                   {standings.map((c) => (
-                    <th key={c.strategyId}>
-                      {c.name}
-                      {!c.isBuiltin ? ` (R${c.iterationRound})` : ""}
+                    <th
+                      key={c.strategyId}
+                      className="matrix-col-head"
+                      title={`${c.name}${!c.isBuiltin ? ` (R${c.iterationRound})` : ""}`}
+                    >
+                      {shortStrategyName(c.name, 16)}
+                      {!c.isBuiltin ? ` R${c.iterationRound}` : ""}
                     </th>
                   ))}
                 </tr>
@@ -185,7 +190,7 @@ export const LeaderboardTab: React.FC<Props> = ({
               <tbody>
                 {standings.map((row) => (
                   <tr key={row.strategyId}>
-                    <td>
+                    <td className="matrix-row-head" title={row.name}>
                       <strong>{row.name}</strong>
                       {!row.isBuiltin && (
                         <span className="mono" style={{ fontSize: 11, marginLeft: 4, color: "var(--ink-subtle)" }}>
@@ -196,14 +201,14 @@ export const LeaderboardTab: React.FC<Props> = ({
                     {standings.map((col) => {
                       if (row.strategyId === col.strategyId) {
                         return (
-                          <td key={col.strategyId} style={{ color: "var(--ink-subtle)" }}>
+                          <td key={col.strategyId} className="matrix-cell" style={{ color: "var(--ink-subtle)" }}>
                             —
                           </td>
                         );
                       }
                       const cell = matrix[row.strategyId]?.[col.strategyId];
                       return (
-                        <td key={col.strategyId} className="mono">
+                        <td key={col.strategyId} className="mono matrix-cell">
                           {cell ? `${cell.wins}-${cell.draws}-${cell.losses}` : "—"}
                         </td>
                       );

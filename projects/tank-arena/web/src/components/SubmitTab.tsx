@@ -851,8 +851,8 @@ PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
                         />
                       </div>
                     ) : (
-                      <>
-                        <strong>{s.name}</strong>{" "}
+                      <div className="name-wrap" style={{ minWidth: 190 }}>
+                        <strong title={s.name}>{s.name}</strong>{" "}
                         {!s.isBuiltin && (
                           <span className={`badge ${s.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
                             R{s.iterationRound}
@@ -902,7 +902,7 @@ PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
                             Iterated: {s.iterationNotes}
                           </div>
                         )}
-                      </>
+                      </div>
                     )}
                   </td>
                   <td className="mono" style={{ fontSize: 12 }}>
