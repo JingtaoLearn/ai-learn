@@ -1,0 +1,110 @@
+/**
+ * Live model pricing discovery and token cost calculation using LiteLLM's /model/info endpoint.
+ */
+
+function toFiniteNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+/**
+ * Normalize LiteLLM /model/info JSON into a map keyed by model_name.
+ */
+export function parseLiteLLMModelInfo(payload) {
+  const table = new Map();
+  const list = Array.isArray(payload?.data) ? payload.data : [];
+
+  for (const item of list) {
+    const name = typeof item?.model_name === 'string' ? item.model_name.trim() : '';
+    const info = item?.model_info;
+    if (!name || !info || typeof info !== 'object') continue;
+
+    const inputCostPerToken = toFiniteNumber(info.input_cost_per_token);
+    const outputCostPerToken = toFiniteNumber(info.output_cost_per_token);
+    if (inputCostPerToken === null && outputCostPerToken === null) continue;
+
+    const cacheReadCostPerToken =
+      toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken ?? 0;
+    const cacheWriteCostPerToken =
+      toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken ?? 0;
+
+    table.set(name, {
+      inputCostPerToken: inputCostPerToken ?? 0,
+      outputCostPerToken: outputCostPerToken ?? 0,
+      cacheReadCostPerToken,
+      cacheWriteCostPerToken,
+      maxInputTokens: toFiniteNumber(info.max_input_tokens),
+      maxOutputTokens: toFiniteNumber(info.max_output_tokens),
+    });
+  }
+
+  return table;
+}
+
+/**
+ * Fetch pricing table from host-side LiteLLM /model/info.
+ * Never throws on failure; returns empty Map if gateway does not expose /model/info.
+ */
+export async function fetchLiteLLMPricing(baseUrl, apiKey, { timeoutMs = 10_000 } = {}) {
+  try {
+    const res = await fetch(`${baseUrl.replace(/\/+$/, '')}/model/info`, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return new Map();
+    const data = await res.json();
+    return parseLiteLLMModelInfo(data);
+  } catch {
+    return new Map();
+  }
+}
+
+/**
+ * Resolve pricing entry by requested or response model name (with prefix fallback).
+ */
+export function lookupModelPricing(pricingMap, ...candidates) {
+  if (!pricingMap || pricingMap.size === 0) return null;
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const name = raw.trim();
+    if (!name) continue;
+    if (pricingMap.has(name)) return pricingMap.get(name);
+    const slashIdx = name.indexOf('/');
+    if (slashIdx !== -1) {
+      const stripped = name.slice(slashIdx + 1);
+      if (pricingMap.has(stripped)) return pricingMap.get(stripped);
+    }
+  }
+  return null;
+}
+
+/**
+ * Compute USD breakdown for a normalized token usage record.
+ */
+export function calculateTokenCost(usage, pricing) {
+  if (!usage || !pricing) {
+    return {
+      inputUsd: 0,
+      cacheReadUsd: 0,
+      cacheWriteUsd: 0,
+      outputUsd: 0,
+      totalUsd: 0,
+      available: false,
+    };
+  }
+
+  const inputUsd = (usage.uncachedInputTokens || 0) * pricing.inputCostPerToken;
+  const cacheReadUsd = (usage.cacheReadTokens || 0) * pricing.cacheReadCostPerToken;
+  const cacheWriteUsd = (usage.cacheWriteTokens || 0) * pricing.cacheWriteCostPerToken;
+  const outputUsd = (usage.outputTokens || 0) * pricing.outputCostPerToken;
+  const totalUsd = inputUsd + cacheReadUsd + cacheWriteUsd + outputUsd;
+
+  return {
+    inputUsd,
+    cacheReadUsd,
+    cacheWriteUsd,
+    outputUsd,
+    totalUsd,
+    available: true,
+  };
+}

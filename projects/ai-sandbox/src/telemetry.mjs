@@ -1,0 +1,325 @@
+/**
+ * Protocol-aware telemetry extractor for LiteLLM inference requests and responses.
+ * Supports OpenAI Responses (/v1/responses), OpenAI Chat Completions (/v1/chat/completions),
+ * and Anthropic Messages (/v1/messages) in both streaming (SSE) and non-streaming JSON modes.
+ */
+
+function toInt(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
+}
+
+export function createEmptyUsage() {
+  return {
+    inputTokens: 0,
+    uncachedInputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    outputTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 0,
+  };
+}
+
+export function addUsage(target, delta) {
+  if (!delta) return target;
+  target.inputTokens += delta.inputTokens || 0;
+  target.uncachedInputTokens += delta.uncachedInputTokens || 0;
+  target.cacheReadTokens += delta.cacheReadTokens || 0;
+  target.cacheWriteTokens += delta.cacheWriteTokens || 0;
+  target.outputTokens += delta.outputTokens || 0;
+  target.reasoningTokens += delta.reasoningTokens || 0;
+  target.totalTokens += delta.totalTokens || 0;
+  return target;
+}
+
+export function computeCacheHitRate(usage) {
+  if (!usage || !usage.inputTokens) return 0;
+  return Number(((usage.cacheReadTokens / usage.inputTokens) * 100).toFixed(2));
+}
+
+/**
+ * Extract effective reasoning effort requested by a CLI from the outgoing JSON body.
+ */
+export function extractRequestEffort(parsedBody) {
+  if (!parsedBody || typeof parsedBody !== 'object') return null;
+
+  // OpenAI Responses API: { reasoning: { effort: "max" } }
+  if (typeof parsedBody?.reasoning?.effort === 'string' && parsedBody.reasoning.effort.trim()) {
+    return parsedBody.reasoning.effort.trim();
+  }
+  // OpenAI Chat Completions API: { reasoning_effort: "high" }
+  if (typeof parsedBody?.reasoning_effort === 'string' && parsedBody.reasoning_effort.trim()) {
+    return parsedBody.reasoning_effort.trim();
+  }
+  // Anthropic Messages API: { output_config: { effort: "high" } }
+  if (typeof parsedBody?.output_config?.effort === 'string' && parsedBody.output_config.effort.trim()) {
+    return parsedBody.output_config.effort.trim();
+  }
+  // Anthropic extended thinking: { thinking: { type: "enabled"|"adaptive", budget_tokens: N } }
+  if (parsedBody?.thinking && typeof parsedBody.thinking === 'object') {
+    if (parsedBody.thinking.type === 'disabled') return 'none';
+    if (parsedBody.thinking.budget_tokens) {
+      return `budget:${parsedBody.thinking.budget_tokens}`;
+    }
+    if (typeof parsedBody.thinking.type === 'string') {
+      return parsedBody.thinking.type;
+    }
+  }
+  return null;
+}
+
+/**
+ * Normalize an OpenAI Responses or Chat Completions usage object.
+ * OpenAI reports `input_tokens`/`prompt_tokens` INCLUSIVE of cached & cache_write tokens.
+ */
+export function normalizeOpenAIUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const hasAny =
+    raw.input_tokens !== undefined ||
+    raw.prompt_tokens !== undefined ||
+    raw.output_tokens !== undefined ||
+    raw.completion_tokens !== undefined;
+  if (!hasAny) return null;
+
+  const inputTokens = toInt(raw.input_tokens ?? raw.prompt_tokens);
+  const outputTokens = toInt(raw.output_tokens ?? raw.completion_tokens);
+
+  const inDetails = raw.input_tokens_details || raw.prompt_tokens_details || {};
+  const outDetails = raw.output_tokens_details || raw.completion_tokens_details || {};
+
+  const cacheReadTokens = toInt(
+    inDetails.cached_tokens ?? raw.cache_read_input_tokens ?? raw.cached_tokens
+  );
+  const cacheWriteTokens = toInt(
+    inDetails.cache_write_tokens ?? raw.cache_creation_input_tokens
+  );
+  const reasoningTokens = toInt(outDetails.reasoning_tokens ?? raw.reasoning_tokens);
+
+  const uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
+  const totalTokens = toInt(raw.total_tokens) || inputTokens + outputTokens;
+
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+/**
+ * Normalize an Anthropic Messages usage object (combined message_start + message_delta).
+ * Anthropic reports `input_tokens` as UN-CACHED input tokens, separate from cache read/creation.
+ */
+export function normalizeAnthropicUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const uncachedInputTokens = toInt(raw.input_tokens);
+  const cacheReadTokens = toInt(raw.cache_read_input_tokens);
+  const cacheWriteTokens = toInt(raw.cache_creation_input_tokens);
+  const outputTokens = toInt(raw.output_tokens);
+  const reasoningTokens = toInt(raw.reasoning_tokens ?? raw.output_tokens_details?.reasoning_tokens);
+
+  const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
+  const totalTokens = inputTokens + outputTokens;
+  if (totalTokens === 0 && outputTokens === 0 && inputTokens === 0) return null;
+
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+/**
+ * Create a lightweight observer that taps upstream response chunks without adding latency.
+ */
+export function createResponseTelemetryTap({ pathname = '', contentType = '' } = {}) {
+  const isAnthropic = pathname.endsWith('/messages');
+  const isSse = contentType.toLowerCase().includes('text/event-stream');
+
+  let sseBuffer = '';
+  const jsonChunks = [];
+  let jsonBytes = 0;
+  const MAX_JSON_TAP_BYTES = 4 * 1024 * 1024; // 4 MB cap for non-streaming JSON inspection
+
+  let responseModel = null;
+  let responseEffort = null;
+  let openAiUsage = null;
+  const anthropicAccum = {
+    input_tokens: 0,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    output_tokens: 0,
+  };
+  let sawAnthropicUsage = false;
+
+  function inspectEventPayload(ev) {
+    if (!ev || typeof ev !== 'object') return;
+
+    // 1. OpenAI Responses API events: response.created / response.completed / response.incomplete
+    if (ev.response && typeof ev.response === 'object') {
+      if (typeof ev.response.model === 'string' && ev.response.model) {
+        responseModel = ev.response.model;
+      }
+      if (typeof ev.response?.reasoning?.effort === 'string' && ev.response.reasoning.effort) {
+        responseEffort = ev.response.reasoning.effort;
+      }
+      if (ev.response.usage) {
+        const parsed = normalizeOpenAIUsage(ev.response.usage);
+        if (parsed) openAiUsage = parsed;
+      }
+    }
+
+    // 2. OpenAI Chat Completions chunk or full response
+    if (!isAnthropic && typeof ev.model === 'string' && ev.model) {
+      responseModel = ev.model;
+    }
+    if (!isAnthropic && ev.usage) {
+      const parsed = normalizeOpenAIUsage(ev.usage);
+      if (parsed) openAiUsage = parsed;
+    }
+
+    // 3. Anthropic Messages API events: message_start, message_delta, or non-stream message
+    if (isAnthropic) {
+      if (ev.type === 'message_start' && ev.message) {
+        if (typeof ev.message.model === 'string' && ev.message.model) {
+          responseModel = ev.message.model;
+        }
+        if (ev.message.usage) {
+          sawAnthropicUsage = true;
+          anthropicAccum.input_tokens = Math.max(anthropicAccum.input_tokens, toInt(ev.message.usage.input_tokens));
+          anthropicAccum.cache_read_input_tokens = Math.max(
+            anthropicAccum.cache_read_input_tokens,
+            toInt(ev.message.usage.cache_read_input_tokens)
+          );
+          anthropicAccum.cache_creation_input_tokens = Math.max(
+            anthropicAccum.cache_creation_input_tokens,
+            toInt(ev.message.usage.cache_creation_input_tokens)
+          );
+          anthropicAccum.output_tokens = Math.max(anthropicAccum.output_tokens, toInt(ev.message.usage.output_tokens));
+        }
+      } else if (ev.type === 'message_delta' && ev.usage) {
+        sawAnthropicUsage = true;
+        if (ev.usage.input_tokens !== undefined) {
+          anthropicAccum.input_tokens = Math.max(anthropicAccum.input_tokens, toInt(ev.usage.input_tokens));
+        }
+        if (ev.usage.cache_read_input_tokens !== undefined) {
+          anthropicAccum.cache_read_input_tokens = Math.max(
+            anthropicAccum.cache_read_input_tokens,
+            toInt(ev.usage.cache_read_input_tokens)
+          );
+        }
+        if (ev.usage.cache_creation_input_tokens !== undefined) {
+          anthropicAccum.cache_creation_input_tokens = Math.max(
+            anthropicAccum.cache_creation_input_tokens,
+            toInt(ev.usage.cache_creation_input_tokens)
+          );
+        }
+        if (ev.usage.output_tokens !== undefined) {
+          anthropicAccum.output_tokens = Math.max(anthropicAccum.output_tokens, toInt(ev.usage.output_tokens));
+        }
+      } else if (ev.type === 'message' && ev.usage) {
+        sawAnthropicUsage = true;
+        if (typeof ev.model === 'string' && ev.model) responseModel = ev.model;
+        anthropicAccum.input_tokens = toInt(ev.usage.input_tokens);
+        anthropicAccum.cache_read_input_tokens = toInt(ev.usage.cache_read_input_tokens);
+        anthropicAccum.cache_creation_input_tokens = toInt(ev.usage.cache_creation_input_tokens);
+        anthropicAccum.output_tokens = toInt(ev.usage.output_tokens);
+      }
+    }
+  }
+
+  function processSseLine(line) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('data:')) return;
+    const dataStr = trimmed.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+    try {
+      inspectEventPayload(JSON.parse(dataStr));
+    } catch {
+      // Ignore partial/malformed SSE frames
+    }
+  }
+
+  return {
+    push(chunk) {
+      if (!chunk || chunk.length === 0) return;
+      if (isSse) {
+        sseBuffer += chunk.toString('utf8');
+        let idx;
+        while ((idx = sseBuffer.indexOf('\n')) !== -1) {
+          const line = sseBuffer.slice(0, idx);
+          sseBuffer = sseBuffer.slice(idx + 1);
+          processSseLine(line);
+        }
+      } else if (jsonBytes < MAX_JSON_TAP_BYTES) {
+        jsonChunks.push(chunk);
+        jsonBytes += chunk.length;
+      }
+    },
+
+    finish() {
+      if (isSse) {
+        if (sseBuffer.trim()) {
+          processSseLine(sseBuffer);
+          sseBuffer = '';
+        }
+      } else if (jsonChunks.length > 0) {
+        try {
+          const parsed = JSON.parse(Buffer.concat(jsonChunks).toString('utf8'));
+          // Handle non-streaming Responses API top-level { model, reasoning, usage }
+          if (parsed && typeof parsed === 'object') {
+            if (typeof parsed.model === 'string' && parsed.model) {
+              responseModel = parsed.model;
+            }
+            if (typeof parsed?.reasoning?.effort === 'string' && parsed.reasoning.effort) {
+              responseEffort = parsed.reasoning.effort;
+            }
+            inspectEventPayload(parsed);
+          }
+        } catch {
+          // Ignore non-JSON bodies
+        }
+      }
+
+      const usage = isAnthropic
+        ? (sawAnthropicUsage ? normalizeAnthropicUsage(anthropicAccum) : null)
+        : openAiUsage;
+
+      return {
+        responseModel,
+        responseEffort,
+        usage: usage || createEmptyUsage(),
+        hasUsage: Boolean(usage),
+      };
+    },
+  };
+}
+
+/**
+ * Format a concise human-readable telemetry summary for CLI output.
+ */
+export function formatRunTelemetry(summary) {
+  const u = summary.usage || createEmptyUsage();
+  const c = summary.cost || { totalUsd: 0, source: 'unavailable' };
+  const models = (summary.modelsUsed?.length ? summary.modelsUsed : [summary.model]).join(', ');
+  const efforts = summary.effortsObserved?.length
+    ? summary.effortsObserved.join(', ')
+    : (summary.reasoningEffort || 'default');
+  const sec = (summary.durationMs / 1000).toFixed(1);
+  const costStr = c.source === 'unavailable' ? 'n/a' : `$${c.totalUsd.toFixed(6)}`;
+
+  return [
+    `[ai-sandbox] Run Summary (${summary.cli} | exit=${summary.exitCode} | ${sec}s)`,
+    `  Models:  ${models} | Effort: ${efforts} | Requests: ${summary.proxy?.allowedRequests ?? 0}`,
+    `  Tokens:  in=${u.inputTokens.toLocaleString('en-US')} (uncached=${u.uncachedInputTokens.toLocaleString('en-US')}, cache_read=${u.cacheReadTokens.toLocaleString('en-US')}, cache_write=${u.cacheWriteTokens.toLocaleString('en-US')}, cache_hit=${u.cacheHitRate ?? 0}%) | out=${u.outputTokens.toLocaleString('en-US')} (reasoning=${u.reasoningTokens.toLocaleString('en-US')}) | total=${u.totalTokens.toLocaleString('en-US')}`,
+    `  Cost:    ${costStr} (source=${c.source}) | Blocked: auth=${summary.proxy?.blockedAuthRequests ?? 0}, path=${summary.proxy?.blockedPathRequests ?? 0}, model=${summary.proxy?.blockedModelRequests ?? 0}`,
+  ].join('\n');
+}

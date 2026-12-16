@@ -3,6 +3,7 @@ import process from 'node:process';
 import {
   SUPPORTED_CLIS,
   buildImages,
+  formatRunTelemetry,
   listModels,
   runDoctor,
   runSandbox,
@@ -24,6 +25,7 @@ RUN OPTIONS (identical across all 4 CLIs):
   --allow-all               Allow the agent to do everything inside the container (default: false)
   --read-only               Mount workspace read-only and restrict CLI to read-only tools
   --workspace <dir>         Host directory mounted at /workspace (default: current directory)
+  --state-dir <dir>         Optional persistent host directory mounted at /home/sandbox (enables --resume)
   -p, --prompt <text>       Run single-shot headless prompt (omit for interactive TTY session)
   --network <mode>          open (default) | llm-only (no internet, LLM proxy only)
   --wire-api <mode>         auto (default) | responses | completions | messages
@@ -33,7 +35,8 @@ RUN OPTIONS (identical across all 4 CLIs):
   --cpus <limit>            Container CPU limit (default: 2)
   --pids-limit <n>          Container PID limit (default: 512)
   --timeout <sec>           Optional max runtime in seconds
-  --summary-out <file>      Write run-summary.json with metrics and exit status
+  --summary-out <file>      Write run-summary.json with metrics, tokens, cache & USD cost
+  --quiet                   Suppress post-run token/cost summary on stderr
   --image <name>            Override Docker image name
   --image-prefix <prefix>   Image registry prefix (e.g. registry.jingtao.fun)
   --image-tag <tag>         Image tag (default: latest)
@@ -69,6 +72,8 @@ function parseFlags(argv) {
       flags.readOnly = true;
     } else if (arg === '--keep') {
       flags.keepContainer = true;
+    } else if (arg === '--quiet' || arg === '-q') {
+      flags.quiet = true;
     } else if (arg === '--json') {
       flags.json = true;
     } else if (arg === '--all') {
@@ -116,6 +121,7 @@ async function main() {
       allowAll: flags.allowAll,
       readOnly: flags.readOnly,
       workspace: flags.workspace,
+      stateDir: flags.stateDir,
       prompt: flags.prompt,
       network: flags.network,
       wireApi: flags.wireApi,
@@ -131,8 +137,12 @@ async function main() {
       imageTag: flags.imageTag,
       litellmBaseUrl: flags.litellmUrl,
       keepContainer: flags.keepContainer,
+      quiet: flags.quiet,
       passthroughArgs: passthrough,
     });
+    if (!flags.quiet) {
+      console.error(`\n${formatRunTelemetry(result)}`);
+    }
     process.exitCode = result.exitCode;
     return;
   }

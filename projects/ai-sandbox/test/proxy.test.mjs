@@ -18,6 +18,26 @@ function createFakeLiteLLM() {
       body,
     });
 
+    if (req.method === 'GET' && req.url === '/model/info') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              model_name: 'gpt-6.1-sol',
+              model_info: {
+                input_cost_per_token: 2e-6,
+                output_cost_per_token: 1e-5,
+                cache_read_input_token_cost: 1e-7,
+                cache_creation_input_token_cost: 2.5e-6,
+              },
+            },
+          ],
+        })
+      );
+      return;
+    }
+
     if (req.method === 'GET' && req.url === '/v1/models') {
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(
@@ -51,6 +71,35 @@ function createFakeLiteLLM() {
         'x-litellm-response-cost': '0.0025',
       });
       res.end(JSON.stringify({ id: 'chat-1', model: parsed.model, ok: true }));
+      return;
+    }
+
+    if (req.method === 'POST' && req.url === '/v1/responses') {
+      const parsed = JSON.parse(body);
+      if (parsed.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: 'resp-1',
+              model: parsed.model,
+              reasoning: { effort: parsed?.reasoning?.effort || 'medium' },
+              usage: {
+                input_tokens: 1000,
+                input_tokens_details: { cached_tokens: 800, cache_write_tokens: 0 },
+                output_tokens: 100,
+                output_tokens_details: { reasoning_tokens: 60 },
+                total_tokens: 1100,
+              },
+            },
+          })}\n\n`
+        );
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: 'resp-1', model: parsed.model, usage: { input_tokens: 10, output_tokens: 5 } }));
       return;
     }
 
@@ -200,5 +249,54 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     assert.ok(metrics.blockedModelRequests >= 1);
     assert.ok(metrics.blockedPathRequests >= 1);
     assert.ok(metrics.blockedAuthRequests >= 2);
+  });
+
+  it('auto-injects stream_options.include_usage on streaming chat/completions and computes streaming SSE cost from /model/info', async () => {
+    upstream.received.length = 0;
+    const chatRes = await fetch(`${proxy.listenUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${proxy.sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gpt-6.1-sol',
+        stream: true,
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    await chatRes.text();
+    const sentBody = JSON.parse(upstream.received[0].body);
+    assert.equal(sentBody.stream_options?.include_usage, true);
+
+    // Streaming /v1/responses without x-litellm-response-cost header calculates cost from /model/info
+    const respRes = await fetch(`${proxy.listenUrl}/v1/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${proxy.sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gpt-6.1-sol',
+        stream: true,
+        reasoning: { effort: 'max' },
+        input: 'hi',
+      }),
+    });
+    assert.equal(respRes.status, 200);
+    await respRes.text();
+
+    const metrics = proxy.getMetrics();
+    assert.equal(metrics.pricingLoadedModels, 1);
+    assert.ok(metrics.usage.inputTokens >= 1000);
+    assert.ok(metrics.usage.cacheReadTokens >= 800);
+    assert.ok(metrics.usage.outputTokens >= 100);
+    assert.ok(metrics.usage.reasoningTokens >= 60);
+    assert.ok(metrics.effortsObserved.includes('max'));
+    // 200 uncached * 2e-6 (0.0004) + 800 cached * 1e-7 (0.00008) + 100 out * 1e-5 (0.001) = 0.00148
+    const lastTrace = metrics.requests[metrics.requests.length - 1];
+    assert.equal(lastTrace.costSource, 'litellm_model_info');
+    assert.ok(Math.abs(lastTrace.costUsd - 0.00148) < 1e-9);
   });
 });

@@ -170,6 +170,14 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     throw new Error(`Invalid --timeout "${raw.timeoutSec}"`);
   }
 
+  const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
+  if (stateDir) {
+    fs.mkdirSync(stateDir, { recursive: true });
+    if (!fs.statSync(stateDir).isDirectory()) {
+      throw new Error(`State path is not a directory: ${stateDir}`);
+    }
+  }
+
   return {
     cli,
     image,
@@ -179,6 +187,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     readOnly,
     network,
     workspace,
+    stateDir,
     prompt: raw.prompt != null ? String(raw.prompt) : '',
     reasoningEffort: raw.reasoningEffort ? String(raw.reasoningEffort).trim() : '',
     extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],
@@ -193,6 +202,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     interactive: raw.interactive !== undefined ? Boolean(raw.interactive) : !raw.prompt,
     timeoutMs,
     captureOutput: Boolean(raw.captureOutput),
+    quiet: Boolean(raw.quiet),
     ...modelPolicy,
     litellm,
   };
