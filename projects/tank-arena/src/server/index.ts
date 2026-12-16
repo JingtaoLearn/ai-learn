@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
-import type { MatchSummary, StrategyRecord, TournamentSummary } from "../shared/types.js";
+import type { MatchReplay, StrategyRecord } from "../shared/types.js";
 import { DEFAULT_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { buildBootstrapInstruction, renderPromptContent } from "../builtins/prompts.js";
@@ -12,6 +12,7 @@ import { validateStrategyCode } from "../sandbox/validator.js";
 import { runMatch } from "../sandbox/runner.js";
 import { runSparring } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
+import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -31,21 +32,33 @@ function resolveBaseUrl(req: FastifyRequest): string {
   return "https://tank.ai.jingtao.fun";
 }
 
-export async function createServer(dbPath = DB_PATH) {
+export async function createServer(dbPath = DB_PATH, coordinatorOpts?: CoordinatorOptions) {
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
+  const coordinator = new TournamentCoordinator(db, coordinatorOpts);
+  coordinator.recoverInterruptedJobs();
+
+  const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
+  const verifyWorkerAuth = (req: FastifyRequest): boolean => {
+    if (!workerToken) return true;
+    const auth = req.headers.authorization || "";
+    return auth === `Bearer ${workerToken}`;
+  };
 
   const app = Fastify({
     logger: process.env.NODE_ENV !== "test",
-    bodyLimit: 256 * 1024
+    bodyLimit: 4 * 1024 * 1024
   });
 
   app.get("/api/health", async () => {
     const activePrompt = db.getActivePrompt();
+    const compute = coordinator.getComputeStatus();
     return {
       status: "ok",
       strategies: db.listStrategies().length,
       activePromptVersion: activePrompt.version,
+      remoteComputeOnline: compute.remoteOnline,
+      heavyThreshold: compute.heavyThreshold,
       timestamp: new Date().toISOString()
     };
   });
@@ -405,61 +418,83 @@ export async function createServer(dbPath = DB_PATH) {
     }
 
     const tournamentId = `tour-${crypto.randomUUID().slice(0, 8)}`;
-    const matchSummaries: MatchSummary[] = [];
-
-    if (mode === "1v1") {
-      for (let i = 0; i < strategies.length; i++) {
-        for (let j = i + 1; j < strategies.length; j++) {
-          for (const seed of seeds) {
-            const first = await runMatch([strategies[i], strategies[j]], seed);
-            matchSummaries.push(
-              db.saveMatch({ tournamentId, mode: "1v1", replay: first.replay, durationMs: first.durationMs })
-            );
-            if (swapSeats) {
-              const second = await runMatch([strategies[j], strategies[i]], seed);
-              matchSummaries.push(
-                db.saveMatch({ tournamentId, mode: "1v1", replay: second.replay, durationMs: second.durationMs })
-              );
-            }
-          }
-        }
-      }
-    } else {
-      for (const seed of seeds) {
-        const rotations = swapSeats ? strategies.length : 1;
-        for (let rot = 0; rot < rotations; rot++) {
-          const ordered = strategies.map((_, idx) => strategies[(idx + rot) % strategies.length]);
-          const res = await runMatch(ordered, seed);
-          matchSummaries.push(
-            db.saveMatch({
-              tournamentId,
-              mode: `ffa-${strategies.length}`,
-              replay: res.replay,
-              durationMs: res.durationMs
-            })
-          );
-        }
-      }
-    }
-
-    const { standings, matrix } = computeRatings(strategies, matchSummaries);
-    const summary: TournamentSummary = {
+    const summary = coordinator.enqueueTournament({
       id: tournamentId,
       name: (req.body?.name || "").trim() || `Arena Cup #${baseSeed}`,
       mode,
-      strategyIds: rawIds,
+      strategies,
       seeds,
-      swapSeats,
-      status: "completed",
-      totalMatches: matchSummaries.length,
-      standings,
-      matrix,
-      matchIds: matchSummaries.map((m) => m.id),
-      createdAt: new Date().toISOString()
-    };
+      swapSeats
+    });
 
-    db.saveTournament(summary);
-    return reply.code(201).send({ tournament: summary, matches: matchSummaries });
+    return reply.code(202).send({ tournament: summary, matches: [] });
+  });
+
+  // ---- Elastic Remote Compute Worker API (feng-learn) ----
+
+  app.get("/api/compute/status", async () => coordinator.getComputeStatus());
+
+  app.post<{
+    Body: {
+      workerId?: string;
+      hostname?: string;
+      cores?: number;
+      memoryMb?: number;
+      busy?: boolean;
+      activeJobId?: string | null;
+    };
+  }>("/api/compute/heartbeat", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    const worker = coordinator.recordHeartbeat({
+      workerId: req.body?.workerId || "feng-learn",
+      hostname: req.body?.hostname || "feng-learn",
+      cores: Number(req.body?.cores || 2),
+      memoryMb: Number(req.body?.memoryMb || 4096),
+      busy: Boolean(req.body?.busy),
+      activeJobId: req.body?.activeJobId ?? null
+    });
+    return { ok: true, worker };
+  });
+
+  app.post<{ Body: { workerId?: string } }>("/api/compute/claim", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    const workerId = (req.body?.workerId || "feng-learn").trim();
+    return coordinator.claimRemoteJob(workerId);
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      workerId?: string;
+      planIndex?: number;
+      mode?: string;
+      replay?: MatchReplay;
+      durationMs?: number;
+    };
+  }>("/api/compute/jobs/:id/match", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (typeof req.body?.planIndex !== "number" || !req.body?.replay) {
+      return reply.code(400).send({ error: "Fields planIndex and replay are required." });
+    }
+    const res = coordinator.recordRemoteMatch(req.params.id, {
+      workerId: (req.body.workerId || "feng-learn").trim(),
+      planIndex: req.body.planIndex,
+      mode: req.body.mode || "1v1",
+      replay: req.body.replay,
+      durationMs: Number(req.body.durationMs || 0)
+    });
+    if (!res.ok) return reply.code(404).send({ error: res.error });
+    return res;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { workerId?: string; errorMessage?: string };
+  }>("/api/compute/jobs/:id/complete", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage);
+    if (!tournament) return reply.code(404).send({ error: "Tournament not found." });
+    return { ok: true, tournament };
   });
 
   app.get("/api/tournaments", async () => ({
@@ -511,6 +546,7 @@ export async function createServer(dbPath = DB_PATH) {
   }
 
   app.addHook("onClose", async () => {
+    coordinator.close();
     db.close();
   });
 

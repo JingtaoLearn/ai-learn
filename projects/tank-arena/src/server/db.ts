@@ -536,18 +536,35 @@ export class ArenaDatabase {
       );
   }
 
+  updateTournament(summary: TournamentSummary): void {
+    this.db
+      .prepare("UPDATE tournaments SET status = ?, summary_json = ? WHERE id = ?")
+      .run(summary.status, JSON.stringify(summary), summary.id);
+  }
+
   listTournaments(limit = 25): TournamentSummary[] {
     const rows = this.db
       .prepare("SELECT summary_json FROM tournaments ORDER BY created_at DESC LIMIT ?")
       .all(limit) as Array<{ summary_json: string }>;
-    return rows.map((r) => JSON.parse(r.summary_json) as TournamentSummary);
+    return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
   getTournament(id: string): TournamentSummary | null {
     const row = this.db
       .prepare("SELECT summary_json FROM tournaments WHERE id = ?")
       .get(id) as { summary_json: string } | undefined;
-    return row ? (JSON.parse(row.summary_json) as TournamentSummary) : null;
+    return row ? this.normalizeTournament(JSON.parse(row.summary_json) as TournamentSummary) : null;
+  }
+
+  private normalizeTournament(t: TournamentSummary): TournamentSummary {
+    return {
+      ...t,
+      completedMatches: typeof t.completedMatches === "number" ? t.completedMatches : t.totalMatches,
+      computeTarget: t.computeTarget || "local",
+      workerId: t.workerId ?? null,
+      errorMessage: t.errorMessage ?? null,
+      updatedAt: t.updatedAt || t.createdAt
+    };
   }
 
   close(): void {

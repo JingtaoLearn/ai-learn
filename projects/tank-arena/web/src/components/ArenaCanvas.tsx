@@ -47,10 +47,11 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
   // Draw current frame to 2D Canvas
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !replay) return;
+    if (!canvas || !replay || replay.frames.length === 0) return;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
 
+    const safeIdx = Math.max(0, Math.min(frameIdx, replay.frames.length - 1));
     const { width, height, cellSize, walls } = replay.arena;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
@@ -83,10 +84,12 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     // Draw shell trails across recent frames
     if (showTrails) {
       const lookback = 10;
-      const startF = Math.max(0, frameIdx - lookback);
+      const startF = Math.max(0, safeIdx - lookback);
       const trailMap = new Map<number, Array<{ x: number; y: number; ownerId: number }>>();
-      for (let fi = startF; fi <= frameIdx; fi++) {
-        for (const s of replay.frames[fi].shells) {
+      for (let fi = startF; fi <= safeIdx; fi++) {
+        const f = replay.frames[fi];
+        if (!f) continue;
+        for (const s of f.shells) {
           if (!trailMap.has(s.id)) trailMap.set(s.id, []);
           trailMap.get(s.id)!.push({ x: s.x, y: s.y, ownerId: s.ownerId });
         }
@@ -108,10 +111,12 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     }
 
     // Draw recent ricochet bounce sparks and kill blasts
-    const fxStart = Math.max(0, frameIdx - 12);
-    for (let fi = fxStart; fi <= frameIdx; fi++) {
-      const age = frameIdx - fi;
-      for (const ev of replay.frames[fi].events) {
+    const fxStart = Math.max(0, safeIdx - 12);
+    for (let fi = fxStart; fi <= safeIdx; fi++) {
+      const f = replay.frames[fi];
+      if (!f) continue;
+      const age = safeIdx - fi;
+      for (const ev of f.events) {
         if (ev.type === "bounce" && age <= 7) {
           const alpha = 1 - age / 8;
           ctx.strokeStyle = `rgba(255, 214, 102, ${alpha})`;
@@ -146,7 +151,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
       ctx.stroke();
     }
 
-    const frame = replay.frames[Math.min(frameIdx, replay.frames.length - 1)];
+    const frame = replay.frames[safeIdx];
 
     // Draw shells
     for (const s of frame.shells) {
@@ -216,7 +221,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     }
 
     // Banner on final frame
-    if (frameIdx >= replay.frames.length - 1) {
+    if (safeIdx >= replay.frames.length - 1) {
       const winner = replay.winnerSeat !== null ? replay.participants[replay.winnerSeat] : null;
       const bannerText = winner
         ? `WINNER: ${winner.name} (${winner.model || "bot"})`
@@ -235,7 +240,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     ctx.restore();
   }, [replay, frameIdx, showTrails]);
 
-  if (!replay) {
+  if (!replay || replay.frames.length === 0) {
     return (
       <div className="canvas-wrap" style={{ padding: 48, textAlign: "center", color: "#9da3ae" }}>
         Select strategies and click <strong>Run Match</strong> to watch 2D ricochet combat here.
@@ -243,7 +248,8 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     );
   }
 
-  const currentFrame = replay.frames[Math.min(frameIdx, replay.frames.length - 1)];
+  const safeRenderIdx = Math.max(0, Math.min(frameIdx, replay.frames.length - 1));
+  const currentFrame = replay.frames[safeRenderIdx];
 
   return (
     <div>
@@ -256,7 +262,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
               <strong>
                 {p.name}
               </strong>
-              <span className="badge badge-blue mono">{p.model}</span>
+              <span className="badge badge-blue mono">{p.model || "bot"}</span>
               <span className="badge badge-neutral mono">{p.avgTickMs}ms</span>
               {p.kills > 0 && <span className="badge badge-green">{p.kills} kill</span>}
               {p.disqualifiedReason && <span className="badge badge-red">DQ</span>}
@@ -287,7 +293,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
           type="range"
           min={0}
           max={Math.max(0, replay.frames.length - 1)}
-          value={frameIdx}
+          value={safeRenderIdx}
           onChange={(e) => {
             setPlaying(false);
             setFrameIdx(Number(e.target.value));

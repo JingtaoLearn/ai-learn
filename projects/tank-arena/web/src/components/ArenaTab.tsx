@@ -9,6 +9,7 @@ interface Props {
   matches: MatchSummary[];
   activeMatchId: string | null;
   activeReplay: MatchReplay | null;
+  loadingReplay: boolean;
   onSelectReplay: (matchId: string, replay: MatchReplay) => void;
   onMatchCreated: () => void;
 }
@@ -18,6 +19,7 @@ export const ArenaTab: React.FC<Props> = ({
   matches,
   activeMatchId,
   activeReplay,
+  loadingReplay,
   onSelectReplay,
   onMatchCreated
 }) => {
@@ -154,7 +156,13 @@ export const ArenaTab: React.FC<Props> = ({
               </div>
             )}
           </div>
-          <ArenaCanvas replay={activeReplay} />
+          {loadingReplay ? (
+            <div className="canvas-wrap" style={{ padding: 48, textAlign: "center", color: "#d9d4c5" }}>
+              Loading match replay...
+            </div>
+          ) : (
+            <ArenaCanvas key={activeMatchId || "empty"} replay={activeReplay} />
+          )}
         </div>
       </div>
 
