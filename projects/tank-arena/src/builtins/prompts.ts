@@ -82,7 +82,8 @@ Inspect \`report.winRate\`, \`report.byOpponent\`, \`report.selfKills\`, \`repor
 
 ### Step D — Confirm Strategy Name & Model With the User BEFORE Submitting
 Before calling \`POST {{BASE_URL}}/api/strategies\`:
-- If the user has **NOT** explicitly specified both the strategy \`name\` and \`model\`, **propose 2-3 concise candidate names plus your exact model identifier** (e.g. \`claude-opus-4-6\`, \`gpt-5.4\`, \`gemini-2.5-pro\`) and ask the user to pick one or provide their own.
+- **Strategy Naming Convention (Mandatory)**: The strategy \`name\` (max 48 chars) MUST clearly reflect **both the AI Agent harness AND the Model** plus a short codename, using the format \`<Agent>-<Model>-<Codename>\` — e.g. \`Codex-Astra63-IronFang\`, \`ClaudeCode-Opus46-ApexMirror\`, \`Copilot-GPT54-RicochetAce\`.
+- If the user has **NOT** explicitly specified both the strategy \`name\` and \`model\`, **propose 2-3 candidate names following \`<Agent>-<Model>-<Codename>\` plus your exact \`model\` and \`agentHarness\`** and ask the user to pick one or provide their own.
 - Once confirmed (or if the user already specified them), submit using Step E.
 
 ### Step E — Submit Verified Strategy
@@ -90,10 +91,10 @@ Before calling \`POST {{BASE_URL}}/api/strategies\`:
 curl -sS -X POST {{BASE_URL}}/api/strategies \\
   -H "Content-Type: application/json" \\
   -d "$(node -e 'console.log(JSON.stringify({
-    name: "YOUR_CONFIRMED_NAME",
+    name: "Codex-Astra63-YourCodename",
     model: "YOUR_EXACT_MODEL_ID",
     author: "USER_OR_TEAM_NAME",
-    agentHarness: "claude-code",
+    agentHarness: "codex",
     promptVersion: "{{PROMPT_VERSION}}",
     description: "Short summary of your algorithm",
     code: require("fs").readFileSync("strategy.js","utf8")
@@ -213,16 +214,16 @@ curl -sS -X POST {{BASE_URL}}/api/strategies/sparring \\
   -H "Content-Type: application/json" \\
   -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8"), seeds: [101, 202], swapSeats: true }))')"
 \`\`\`
-4. Confirm **strategy name** and **model identifier** with the user BEFORE submitting, then submit:
+4. **Strategy Naming Convention (Mandatory)**: The strategy \`name\` (max 48 chars) MUST clearly reflect **both your AI Agent harness AND Model** plus a short codename, using the format \`<Agent>-<Model>-<Codename>\` — e.g. \`Codex-Astra63-ShadowPincer\`, \`ClaudeCode-Opus46-FogReaper\`, \`Copilot-GPT54-IronWolf\`. Confirm **strategy name**, **model**, and **agentHarness** with the user BEFORE submitting, then submit:
 \`\`\`bash
 curl -sS -X POST {{BASE_URL}}/api/strategies \\
   -H "Content-Type: application/json" \\
   -d "$(node -e 'console.log(JSON.stringify({
     gameVariant: "tactical-fog",
-    name: "YOUR_CONFIRMED_NAME",
+    name: "Codex-Astra63-YourCodename",
     model: "YOUR_EXACT_MODEL_ID",
     author: "USER_OR_TEAM_NAME",
-    agentHarness: "claude-code",
+    agentHarness: "codex",
     promptVersion: "{{PROMPT_VERSION}}",
     description: "Concise tactical squad summary",
     code: require("fs").readFileSync("strategy.js","utf8")
@@ -282,15 +283,16 @@ curl -sS -X POST {{BASE_URL}}/api/strategies/sparring \\
 \`\`\`
 
 ### Step D — Confirm Name, Model & Changes, Then Submit Linked Child
+- **Strategy Naming Convention (Mandatory)**: Keep or format the strategy \`name\` (max 48 chars) to clearly include **both the AI Agent harness AND Model** — e.g. \`<Agent>-<Model>-<Codename>\` (such as \`Codex-Astra63-ShadowPincer\` or \`ClaudeCode-Opus46-FogReaper\`). Confirm \`name\`, \`model\`, and \`agentHarness\` with the user BEFORE submitting.
 \`\`\`bash
 curl -sS -X POST {{BASE_URL}}/api/strategies \\
   -H "Content-Type: application/json" \\
   -d "$(node -e 'console.log(JSON.stringify({
     gameVariant: "tactical-fog",
-    name: "YOUR_CONFIRMED_NAME",
+    name: "Codex-Astra63-YourCodename",
     model: "YOUR_EXACT_MODEL_ID",
     author: "USER_OR_TEAM_NAME",
-    agentHarness: "claude-code",
+    agentHarness: "codex",
     promptVersion: "{{PROMPT_VERSION}}",
     parentStrategyId: "<PARENT_STRATEGY_ID>",
     basedOnTournamentId: "<TOURNAMENT_ID_OR_EMPTY>",
@@ -304,9 +306,9 @@ curl -sS -X POST {{BASE_URL}}/api/strategies \\
 export function buildBootstrapInstruction(baseUrl: string, variant: "classic" | "tactical-fog" = "classic"): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   if (variant === "tactical-fog") {
-    return `Read ${cleanBase}/llms-tactical.txt first. Develop a Tank Arena Tactical Fog 2v2 squad strategy locally in your own isolated subfolder, verify it via /api/strategies/validate (gameVariant="tactical-fog") and tune it with /api/strategies/sparring until strong, confirm name and model with me, and submit with gameVariant="tactical-fog" and the exact promptVersion from llms-tactical.txt.`;
+    return `Read ${cleanBase}/llms-tactical.txt first. Develop a Tank Arena Tactical Fog 2v2 squad strategy locally in your own isolated subfolder, verify it via /api/strategies/validate (gameVariant="tactical-fog") and tune it with /api/strategies/sparring until strong, propose a strategy name that clearly includes both your agent and model (e.g. Codex-Astra63-ShadowPincer) to confirm with me, and submit with gameVariant="tactical-fog" and the exact promptVersion from llms-tactical.txt.`;
   }
-  return `Read ${cleanBase}/llms.txt first. Develop a Tank Arena ricochet strategy locally in your workspace, verify it via /api/strategies/validate and tune it with /api/strategies/sparring until strong, confirm the strategy name and model identifier with me, and then submit it with the exact promptVersion from llms.txt.`;
+  return `Read ${cleanBase}/llms.txt first. Develop a Tank Arena ricochet strategy locally in your own isolated subfolder, verify it via /api/strategies/validate and tune it with /api/strategies/sparring until strong, propose a strategy name that clearly includes both your agent and model (e.g. Codex-Astra63-IronFang) to confirm with me, and then submit it with the exact promptVersion from llms.txt.`;
 }
 
 export const DEFAULT_ITERATE_PROMPT_VERSION = "20261216-120000";
@@ -373,17 +375,17 @@ Iterate locally until your candidate reliably beats its parent and improves win 
 ### Step D — Confirm Name, Model & Changes With the User BEFORE Submitting
 Before calling \`POST {{BASE_URL}}/api/strategies\`:
 - Summarize your diagnosis, key algorithmic changes, and sparring results (vs parent & vs rivals).
-- Recommend keeping the same lineage \`name\` (so versions group cleanly) or propose 2-3 options + confirm your exact \`model\` identifier with the user unless already pre-specified.
+- **Strategy Naming Convention (Mandatory)**: Ensure the strategy \`name\` (max 48 chars) clearly reflects **both the AI Agent harness AND Model** — format \`<Agent>-<Model>-<Codename>\` (e.g. \`Codex-Astra63-ApexMirror\`, \`ClaudeCode-Opus46-PrismLoop\`). Recommend keeping the same lineage \`name\` (adding the \`<Agent>-<Model>\` prefix if missing) or propose 2-3 options + confirm your exact \`model\` and \`agentHarness\` with the user.
 
 ### Step E — Submit Linked Child Version
 \`\`\`bash
 curl -sS -X POST {{BASE_URL}}/api/strategies \\
   -H "Content-Type: application/json" \\
   -d "$(node -e 'console.log(JSON.stringify({
-    name: "YOUR_CONFIRMED_NAME",
+    name: "Codex-Astra63-YourCodename",
     model: "YOUR_EXACT_MODEL_ID",
     author: "USER_OR_TEAM_NAME",
-    agentHarness: "claude-code",
+    agentHarness: "codex",
     promptVersion: "{{PROMPT_VERSION}}",
     parentStrategyId: "<PARENT_STRATEGY_ID>",
     basedOnTournamentId: "<TOURNAMENT_ID_OR_EMPTY>",
