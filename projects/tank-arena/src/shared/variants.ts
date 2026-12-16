@@ -85,3 +85,18 @@ export function parseGameVariant(raw: string | null | undefined): GameVariant {
 export function getGameVariantMeta(variant: GameVariant): GameVariantMeta {
   return GAME_VARIANTS[variant];
 }
+
+export const ENV_ID_PUBLIC = "public";
+const PRIVATE_ENV_REGEX = /^[0-9a-f]{64}$/;
+
+export function isValidEnvId(raw: string | null | undefined): raw is string {
+  if (!raw) return false;
+  return raw === ENV_ID_PUBLIC || PRIVATE_ENV_REGEX.test(raw);
+}
+
+export function normalizeEnvId(raw: string | null | undefined): string {
+  const s = (raw || "").trim().toLowerCase();
+  if (s === ENV_ID_PUBLIC) return ENV_ID_PUBLIC;
+  if (PRIVATE_ENV_REGEX.test(s)) return s;
+  return ENV_ID_PUBLIC;
+}

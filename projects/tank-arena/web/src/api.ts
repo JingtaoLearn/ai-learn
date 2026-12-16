@@ -1,6 +1,9 @@
 import type {
   ArenaRules,
   ComputeStatusResponse,
+  EnvironmentRecord,
+  EvalCompetitorSpec,
+  EvalExperimentRecord,
   GameVariant,
   HeadToHeadCell,
   MatchReplay,
@@ -15,10 +18,14 @@ import type {
   TournamentSummary,
   ValidationReport
 } from "../../src/shared/types";
+import { ENV_ID_PUBLIC } from "../../src/shared/variants";
 import { hydrateMatchReplay } from "../../src/engine/hydrateReplay";
+import { parseRoute } from "./router";
 
 export interface ApiSpec {
   version: string;
+  envId: string;
+  blindMode: boolean;
   gameVariant: GameVariant;
   versionFormat: string;
   activePromptVersion: string;
@@ -41,6 +48,7 @@ export interface ApiSpec {
 
 export interface SubmissionReceipt {
   id: string;
+  envId: string;
   gameVariant: GameVariant;
   name: string;
   version: string;
@@ -54,6 +62,32 @@ export interface SubmissionReceipt {
   avgTickMs: number;
   maxTickMs: number;
   viewUrl: string;
+}
+
+export interface EvalRunnerStatus {
+  online: boolean;
+  passcodeRequired: boolean;
+  runner: {
+    runnerId: string;
+    hostname: string;
+    models: string[];
+    clis: string[];
+    busy: boolean;
+    activeEvalId: string | null;
+    lastSeenAt: string;
+  } | null;
+}
+
+function currentEnv(explicit?: string): string {
+  if (explicit) return explicit;
+  if (typeof window !== "undefined") {
+    return parseRoute(window.location.pathname, window.location.search).envId;
+  }
+  return ENV_ID_PUBLIC;
+}
+
+function envPrefix(envId?: string): string {
+  return `/api/env/${encodeURIComponent(currentEnv(envId))}`;
 }
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -79,11 +113,17 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getSpec: (variant: GameVariant = "classic", signal?: AbortSignal) =>
-    request<ApiSpec>(`/api/games/${encodeURIComponent(variant)}/spec`, { signal }),
-  listPrompts: (variant: GameVariant = "classic", kind?: PromptKind, signal?: AbortSignal) => {
+  getEnvironment: (envId: string, signal?: AbortSignal) =>
+    request<{ environment: EnvironmentRecord; experiment: EvalExperimentRecord | null }>(
+      `/api/env/${encodeURIComponent(envId)}`,
+      { signal }
+    ),
+  getSpec: (variant: GameVariant = "classic", signal?: AbortSignal, envId?: string) =>
+    request<ApiSpec>(`${envPrefix(envId)}/games/${encodeURIComponent(variant)}/spec`, { signal }),
+  listPrompts: (variant: GameVariant = "classic", kind?: PromptKind, signal?: AbortSignal, envId?: string) => {
     const qs = kind ? `?kind=${encodeURIComponent(kind)}` : "";
     return request<{
+      envId: string;
       gameVariant: GameVariant;
       activeVersion: string;
       activeInitialVersion: string;
@@ -92,26 +132,29 @@ export const api = {
       llmsIterateTxtUrl: string;
       bootstrapPrompt: string;
       prompts: PromptRecord[];
-    }>(`/api/games/${encodeURIComponent(variant)}/prompts${qs}`, { signal });
+    }>(`${envPrefix(envId)}/games/${encodeURIComponent(variant)}/prompts${qs}`, { signal });
   },
-  createPrompt: (input: {
-    gameVariant: GameVariant;
-    kind: PromptKind;
-    title: string;
-    changelog: string;
-    content: string;
-    activate?: boolean;
-  }) =>
-    request<{ prompt: PromptRecord }>("/api/prompts", {
+  createPrompt: (
+    input: {
+      gameVariant: GameVariant;
+      kind: PromptKind;
+      title: string;
+      changelog: string;
+      content: string;
+      activate?: boolean;
+    },
+    envId?: string
+  ) =>
+    request<{ prompt: PromptRecord }>(`${envPrefix(envId)}/prompts`, {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  activatePrompt: (version: string) =>
-    request<{ prompt: PromptRecord }>(`/api/prompts/${encodeURIComponent(version)}/activate`, {
+  activatePrompt: (version: string, envId?: string) =>
+    request<{ prompt: PromptRecord }>(`${envPrefix(envId)}/prompts/${encodeURIComponent(version)}/activate`, {
       method: "POST"
     }),
   listStrategies: (
-    filters?: { variant?: GameVariant; promptVersion?: string; model?: string },
+    filters?: { envId?: string; variant?: GameVariant; promptVersion?: string; model?: string },
     signal?: AbortSignal
   ) => {
     const variant = filters?.variant || "classic";
@@ -120,56 +163,62 @@ export const api = {
     if (filters?.model) q.set("model", filters.model);
     const qs = q.toString();
     return request<{ strategies: StrategyRecord[] }>(
-      `/api/games/${encodeURIComponent(variant)}/strategies${qs ? `?${qs}` : ""}`,
+      `${envPrefix(filters?.envId)}/games/${encodeURIComponent(variant)}/strategies${qs ? `?${qs}` : ""}`,
       { signal }
     );
   },
-  getStrategy: (id: string, includeCode = true) =>
+  getStrategy: (id: string, includeCode = true, envId?: string) =>
     request<{ strategy: StrategyRecord }>(
-      `/api/strategies/${encodeURIComponent(id)}${includeCode ? "?includeCode=1" : ""}`
+      `${envPrefix(envId)}/strategies/${encodeURIComponent(id)}${includeCode ? "?includeCode=1" : ""}`
     ),
-  getStrategyAnalysis: (id: string, tournamentId?: string) => {
+  getStrategyAnalysis: (id: string, tournamentId?: string, envId?: string) => {
     const qs = tournamentId ? `?tournamentId=${encodeURIComponent(tournamentId)}` : "";
     return request<{ analysis: StrategyAnalysisReport; iterateBootstrapPrompt: string }>(
-      `/api/strategies/${encodeURIComponent(id)}/analysis${qs}`
+      `${envPrefix(envId)}/strategies/${encodeURIComponent(id)}/analysis${qs}`
     );
   },
-  validateStrategy: (code: string, gameVariant: GameVariant = "classic") =>
-    request<{ report: ValidationReport }>("/api/strategies/validate", {
+  validateStrategy: (code: string, gameVariant: GameVariant = "classic", envId?: string) =>
+    request<{ report: ValidationReport }>(`${envPrefix(envId)}/strategies/validate`, {
       method: "POST",
       body: JSON.stringify({ code, gameVariant })
     }),
-  runSparring: (input: {
-    gameVariant: GameVariant;
-    code: string;
-    opponentIds?: string[];
-    seeds?: number[];
-    swapSeats?: boolean;
-    maxTicks?: number;
-  }) =>
-    request<{ report: SparringReport }>("/api/strategies/sparring", {
+  runSparring: (
+    input: {
+      gameVariant: GameVariant;
+      code: string;
+      opponentIds?: string[];
+      seeds?: number[];
+      swapSeats?: boolean;
+      maxTicks?: number;
+    },
+    envId?: string
+  ) =>
+    request<{ report: SparringReport }>(`${envPrefix(envId)}/strategies/sparring`, {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  createStrategy: (input: {
-    gameVariant: GameVariant;
-    name: string;
-    model: string;
-    author: string;
-    agentHarness: string;
-    promptVersion: string;
-    parentStrategyId?: string;
-    basedOnTournamentId?: string;
-    iterationNotes?: string;
-    description: string;
-    code: string;
-  }) =>
+  createStrategy: (
+    input: {
+      gameVariant: GameVariant;
+      name: string;
+      model: string;
+      author: string;
+      agentHarness: string;
+      promptVersion: string;
+      parentStrategyId?: string;
+      basedOnTournamentId?: string;
+      iterationNotes?: string;
+      description: string;
+      code: string;
+    },
+    envId?: string
+  ) =>
     request<{
       strategy: StrategyRecord;
       duplicate: boolean;
       report: ValidationReport;
       receipt: SubmissionReceipt;
-    }>("/api/strategies", {
+    }>(`${envPrefix(envId)}/strategies`, {
       method: "POST",
       body: JSON.stringify(input)
     }),
@@ -182,51 +231,55 @@ export const api = {
       agentHarness?: string;
       description?: string;
       iterationNotes?: string;
-    }
+    },
+    envId?: string
   ) =>
-    request<{ strategy: StrategyRecord }>(`/api/strategies/${encodeURIComponent(id)}`, {
+    request<{ strategy: StrategyRecord }>(`${envPrefix(envId)}/strategies/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch)
     }),
-  deleteStrategy: (id: string) =>
-    request<{ ok: boolean }>(`/api/strategies/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  runMatch: (input: { strategyIds: string[]; seed?: number }) =>
-    request<{ summary: MatchSummary; replay: MatchReplay }>("/api/matches", {
+  deleteStrategy: (id: string, envId?: string) =>
+    request<{ ok: boolean }>(`${envPrefix(envId)}/strategies/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  runMatch: (input: { strategyIds: string[]; seed?: number }, envId?: string) =>
+    request<{ summary: MatchSummary; replay: MatchReplay }>(`${envPrefix(envId)}/matches`, {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  listMatches: (limit = 30, variant: GameVariant = "classic", signal?: AbortSignal) =>
+  listMatches: (limit = 30, variant: GameVariant = "classic", signal?: AbortSignal, envId?: string) =>
     request<{ matches: MatchSummary[] }>(
-      `/api/games/${encodeURIComponent(variant)}/matches?limit=${limit}`,
+      `${envPrefix(envId)}/games/${encodeURIComponent(variant)}/matches?limit=${limit}`,
       { signal }
     ),
-  getMatch: async (id: string, signal?: AbortSignal) => {
+  getMatch: async (id: string, signal?: AbortSignal, envId?: string) => {
     const res = await request<{ summary: MatchSummary; replay: MatchReplay }>(
-      `/api/matches/${encodeURIComponent(id)}?compact=1`,
+      `${envPrefix(envId)}/matches/${encodeURIComponent(id)}?compact=1`,
       { signal }
     );
     return { summary: res.summary, replay: hydrateMatchReplay(res.replay) };
   },
-  runTournament: (input: {
-    name?: string;
-    strategyIds: string[];
-    mode: "1v1" | "ffa";
-    seedCount: number;
-    baseSeed?: number;
-    swapSeats: boolean;
-  }) =>
-    request<{ tournament: TournamentSummary; matches: MatchSummary[] }>("/api/tournaments", {
+  runTournament: (
+    input: {
+      name?: string;
+      strategyIds: string[];
+      mode: "1v1" | "ffa";
+      seedCount: number;
+      baseSeed?: number;
+      swapSeats: boolean;
+    },
+    envId?: string
+  ) =>
+    request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(`${envPrefix(envId)}/tournaments`, {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  listTournaments: (variant: GameVariant = "classic", signal?: AbortSignal) =>
+  listTournaments: (variant: GameVariant = "classic", signal?: AbortSignal, envId?: string) =>
     request<{ tournaments: TournamentSummary[] }>(
-      `/api/games/${encodeURIComponent(variant)}/tournaments`,
+      `${envPrefix(envId)}/games/${encodeURIComponent(variant)}/tournaments`,
       { signal }
     ),
-  getTournament: (id: string, signal?: AbortSignal) =>
+  getTournament: (id: string, signal?: AbortSignal, envId?: string) =>
     request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(
-      `/api/tournaments/${encodeURIComponent(id)}`,
+      `${envPrefix(envId)}/tournaments/${encodeURIComponent(id)}`,
       { signal }
     ),
   getComputeStatus: (signal?: AbortSignal) =>
@@ -235,19 +288,61 @@ export const api = {
     variant: GameVariant = "classic",
     promptVersion?: string,
     round?: "all" | "initial" | "iterated",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    envId?: string
   ) => {
     const q = new URLSearchParams();
     if (promptVersion) q.set("promptVersion", promptVersion);
     if (round && round !== "all") q.set("round", round);
     const qs = q.toString();
     return request<{
+      envId: string;
       standings: RatingEntry[];
       matrix: Record<string, Record<string, HeadToHeadCell>>;
       totalMatches: number;
       promptVersion: string | null;
       round: string;
       availablePromptVersions: string[];
-    }>(`/api/games/${encodeURIComponent(variant)}/leaderboard${qs ? `?${qs}` : ""}`, { signal });
-  }
+    }>(`${envPrefix(envId)}/games/${encodeURIComponent(variant)}/leaderboard${qs ? `?${qs}` : ""}`, { signal });
+  },
+
+  // ---- Automated Evaluation Experiments ----
+  getEvalRunnerStatus: (signal?: AbortSignal) =>
+    request<EvalRunnerStatus>("/api/eval/runner/status", { signal }),
+  createEvalExperiment: (
+    input: {
+      name?: string;
+      gameVariant: GameVariant;
+      totalRounds: number;
+      seedCount: number;
+      swapSeats: boolean;
+      concurrency: number;
+      timeoutSec: number;
+      maxTotalCostUsd: number;
+      competitors: EvalCompetitorSpec[];
+    },
+    passcode?: string
+  ) =>
+    request<{
+      experiment: EvalExperimentRecord;
+      urls: { evalDashboard: string; arena: string; leaderboard: string };
+    }>("/api/eval/experiments", {
+      method: "POST",
+      headers: passcode ? { "X-Eval-Passcode": passcode } : undefined,
+      body: JSON.stringify(input)
+    }),
+  getEvalExperimentByEnv: (envId: string, signal?: AbortSignal) =>
+    request<{
+      experiment: EvalExperimentRecord;
+      tournaments: TournamentSummary[];
+      strategies: StrategyRecord[];
+    }>(`/api/env/${encodeURIComponent(envId)}/eval`, { signal }),
+  cancelEvalExperiment: (envId: string, passcode?: string) =>
+    request<{ ok: boolean; experiment: EvalExperimentRecord }>(
+      `/api/env/${encodeURIComponent(envId)}/eval/cancel`,
+      {
+        method: "POST",
+        headers: passcode ? { "X-Eval-Passcode": passcode } : undefined
+      }
+    )
 };

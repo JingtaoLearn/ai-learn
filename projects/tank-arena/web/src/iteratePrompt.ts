@@ -1,7 +1,10 @@
 import type { GameVariant, TournamentSummary } from "../../src/shared/types";
+import { ENV_ID_PUBLIC } from "../../src/shared/variants";
+import { parseRoute } from "./router";
 
 export interface ClientIterateTarget {
   id: string;
+  envId?: string;
   gameVariant?: GameVariant;
   name: string;
   version: string;
@@ -21,39 +24,39 @@ export function buildClientIteratePrompt(
   tournament?: ClientIterateTournament | null
 ): string {
   const base = window.location.origin;
-  const isTactical = target.gameVariant === "tactical-fog";
-  const guidePath = isTactical ? "llms-tactical-iterate.txt" : "llms-iterate.txt";
-  const variantArg = isTactical ? `, gameVariant="tactical-fog"` : "";
+  const envId = target.envId || parseRoute(window.location.pathname, window.location.search).envId || ENV_ID_PUBLIC;
+  const variant = target.gameVariant === "tactical-fog" ? "tactical-fog" : "classic";
+  const envApi = `${base}/api/env/${envId}`;
+  const guideUrl = `${envApi}/games/${variant}/llms-iterate.txt`;
   const authorPart = target.author ? ` · author: ${target.author}` : "";
   const scopeLine = tournament
     ? `Tournament "${tournament.name}" (basedOnTournamentId: ${tournament.id}${tournament.matchCount ? ` · ${tournament.matchCount} matches` : ""})`
     : `All recorded matches of "${target.name}" (${target.id})`;
   const analysisUrl = tournament
-    ? `${base}/api/strategies/${target.id}/analysis?tournamentId=${tournament.id}`
-    : `${base}/api/strategies/${target.id}/analysis`;
+    ? `${envApi}/strategies/${target.id}/analysis?tournamentId=${tournament.id}`
+    : `${envApi}/strategies/${target.id}/analysis`;
+  const tournamentUrl = tournament ? `${envApi}/tournaments/${tournament.id}` : null;
   const submitTourArg = tournament ? `, basedOnTournamentId="${tournament.id}"` : "";
 
   return [
-    `Read ${base}/${guidePath} first.`,
+    `Read ${guideUrl} first.`,
     ``,
     `[Iteration Target]`,
-    `- Game Variant: ${isTactical ? "tactical-fog (Tactical Fog 2v2)" : "classic (Classic Ricochet)"}`,
+    `- Environment: ${envId}`,
+    `- Game Variant: ${variant === "tactical-fog" ? "tactical-fog (Tactical Fog 2v2)" : "classic (Classic Ricochet)"}`,
     `- Base Strategy: "${target.name}" (R${target.iterationRound} · version ${target.version} · model: ${target.model}${authorPart} · parentStrategyId: ${target.id})`,
     `- Allowed Match Scope: ${scopeLine}`,
+    ...(tournamentUrl ? [`- Tournament Standings & Match List: ${tournamentUrl}`] : []),
     `- Analysis Endpoint: ${analysisUrl}`,
     ``,
     `[Instructions]`,
     `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`,
-    `2. Fetch the Analysis Endpoint above (and inspect replay trajectories of matches inside this scope via /api/matches/:id) to diagnose concrete losses/draws.`,
-    `3. Spar via /api/strategies/sparring${isTactical ? ` (with gameVariant="tactical-fog")` : ""} against your parent strategy (${target.id}) and top rivals from this scope until measurably stronger.`,
-    `4. Confirm name & model with me, then submit with parentStrategyId="${target.id}"${variantArg}${submitTourArg}, iterationNotes, and the exact promptVersion from ${guidePath}.`
+    `2. Inspect the Tournament Standings, Analysis Endpoint, and raw match replays (${envApi}/matches/<MATCH_ID>, including full map & per-tick actionTape) to diagnose concrete losses/draws.`,
+    `3. Spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against your parent (${target.id}) and top rivals from this scope until measurably stronger.`,
+    `4. Confirm name & model with me, then submit to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the exact promptVersion from llms-iterate.txt.`
   ].join("\n");
 }
 
-/**
- * Returns only tournaments in which the given strategy actually participated,
- * enriched with its rank and W-D-L record in each tournament.
- */
 export function getRelevantTournaments(
   tournaments: TournamentSummary[],
   strategyId: string

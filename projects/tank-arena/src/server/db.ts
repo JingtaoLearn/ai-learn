@@ -3,6 +3,10 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  EnvironmentRecord,
+  EvalCompetitorSpec,
+  EvalExperimentRecord,
+  EvalRoundSummary,
   GameVariant,
   MatchParticipant,
   MatchReplay,
@@ -10,9 +14,11 @@ import type {
   PromptKind,
   PromptRecord,
   StrategyRecord,
+  StrategyTelemetry,
   TournamentSummary,
   ValidationReport
 } from "../shared/types.js";
+import { ENV_ID_PUBLIC, normalizeEnvId } from "../shared/variants.js";
 import { BUILTIN_STRATEGIES } from "../builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../builtins/tacticalStrategies.js";
 import {
@@ -41,9 +47,9 @@ import { nextUniqueVersion } from "./version.js";
 const BUILTIN_VERSION = "20261216-000000";
 
 const STRATEGY_SELECT = `
-  id, game_variant, name, model, author, agent_harness, prompt_version, version,
+  id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
   parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes,
-  description, code, code_hash, is_builtin, validation_json, created_at
+  description, code, code_hash, is_builtin, validation_json, telemetry_json, created_at
 `;
 
 export class ArenaDatabase {
@@ -61,21 +67,48 @@ export class ArenaDatabase {
 
   private initSchema(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS environments (
+        id TEXT PRIMARY KEY,
+        label TEXT NOT NULL,
+        blind_mode INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS eval_experiments (
+        id TEXT PRIMARY KEY,
+        env_id TEXT NOT NULL,
+        game_variant TEXT NOT NULL,
+        name TEXT NOT NULL,
+        status TEXT NOT NULL,
+        config_json TEXT NOT NULL,
+        state_json TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_eval_experiments_env ON eval_experiments(env_id);
+      CREATE INDEX IF NOT EXISTS idx_eval_experiments_status ON eval_experiments(status, created_at ASC);
+
       CREATE TABLE IF NOT EXISTS prompts (
-        version TEXT PRIMARY KEY,
+        env_id TEXT NOT NULL DEFAULT 'public',
+        version TEXT NOT NULL,
+        game_variant TEXT NOT NULL DEFAULT 'classic',
         kind TEXT NOT NULL DEFAULT 'initial',
         title TEXT NOT NULL,
         changelog TEXT NOT NULL,
         content TEXT NOT NULL,
         content_hash TEXT NOT NULL,
         is_active INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (env_id, version)
       );
 
       CREATE INDEX IF NOT EXISTS idx_prompts_created ON prompts(created_at DESC);
 
       CREATE TABLE IF NOT EXISTS strategies (
         id TEXT PRIMARY KEY,
+        env_id TEXT NOT NULL DEFAULT 'public',
+        game_variant TEXT NOT NULL DEFAULT 'classic',
         name TEXT NOT NULL,
         model TEXT NOT NULL DEFAULT 'unknown',
         author TEXT NOT NULL,
@@ -91,6 +124,7 @@ export class ArenaDatabase {
         code_hash TEXT NOT NULL,
         is_builtin INTEGER NOT NULL DEFAULT 0,
         validation_json TEXT NOT NULL,
+        telemetry_json TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -98,6 +132,8 @@ export class ArenaDatabase {
 
       CREATE TABLE IF NOT EXISTS matches (
         id TEXT PRIMARY KEY,
+        env_id TEXT NOT NULL DEFAULT 'public',
+        game_variant TEXT NOT NULL DEFAULT 'classic',
         tournament_id TEXT,
         seed INTEGER NOT NULL,
         mode TEXT NOT NULL,
@@ -116,6 +152,8 @@ export class ArenaDatabase {
 
       CREATE TABLE IF NOT EXISTS tournaments (
         id TEXT PRIMARY KEY,
+        env_id TEXT NOT NULL DEFAULT 'public',
+        game_variant TEXT NOT NULL DEFAULT 'classic',
         name TEXT NOT NULL,
         mode TEXT NOT NULL,
         strategy_ids_json TEXT NOT NULL,
@@ -129,19 +167,58 @@ export class ArenaDatabase {
       CREATE INDEX IF NOT EXISTS idx_tournaments_created ON tournaments(created_at DESC);
     `);
 
-    // Safe forward migration for prompts table
-    const pCols = this.db.prepare("PRAGMA table_info(prompts)").all() as Array<{ name: string }>;
+    // Ensure 'public' environment always exists
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO environments (id, label, blind_mode, created_at)
+         VALUES ('public', 'Public Arena', 0, ?)`
+      )
+      .run(new Date().toISOString());
+
+    // Safe forward migration for legacy prompts table -> composite PK (env_id, version)
+    const pCols = this.db.prepare("PRAGMA table_info(prompts)").all() as Array<{ name: string; pk: number }>;
     const pColNames = new Set(pCols.map((c) => c.name));
-    if (!pColNames.has("kind")) {
-      this.db.exec("ALTER TABLE prompts ADD COLUMN kind TEXT NOT NULL DEFAULT 'initial';");
-    }
-    if (!pColNames.has("game_variant")) {
-      this.db.exec("ALTER TABLE prompts ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
+    if (!pColNames.has("env_id")) {
+      if (!pColNames.has("kind")) {
+        this.db.exec("ALTER TABLE prompts ADD COLUMN kind TEXT NOT NULL DEFAULT 'initial';");
+      }
+      if (!pColNames.has("game_variant")) {
+        this.db.exec("ALTER TABLE prompts ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
+      }
+      this.db.exec(`
+        BEGIN TRANSACTION;
+        CREATE TABLE prompts_v2 (
+          env_id TEXT NOT NULL DEFAULT 'public',
+          version TEXT NOT NULL,
+          game_variant TEXT NOT NULL DEFAULT 'classic',
+          kind TEXT NOT NULL DEFAULT 'initial',
+          title TEXT NOT NULL,
+          changelog TEXT NOT NULL,
+          content TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          is_active INTEGER NOT NULL DEFAULT 0,
+          created_at TEXT NOT NULL,
+          PRIMARY KEY (env_id, version)
+        );
+        INSERT INTO prompts_v2 (env_id, version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at)
+        SELECT 'public', version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at
+        FROM prompts;
+        DROP TABLE prompts;
+        ALTER TABLE prompts_v2 RENAME TO prompts;
+        CREATE INDEX IF NOT EXISTS idx_prompts_created ON prompts(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_prompts_env_var ON prompts(env_id, game_variant, kind);
+        COMMIT;
+      `);
+    } else {
+      this.db.exec("CREATE INDEX IF NOT EXISTS idx_prompts_env_var ON prompts(env_id, game_variant, kind);");
     }
 
     // Safe forward migration for strategies table
     const cols = this.db.prepare("PRAGMA table_info(strategies)").all() as Array<{ name: string }>;
     const colNames = new Set(cols.map((c) => c.name));
+    if (!colNames.has("env_id")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN env_id TEXT NOT NULL DEFAULT 'public';");
+    }
     if (!colNames.has("game_variant")) {
       this.db.exec("ALTER TABLE strategies ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
     }
@@ -166,22 +243,34 @@ export class ArenaDatabase {
     if (!colNames.has("iteration_notes")) {
       this.db.exec("ALTER TABLE strategies ADD COLUMN iteration_notes TEXT NOT NULL DEFAULT '';");
     }
+    if (!colNames.has("telemetry_json")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN telemetry_json TEXT;");
+    }
 
-    // Safe forward migration for matches & tournaments game_variant
+    // Safe forward migration for matches & tournaments env_id + game_variant
     const mCols = new Set(
       (this.db.prepare("PRAGMA table_info(matches)").all() as Array<{ name: string }>).map((c) => c.name)
     );
+    if (!mCols.has("env_id")) {
+      this.db.exec("ALTER TABLE matches ADD COLUMN env_id TEXT NOT NULL DEFAULT 'public';");
+    }
     if (!mCols.has("game_variant")) {
       this.db.exec("ALTER TABLE matches ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
     }
     const tCols = new Set(
       (this.db.prepare("PRAGMA table_info(tournaments)").all() as Array<{ name: string }>).map((c) => c.name)
     );
+    if (!tCols.has("env_id")) {
+      this.db.exec("ALTER TABLE tournaments ADD COLUMN env_id TEXT NOT NULL DEFAULT 'public';");
+    }
     if (!tCols.has("game_variant")) {
       this.db.exec("ALTER TABLE tournaments ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
     }
 
     this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_strategies_env_var ON strategies(env_id, game_variant);
+      CREATE INDEX IF NOT EXISTS idx_matches_env_var ON matches(env_id, game_variant, created_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_tournaments_env_var ON tournaments(env_id, game_variant, created_at DESC);
       UPDATE strategies
       SET model = 'builtin',
           prompt_version = 'builtin',
@@ -191,7 +280,54 @@ export class ArenaDatabase {
     `);
   }
 
-  seedPrompts(): void {
+  // ---- Environments ----
+
+  getEnvironment(envId: string): EnvironmentRecord | null {
+    const id = normalizeEnvId(envId);
+    const row = this.db
+      .prepare("SELECT id, label, blind_mode, created_at FROM environments WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      label: String(row.label),
+      blindMode: Boolean(row.blind_mode),
+      createdAt: String(row.created_at)
+    };
+  }
+
+  createEnvironment(input?: { id?: string; label?: string; blindMode?: boolean }): EnvironmentRecord {
+    const id = input?.id ? normalizeEnvId(input.id) : crypto.randomBytes(32).toString("hex");
+    const existing = this.getEnvironment(id);
+    if (existing) return existing;
+
+    const label = (input?.label || "").trim() || `Isolated Eval ${id.slice(0, 8)}`;
+    const blindMode = input?.blindMode ?? id !== ENV_ID_PUBLIC;
+    const createdAt = new Date().toISOString();
+
+    this.db
+      .prepare(
+        `INSERT INTO environments (id, label, blind_mode, created_at)
+         VALUES (?, ?, ?, ?)`
+      )
+      .run(id, label, blindMode ? 1 : 0, createdAt);
+
+    // Seed isolated prompt copies for this environment so prompts are strictly env-scoped
+    this.seedPrompts(id);
+
+    return { id, label, blindMode, createdAt };
+  }
+
+  isBlindEnvironment(envId: string): boolean {
+    const env = this.getEnvironment(envId);
+    if (!env) return envId !== ENV_ID_PUBLIC;
+    return env.blindMode;
+  }
+
+  // ---- Prompt Seeding & Management (Env-Scoped) ----
+
+  seedPrompts(envId: string = ENV_ID_PUBLIC): void {
+    const cleanEnv = normalizeEnvId(envId);
     const seedOne = (
       variant: GameVariant,
       kind: PromptKind,
@@ -202,20 +338,24 @@ export class ArenaDatabase {
     ) => {
       const cnt = (
         this.db
-          .prepare("SELECT COUNT(*) AS cnt FROM prompts WHERE game_variant = ? AND kind = ?")
-          .get(variant, kind) as { cnt: number }
+          .prepare("SELECT COUNT(*) AS cnt FROM prompts WHERE env_id = ? AND game_variant = ? AND kind = ?")
+          .get(cleanEnv, variant, kind) as { cnt: number }
       ).cnt;
       if (cnt > 0) return;
       const existingVersions = new Set(
-        (this.db.prepare("SELECT version FROM prompts").all() as Array<{ version: string }>).map((r) => r.version)
+        (
+          this.db
+            .prepare("SELECT version FROM prompts WHERE env_id = ?")
+            .all(cleanEnv) as Array<{ version: string }>
+        ).map((r) => r.version)
       );
       const ver = existingVersions.has(defaultVer) ? nextUniqueVersion(existingVersions) : defaultVer;
       this.db
         .prepare(
-          `INSERT INTO prompts (version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)`
+          `INSERT INTO prompts (env_id, version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
         )
-        .run(ver, variant, kind, title, changelog, content, hashCode(content), new Date().toISOString());
+        .run(cleanEnv, ver, variant, kind, title, changelog, content, hashCode(content), new Date().toISOString());
     };
 
     seedOne(
@@ -253,7 +393,7 @@ export class ArenaDatabase {
   }
 
   async seedBuiltins(): Promise<void> {
-    this.seedPrompts();
+    this.seedPrompts(ENV_ID_PUBLIC);
     const existing = this.db.prepare("SELECT id FROM strategies WHERE is_builtin = 1").all() as Array<{ id: string }>;
     const existingIds = new Set(existing.map((r) => r.id));
 
@@ -262,8 +402,8 @@ export class ArenaDatabase {
       const report = await validateStrategyCode(spec.code);
       this.db
         .prepare(
-          `INSERT INTO strategies (id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
-           VALUES (?, 'classic', ?, 'builtin', ?, 'builtin', 'builtin', ?, NULL, 1, NULL, '', ?, ?, ?, 1, ?, ?)`
+          `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
+           VALUES (?, 'public', 'classic', ?, 'builtin', ?, 'builtin', 'builtin', ?, NULL, 1, NULL, '', ?, ?, ?, 1, ?, ?)`
         )
         .run(
           spec.id,
@@ -283,8 +423,8 @@ export class ArenaDatabase {
       const report = await validateTacticalStrategyCode(spec.code);
       this.db
         .prepare(
-          `INSERT INTO strategies (id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
-           VALUES (?, 'tactical-fog', ?, 'builtin', ?, 'builtin', 'builtin', ?, NULL, 1, NULL, '', ?, ?, ?, 1, ?, ?)`
+          `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
+           VALUES (?, 'public', 'tactical-fog', ?, 'builtin', ?, 'builtin', 'builtin', ?, NULL, 1, NULL, '', ?, ?, ?, 1, ?, ?)`
         )
         .run(
           spec.id,
@@ -300,19 +440,18 @@ export class ArenaDatabase {
     }
   }
 
-  // ---- Prompts ----
-
-  listPrompts(kind?: PromptKind, variant: GameVariant = "classic"): PromptRecord[] {
-    const where: string[] = ["p.game_variant = ?"];
-    const params: string[] = [variant];
+  listPrompts(kind?: PromptKind, variant: GameVariant = "classic", envId: string = ENV_ID_PUBLIC): PromptRecord[] {
+    const cleanEnv = normalizeEnvId(envId);
+    const where: string[] = ["p.env_id = ?", "p.game_variant = ?"];
+    const params: string[] = [cleanEnv, variant];
     if (kind) {
       where.push("p.kind = ?");
       params.push(kind);
     }
     const rows = this.db
       .prepare(
-        `SELECT p.version, p.game_variant, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
-                (SELECT COUNT(*) FROM strategies s WHERE s.prompt_version = p.version) AS strategy_count
+        `SELECT p.env_id, p.version, p.game_variant, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
+                (SELECT COUNT(*) FROM strategies s WHERE s.env_id = p.env_id AND s.prompt_version = p.version) AS strategy_count
          FROM prompts p
          WHERE ${where.join(" AND ")}
          ORDER BY p.version DESC`
@@ -321,37 +460,44 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapPrompt(r));
   }
 
-  getActivePrompt(kind: PromptKind = "initial", variant: GameVariant = "classic"): PromptRecord {
+  getActivePrompt(
+    kind: PromptKind = "initial",
+    variant: GameVariant = "classic",
+    envId: string = ENV_ID_PUBLIC
+  ): PromptRecord {
+    const cleanEnv = normalizeEnvId(envId);
     const row = this.db
       .prepare(
-        `SELECT p.version, p.game_variant, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
-                (SELECT COUNT(*) FROM strategies s WHERE s.prompt_version = p.version) AS strategy_count
+        `SELECT p.env_id, p.version, p.game_variant, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
+                (SELECT COUNT(*) FROM strategies s WHERE s.env_id = p.env_id AND s.prompt_version = p.version) AS strategy_count
          FROM prompts p
-         WHERE p.game_variant = ? AND p.kind = ? AND p.is_active = 1
+         WHERE p.env_id = ? AND p.game_variant = ? AND p.kind = ? AND p.is_active = 1
          ORDER BY p.version DESC
          LIMIT 1`
       )
-      .get(variant, kind) as Record<string, unknown> | undefined;
+      .get(cleanEnv, variant, kind) as Record<string, unknown> | undefined;
     if (row) return this.mapPrompt(row);
-    const list = this.listPrompts(kind, variant);
+    const list = this.listPrompts(kind, variant, cleanEnv);
     if (list.length > 0) return list[0];
-    this.seedPrompts();
-    return this.listPrompts(kind, variant)[0];
+    this.seedPrompts(cleanEnv);
+    return this.listPrompts(kind, variant, cleanEnv)[0];
   }
 
-  getPrompt(version: string): PromptRecord | null {
+  getPrompt(version: string, envId: string = ENV_ID_PUBLIC): PromptRecord | null {
+    const cleanEnv = normalizeEnvId(envId);
     const row = this.db
       .prepare(
-        `SELECT p.version, p.game_variant, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
-                (SELECT COUNT(*) FROM strategies s WHERE s.prompt_version = p.version) AS strategy_count
+        `SELECT p.env_id, p.version, p.game_variant, p.kind, p.title, p.changelog, p.content, p.content_hash, p.is_active, p.created_at,
+                (SELECT COUNT(*) FROM strategies s WHERE s.env_id = p.env_id AND s.prompt_version = p.version) AS strategy_count
          FROM prompts p
-         WHERE p.version = ?`
+         WHERE p.env_id = ? AND p.version = ?`
       )
-      .get(version) as Record<string, unknown> | undefined;
+      .get(cleanEnv, version) as Record<string, unknown> | undefined;
     return row ? this.mapPrompt(row) : null;
   }
 
   createPrompt(input: {
+    envId?: string;
     gameVariant?: GameVariant;
     kind?: PromptKind;
     title: string;
@@ -359,9 +505,12 @@ export class ArenaDatabase {
     content: string;
     activate?: boolean;
   }): PromptRecord {
+    const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant = input.gameVariant === "tactical-fog" ? "tactical-fog" : "classic";
     const kind: PromptKind = input.kind === "iterate" ? "iterate" : "initial";
-    const existingRows = this.db.prepare("SELECT version FROM prompts").all() as Array<{ version: string }>;
+    const existingRows = this.db
+      .prepare("SELECT version FROM prompts WHERE env_id = ?")
+      .all(cleanEnv) as Array<{ version: string }>;
     const version = nextUniqueVersion(new Set(existingRows.map((r) => r.version)));
     const contentHash = hashCode(input.content);
     const createdAt = new Date().toISOString();
@@ -369,16 +518,17 @@ export class ArenaDatabase {
 
     if (activate) {
       this.db
-        .prepare("UPDATE prompts SET is_active = 0 WHERE game_variant = ? AND kind = ?")
-        .run(gameVariant, kind);
+        .prepare("UPDATE prompts SET is_active = 0 WHERE env_id = ? AND game_variant = ? AND kind = ?")
+        .run(cleanEnv, gameVariant, kind);
     }
 
     this.db
       .prepare(
-        `INSERT INTO prompts (version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO prompts (env_id, version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
+        cleanEnv,
         version,
         gameVariant,
         kind,
@@ -391,6 +541,7 @@ export class ArenaDatabase {
       );
 
     return {
+      envId: cleanEnv,
       version,
       gameVariant,
       kind,
@@ -404,21 +555,28 @@ export class ArenaDatabase {
     };
   }
 
-  activatePrompt(version: string): PromptRecord | null {
-    const found = this.getPrompt(version);
+  activatePrompt(version: string, envId: string = ENV_ID_PUBLIC): PromptRecord | null {
+    const cleanEnv = normalizeEnvId(envId);
+    const found = this.getPrompt(version, cleanEnv);
     if (!found) return null;
     this.db
-      .prepare("UPDATE prompts SET is_active = 0 WHERE game_variant = ? AND kind = ?")
-      .run(found.gameVariant, found.kind);
-    this.db.prepare("UPDATE prompts SET is_active = 1 WHERE version = ?").run(version);
-    return this.getPrompt(version);
+      .prepare("UPDATE prompts SET is_active = 0 WHERE env_id = ? AND game_variant = ? AND kind = ?")
+      .run(cleanEnv, found.gameVariant, found.kind);
+    this.db.prepare("UPDATE prompts SET is_active = 1 WHERE env_id = ? AND version = ?").run(cleanEnv, version);
+    return this.getPrompt(version, cleanEnv);
   }
 
-  // ---- Strategies ----
+  // ---- Strategies (Built-ins are shared across all envs; custom strategies are strictly env-isolated) ----
 
-  listStrategies(filters?: { gameVariant?: GameVariant; promptVersion?: string; model?: string }): StrategyRecord[] {
-    const where: string[] = [];
-    const params: string[] = [];
+  listStrategies(filters?: {
+    envId?: string;
+    gameVariant?: GameVariant;
+    promptVersion?: string;
+    model?: string;
+  }): StrategyRecord[] {
+    const cleanEnv = normalizeEnvId(filters?.envId);
+    const where: string[] = ["(is_builtin = 1 OR env_id = ?)"];
+    const params: string[] = [cleanEnv];
     if (filters?.gameVariant) {
       where.push("game_variant = ?");
       params.push(filters.gameVariant);
@@ -431,26 +589,31 @@ export class ArenaDatabase {
       where.push("lower(model) = lower(?)");
       params.push(filters.model);
     }
-    const clause = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
     const rows = this.db
       .prepare(
         `SELECT ${STRATEGY_SELECT}
          FROM strategies
-         ${clause}
+         WHERE ${where.join(" AND ")}
          ORDER BY is_builtin DESC, created_at DESC`
       )
       .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapStrategy(r));
   }
 
-  getStrategy(id: string): StrategyRecord | null {
+  getStrategy(id: string, envId?: string): StrategyRecord | null {
     const row = this.db
       .prepare(`SELECT ${STRATEGY_SELECT} FROM strategies WHERE id = ?`)
       .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapStrategy(row) : null;
+    if (!row) return null;
+    const mapped = this.mapStrategy(row);
+    if (envId && !mapped.isBuiltin && mapped.envId !== normalizeEnvId(envId)) {
+      return null;
+    }
+    return mapped;
   }
 
   createStrategy(input: {
+    envId?: string;
     gameVariant?: GameVariant;
     name: string;
     model: string;
@@ -463,26 +626,28 @@ export class ArenaDatabase {
     description: string;
     code: string;
     validation: ValidationReport;
+    telemetry?: StrategyTelemetry | null;
   }): { record: StrategyRecord; duplicate: boolean } {
+    const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant = input.gameVariant === "tactical-fog" ? "tactical-fog" : "classic";
     const cleanName = input.name.trim();
     const existingSame = this.db
       .prepare(
         `SELECT ${STRATEGY_SELECT}
-         FROM strategies WHERE game_variant = ? AND lower(name) = lower(?) AND code_hash = ? LIMIT 1`
+         FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_hash = ? LIMIT 1`
       )
-      .get(gameVariant, cleanName, input.validation.codeHash) as Record<string, unknown> | undefined;
+      .get(cleanEnv, gameVariant, cleanName, input.validation.codeHash) as Record<string, unknown> | undefined;
 
     if (existingSame) {
       return { record: this.mapStrategy(existingSame), duplicate: true };
     }
 
-    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId) : null;
+    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId, cleanEnv) : null;
     const iterationRound = parent ? parent.iterationRound + 1 : 1;
 
     const existingVersions = this.db
-      .prepare("SELECT version FROM strategies WHERE game_variant = ? AND lower(name) = lower(?)")
-      .all(gameVariant, cleanName) as Array<{ version: string }>;
+      .prepare("SELECT version FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?)")
+      .all(cleanEnv, gameVariant, cleanName) as Array<{ version: string }>;
     const version = nextUniqueVersion(new Set(existingVersions.map((r) => String(r.version))));
 
     const id = `strat-${crypto.randomUUID().slice(0, 8)}`;
@@ -495,14 +660,16 @@ export class ArenaDatabase {
     const cleanParentId = parent ? parent.id : null;
     const cleanTourId = input.basedOnTournamentId?.trim() || null;
     const cleanIterNotes = (input.iterationNotes || "").trim();
+    const telemetryJson = input.telemetry ? JSON.stringify(input.telemetry) : null;
 
     this.db
       .prepare(
-        `INSERT INTO strategies (id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
+        `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, telemetry_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
       )
       .run(
         id,
+        cleanEnv,
         gameVariant,
         cleanName,
         cleanModel,
@@ -518,12 +685,14 @@ export class ArenaDatabase {
         input.code,
         input.validation.codeHash,
         JSON.stringify(input.validation),
+        telemetryJson,
         createdAt
       );
 
     return {
       record: {
         id,
+        envId: cleanEnv,
         gameVariant,
         name: cleanName,
         model: cleanModel,
@@ -540,10 +709,19 @@ export class ArenaDatabase {
         codeHash: input.validation.codeHash,
         isBuiltin: false,
         validation: input.validation,
+        telemetry: input.telemetry ?? null,
         createdAt
       },
       duplicate: false
     };
+  }
+
+  updateStrategyTelemetry(id: string, telemetry: StrategyTelemetry): StrategyRecord | null {
+    const existing = this.getStrategy(id);
+    if (!existing) return null;
+    const merged: StrategyTelemetry = { ...(existing.telemetry || {}), ...telemetry };
+    this.db.prepare("UPDATE strategies SET telemetry_json = ? WHERE id = ?").run(JSON.stringify(merged), id);
+    return this.getStrategy(id);
   }
 
   updateStrategyMetadata(
@@ -555,9 +733,10 @@ export class ArenaDatabase {
       agentHarness?: string;
       description?: string;
       iterationNotes?: string;
-    }
+    },
+    envId?: string
   ): { record: StrategyRecord | null; error?: string } {
-    const existing = this.getStrategy(id);
+    const existing = this.getStrategy(id, envId);
     if (!existing) return { record: null, error: "Strategy not found." };
     if (existing.isBuiltin) {
       return { record: null, error: "Built-in benchmark strategies cannot be modified." };
@@ -588,23 +767,25 @@ export class ArenaDatabase {
     return { record: this.getStrategy(id) };
   }
 
-  deleteStrategy(id: string): { deleted: boolean; reason?: string } {
-    const rec = this.getStrategy(id);
+  deleteStrategy(id: string, envId?: string): { deleted: boolean; reason?: string } {
+    const rec = this.getStrategy(id, envId);
     if (!rec) return { deleted: false, reason: "Strategy not found." };
     if (rec.isBuiltin) return { deleted: false, reason: "Built-in benchmark strategies cannot be deleted." };
     this.db.prepare("DELETE FROM strategies WHERE id = ?").run(id);
     return { deleted: true };
   }
 
-  // ---- Matches & Tournaments ----
+  // ---- Matches & Tournaments (Strictly Env-Scoped) ----
 
   saveMatch(input: {
+    envId?: string;
     gameVariant?: GameVariant;
     tournamentId?: string | null;
     mode: string;
     replay: MatchReplay;
     durationMs: number;
   }): MatchSummary {
+    const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant =
       input.gameVariant === "tactical-fog" || input.replay.variant === "tactical-fog"
         ? "tactical-fog"
@@ -618,11 +799,12 @@ export class ArenaDatabase {
     const storedReplay = compactReplayForStorage(input.replay);
     this.db
       .prepare(
-        `INSERT INTO matches (id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO matches (id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
+        cleanEnv,
         gameVariant,
         input.tournamentId ?? null,
         input.replay.seed,
@@ -639,6 +821,7 @@ export class ArenaDatabase {
 
     return {
       id,
+      envId: cleanEnv,
       gameVariant,
       tournamentId: input.tournamentId ?? null,
       seed: input.replay.seed,
@@ -653,56 +836,68 @@ export class ArenaDatabase {
     };
   }
 
-  listMatches(limit = 50, variant?: GameVariant): MatchSummary[] {
+  listMatches(limit = 50, variant?: GameVariant, envId: string = ENV_ID_PUBLIC): MatchSummary[] {
+    const cleanEnv = normalizeEnvId(envId);
     const rows = variant
       ? (this.db
           .prepare(
-            `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches WHERE game_variant = ? ORDER BY created_at DESC LIMIT ?`
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+             FROM matches WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
           )
-          .all(variant, limit) as Array<Record<string, unknown>>)
+          .all(cleanEnv, variant, limit) as Array<Record<string, unknown>>)
       : (this.db
           .prepare(
-            `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches ORDER BY created_at DESC LIMIT ?`
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+             FROM matches WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`
           )
-          .all(limit) as Array<Record<string, unknown>>);
+          .all(cleanEnv, limit) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  listMatchesByTournament(tournamentId: string): MatchSummary[] {
-    const rows = this.db
-      .prepare(
-        `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-         FROM matches WHERE tournament_id = ? ORDER BY created_at ASC`
-      )
-      .all(tournamentId) as Array<Record<string, unknown>>;
+  listMatchesByTournament(tournamentId: string, envId?: string): MatchSummary[] {
+    const rows = envId
+      ? (this.db
+          .prepare(
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+             FROM matches WHERE tournament_id = ? AND env_id = ? ORDER BY created_at ASC`
+          )
+          .all(tournamentId, normalizeEnvId(envId)) as Array<Record<string, unknown>>)
+      : (this.db
+          .prepare(
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+             FROM matches WHERE tournament_id = ? ORDER BY created_at ASC`
+          )
+          .all(tournamentId) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
   listMatchesForStrategy(
     strategyId: string,
     tournamentId?: string,
-    limit = 200
+    limit = 200,
+    envId?: string
   ): Array<{ summary: MatchSummary; replay: MatchReplay }> {
     const likePattern = `%"strategyId":"${strategyId}"%`;
-    const rows = tournamentId
-      ? (this.db
-          .prepare(
-            `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
-             FROM matches
-             WHERE tournament_id = ? AND participants_json LIKE ?
-             ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(tournamentId, likePattern, limit) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare(
-            `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
-             FROM matches
-             WHERE participants_json LIKE ?
-             ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(likePattern, limit) as Array<Record<string, unknown>>);
+    const where: string[] = ["participants_json LIKE ?"];
+    const params: Array<string | number> = [likePattern];
+    if (envId) {
+      where.push("env_id = ?");
+      params.push(normalizeEnvId(envId));
+    }
+    if (tournamentId) {
+      where.push("tournament_id = ?");
+      params.push(tournamentId);
+    }
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+         FROM matches
+         WHERE ${where.join(" AND ")}
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(...params) as Array<Record<string, unknown>>;
 
     return rows.map((row) => ({
       summary: this.mapMatchSummary(row),
@@ -710,54 +905,60 @@ export class ArenaDatabase {
     }));
   }
 
-  listAllMatchesForRatings(variant?: GameVariant): MatchSummary[] {
+  listAllMatchesForRatings(variant?: GameVariant, envId: string = ENV_ID_PUBLIC): MatchSummary[] {
+    const cleanEnv = normalizeEnvId(envId);
     const rows = variant
       ? (this.db
           .prepare(
-            `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches WHERE game_variant = ? ORDER BY created_at DESC LIMIT ?`
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+             FROM matches WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
           )
-          .all(variant, limitSafe(2000)) as Array<Record<string, unknown>>)
+          .all(cleanEnv, variant, limitSafe(2000)) as Array<Record<string, unknown>>)
       : (this.db
           .prepare(
-            `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches ORDER BY created_at DESC LIMIT ?`
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+             FROM matches WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`
           )
-          .all(limitSafe(2000)) as Array<Record<string, unknown>>);
+          .all(cleanEnv, limitSafe(2000)) as Array<Record<string, unknown>>);
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  getMatch(id: string): { summary: MatchSummary; replay: MatchReplay } | null {
+  getMatch(id: string, envId?: string): { summary: MatchSummary; replay: MatchReplay } | null {
     const row = this.db
       .prepare(
-        `SELECT id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
          FROM matches WHERE id = ?`
       )
       .get(id) as Record<string, unknown> | undefined;
     if (!row) return null;
+    const summary = this.mapMatchSummary(row);
+    if (envId && summary.envId !== normalizeEnvId(envId)) return null;
     return {
-      summary: this.mapMatchSummary(row),
+      summary,
       replay: JSON.parse(String(row.replay_json)) as MatchReplay
     };
   }
 
   saveTournament(summary: TournamentSummary): void {
+    const cleanEnv = normalizeEnvId(summary.envId);
+    const normalized: TournamentSummary = { ...summary, envId: cleanEnv };
     this.db
       .prepare(
-        `INSERT INTO tournaments (id, game_variant, name, mode, strategy_ids_json, seeds_json, swap_seats, status, summary_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tournaments (id, env_id, game_variant, name, mode, strategy_ids_json, seeds_json, swap_seats, status, summary_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
-        summary.id,
-        summary.gameVariant || "classic",
-        summary.name,
-        summary.mode,
-        JSON.stringify(summary.strategyIds),
-        JSON.stringify(summary.seeds),
-        summary.swapSeats ? 1 : 0,
-        summary.status,
-        JSON.stringify(summary),
-        summary.createdAt
+        normalized.id,
+        cleanEnv,
+        normalized.gameVariant || "classic",
+        normalized.name,
+        normalized.mode,
+        JSON.stringify(normalized.strategyIds),
+        JSON.stringify(normalized.seeds),
+        normalized.swapSeats ? 1 : 0,
+        normalized.status,
+        JSON.stringify(normalized),
+        normalized.createdAt
       );
   }
 
@@ -767,27 +968,170 @@ export class ArenaDatabase {
       .run(summary.status, JSON.stringify(summary), summary.id);
   }
 
-  listTournaments(limit = 25, variant?: GameVariant): TournamentSummary[] {
+  listTournaments(limit = 25, variant?: GameVariant, envId: string = ENV_ID_PUBLIC): TournamentSummary[] {
+    const cleanEnv = normalizeEnvId(envId);
     const rows = variant
       ? (this.db
-          .prepare("SELECT summary_json FROM tournaments WHERE game_variant = ? ORDER BY created_at DESC LIMIT ?")
-          .all(variant, limit) as Array<{ summary_json: string }>)
+          .prepare(
+            "SELECT summary_json FROM tournaments WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?"
+          )
+          .all(cleanEnv, variant, limit) as Array<{ summary_json: string }>)
       : (this.db
-          .prepare("SELECT summary_json FROM tournaments ORDER BY created_at DESC LIMIT ?")
-          .all(limit) as Array<{ summary_json: string }>);
+          .prepare("SELECT summary_json FROM tournaments WHERE env_id = ? ORDER BY created_at DESC LIMIT ?")
+          .all(cleanEnv, limit) as Array<{ summary_json: string }>);
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
-  getTournament(id: string): TournamentSummary | null {
+  getTournament(id: string, envId?: string): TournamentSummary | null {
     const row = this.db
-      .prepare("SELECT summary_json FROM tournaments WHERE id = ?")
-      .get(id) as { summary_json: string } | undefined;
-    return row ? this.normalizeTournament(JSON.parse(row.summary_json) as TournamentSummary) : null;
+      .prepare("SELECT env_id, summary_json FROM tournaments WHERE id = ?")
+      .get(id) as { env_id: string; summary_json: string } | undefined;
+    if (!row) return null;
+    if (envId && row.env_id !== normalizeEnvId(envId)) return null;
+    return this.normalizeTournament({
+      ...(JSON.parse(row.summary_json) as TournamentSummary),
+      envId: row.env_id
+    });
+  }
+
+  // ---- Automated Evaluation Experiments ----
+
+  createEvalExperiment(input: {
+    name: string;
+    gameVariant: GameVariant;
+    totalRounds: number;
+    seedCount: number;
+    swapSeats: boolean;
+    concurrency: number;
+    timeoutSec: number;
+    maxTotalCostUsd: number;
+    competitors: EvalCompetitorSpec[];
+  }): EvalExperimentRecord {
+    const env = this.createEnvironment({ label: input.name, blindMode: true });
+    const id = `eval-${crypto.randomUUID().slice(0, 8)}`;
+    const now = new Date().toISOString();
+
+    const rounds: EvalRoundSummary[] = [];
+    for (let r = 1; r <= input.totalRounds; r++) {
+      rounds.push({
+        round: r,
+        status: "pending",
+        tournamentId: null,
+        tournamentName: null,
+        startedAt: null,
+        finishedAt: null,
+        tasks: input.competitors.map((c) => ({
+          round: r,
+          competitorKey: c.key,
+          cli: c.cli,
+          model: c.model,
+          reasoningEffort: c.reasoningEffort || "high",
+          strategyName: `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}-R${r}`.slice(0, 48),
+          status: "queued",
+          strategyId: null,
+          parentStrategyId: null,
+          startedAt: null,
+          finishedAt: null,
+          durationSec: null,
+          costUsd: null,
+          inputTokens: null,
+          outputTokens: null,
+          cacheHitRate: null,
+          effortsObserved: [],
+          summary: "",
+          error: null
+        }))
+      });
+    }
+
+    const record: EvalExperimentRecord = {
+      id,
+      envId: env.id,
+      gameVariant: input.gameVariant,
+      name: input.name.trim() || `Auto Eval ${env.id.slice(0, 8)}`,
+      status: "queued",
+      totalRounds: input.totalRounds,
+      currentRound: 1,
+      seedCount: input.seedCount,
+      swapSeats: input.swapSeats,
+      concurrency: input.concurrency,
+      timeoutSec: input.timeoutSec,
+      maxTotalCostUsd: input.maxTotalCostUsd,
+      competitors: input.competitors,
+      rounds,
+      totalCostUsd: 0,
+      runnerId: null,
+      errorMessage: null,
+      createdAt: now,
+      updatedAt: now
+    };
+
+    this.db
+      .prepare(
+        `INSERT INTO eval_experiments (id, env_id, game_variant, name, status, config_json, state_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        record.id,
+        record.envId,
+        record.gameVariant,
+        record.name,
+        record.status,
+        JSON.stringify({
+          totalRounds: record.totalRounds,
+          seedCount: record.seedCount,
+          swapSeats: record.swapSeats,
+          concurrency: record.concurrency,
+          timeoutSec: record.timeoutSec,
+          maxTotalCostUsd: record.maxTotalCostUsd,
+          competitors: record.competitors
+        }),
+        JSON.stringify(record),
+        now,
+        now
+      );
+
+    return record;
+  }
+
+  getEvalExperiment(id: string): EvalExperimentRecord | null {
+    const row = this.db
+      .prepare("SELECT state_json FROM eval_experiments WHERE id = ?")
+      .get(id) as { state_json: string } | undefined;
+    return row ? (JSON.parse(row.state_json) as EvalExperimentRecord) : null;
+  }
+
+  getEvalExperimentByEnv(envId: string): EvalExperimentRecord | null {
+    const row = this.db
+      .prepare("SELECT state_json FROM eval_experiments WHERE env_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(normalizeEnvId(envId)) as { state_json: string } | undefined;
+    return row ? (JSON.parse(row.state_json) as EvalExperimentRecord) : null;
+  }
+
+  claimNextQueuedEvalExperiment(runnerId: string): EvalExperimentRecord | null {
+    const row = this.db
+      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
+      .get() as { state_json: string } | undefined;
+    if (!row) return null;
+    const exp = JSON.parse(row.state_json) as EvalExperimentRecord;
+    exp.status = "running";
+    exp.runnerId = runnerId;
+    exp.updatedAt = new Date().toISOString();
+    this.saveEvalExperiment(exp);
+    return exp;
+  }
+
+  saveEvalExperiment(exp: EvalExperimentRecord): void {
+    exp.updatedAt = new Date().toISOString();
+    this.db
+      .prepare("UPDATE eval_experiments SET status = ?, state_json = ?, updated_at = ? WHERE id = ?")
+      .run(exp.status, JSON.stringify(exp), exp.updatedAt, exp.id);
   }
 
   private normalizeTournament(t: TournamentSummary): TournamentSummary {
     return {
       ...t,
+      envId: normalizeEnvId(t.envId),
       gameVariant: t.gameVariant === "tactical-fog" ? "tactical-fog" : "classic",
       completedMatches: typeof t.completedMatches === "number" ? t.completedMatches : t.totalMatches,
       computeTarget: t.computeTarget || "local",
@@ -803,6 +1147,7 @@ export class ArenaDatabase {
 
   private mapPrompt(r: Record<string, unknown>): PromptRecord {
     return {
+      envId: normalizeEnvId(String(r.env_id || ENV_ID_PUBLIC)),
       version: String(r.version),
       gameVariant: String(r.game_variant) === "tactical-fog" ? "tactical-fog" : "classic",
       kind: String(r.kind) === "iterate" ? "iterate" : "initial",
@@ -819,6 +1164,7 @@ export class ArenaDatabase {
   private mapStrategy(r: Record<string, unknown>): StrategyRecord {
     return {
       id: String(r.id),
+      envId: normalizeEnvId(String(r.env_id || ENV_ID_PUBLIC)),
       gameVariant: String(r.game_variant) === "tactical-fog" ? "tactical-fog" : "classic",
       name: String(r.name),
       model: String(r.model || "unknown"),
@@ -835,6 +1181,7 @@ export class ArenaDatabase {
       codeHash: String(r.code_hash),
       isBuiltin: Boolean(r.is_builtin),
       validation: JSON.parse(String(r.validation_json)) as ValidationReport,
+      telemetry: r.telemetry_json ? (JSON.parse(String(r.telemetry_json)) as StrategyTelemetry) : null,
       createdAt: String(r.created_at)
     };
   }
@@ -842,6 +1189,7 @@ export class ArenaDatabase {
   private mapMatchSummary(r: Record<string, unknown>): MatchSummary {
     return {
       id: String(r.id),
+      envId: normalizeEnvId(String(r.env_id || ENV_ID_PUBLIC)),
       gameVariant: String(r.game_variant) === "tactical-fog" ? "tactical-fog" : "classic",
       tournamentId: r.tournament_id ? String(r.tournament_id) : null,
       seed: Number(r.seed),
@@ -855,6 +1203,30 @@ export class ArenaDatabase {
       createdAt: String(r.created_at)
     };
   }
+}
+
+function formatHarnessTag(cli: string): string {
+  switch (cli) {
+    case "claude":
+      return "Claude";
+    case "codex":
+      return "Codex";
+    case "copilot":
+      return "Copilot";
+    case "pi":
+      return "Pi";
+    default:
+      return cli;
+  }
+}
+
+function formatModelTag(model: string): string {
+  const clean = model.replace(/^github-copilot\//, "").replace(/^router-maestro\//, "");
+  return clean
+    .split(/[-_]/)
+    .map((p) => (p ? p[0].toUpperCase() + p.slice(1) : ""))
+    .join("")
+    .slice(0, 22);
 }
 
 function limitSafe(n: number): number {

@@ -1,9 +1,10 @@
 import type { GameVariant } from "../../src/shared/types";
-import { isGameVariant, parseGameVariant } from "../../src/shared/variants";
+import { ENV_ID_PUBLIC, isGameVariant, isValidEnvId, parseGameVariant } from "../../src/shared/variants";
 
-export type TabKey = "arena" | "submit" | "tournament" | "leaderboard" | "prompts";
+export type TabKey = "arena" | "submit" | "tournament" | "leaderboard" | "prompts" | "eval";
 
 export interface AppRoute {
+  envId: string;
   tab: TabKey;
   variant: GameVariant;
   path: string;
@@ -16,12 +17,23 @@ export interface AppRoute {
 }
 
 /**
- * Builds a canonical path-scoped URL under `/games/:variant/...`.
- * Every internal link in the app MUST use this helper so game variants can never leak.
+ * Builds a canonical env-first path: `/env/:envId/games/:variant/:subPath`
+ * (or `/env/:envId/eval` for the Auto Eval dashboard).
  */
-export function gamePath(variant: GameVariant, subPath = "arena"): string {
+export function envGamePath(envId: string, variant: GameVariant, subPath = "arena"): string {
   const cleanSub = subPath.replace(/^\/+/, "");
-  return cleanSub ? `/games/${variant}/${cleanSub}` : `/games/${variant}/arena`;
+  if (cleanSub === "eval") {
+    return `/env/${envId}/eval`;
+  }
+  return cleanSub ? `/env/${envId}/games/${variant}/${cleanSub}` : `/env/${envId}/games/${variant}/arena`;
+}
+
+/**
+ * Backward-compatible helper that reads current envId from URL pathname.
+ */
+export function gamePath(variant: GameVariant, subPath = "arena", envId?: string): string {
+  const resolvedEnv = envId || parseRoute(window.location.pathname, window.location.search).envId;
+  return envGamePath(resolvedEnv, variant, subPath);
 }
 
 export function tabToSegment(tab: TabKey): string {
@@ -36,6 +48,8 @@ export function tabToSegment(tab: TabKey): string {
       return "leaderboard";
     case "prompts":
       return "prompts";
+    case "eval":
+      return "eval";
   }
 }
 
@@ -43,21 +57,64 @@ export function parseRoute(pathname: string, search: string): AppRoute {
   const clean = pathname.replace(/\/+$/, "") || "/";
   const params = new URLSearchParams(search);
 
-  // 1. Canonical path-scoped URL: /games/:variant/...
+  // 1. Canonical env-first URL: /env/:envId/eval OR /env/:envId/games/:variant/...
+  const envEvalMatch = clean.match(/^\/env\/([^/]+)\/eval$/);
+  if (envEvalMatch && isValidEnvId(envEvalMatch[1].toLowerCase())) {
+    return {
+      envId: envEvalMatch[1].toLowerCase(),
+      tab: "eval",
+      variant: parseGameVariant(params.get("variant")),
+      path: clean,
+      isLegacyPath: false
+    };
+  }
+
+  const envGameMatch = clean.match(/^\/env\/([^/]+)\/games\/([^/]+)(?:\/(.*))?$/);
+  if (envGameMatch && isValidEnvId(envGameMatch[1].toLowerCase()) && isGameVariant(envGameMatch[2])) {
+    const envId = envGameMatch[1].toLowerCase();
+    const variant: GameVariant = envGameMatch[2];
+    const rest = (envGameMatch[3] || "").replace(/\/+$/, "");
+    return parseSubRoute(envId, variant, rest, clean, params, false);
+  }
+
+  const envBareMatch = clean.match(/^\/env\/([^/]+)$/);
+  if (envBareMatch && isValidEnvId(envBareMatch[1].toLowerCase())) {
+    return {
+      envId: envBareMatch[1].toLowerCase(),
+      tab: "arena",
+      variant: "tactical-fog",
+      path: clean,
+      isLegacyPath: true
+    };
+  }
+
+  // 2. Legacy `/games/:variant/...` -> auto-canonicalize under env=public
   const gameMatch = clean.match(/^\/games\/([^/]+)(?:\/(.*))?$/);
   if (gameMatch && isGameVariant(gameMatch[1])) {
     const variant: GameVariant = gameMatch[1];
     const rest = (gameMatch[2] || "").replace(/\/+$/, "");
-    return parseSubRoute(variant, rest, clean, params, false);
+    return parseSubRoute(ENV_ID_PUBLIC, variant, rest, clean, params, true);
   }
 
-  // 2. Legacy URLs (/, /arena, /matches/:id, /tournaments/:id, /submit, /leaderboard, /prompts)
+  // 3. Legacy root `/eval` -> `/env/public/eval`
+  if (clean === "/eval") {
+    return {
+      envId: ENV_ID_PUBLIC,
+      tab: "eval",
+      variant: parseGameVariant(params.get("variant")),
+      path: clean,
+      isLegacyPath: true
+    };
+  }
+
+  // 4. Legacy bare paths (/, /arena, /matches/:id, /tournaments/:id, /submit, /leaderboard, /prompts)
   const fallbackVariant = parseGameVariant(params.get("variant"));
   const rest = clean.replace(/^\/+/, "");
-  return parseSubRoute(fallbackVariant, rest, clean, params, true);
+  return parseSubRoute(ENV_ID_PUBLIC, fallbackVariant, rest, clean, params, true);
 }
 
 function parseSubRoute(
+  envId: string,
   variant: GameVariant,
   rest: string,
   fullPath: string,
@@ -66,10 +123,11 @@ function parseSubRoute(
 ): AppRoute {
   if (rest.startsWith("matches/")) {
     const matchId = decodeURIComponent(rest.slice("matches/".length));
-    return { tab: "arena", variant, path: fullPath, isLegacyPath, matchId };
+    return { envId, tab: "arena", variant, path: fullPath, isLegacyPath, matchId };
   }
   if (rest === "submit") {
     return {
+      envId,
       tab: "submit",
       variant,
       path: fullPath,
@@ -78,15 +136,16 @@ function parseSubRoute(
     };
   }
   if (rest === "tournaments") {
-    return { tab: "tournament", variant, path: fullPath, isLegacyPath };
+    return { envId, tab: "tournament", variant, path: fullPath, isLegacyPath };
   }
   if (rest.startsWith("tournaments/")) {
     const tournamentId = decodeURIComponent(rest.slice("tournaments/".length));
-    return { tab: "tournament", variant, path: fullPath, isLegacyPath, tournamentId };
+    return { envId, tab: "tournament", variant, path: fullPath, isLegacyPath, tournamentId };
   }
   if (rest === "leaderboard") {
     const r = params.get("round");
     return {
+      envId,
       tab: "leaderboard",
       variant,
       path: fullPath,
@@ -96,9 +155,9 @@ function parseSubRoute(
     };
   }
   if (rest === "prompts") {
-    return { tab: "prompts", variant, path: fullPath, isLegacyPath };
+    return { envId, tab: "prompts", variant, path: fullPath, isLegacyPath };
   }
-  return { tab: "arena", variant, path: fullPath, isLegacyPath };
+  return { envId, tab: "arena", variant, path: fullPath, isLegacyPath };
 }
 
 export function navigateTo(url: string): void {

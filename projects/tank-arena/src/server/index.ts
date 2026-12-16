@@ -3,13 +3,24 @@ import path from "node:path";
 import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
-import Fastify, { type FastifyReply, type FastifyRequest } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
-import type { GameVariant, MatchReplay, PromptKind, StrategyRecord } from "../shared/types.js";
+import type {
+  EvalCli,
+  EvalCompetitorSpec,
+  EvalExperimentRecord,
+  GameVariant,
+  MatchReplay,
+  PromptKind,
+  StrategyRecord,
+  StrategyTelemetry
+} from "../shared/types.js";
 import {
+  ENV_ID_PUBLIC,
   GAME_VARIANT_LIST,
   getGameVariantMeta,
   isGameVariant,
+  isValidEnvId,
   parseGameVariant
 } from "../shared/variants.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
@@ -34,10 +45,6 @@ function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
 }
 
-/**
- * Sends JSON with automatic gzip compression when the client advertises gzip support
- * and the payload is large (turns 3MB Tactical Fog replays into ~95KB over the wire).
- */
 function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
   const jsonStr = JSON.stringify(payload);
   const acceptEncoding = String(req.headers["accept-encoding"] || "");
@@ -69,6 +76,16 @@ function resolveBaseUrl(req: FastifyRequest): string {
   return "https://tank.ai.jingtao.fun";
 }
 
+interface EvalRunnerHeartbeat {
+  runnerId: string;
+  hostname: string;
+  models: string[];
+  clis: string[];
+  busy: boolean;
+  activeEvalId: string | null;
+  lastSeenMs: number;
+}
+
 export async function createServer(dbPath = DB_PATH, coordinatorOpts?: CoordinatorOptions) {
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
@@ -76,23 +93,56 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   coordinator.recoverInterruptedJobs();
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
+  const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
+
   const verifyWorkerAuth = (req: FastifyRequest): boolean => {
     if (!workerToken) return true;
     const auth = req.headers.authorization || "";
     return auth === `Bearer ${workerToken}`;
   };
 
+  const verifyEvalTriggerAuth = (req: FastifyRequest): boolean => {
+    if (verifyWorkerAuth(req) && workerToken && req.headers.authorization === `Bearer ${workerToken}`) {
+      return true;
+    }
+    if (!evalTriggerPasscode) return true;
+    const supplied = String(req.headers["x-eval-passcode"] || "").trim();
+    return supplied === evalTriggerPasscode;
+  };
+
+  let evalRunnerState: EvalRunnerHeartbeat | null = null;
+  const RUNNER_TTL_MS = 30_000;
+
   const app = Fastify({
     logger: process.env.NODE_ENV !== "test",
     bodyLimit: 8 * 1024 * 1024
   });
 
+  // Helper: validate envId & confirm environment exists
+  const resolveEnvOr404 = (rawEnvId: string | undefined, reply: FastifyReply): string | null => {
+    if (!rawEnvId) return ENV_ID_PUBLIC;
+    const lower = rawEnvId.trim().toLowerCase();
+    if (!isValidEnvId(lower)) {
+      reply.code(404).send({ error: "Invalid environment ID." });
+      return null;
+    }
+    const env = db.getEnvironment(lower);
+    if (!env) {
+      reply.code(404).send({ error: "Environment not found." });
+      return null;
+    }
+    return env.id;
+  };
+
+  // ---- Health & Global Registries ----
+
   app.get("/api/health", async () => {
-    const activeInitial = db.getActivePrompt("initial", "classic");
-    const activeIterate = db.getActivePrompt("iterate", "classic");
+    const activeInitial = db.getActivePrompt("initial", "classic", ENV_ID_PUBLIC);
+    const activeIterate = db.getActivePrompt("iterate", "classic", ENV_ID_PUBLIC);
     const compute = coordinator.getComputeStatus();
-    const classicCount = db.listStrategies({ gameVariant: "classic" }).length;
-    const tacticalCount = db.listStrategies({ gameVariant: "tactical-fog" }).length;
+    const classicCount = db.listStrategies({ envId: ENV_ID_PUBLIC, gameVariant: "classic" }).length;
+    const tacticalCount = db.listStrategies({ envId: ENV_ID_PUBLIC, gameVariant: "tactical-fog" }).length;
+    const evalRunnerOnline = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
     return {
       status: "ok",
       strategies: classicCount,
@@ -101,236 +151,279 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       activePromptVersion: activeInitial.version,
       activeIteratePromptVersion: activeIterate.version,
       remoteComputeOnline: compute.remoteOnline,
+      evalRunnerOnline,
       heavyThreshold: compute.heavyThreshold,
       timestamp: new Date().toISOString()
     };
   });
 
-  // Authoritative registry of available game variants & path-scoped agent guides
   app.get("/api/games", async () => ({
     variants: GAME_VARIANT_LIST
   }));
 
-  app.get<{ Params: { variant: string } }>("/api/games/:variant/llms.txt", async (req, reply) => {
-    if (!isGameVariant(req.params.variant)) {
-      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-    }
-    const active = db.getActivePrompt("initial", req.params.variant);
-    const rendered = renderPromptContent(active.content, resolveBaseUrl(req), active.version);
-    return reply.type("text/plain; charset=utf-8").send(rendered);
-  });
+  // ---- Environment Metadata & Creation ----
 
-  app.get<{ Params: { variant: string } }>("/api/games/:variant/llms-iterate.txt", async (req, reply) => {
-    if (!isGameVariant(req.params.variant)) {
-      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-    }
-    const active = db.getActivePrompt("iterate", req.params.variant);
-    const rendered = renderPromptContent(active.content, resolveBaseUrl(req), active.version);
-    return reply.type("text/plain; charset=utf-8").send(rendered);
-  });
-
-  // Agent-friendly plain-text prompt entry points (initial & iterative)
-  app.get<{ Querystring: { mode?: string } }>("/llms.txt", async (req, reply) => {
-    const kind: PromptKind = req.query.mode === "iterate" ? "iterate" : "initial";
-    const active = db.getActivePrompt(kind);
+  app.post<{ Body: { label?: string; blindMode?: boolean } }>("/api/env", async (req, reply) => {
+    const env = db.createEnvironment({
+      label: req.body?.label,
+      blindMode: req.body?.blindMode ?? true
+    });
     const baseUrl = resolveBaseUrl(req);
-    const rendered = renderPromptContent(active.content, baseUrl, active.version);
-    return reply.type("text/plain; charset=utf-8").send(rendered);
+    return reply.code(201).send({
+      environment: env,
+      urls: {
+        classic: `${baseUrl}/env/${env.id}/games/classic/arena`,
+        tacticalFog: `${baseUrl}/env/${env.id}/games/tactical-fog/arena`
+      }
+    });
   });
 
-  app.get("/llms-iterate.txt", async (req, reply) => {
-    const active = db.getActivePrompt("iterate", "classic");
-    const baseUrl = resolveBaseUrl(req);
-    const rendered = renderPromptContent(active.content, baseUrl, active.version);
-    return reply.type("text/plain; charset=utf-8").send(rendered);
+  app.get<{ Params: { envId: string } }>("/api/env/:envId", async (req, reply) => {
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const env = db.getEnvironment(envId)!;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    return { environment: env, experiment };
   });
 
-  app.get("/llms-tactical.txt", async (req, reply) => {
-    const active = db.getActivePrompt("initial", "tactical-fog");
-    const baseUrl = resolveBaseUrl(req);
-    const rendered = renderPromptContent(active.content, baseUrl, active.version);
-    return reply.type("text/plain; charset=utf-8").send(rendered);
-  });
+  // ---- Register unified Env-Scoped APIs under BOTH `/api/env/:envId` AND legacy `/api` (env=public) ----
 
-  app.get("/llms-tactical-iterate.txt", async (req, reply) => {
-    const active = db.getActivePrompt("iterate", "tactical-fog");
-    const baseUrl = resolveBaseUrl(req);
-    const rendered = renderPromptContent(active.content, baseUrl, active.version);
-    return reply.type("text/plain; charset=utf-8").send(rendered);
-  });
-
-  app.get<{ Querystring: { variant?: string } }>("/api/spec", async (req) => {
-    const variant = parseVariant(req.query.variant);
-    const active = db.getActivePrompt("initial", variant);
-    const activeIterate = db.getActivePrompt("iterate", variant);
-    const baseUrl = resolveBaseUrl(req);
-    const isTactical = variant === "tactical-fog";
-    return {
-      version: "v1",
-      gameVariant: variant,
-      versionFormat: "YYYYMMDD-HHMMSS",
-      activePromptVersion: active.version,
-      activeIteratePromptVersion: activeIterate.version,
-      llmsTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical.txt" : "llms.txt"}`,
-      llmsIterateTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical-iterate.txt" : "llms-iterate.txt"}`,
-      bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
-      requiredFunction: isTactical
-        ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
-        : "function decide(state, memory) -> { drive, turn, fire }",
-      optionalFunction: "function init(meta, memory) -> void",
-      limits: {
-        maxCodeBytes: 65536,
-        avgTickMs: isTactical ? 12 : 8,
-        peakTickMs: isTactical ? 30 : 25,
-        maxStrikes: 3
-      },
-      rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
-      starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
-      aiPrompt: renderPromptContent(active.content, baseUrl, active.version)
+  function registerEnvScopedRoutes(prefix: string, fixedEnvId?: string) {
+    const getEnv = (req: FastifyRequest, reply: FastifyReply): string | null => {
+      if (fixedEnvId) return fixedEnvId;
+      const p = req.params as { envId?: string };
+      return resolveEnvOr404(p.envId, reply);
     };
-  });
 
-  // ---- Prompt Version Registry ----
+    // Env-scoped variant guides
+    app.get(`${prefix}/games/:variant/llms.txt`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      const active = db.getActivePrompt("initial", variant, envId);
+      const rendered = renderPromptContent(active.content, resolveBaseUrl(req), active.version, envId);
+      return reply.type("text/plain; charset=utf-8").send(rendered);
+    });
 
-  app.get<{ Querystring: { kind?: string; variant?: string } }>("/api/prompts", async (req) => {
-    const baseUrl = resolveBaseUrl(req);
-    const variant = parseVariant(req.query.variant);
-    const isTactical = variant === "tactical-fog";
-    const kindFilter: PromptKind | undefined =
-      req.query.kind === "initial" || req.query.kind === "iterate" ? req.query.kind : undefined;
-    const prompts = db.listPrompts(kindFilter, variant);
-    const activeInitial = db.getActivePrompt("initial", variant);
-    const activeIterate = db.getActivePrompt("iterate", variant);
-    return {
-      gameVariant: variant,
-      activeVersion: activeInitial.version,
-      activeInitialVersion: activeInitial.version,
-      activeIterateVersion: activeIterate.version,
-      llmsTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical.txt" : "llms.txt"}`,
-      llmsIterateTxtUrl: `${baseUrl}/${isTactical ? "llms-tactical-iterate.txt" : "llms-iterate.txt"}`,
-      bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
-      prompts
-    };
-  });
+    app.get(`${prefix}/games/:variant/llms-iterate.txt`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      const active = db.getActivePrompt("iterate", variant, envId);
+      const rendered = renderPromptContent(active.content, resolveBaseUrl(req), active.version, envId);
+      return reply.type("text/plain; charset=utf-8").send(rendered);
+    });
 
-  app.get<{ Querystring: { format?: string; kind?: string; variant?: string } }>(
-    "/api/prompts/latest",
-    async (req, reply) => {
-      const variant = parseVariant(req.query.variant);
-      const isTactical = variant === "tactical-fog";
-      const kind: PromptKind = req.query.kind === "iterate" ? "iterate" : "initial";
-      const active = db.getActivePrompt(kind, variant);
+    // Spec (both /games/:variant/spec and legacy /spec?variant=)
+    const handleSpec = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const meta = getGameVariantMeta(variant);
+      const active = db.getActivePrompt("initial", variant, envId);
+      const activeIterate = db.getActivePrompt("iterate", variant, envId);
       const baseUrl = resolveBaseUrl(req);
-      const renderedContent = renderPromptContent(active.content, baseUrl, active.version);
-      if (req.query.format === "text") {
+      const isTactical = variant === "tactical-fog";
+      return {
+        version: "v1",
+        envId,
+        blindMode: db.isBlindEnvironment(envId),
+        gameVariant: variant,
+        versionFormat: "YYYYMMDD-HHMMSS",
+        activePromptVersion: active.version,
+        activeIteratePromptVersion: activeIterate.version,
+        llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms.txt`,
+        llmsIterateTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms-iterate.txt`,
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId),
+        requiredFunction: isTactical
+          ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
+          : "function decide(state, memory) -> { drive, turn, fire }",
+        optionalFunction: "function init(meta, memory) -> void",
+        limits: meta.limits,
+        rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
+        starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
+        aiPrompt: renderPromptContent(active.content, baseUrl, active.version, envId)
+      };
+    };
+
+    app.get(`${prefix}/games/:variant/spec`, async (req, reply) => {
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      return handleSpec(req, reply, variant);
+    });
+
+    app.get(`${prefix}/spec`, async (req, reply) => {
+      const q = req.query as { variant?: string };
+      return handleSpec(req, reply, parseVariant(q.variant));
+    });
+
+    // Prompts
+    const handleListPrompts = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const baseUrl = resolveBaseUrl(req);
+      const q = req.query as { kind?: string };
+      const kindFilter: PromptKind | undefined =
+        q.kind === "initial" || q.kind === "iterate" ? q.kind : undefined;
+      const prompts = db.listPrompts(kindFilter, variant, envId);
+      const activeInitial = db.getActivePrompt("initial", variant, envId);
+      const activeIterate = db.getActivePrompt("iterate", variant, envId);
+      return {
+        envId,
+        gameVariant: variant,
+        activeVersion: activeInitial.version,
+        activeInitialVersion: activeInitial.version,
+        activeIterateVersion: activeIterate.version,
+        llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms.txt`,
+        llmsIterateTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms-iterate.txt`,
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId),
+        prompts
+      };
+    };
+
+    app.get(`${prefix}/games/:variant/prompts`, async (req, reply) => {
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      return handleListPrompts(req, reply, variant);
+    });
+
+    app.get(`${prefix}/prompts`, async (req, reply) => {
+      const q = req.query as { variant?: string };
+      return handleListPrompts(req, reply, parseVariant(q.variant));
+    });
+
+    app.get(`${prefix}/prompts/latest`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const q = req.query as { format?: string; kind?: string; variant?: string };
+      const variant = parseVariant(q.variant);
+      const kind: PromptKind = q.kind === "iterate" ? "iterate" : "initial";
+      const active = db.getActivePrompt(kind, variant, envId);
+      const baseUrl = resolveBaseUrl(req);
+      const renderedContent = renderPromptContent(active.content, baseUrl, active.version, envId);
+      if (q.format === "text") {
         return reply.type("text/plain; charset=utf-8").send(renderedContent);
       }
-      const llmsPath = isTactical
-        ? kind === "iterate"
-          ? "llms-tactical-iterate.txt"
-          : "llms-tactical.txt"
-        : kind === "iterate"
-          ? "llms-iterate.txt"
-          : "llms.txt";
       return {
         prompt: active,
         renderedContent,
-        llmsTxtUrl: `${baseUrl}/${llmsPath}`,
-        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant)
+        llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/${kind === "iterate" ? "llms-iterate.txt" : "llms.txt"}`,
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId)
       };
-    }
-  );
+    });
 
-  app.get<{ Params: { version: string }; Querystring: { format?: string } }>(
-    "/api/prompts/:version",
-    async (req, reply) => {
-      const found = db.getPrompt(req.params.version);
-      if (!found) return reply.code(404).send({ error: `Prompt version not found: ${req.params.version}` });
-      const baseUrl = resolveBaseUrl(req);
-      const renderedContent = renderPromptContent(found.content, baseUrl, found.version);
-      if (req.query.format === "text") {
+    app.get(`${prefix}/prompts/:version`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const version = (req.params as { version: string }).version;
+      const q = req.query as { format?: string };
+      const found = db.getPrompt(version, envId);
+      if (!found) return reply.code(404).send({ error: `Prompt version not found: ${version}` });
+      const renderedContent = renderPromptContent(found.content, resolveBaseUrl(req), found.version, envId);
+      if (q.format === "text") {
         return reply.type("text/plain; charset=utf-8").send(renderedContent);
       }
       return { prompt: found, renderedContent };
-    }
-  );
-
-  app.post<{
-    Body: {
-      gameVariant?: GameVariant;
-      kind?: PromptKind;
-      title?: string;
-      changelog?: string;
-      content?: string;
-      activate?: boolean;
-    };
-  }>("/api/prompts", async (req, reply) => {
-    const gameVariant = parseVariant(req.body?.gameVariant);
-    const kind: PromptKind = req.body?.kind === "iterate" ? "iterate" : "initial";
-    const title = (req.body?.title || "").trim();
-    const changelog = (req.body?.changelog || "").trim();
-    const content = typeof req.body?.content === "string" ? req.body.content.trim() : "";
-
-    if (!title || title.length > 100) {
-      return reply.code(400).send({ error: "Prompt title is required (1-100 characters)." });
-    }
-    if (!content || content.length < 40) {
-      return reply.code(400).send({ error: "Prompt content must be at least 40 characters." });
-    }
-
-    const prompt = db.createPrompt({
-      gameVariant,
-      kind,
-      title,
-      changelog: changelog || "Prompt update",
-      content,
-      activate: req.body?.activate !== false
     });
-    return reply.code(201).send({ prompt });
-  });
 
-  app.post<{ Params: { version: string } }>("/api/prompts/:version/activate", async (req, reply) => {
-    const prompt = db.activatePrompt(req.params.version);
-    if (!prompt) return reply.code(404).send({ error: `Prompt version not found: ${req.params.version}` });
-    return { prompt };
-  });
-
-  // ---- Strategies: Validate, Sparring, CRUD ----
-
-  app.get<{
-    Querystring: { variant?: string; promptVersion?: string; model?: string; includeCode?: string };
-  }>("/api/strategies", async (req) => {
-    const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
-    const variant = req.query.variant ? parseVariant(req.query.variant) : "classic";
-    const rows = db.listStrategies({
-      gameVariant: variant,
-      promptVersion: req.query.promptVersion?.trim() || undefined,
-      model: req.query.model?.trim() || undefined
-    });
-    const strategies = includeCode ? rows : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
-    return { strategies };
-  });
-
-  app.get<{ Params: { id: string }; Querystring: { includeCode?: string } }>(
-    "/api/strategies/:id",
-    async (req, reply) => {
-      const strategy = db.getStrategy(req.params.id);
-      if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
-      const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
-      return {
-        strategy: strategy.isBuiltin || includeCode ? strategy : { ...strategy, code: "" }
+    app.post(`${prefix}/prompts`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const body = (req.body || {}) as {
+        gameVariant?: GameVariant;
+        kind?: PromptKind;
+        title?: string;
+        changelog?: string;
+        content?: string;
+        activate?: boolean;
       };
-    }
-  );
+      const gameVariant = parseVariant(body.gameVariant);
+      const kind: PromptKind = body.kind === "iterate" ? "iterate" : "initial";
+      const title = (body.title || "").trim();
+      const changelog = (body.changelog || "").trim();
+      const content = typeof body.content === "string" ? body.content.trim() : "";
 
-  app.get<{ Params: { id: string }; Querystring: { tournamentId?: string } }>(
-    "/api/strategies/:id/analysis",
-    async (req, reply) => {
-      const strategy = db.getStrategy(req.params.id);
+      if (!title || title.length > 100) {
+        return reply.code(400).send({ error: "Prompt title is required (1-100 characters)." });
+      }
+      if (!content || content.length < 40) {
+        return reply.code(400).send({ error: "Prompt content must be at least 40 characters." });
+      }
+
+      const prompt = db.createPrompt({
+        envId,
+        gameVariant,
+        kind,
+        title,
+        changelog: changelog || "Prompt update",
+        content,
+        activate: body.activate !== false
+      });
+      return reply.code(201).send({ prompt });
+    });
+
+    app.post(`${prefix}/prompts/:version/activate`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const version = (req.params as { version: string }).version;
+      const prompt = db.activatePrompt(version, envId);
+      if (!prompt) return reply.code(404).send({ error: `Prompt version not found: ${version}` });
+      return { prompt };
+    });
+
+    // Strategies (with strict blindMode source protection!)
+    const handleListStrategies = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const q = req.query as { promptVersion?: string; model?: string; includeCode?: string };
+      const blind = db.isBlindEnvironment(envId);
+      const includeCode = !blind && (q.includeCode === "1" || q.includeCode === "true");
+      const rows = db.listStrategies({
+        envId,
+        gameVariant: variant,
+        promptVersion: q.promptVersion?.trim() || undefined,
+        model: q.model?.trim() || undefined
+      });
+      const strategies = includeCode ? rows : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
+      return { strategies };
+    };
+
+    app.get(`${prefix}/games/:variant/strategies`, async (req, reply) => {
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      return handleListStrategies(req, reply, variant);
+    });
+
+    app.get(`${prefix}/strategies`, async (req, reply) => {
+      const q = req.query as { variant?: string };
+      return handleListStrategies(req, reply, parseVariant(q.variant));
+    });
+
+    app.get(`${prefix}/strategies/:id`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const id = (req.params as { id: string }).id;
+      const q = req.query as { includeCode?: string };
+      const strategy = db.getStrategy(id, envId);
+      if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
+      const blind = db.isBlindEnvironment(envId);
+      const allowCode = strategy.isBuiltin || (!blind && (q.includeCode === "1" || q.includeCode === "true"));
+      return {
+        strategy: allowCode ? strategy : { ...strategy, code: "" }
+      };
+    });
+
+    app.get(`${prefix}/strategies/:id/analysis`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const id = (req.params as { id: string }).id;
+      const q = req.query as { tournamentId?: string };
+      const strategy = db.getStrategy(id, envId);
       if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
       const baseUrl = resolveBaseUrl(req);
-      const tournamentId = req.query.tournamentId?.trim() || undefined;
-      const tournamentRecord = tournamentId ? db.getTournament(tournamentId) : null;
+      const tournamentId = q.tournamentId?.trim() || undefined;
+      const tournamentRecord = tournamentId ? db.getTournament(tournamentId, envId) : null;
       const analysis = buildStrategyAnalysis(db, strategy, baseUrl, tournamentId);
       return {
         analysis,
@@ -338,6 +431,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           baseUrl,
           {
             id: strategy.id,
+            envId,
             gameVariant: strategy.gameVariant,
             name: strategy.name,
             version: strategy.version,
@@ -356,461 +450,646 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
               : null
         )
       };
-    }
-  );
+    });
 
-  app.post<{ Body: { code?: string; gameVariant?: GameVariant } }>(
-    "/api/strategies/validate",
-    async (req, reply) => {
-      const code = typeof req.body?.code === "string" ? req.body.code : "";
-      const variant = parseVariant(req.body?.gameVariant);
+    app.post(`${prefix}/strategies/validate`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const body = (req.body || {}) as { code?: string; gameVariant?: GameVariant };
+      const code = typeof body.code === "string" ? body.code : "";
+      const variant = parseVariant(body.gameVariant);
       const report =
         variant === "tactical-fog"
           ? await validateTacticalStrategyCode(code)
           : await validateStrategyCode(code);
       return reply.code(200).send({ report });
-    }
-  );
-
-  app.post<{
-    Body: {
-      gameVariant?: GameVariant;
-      code?: string;
-      opponentIds?: string[];
-      seeds?: number[];
-      swapSeats?: boolean;
-      maxTicks?: number;
-    };
-  }>("/api/strategies/sparring", async (req, reply) => {
-    const code = typeof req.body?.code === "string" ? req.body.code : "";
-    const variant = parseVariant(req.body?.gameVariant);
-
-    const defaultOpps = getGameVariantMeta(variant).defaultSparringOpponents;
-
-    const requestedIds =
-      Array.isArray(req.body?.opponentIds) && req.body.opponentIds.length > 0
-        ? req.body.opponentIds.slice(0, 4)
-        : defaultOpps;
-
-    const opponents: StrategyRecord[] = [];
-    for (const id of requestedIds) {
-      const s = db.getStrategy(id);
-      if (!s) return reply.code(404).send({ error: `Opponent strategy not found: ${id}` });
-      if (s.gameVariant !== variant) {
-        return reply.code(400).send({
-          error: `Opponent strategy '${s.name}' belongs to variant '${s.gameVariant}', not '${variant}'.`
-        });
-      }
-      opponents.push(s);
-    }
-
-    const res = await runSparring(code, opponents, {
-      variant,
-      seeds: Array.isArray(req.body?.seeds) ? req.body.seeds : undefined,
-      swapSeats: req.body?.swapSeats,
-      maxTicks: req.body?.maxTicks
     });
 
-    if (!res.ok) {
-      return reply.code(422).send({
-        error: "Strategy failed validation before sparring.",
-        report: res.validation
-      });
-    }
+    app.post(`${prefix}/strategies/sparring`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const body = (req.body || {}) as {
+        gameVariant?: GameVariant;
+        code?: string;
+        opponentIds?: string[];
+        seeds?: number[];
+        swapSeats?: boolean;
+        maxTicks?: number;
+      };
+      const code = typeof body.code === "string" ? body.code : "";
+      const variant = parseVariant(body.gameVariant);
+      const defaultOpps = getGameVariantMeta(variant).defaultSparringOpponents;
+      const requestedIds =
+        Array.isArray(body.opponentIds) && body.opponentIds.length > 0
+          ? body.opponentIds.slice(0, 4)
+          : defaultOpps;
 
-    return reply.code(200).send({ report: res.report });
+      const opponents: StrategyRecord[] = [];
+      for (const id of requestedIds) {
+        const s = db.getStrategy(id, envId);
+        if (!s) return reply.code(404).send({ error: `Opponent strategy not found in this environment: ${id}` });
+        if (s.gameVariant !== variant) {
+          return reply.code(400).send({
+            error: `Opponent strategy '${s.name}' belongs to variant '${s.gameVariant}', not '${variant}'.`
+          });
+        }
+        opponents.push(s);
+      }
+
+      const res = await runSparring(code, opponents, {
+        variant,
+        seeds: Array.isArray(body.seeds) ? body.seeds : undefined,
+        swapSeats: body.swapSeats,
+        maxTicks: body.maxTicks
+      });
+
+      if (!res.ok) {
+        return reply.code(422).send({
+          error: "Strategy failed validation before sparring.",
+          report: res.validation
+        });
+      }
+
+      return reply.code(200).send({ report: res.report });
+    });
+
+    app.post(`${prefix}/strategies`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const body = (req.body || {}) as {
+        gameVariant?: GameVariant;
+        name?: string;
+        model?: string;
+        author?: string;
+        agentHarness?: string;
+        promptVersion?: string;
+        parentStrategyId?: string;
+        basedOnTournamentId?: string;
+        iterationNotes?: string;
+        description?: string;
+        code?: string;
+        telemetry?: StrategyTelemetry;
+      };
+
+      const gameVariant = parseVariant(body.gameVariant);
+      const name = (body.name || "").trim();
+      const model = (body.model || "").trim();
+      const author = (body.author || "Anonymous").trim();
+      const agentHarness = (body.agentHarness || "api").trim();
+      const promptVersion = (body.promptVersion || "").trim();
+      const parentStrategyId = (body.parentStrategyId || "").trim() || null;
+      const basedOnTournamentId = (body.basedOnTournamentId || "").trim() || null;
+      const iterationNotes = (body.iterationNotes || "").trim();
+      const description = (body.description || "").trim();
+      const code = typeof body.code === "string" ? body.code : "";
+
+      if (!name || name.length > 48) {
+        return reply.code(400).send({ error: "Strategy name is required (1-48 characters)." });
+      }
+      if (!model || model.length > 64) {
+        return reply
+          .code(400)
+          .send({ error: "Field 'model' is required (e.g. 'gemini-4-neon', 'gpt-6.3-astra', or 'human')." });
+      }
+      if (!promptVersion) {
+        return reply.code(400).send({
+          error:
+            "Field 'promptVersion' is required (use the active YYYYMMDD-HHMMSS version from llms.txt, or 'manual')."
+        });
+      }
+      if (promptVersion !== "manual" && !db.getPrompt(promptVersion, envId)) {
+        return reply.code(400).send({
+          error: `Unknown promptVersion '${promptVersion}' in environment '${envId}'.`
+        });
+      }
+      if (parentStrategyId) {
+        const parent = db.getStrategy(parentStrategyId, envId);
+        if (!parent) {
+          return reply.code(400).send({
+            error: `Unknown parentStrategyId '${parentStrategyId}' in environment '${envId}'.`
+          });
+        }
+        if (parent.gameVariant !== gameVariant) {
+          return reply.code(400).send({
+            error: `Parent strategy '${parent.name}' belongs to '${parent.gameVariant}', cannot iterate under '${gameVariant}'.`
+          });
+        }
+      }
+
+      const report =
+        gameVariant === "tactical-fog"
+          ? await validateTacticalStrategyCode(code)
+          : await validateStrategyCode(code);
+      if (!report.valid) {
+        return reply.code(422).send({
+          error: "Strategy failed unified interface validation.",
+          report
+        });
+      }
+
+      const { record, duplicate } = db.createStrategy({
+        envId,
+        gameVariant,
+        name,
+        model,
+        author,
+        agentHarness,
+        promptVersion,
+        parentStrategyId,
+        basedOnTournamentId,
+        iterationNotes,
+        description,
+        code,
+        validation: report,
+        telemetry: body.telemetry ?? null
+      });
+
+      const baseUrl = resolveBaseUrl(req);
+      const blind = db.isBlindEnvironment(envId);
+      return reply.code(duplicate ? 200 : 201).send({
+        strategy: blind ? { ...record, code: "" } : record,
+        duplicate,
+        report,
+        receipt: {
+          id: record.id,
+          envId: record.envId,
+          gameVariant: record.gameVariant,
+          name: record.name,
+          version: record.version,
+          iterationRound: record.iterationRound,
+          parentStrategyId: record.parentStrategyId,
+          basedOnTournamentId: record.basedOnTournamentId,
+          model: record.model,
+          author: record.author,
+          agentHarness: record.agentHarness,
+          promptVersion: record.promptVersion,
+          avgTickMs: report.metrics.avgTickMs,
+          maxTickMs: report.metrics.maxTickMs,
+          viewUrl: `${baseUrl}/env/${record.envId}/games/${record.gameVariant}/submit?strategy=${record.id}`
+        }
+      });
+    });
+
+    app.patch(`${prefix}/strategies/:id`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const id = (req.params as { id: string }).id;
+      const body = (req.body || {}) as {
+        name?: string;
+        model?: string;
+        author?: string;
+        agentHarness?: string;
+        description?: string;
+        iterationNotes?: string;
+      };
+      const res = db.updateStrategyMetadata(id, body, envId);
+      if (!res.record) {
+        return reply.code(res.error?.includes("not found") ? 404 : 400).send({ error: res.error });
+      }
+      const blind = db.isBlindEnvironment(envId);
+      return { strategy: blind ? { ...res.record, code: "" } : res.record };
+    });
+
+    app.delete(`${prefix}/strategies/:id`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const id = (req.params as { id: string }).id;
+      const res = db.deleteStrategy(id, envId);
+      if (!res.deleted) {
+        return reply.code(400).send({ error: res.reason || "Cannot delete strategy." });
+      }
+      return { ok: true };
+    });
+
+    // Matches
+    app.post(`${prefix}/matches`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const body = (req.body || {}) as { strategyIds?: string[]; seed?: number; maxTicks?: number };
+      const ids = Array.isArray(body.strategyIds) ? body.strategyIds : [];
+      if (ids.length < 2 || ids.length > 4) {
+        return reply.code(400).send({ error: "Select between 2 and 4 strategies for a match." });
+      }
+
+      const strategies: StrategyRecord[] = [];
+      for (const id of ids) {
+        const s = db.getStrategy(id, envId);
+        if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
+        strategies.push(s);
+      }
+
+      const variant = strategies[0].gameVariant;
+      if (strategies.some((s) => s.gameVariant !== variant)) {
+        return reply.code(400).send({ error: "All strategies in a match must belong to the same game variant." });
+      }
+      if (variant === "tactical-fog" && strategies.length !== 2) {
+        return reply.code(400).send({ error: "Tactical Fog 2v2 matches require exactly 2 squad strategies." });
+      }
+
+      const seed =
+        typeof body.seed === "number" && Number.isFinite(body.seed)
+          ? Math.floor(Math.abs(body.seed)) % 1000000
+          : Math.floor(Math.random() * 900000) + 1000;
+      const maxTicks =
+        typeof body.maxTicks === "number" && body.maxTicks >= 100 && body.maxTicks <= 4800
+          ? Math.floor(body.maxTicks)
+          : variant === "tactical-fog"
+            ? TACTICAL_RULES.maxTicks
+            : DEFAULT_RULES.maxTicks;
+
+      const { replay, durationMs } = await runMatch(strategies, seed, maxTicks);
+      const mode = variant === "tactical-fog" ? "2v2-fog" : strategies.length === 2 ? "1v1" : `ffa-${strategies.length}`;
+      const summary = db.saveMatch({ envId, gameVariant: variant, mode, replay, durationMs });
+
+      return reply.code(201).send({ summary, replay });
+    });
+
+    app.get(`${prefix}/games/:variant/matches`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      const q = req.query as { limit?: string };
+      const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
+      return { matches: db.listMatches(limit, variant, envId) };
+    });
+
+    app.get(`${prefix}/matches`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const q = req.query as { limit?: string; variant?: string };
+      const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
+      const variant = q.variant ? parseVariant(q.variant) : undefined;
+      return { matches: db.listMatches(limit, variant, envId) };
+    });
+
+    app.get(`${prefix}/matches/:id`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const id = (req.params as { id: string }).id;
+      const q = req.query as { compact?: string };
+      // For legacy /api/matches/:id (fixedEnvId === 'public'), allow loading public matches only;
+      // private env matches MUST be fetched via /api/env/:envId/matches/:id!
+      const found = db.getMatch(id, envId);
+      if (!found) return reply.code(404).send({ error: "Match not found." });
+      const wantCompact = q.compact === "1" || q.compact === "true";
+      const replay = wantCompact ? found.replay : hydrateMatchReplay(found.replay);
+      return sendJsonCompressed(req, reply, { summary: found.summary, replay });
+    });
+
+    // Tournaments
+    app.post(`${prefix}/tournaments`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const body = (req.body || {}) as {
+        name?: string;
+        strategyIds?: string[];
+        mode?: "1v1" | "ffa";
+        seedCount?: number;
+        baseSeed?: number;
+        swapSeats?: boolean;
+      };
+      const rawIds = Array.isArray(body.strategyIds) ? Array.from(new Set(body.strategyIds)) : [];
+      const mode = body.mode === "ffa" ? "ffa" : "1v1";
+      if (rawIds.length < 2 || rawIds.length > 8) {
+        return reply.code(400).send({ error: "Select between 2 and 8 unique strategies." });
+      }
+      if (mode === "ffa" && rawIds.length > 4) {
+        return reply.code(400).send({ error: "Free-for-all mode supports up to 4 strategies per map." });
+      }
+
+      const strategies: StrategyRecord[] = [];
+      for (const id of rawIds) {
+        const s = db.getStrategy(id, envId);
+        if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
+        strategies.push(s);
+      }
+
+      const variant = strategies[0].gameVariant;
+      if (strategies.some((s) => s.gameVariant !== variant)) {
+        return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
+      }
+      const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
+
+      const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
+      const baseSeed =
+        typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
+          ? Math.floor(Math.abs(body.baseSeed)) % 1000000
+          : Math.floor(Math.random() * 50000) + 1000;
+      const swapSeats = body.swapSeats !== false;
+
+      const seeds: number[] = [];
+      for (let k = 0; k < seedCount; k++) {
+        seeds.push(baseSeed + k * 17);
+      }
+
+      const tournamentId = `tour-${crypto.randomUUID().slice(0, 8)}`;
+      const summary = coordinator.enqueueTournament({
+        id: tournamentId,
+        envId,
+        gameVariant: variant,
+        name: (body.name || "").trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`,
+        mode: effectiveMode,
+        strategies,
+        seeds,
+        swapSeats
+      });
+
+      return reply.code(202).send({ tournament: summary, matches: [] });
+    });
+
+    app.get(`${prefix}/games/:variant/tournaments`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      return { tournaments: db.listTournaments(25, variant, envId) };
+    });
+
+    app.get(`${prefix}/tournaments`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const q = req.query as { variant?: string };
+      const variant = q.variant ? parseVariant(q.variant) : undefined;
+      return { tournaments: db.listTournaments(25, variant, envId) };
+    });
+
+    app.get(`${prefix}/tournaments/:id`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const id = (req.params as { id: string }).id;
+      const t = db.getTournament(id, envId);
+      if (!t) return reply.code(404).send({ error: "Tournament not found." });
+      const matches = db.listMatchesByTournament(t.id, envId);
+      return { tournament: t, matches };
+    });
+
+    // Leaderboard
+    const handleLeaderboard = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const q = req.query as { promptVersion?: string; round?: string };
+      const allStrategies = db.listStrategies({ envId, gameVariant: variant });
+      const allMatches = db.listAllMatchesForRatings(variant, envId);
+      const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
+      const filterPv = q.promptVersion?.trim() || "";
+      const filterRound = q.round?.trim() || "all";
+
+      let standings = fullStandings;
+      if (filterPv) {
+        standings = standings.filter((r) => r.promptVersion === filterPv || r.isBuiltin);
+      }
+      if (filterRound === "initial") {
+        standings = standings.filter((r) => r.iterationRound <= 1 || r.isBuiltin);
+      } else if (filterRound === "iterated") {
+        standings = standings.filter((r) => r.iterationRound >= 2 || r.isBuiltin);
+      }
+
+      const availablePromptVersions = Array.from(
+        new Set(allStrategies.map((s) => s.promptVersion).filter((v) => v && v !== "builtin"))
+      ).sort((a, b) => b.localeCompare(a));
+
+      return {
+        envId,
+        gameVariant: variant,
+        standings,
+        matrix,
+        totalMatches: allMatches.length,
+        promptVersion: filterPv || null,
+        round: filterRound,
+        availablePromptVersions
+      };
+    };
+
+    app.get(`${prefix}/games/:variant/leaderboard`, async (req, reply) => {
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      return handleLeaderboard(req, reply, variant);
+    });
+
+    app.get(`${prefix}/leaderboard`, async (req, reply) => {
+      const q = req.query as { variant?: string };
+      return handleLeaderboard(req, reply, parseVariant(q.variant));
+    });
+  }
+
+  // Canonical environment-first namespace + backward-compatible public aliases
+  registerEnvScopedRoutes("/api/env/:envId");
+  registerEnvScopedRoutes("/api", ENV_ID_PUBLIC);
+
+  // Legacy root plain-text llms guides (always public env)
+  app.get<{ Querystring: { mode?: string } }>("/llms.txt", async (req, reply) => {
+    const kind: PromptKind = req.query.mode === "iterate" ? "iterate" : "initial";
+    const active = db.getActivePrompt(kind, "classic", ENV_ID_PUBLIC);
+    return reply
+      .type("text/plain; charset=utf-8")
+      .send(renderPromptContent(active.content, resolveBaseUrl(req), active.version, ENV_ID_PUBLIC));
+  });
+
+  app.get("/llms-iterate.txt", async (req, reply) => {
+    const active = db.getActivePrompt("iterate", "classic", ENV_ID_PUBLIC);
+    return reply
+      .type("text/plain; charset=utf-8")
+      .send(renderPromptContent(active.content, resolveBaseUrl(req), active.version, ENV_ID_PUBLIC));
+  });
+
+  app.get("/llms-tactical.txt", async (req, reply) => {
+    const active = db.getActivePrompt("initial", "tactical-fog", ENV_ID_PUBLIC);
+    return reply
+      .type("text/plain; charset=utf-8")
+      .send(renderPromptContent(active.content, resolveBaseUrl(req), active.version, ENV_ID_PUBLIC));
+  });
+
+  app.get("/llms-tactical-iterate.txt", async (req, reply) => {
+    const active = db.getActivePrompt("iterate", "tactical-fog", ENV_ID_PUBLIC);
+    return reply
+      .type("text/plain; charset=utf-8")
+      .send(renderPromptContent(active.content, resolveBaseUrl(req), active.version, ENV_ID_PUBLIC));
+  });
+
+  // ---- Automated Evaluation Experiments API (Web Trigger + Host Eval Runner) ----
+
+  app.get("/api/eval/runner/status", async () => {
+    const online = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
+    return {
+      online,
+      passcodeRequired: Boolean(evalTriggerPasscode),
+      runner: evalRunnerState
+        ? {
+            runnerId: evalRunnerState.runnerId,
+            hostname: evalRunnerState.hostname,
+            models: evalRunnerState.models,
+            clis: evalRunnerState.clis,
+            busy: evalRunnerState.busy,
+            activeEvalId: evalRunnerState.activeEvalId,
+            lastSeenAt: new Date(evalRunnerState.lastSeenMs).toISOString()
+          }
+        : null
+    };
   });
 
   app.post<{
     Body: {
-      gameVariant?: GameVariant;
-      name?: string;
-      model?: string;
-      author?: string;
-      agentHarness?: string;
-      promptVersion?: string;
-      parentStrategyId?: string;
-      basedOnTournamentId?: string;
-      iterationNotes?: string;
-      description?: string;
-      code?: string;
+      runnerId?: string;
+      hostname?: string;
+      models?: string[];
+      clis?: string[];
+      busy?: boolean;
+      activeEvalId?: string | null;
     };
-  }>("/api/strategies", async (req, reply) => {
-    const gameVariant = parseVariant(req.body?.gameVariant);
-    const name = (req.body?.name || "").trim();
-    const model = (req.body?.model || "").trim();
-    const author = (req.body?.author || "Anonymous").trim();
-    const agentHarness = (req.body?.agentHarness || "api").trim();
-    const promptVersion = (req.body?.promptVersion || "").trim();
-    const parentStrategyId = (req.body?.parentStrategyId || "").trim() || null;
-    const basedOnTournamentId = (req.body?.basedOnTournamentId || "").trim() || null;
-    const iterationNotes = (req.body?.iterationNotes || "").trim();
-    const description = (req.body?.description || "").trim();
-    const code = typeof req.body?.code === "string" ? req.body.code : "";
-
-    if (!name || name.length > 48) {
-      return reply.code(400).send({ error: "Strategy name is required (1-48 characters)." });
-    }
-    if (!model || model.length > 64) {
-      return reply
-        .code(400)
-        .send({ error: "Field 'model' is required (e.g. 'claude-opus-4-6', 'gpt-5.4', or 'human')." });
-    }
-    if (!promptVersion) {
-      return reply.code(400).send({
-        error:
-          "Field 'promptVersion' is required (use the active YYYYMMDD-HHMMSS version from /api/prompts/latest, or 'manual' for hand-written code)."
-      });
-    }
-    if (promptVersion !== "manual" && !db.getPrompt(promptVersion)) {
-      return reply.code(400).send({
-        error: `Unknown promptVersion '${promptVersion}'. Fetch valid versions from GET /api/prompts or use 'manual'.`
-      });
-    }
-    if (parentStrategyId) {
-      const parent = db.getStrategy(parentStrategyId);
-      if (!parent) {
-        return reply.code(400).send({
-          error: `Unknown parentStrategyId '${parentStrategyId}'.`
-        });
-      }
-      if (parent.gameVariant !== gameVariant) {
-        return reply.code(400).send({
-          error: `Parent strategy '${parent.name}' belongs to '${parent.gameVariant}', cannot iterate under '${gameVariant}'.`
-        });
-      }
-    }
-
-    const report =
-      gameVariant === "tactical-fog"
-        ? await validateTacticalStrategyCode(code)
-        : await validateStrategyCode(code);
-    if (!report.valid) {
-      return reply.code(422).send({
-        error: "Strategy failed unified interface validation.",
-        report
-      });
-    }
-
-    const { record, duplicate } = db.createStrategy({
-      gameVariant,
-      name,
-      model,
-      author,
-      agentHarness,
-      promptVersion,
-      parentStrategyId,
-      basedOnTournamentId,
-      iterationNotes,
-      description,
-      code,
-      validation: report
-    });
-
-    const baseUrl = resolveBaseUrl(req);
-    return reply.code(duplicate ? 200 : 201).send({
-      strategy: record,
-      duplicate,
-      report,
-      receipt: {
-        id: record.id,
-        gameVariant: record.gameVariant,
-        name: record.name,
-        version: record.version,
-        iterationRound: record.iterationRound,
-        parentStrategyId: record.parentStrategyId,
-        basedOnTournamentId: record.basedOnTournamentId,
-        model: record.model,
-        author: record.author,
-        agentHarness: record.agentHarness,
-        promptVersion: record.promptVersion,
-        avgTickMs: report.metrics.avgTickMs,
-        maxTickMs: report.metrics.maxTickMs,
-        viewUrl: `${baseUrl}/games/${record.gameVariant}/submit?strategy=${record.id}`
-      }
-    });
-  });
-
-  app.patch<{
-    Params: { id: string };
-    Body: {
-      name?: string;
-      model?: string;
-      author?: string;
-      agentHarness?: string;
-      description?: string;
-      iterationNotes?: string;
+  }>("/api/eval/runner/heartbeat", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    evalRunnerState = {
+      runnerId: (req.body?.runnerId || "ailearn-eval-runner").trim(),
+      hostname: (req.body?.hostname || "ailearn").trim(),
+      models: Array.isArray(req.body?.models) ? req.body.models : [],
+      clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi"],
+      busy: Boolean(req.body?.busy),
+      activeEvalId: req.body?.activeEvalId ?? null,
+      lastSeenMs: Date.now()
     };
-  }>("/api/strategies/:id", async (req, reply) => {
-    const res = db.updateStrategyMetadata(req.params.id, {
-      name: req.body?.name,
-      model: req.body?.model,
-      author: req.body?.author,
-      agentHarness: req.body?.agentHarness,
-      description: req.body?.description,
-      iterationNotes: req.body?.iterationNotes
-    });
-    if (!res.record) {
-      return reply.code(res.error?.includes("not found") ? 404 : 400).send({ error: res.error });
-    }
-    return { strategy: res.record };
-  });
-
-  app.delete<{ Params: { id: string } }>("/api/strategies/:id", async (req, reply) => {
-    const res = db.deleteStrategy(req.params.id);
-    if (!res.deleted) {
-      return reply.code(400).send({ error: res.reason || "Cannot delete strategy." });
-    }
     return { ok: true };
   });
 
-  // ---- Matches & Tournaments ----
+  app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
+    const experiment = db.claimNextQueuedEvalExperiment(runnerId);
+    return { experiment };
+  });
 
   app.post<{
-    Body: { strategyIds?: string[]; seed?: number; maxTicks?: number };
-  }>("/api/matches", async (req, reply) => {
-    const ids = Array.isArray(req.body?.strategyIds) ? req.body.strategyIds : [];
-    if (ids.length < 2 || ids.length > 4) {
-      return reply.code(400).send({ error: "Select between 2 and 4 strategies for a match." });
+    Params: { id: string };
+    Body: { experiment?: EvalExperimentRecord };
+  }>("/api/eval/runner/:id/state", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const existing = db.getEvalExperiment(req.params.id);
+    if (!existing) return reply.code(404).send({ error: "Experiment not found." });
+    if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
+    const incoming = req.body.experiment;
+    // Preserve cancellation if user cancelled from web UI while runner was mid-step
+    if (existing.status === "cancelled" && incoming.status === "running") {
+      incoming.status = "cancelled";
     }
-
-    const strategies: StrategyRecord[] = [];
-    for (const id of ids) {
-      const s = db.getStrategy(id);
-      if (!s) return reply.code(404).send({ error: `Strategy not found: ${id}` });
-      strategies.push(s);
-    }
-
-    const variant = strategies[0].gameVariant;
-    if (strategies.some((s) => s.gameVariant !== variant)) {
-      return reply.code(400).send({ error: "All strategies in a match must belong to the same game variant." });
-    }
-    if (variant === "tactical-fog" && strategies.length !== 2) {
-      return reply.code(400).send({ error: "Tactical Fog 2v2 matches require exactly 2 squad strategies." });
-    }
-
-    const seed =
-      typeof req.body?.seed === "number" && Number.isFinite(req.body.seed)
-        ? Math.floor(Math.abs(req.body.seed)) % 1000000
-        : Math.floor(Math.random() * 900000) + 1000;
-    const maxTicks =
-      typeof req.body?.maxTicks === "number" && req.body.maxTicks >= 100 && req.body.maxTicks <= 4800
-        ? Math.floor(req.body.maxTicks)
-        : variant === "tactical-fog"
-          ? TACTICAL_RULES.maxTicks
-          : DEFAULT_RULES.maxTicks;
-
-    const { replay, durationMs } = await runMatch(strategies, seed, maxTicks);
-    const mode = variant === "tactical-fog" ? "2v2-fog" : strategies.length === 2 ? "1v1" : `ffa-${strategies.length}`;
-    const summary = db.saveMatch({ gameVariant: variant, mode, replay, durationMs });
-
-    return reply.code(201).send({ summary, replay });
+    db.saveEvalExperiment(incoming);
+    return { ok: true, experiment: incoming };
   });
 
-  app.get<{ Querystring: { limit?: string; variant?: string } }>("/api/matches", async (req) => {
-    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 30));
-    const variant = req.query.variant ? parseVariant(req.query.variant) : undefined;
-    return { matches: db.listMatches(limit, variant) };
+  app.post<{
+    Params: { id: string };
+    Body: { telemetry?: StrategyTelemetry };
+  }>("/api/eval/runner/strategies/:id/telemetry", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (!req.body?.telemetry) return reply.code(400).send({ error: "Missing telemetry payload." });
+    const updated = db.updateStrategyTelemetry(req.params.id, req.body.telemetry);
+    if (!updated) return reply.code(404).send({ error: "Strategy not found." });
+    return { ok: true };
   });
 
-  app.get<{ Params: { id: string }; Querystring: { compact?: string } }>(
-    "/api/matches/:id",
-    async (req, reply) => {
-      const found = db.getMatch(req.params.id);
-      if (!found) return reply.code(404).send({ error: "Match not found." });
-      const wantCompact = req.query.compact === "1" || req.query.compact === "true";
-      const replay = wantCompact ? found.replay : hydrateMatchReplay(found.replay);
-      return sendJsonCompressed(req, reply, { summary: found.summary, replay });
-    }
-  );
-
-  // Path-scoped Game Variant REST aliases (/api/games/:variant/...)
-  app.get<{ Params: { variant: string } }>("/api/games/:variant/spec", async (req, reply) => {
-    if (!isGameVariant(req.params.variant)) {
-      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-    }
-    const variant = req.params.variant;
-    const meta = getGameVariantMeta(variant);
-    const active = db.getActivePrompt("initial", variant);
-    const activeIterate = db.getActivePrompt("iterate", variant);
-    const baseUrl = resolveBaseUrl(req);
-    const isTactical = variant === "tactical-fog";
-    return {
-      version: "v1",
-      gameVariant: variant,
-      versionFormat: "YYYYMMDD-HHMMSS",
-      activePromptVersion: active.version,
-      activeIteratePromptVersion: activeIterate.version,
-      llmsTxtUrl: `${baseUrl}${meta.llmsPath}`,
-      llmsIterateTxtUrl: `${baseUrl}${meta.llmsIteratePath}`,
-      bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
-      requiredFunction: isTactical
-        ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
-        : "function decide(state, memory) -> { drive, turn, fire }",
-      optionalFunction: "function init(meta, memory) -> void",
-      limits: meta.limits,
-      rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
-      starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
-      aiPrompt: renderPromptContent(active.content, baseUrl, active.version)
-    };
-  });
-
-  app.get<{ Params: { variant: string }; Querystring: { kind?: string } }>(
-    "/api/games/:variant/prompts",
-    async (req, reply) => {
-      if (!isGameVariant(req.params.variant)) {
-        return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-      }
-      const variant = req.params.variant;
-      const meta = getGameVariantMeta(variant);
-      const baseUrl = resolveBaseUrl(req);
-      const kindFilter: PromptKind | undefined =
-        req.query.kind === "initial" || req.query.kind === "iterate" ? req.query.kind : undefined;
-      const prompts = db.listPrompts(kindFilter, variant);
-      const activeInitial = db.getActivePrompt("initial", variant);
-      const activeIterate = db.getActivePrompt("iterate", variant);
-      return {
-        gameVariant: variant,
-        activeVersion: activeInitial.version,
-        activeInitialVersion: activeInitial.version,
-        activeIterateVersion: activeIterate.version,
-        llmsTxtUrl: `${baseUrl}${meta.llmsPath}`,
-        llmsIterateTxtUrl: `${baseUrl}${meta.llmsIteratePath}`,
-        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant),
-        prompts
-      };
-    }
-  );
-
-  app.get<{
-    Params: { variant: string };
-    Querystring: { promptVersion?: string; model?: string; includeCode?: string };
-  }>("/api/games/:variant/strategies", async (req, reply) => {
-    if (!isGameVariant(req.params.variant)) {
-      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-    }
-    const includeCode = req.query.includeCode === "1" || req.query.includeCode === "true";
-    const rows = db.listStrategies({
-      gameVariant: req.params.variant,
-      promptVersion: req.query.promptVersion?.trim() || undefined,
-      model: req.query.model?.trim() || undefined
-    });
-    return { strategies: includeCode ? rows : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" })) };
-  });
-
-  app.get<{ Params: { variant: string }; Querystring: { limit?: string } }>(
-    "/api/games/:variant/matches",
-    async (req, reply) => {
-      if (!isGameVariant(req.params.variant)) {
-        return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-      }
-      const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 30));
-      return { matches: db.listMatches(limit, req.params.variant) };
-    }
-  );
-
-  app.get<{ Params: { variant: string } }>("/api/games/:variant/tournaments", async (req, reply) => {
-    if (!isGameVariant(req.params.variant)) {
-      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-    }
-    return { tournaments: db.listTournaments(25, req.params.variant) };
-  });
-
-  app.get<{
-    Params: { variant: string };
-    Querystring: { promptVersion?: string; round?: string };
-  }>("/api/games/:variant/leaderboard", async (req, reply) => {
-    if (!isGameVariant(req.params.variant)) {
-      return reply.code(404).send({ error: `Unknown game variant: ${req.params.variant}` });
-    }
-    const variant = req.params.variant;
-    const allStrategies = db.listStrategies({ gameVariant: variant });
-    const allMatches = db.listAllMatchesForRatings(variant);
-    const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
-    const filterPv = req.query.promptVersion?.trim() || "";
-    const filterRound = req.query.round?.trim() || "all";
-
-    let standings = fullStandings;
-    if (filterPv) {
-      standings = standings.filter((r) => r.promptVersion === filterPv || r.isBuiltin);
-    }
-    if (filterRound === "initial") {
-      standings = standings.filter((r) => r.iterationRound <= 1 || r.isBuiltin);
-    } else if (filterRound === "iterated") {
-      standings = standings.filter((r) => r.iterationRound >= 2 || r.isBuiltin);
-    }
-
-    const availablePromptVersions = Array.from(
-      new Set(allStrategies.map((s) => s.promptVersion).filter((v) => v && v !== "builtin"))
-    ).sort((a, b) => b.localeCompare(a));
-
-    return {
-      gameVariant: variant,
-      standings,
-      matrix,
-      totalMatches: allMatches.length,
-      promptVersion: filterPv || null,
-      round: filterRound,
-      availablePromptVersions
-    };
-  });
-
+  // Web UI Trigger: Create a new 64-hex isolated environment + queue automated multi-round experiment
   app.post<{
     Body: {
       name?: string;
-      strategyIds?: string[];
-      mode?: "1v1" | "ffa";
+      gameVariant?: GameVariant;
+      totalRounds?: number;
       seedCount?: number;
-      baseSeed?: number;
       swapSeats?: boolean;
+      concurrency?: number;
+      timeoutSec?: number;
+      maxTotalCostUsd?: number;
+      competitors?: EvalCompetitorSpec[];
     };
-  }>("/api/tournaments", async (req, reply) => {
-    const rawIds = Array.isArray(req.body?.strategyIds) ? Array.from(new Set(req.body.strategyIds)) : [];
-    const mode = req.body?.mode === "ffa" ? "ffa" : "1v1";
-    if (rawIds.length < 2 || rawIds.length > 8) {
-      return reply.code(400).send({ error: "Select between 2 and 8 unique strategies." });
+  }>("/api/eval/experiments", async (req, reply) => {
+    if (!verifyEvalTriggerAuth(req)) {
+      return reply.code(401).send({ error: "Invalid or missing eval trigger passcode." });
     }
-    if (mode === "ffa" && rawIds.length > 4) {
-      return reply.code(400).send({ error: "Free-for-all mode supports up to 4 strategies per map." });
+    const body = req.body || {};
+    const gameVariant = parseVariant(body.gameVariant);
+    const totalRounds = Math.min(5, Math.max(1, Math.floor(Number(body.totalRounds) || 2)));
+    const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
+    const swapSeats = body.swapSeats !== false;
+    const concurrency = Math.min(4, Math.max(1, Math.floor(Number(body.concurrency) || 2)));
+    const timeoutSec = Math.min(2400, Math.max(180, Math.floor(Number(body.timeoutSec) || 900)));
+    const maxTotalCostUsd = Math.min(100, Math.max(1, Number(body.maxTotalCostUsd) || 20));
+
+    const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi"]);
+    const rawCompetitors = Array.isArray(body.competitors) ? body.competitors : [];
+    const competitors: EvalCompetitorSpec[] = [];
+    const seenKeys = new Set<string>();
+
+    for (let i = 0; i < rawCompetitors.length && competitors.length < 8; i++) {
+      const c = rawCompetitors[i];
+      if (!c || !validClis.has(c.cli) || !c.model || !c.model.trim()) continue;
+      const model = c.model.trim();
+      const effort = (c.reasoningEffort || "high").trim();
+      const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
+      let key = baseKey;
+      let n = 2;
+      while (seenKeys.has(key)) key = `${baseKey}_${n++}`;
+      seenKeys.add(key);
+      competitors.push({
+        key,
+        cli: c.cli,
+        model,
+        reasoningEffort: effort,
+        label: c.label?.trim() || `${c.cli} / ${model}`
+      });
     }
 
-    const strategies: StrategyRecord[] = [];
-    for (const id of rawIds) {
-      const s = db.getStrategy(id);
-      if (!s) return reply.code(404).send({ error: `Strategy not found: ${id}` });
-      strategies.push(s);
+    if (competitors.length < 2) {
+      return reply.code(400).send({ error: "Select at least 2 valid Harness × Model competitors." });
     }
 
-    const variant = strategies[0].gameVariant;
-    if (strategies.some((s) => s.gameVariant !== variant)) {
-      return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
-    }
-    const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
-
-    const seedCount = Math.min(10, Math.max(1, Math.floor(Number(req.body?.seedCount) || 3)));
-    const baseSeed =
-      typeof req.body?.baseSeed === "number" && Number.isFinite(req.body.baseSeed)
-        ? Math.floor(Math.abs(req.body.baseSeed)) % 1000000
-        : Math.floor(Math.random() * 50000) + 1000;
-    const swapSeats = req.body?.swapSeats !== false;
-
-    const seeds: number[] = [];
-    for (let k = 0; k < seedCount; k++) {
-      seeds.push(baseSeed + k * 17);
-    }
-
-    const tournamentId = `tour-${crypto.randomUUID().slice(0, 8)}`;
-    const summary = coordinator.enqueueTournament({
-      id: tournamentId,
-      gameVariant: variant,
-      name: (req.body?.name || "").trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`,
-      mode: effectiveMode,
-      strategies,
-      seeds,
-      swapSeats
+    const experiment = db.createEvalExperiment({
+      name: (body.name || "").trim() || `${gameVariant === "tactical-fog" ? "Tactical Fog" : "Classic"} Auto Eval`,
+      gameVariant,
+      totalRounds,
+      seedCount,
+      swapSeats,
+      concurrency,
+      timeoutSec,
+      maxTotalCostUsd,
+      competitors
     });
 
-    return reply.code(202).send({ tournament: summary, matches: [] });
+    const baseUrl = resolveBaseUrl(req);
+    return reply.code(201).send({
+      experiment,
+      urls: {
+        evalDashboard: `${baseUrl}/env/${experiment.envId}/eval`,
+        arena: `${baseUrl}/env/${experiment.envId}/games/${experiment.gameVariant}/arena`,
+        leaderboard: `${baseUrl}/env/${experiment.envId}/games/${experiment.gameVariant}/leaderboard`
+      }
+    });
+  });
+
+  // View experiment by 64-hex capability envId (no passcode required — 64-hex IS the capability token)
+  app.get<{ Params: { envId: string } }>("/api/env/:envId/eval", async (req, reply) => {
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No automated experiment in this environment." });
+    const tournaments = db.listTournaments(20, experiment.gameVariant, envId);
+    const strategies = db
+      .listStrategies({ envId, gameVariant: experiment.gameVariant })
+      .map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
+    return { experiment, tournaments, strategies };
+  });
+
+  app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/cancel", async (req, reply) => {
+    if (!verifyEvalTriggerAuth(req)) {
+      return reply.code(401).send({ error: "Invalid or missing eval trigger passcode." });
+    }
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No experiment found." });
+    if (experiment.status === "queued" || experiment.status === "running") {
+      experiment.status = "cancelled";
+      experiment.errorMessage = "Cancelled by user.";
+      db.saveEvalExperiment(experiment);
+    }
+    return { ok: true, experiment };
   });
 
   // ---- Elastic Remote Compute Worker API (feng-learn) ----
@@ -882,53 +1161,6 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage);
     if (!tournament) return reply.code(404).send({ error: "Tournament not found." });
     return { ok: true, tournament };
-  });
-
-  app.get<{ Querystring: { variant?: string } }>("/api/tournaments", async (req) => {
-    const variant = req.query.variant ? parseVariant(req.query.variant) : undefined;
-    return { tournaments: db.listTournaments(25, variant) };
-  });
-
-  app.get<{ Params: { id: string } }>("/api/tournaments/:id", async (req, reply) => {
-    const t = db.getTournament(req.params.id);
-    if (!t) return reply.code(404).send({ error: "Tournament not found." });
-    const matches = db.listMatchesByTournament(t.id);
-    return { tournament: t, matches };
-  });
-
-  app.get<{ Querystring: { variant?: string; promptVersion?: string; round?: string } }>(
-    "/api/leaderboard",
-    async (req) => {
-      const variant = parseVariant(req.query.variant);
-      const allStrategies = db.listStrategies({ gameVariant: variant });
-      const allMatches = db.listAllMatchesForRatings(variant);
-      const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
-
-    const filterPv = req.query.promptVersion?.trim() || "";
-    const filterRound = req.query.round?.trim() || "all";
-
-    let standings = fullStandings;
-    if (filterPv) {
-      standings = standings.filter((r) => r.promptVersion === filterPv || r.isBuiltin);
-    }
-    if (filterRound === "initial") {
-      standings = standings.filter((r) => r.iterationRound <= 1 || r.isBuiltin);
-    } else if (filterRound === "iterated") {
-      standings = standings.filter((r) => r.iterationRound >= 2 || r.isBuiltin);
-    }
-
-    const availablePromptVersions = Array.from(
-      new Set(allStrategies.map((s) => s.promptVersion).filter((v) => v && v !== "builtin"))
-    ).sort((a, b) => b.localeCompare(a));
-
-    return {
-      standings,
-      matrix,
-      totalMatches: allMatches.length,
-      promptVersion: filterPv || null,
-      round: filterRound,
-      availablePromptVersions
-    };
   });
 
   // Serve built Vite SPA in production

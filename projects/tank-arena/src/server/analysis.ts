@@ -19,8 +19,9 @@ export function buildStrategyAnalysis(
   tournamentId?: string
 ): StrategyAnalysisReport {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const matches = db.listMatchesForStrategy(strategy.id, tournamentId, 200);
-  const allStrategies = db.listStrategies({ gameVariant: strategy.gameVariant });
+  const envId = strategy.envId || "public";
+  const matches = db.listMatchesForStrategy(strategy.id, tournamentId, 200, envId);
+  const allStrategies = db.listStrategies({ envId, gameVariant: strategy.gameVariant });
   const stratMap = new Map<string, StrategyRecord>();
   for (const s of allStrategies) stratMap.set(s.id, s);
 
@@ -202,8 +203,8 @@ export function buildStrategyAnalysis(
         shotsFired,
         bouncesTriggered,
         avgTickMs: mePart.avgTickMs,
-        replayApiUrl: `${cleanBase}/api/matches/${summary.id}`,
-        replayWebUrl: `${cleanBase}/games/${strategy.gameVariant}/matches/${summary.id}`
+        replayApiUrl: `${cleanBase}/api/env/${envId}/matches/${summary.id}`,
+        replayWebUrl: `${cleanBase}/env/${envId}/games/${strategy.gameVariant}/matches/${summary.id}`
       });
     }
   }
@@ -243,8 +244,8 @@ export function buildStrategyAnalysis(
     }
   }
 
-  // Tournament placements for this strategy (scoped to same gameVariant)
-  const allTournaments = db.listTournaments(30, strategy.gameVariant);
+  // Tournament placements for this strategy (scoped to same envId + gameVariant)
+  const allTournaments = db.listTournaments(30, strategy.gameVariant, envId);
   const tourEntries = [];
   for (const t of allTournaments) {
     const idx = t.standings.findIndex((r) => r.strategyId === strategy.id);
@@ -277,7 +278,7 @@ export function buildStrategyAnalysis(
       iterationNotes: strategy.iterationNotes,
       description: strategy.description
     },
-    code: strategy.code,
+    code: db.isBlindEnvironment(envId) && !strategy.isBuiltin ? "" : strategy.code,
     scope: {
       tournamentId: tournamentId || null,
       matchesAnalyzed: games
