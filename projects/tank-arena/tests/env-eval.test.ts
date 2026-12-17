@@ -113,7 +113,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         maxTotalCostUsd: 15,
         competitors: [
           { key: "pi-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
-          { key: "codex-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" }
+          { key: "codex-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
+          { key: "agy-neon", cli: "antigravity", model: "gemini-4-neon", reasoningEffort: "high" }
         ]
       }
     });
@@ -121,7 +122,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const { experiment, urls } = createRes.json();
     expect(experiment.envId).toMatch(/^[0-9a-f]{64}$/);
     expect(experiment.rounds.length).toBe(2);
-    expect(experiment.rounds[0].tasks.length).toBe(2);
+    expect(experiment.rounds[0].tasks.length).toBe(3);
+    expect(experiment.competitors.some((c: { cli: string }) => c.cli === "antigravity")).toBe(true);
     expect(urls.evalDashboard).toContain(`/env/${experiment.envId}/eval`);
 
     // Host runner claims the queued experiment
@@ -149,5 +151,42 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     });
     expect(cancelRes.statusCode).toBe(200);
     expect(cancelRes.json().experiment.status).toBe("cancelled");
+  });
+
+  it("gates /api/console/:token/* strictly behind EVAL_CONSOLE_TOKEN when configured", async () => {
+    const prevToken = process.env.EVAL_CONSOLE_TOKEN;
+    const validToken = "a".repeat(64);
+    const badToken = "b".repeat(64);
+    process.env.EVAL_CONSOLE_TOKEN = validToken;
+    const gatedApp = await createServer(":memory:");
+    try {
+      const denied = await gatedApp.inject({ method: "GET", url: `/api/console/${badToken}/status` });
+      expect(denied.statusCode).toBe(404);
+
+      const allowed = await gatedApp.inject({ method: "GET", url: `/api/console/${validToken}/status` });
+      expect(allowed.statusCode).toBe(200);
+      expect(Array.isArray(allowed.json().experiments)).toBe(true);
+
+      const created = await gatedApp.inject({
+        method: "POST",
+        url: `/api/console/${validToken}/experiments`,
+        payload: {
+          name: "Console Token Run",
+          gameVariant: "tactical-fog",
+          totalRounds: 1,
+          seedCount: 2,
+          competitors: [
+            { key: "pi-neon", cli: "pi", model: "gemini-4-neon" },
+            { key: "agy-neon", cli: "antigravity", model: "gemini-4-neon" }
+          ]
+        }
+      });
+      expect(created.statusCode).toBe(201);
+      expect(created.json().experiment.competitors[1].cli).toBe("antigravity");
+    } finally {
+      await gatedApp.close();
+      if (prevToken === undefined) delete process.env.EVAL_CONSOLE_TOKEN;
+      else process.env.EVAL_CONSOLE_TOKEN = prevToken;
+    }
   });
 });

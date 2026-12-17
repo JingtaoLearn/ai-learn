@@ -94,20 +94,42 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
+  const evalConsoleToken = (process.env.EVAL_CONSOLE_TOKEN || "").trim().toLowerCase();
+
+  const timingSafeEq = (a: string, b: string): boolean => {
+    if (!a || !b) return false;
+    const ba = Buffer.from(a);
+    const bb = Buffer.from(b);
+    if (ba.length !== bb.length) return false;
+    return crypto.timingSafeEqual(ba, bb);
+  };
 
   const verifyWorkerAuth = (req: FastifyRequest): boolean => {
     if (!workerToken) return true;
     const auth = req.headers.authorization || "";
-    return auth === `Bearer ${workerToken}`;
+    return timingSafeEq(auth, `Bearer ${workerToken}`);
+  };
+
+  const verifyConsoleToken = (rawToken: string | undefined): boolean => {
+    const clean = (rawToken || "").trim().toLowerCase();
+    if (!evalConsoleToken) return false;
+    return timingSafeEq(clean, evalConsoleToken);
   };
 
   const verifyEvalTriggerAuth = (req: FastifyRequest): boolean => {
-    if (verifyWorkerAuth(req) && workerToken && req.headers.authorization === `Bearer ${workerToken}`) {
+    if (workerToken && timingSafeEq(req.headers.authorization || "", `Bearer ${workerToken}`)) {
       return true;
     }
-    if (!evalTriggerPasscode) return true;
-    const supplied = String(req.headers["x-eval-passcode"] || "").trim();
-    return supplied === evalTriggerPasscode;
+    const headerConsole = String(req.headers["x-eval-console-token"] || "").trim().toLowerCase();
+    if (evalConsoleToken && timingSafeEq(headerConsole, evalConsoleToken)) {
+      return true;
+    }
+    if (!evalTriggerPasscode && !evalConsoleToken) return true;
+    if (evalTriggerPasscode) {
+      const supplied = String(req.headers["x-eval-passcode"] || "").trim();
+      if (timingSafeEq(supplied, evalTriggerPasscode)) return true;
+    }
+    return false;
   };
 
   let evalRunnerState: EvalRunnerHeartbeat | null = null;
@@ -913,7 +935,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const online = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
     return {
       online,
-      passcodeRequired: Boolean(evalTriggerPasscode),
+      consoleProtected: Boolean(evalConsoleToken),
+      passcodeRequired: Boolean(evalTriggerPasscode) && !Boolean(evalConsoleToken),
       runner: evalRunnerState
         ? {
             runnerId: evalRunnerState.runnerId,
@@ -926,6 +949,68 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           }
         : null
     };
+  });
+
+  // Private 64-hex Capability Console endpoints (zero passcode needed — URL token IS auth)
+  app.get<{ Params: { token: string } }>("/api/console/:token/status", async (req, reply) => {
+    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+      return reply.code(404).send({ error: "Not found." });
+    }
+    const online = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
+    const experiments = db.listEvalExperiments(30);
+    return {
+      online,
+      runner: evalRunnerState
+        ? {
+            runnerId: evalRunnerState.runnerId,
+            hostname: evalRunnerState.hostname,
+            models: evalRunnerState.models,
+            clis: evalRunnerState.clis,
+            busy: evalRunnerState.busy,
+            activeEvalId: evalRunnerState.activeEvalId,
+            lastSeenAt: new Date(evalRunnerState.lastSeenMs).toISOString()
+          }
+        : null,
+      experiments
+    };
+  });
+
+  app.post<{
+    Params: { token: string };
+    Body: {
+      name?: string;
+      gameVariant?: GameVariant;
+      totalRounds?: number;
+      seedCount?: number;
+      swapSeats?: boolean;
+      concurrency?: number;
+      timeoutSec?: number;
+      maxTotalCostUsd?: number;
+      competitors?: EvalCompetitorSpec[];
+    };
+  }>("/api/console/:token/experiments", async (req, reply) => {
+    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+      return reply.code(404).send({ error: "Not found." });
+    }
+    return createEvalExperimentHandler(req, reply);
+  });
+
+  app.post<{
+    Params: { token: string; envId: string };
+  }>("/api/console/:token/env/:envId/cancel", async (req, reply) => {
+    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+      return reply.code(404).send({ error: "Not found." });
+    }
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No experiment found." });
+    if (experiment.status === "queued" || experiment.status === "running") {
+      experiment.status = "cancelled";
+      experiment.errorMessage = "Cancelled by user.";
+      db.saveEvalExperiment(experiment);
+    }
+    return { ok: true, experiment };
   });
 
   app.post<{
@@ -943,7 +1028,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       runnerId: (req.body?.runnerId || "ailearn-eval-runner").trim(),
       hostname: (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
-      clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi"],
+      clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity"],
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
       lastSeenMs: Date.now()
@@ -986,9 +1071,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { ok: true };
   });
 
-  // Web UI Trigger: Create a new 64-hex isolated environment + queue automated multi-round experiment
-  app.post<{
-    Body: {
+  const createEvalExperimentHandler = async (req: FastifyRequest, reply: FastifyReply) => {
+    const body = (req.body || {}) as {
       name?: string;
       gameVariant?: GameVariant;
       totalRounds?: number;
@@ -999,11 +1083,6 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       maxTotalCostUsd?: number;
       competitors?: EvalCompetitorSpec[];
     };
-  }>("/api/eval/experiments", async (req, reply) => {
-    if (!verifyEvalTriggerAuth(req)) {
-      return reply.code(401).send({ error: "Invalid or missing eval trigger passcode." });
-    }
-    const body = req.body || {};
     const gameVariant = parseVariant(body.gameVariant);
     const totalRounds = Math.min(5, Math.max(1, Math.floor(Number(body.totalRounds) || 2)));
     const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
@@ -1012,7 +1091,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const timeoutSec = Math.min(2400, Math.max(180, Math.floor(Number(body.timeoutSec) || 900)));
     const maxTotalCostUsd = Math.min(100, Math.max(1, Number(body.maxTotalCostUsd) || 20));
 
-    const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi"]);
+    const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity"]);
     const rawCompetitors = Array.isArray(body.competitors) ? body.competitors : [];
     const competitors: EvalCompetitorSpec[] = [];
     const seenKeys = new Set<string>();
@@ -1061,6 +1140,14 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         leaderboard: `${baseUrl}/env/${experiment.envId}/games/${experiment.gameVariant}/leaderboard`
       }
     });
+  };
+
+  // Web UI / CLI Trigger: Create a new 64-hex isolated environment + queue automated multi-round experiment
+  app.post("/api/eval/experiments", async (req, reply) => {
+    if (!verifyEvalTriggerAuth(req)) {
+      return reply.code(401).send({ error: "Unauthorized — use your private 64-hex console URL or valid auth token." });
+    }
+    return createEvalExperimentHandler(req, reply);
   });
 
   // View experiment by 64-hex capability envId (no passcode required — 64-hex IS the capability token)
