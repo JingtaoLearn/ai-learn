@@ -14,6 +14,7 @@ import { generateArena, getSpawnPoints } from "./maze.js";
 export const DEFAULT_RULES: ArenaRules = {
   dt: 0.05,
   maxTicks: 2400,
+  shrinkStartTick: 1500,
   tankRadius: 14,
   tankSpeed: 135,
   reverseScale: 0.72,
@@ -139,6 +140,7 @@ export class TankSimulation {
   done = false;
   winnerSeat: number | null = null;
   outcome: "win" | "draw" = "draw";
+  safeZone: { minX: number; minY: number; maxX: number; maxY: number };
 
   constructor(
     seed: number,
@@ -150,6 +152,7 @@ export class TankSimulation {
     }
     this.arena = generateArena(seed);
     this.rules = { ...rules };
+    this.safeZone = { minX: 0, minY: 0, maxX: this.arena.width, maxY: this.arena.height };
     const spawns = getSpawnPoints(entries.length, seed);
 
     this.tanks = entries.map((entry, idx) => ({
@@ -221,6 +224,7 @@ export class TankSimulation {
       rules: {
         dt: this.rules.dt,
         maxTicks: this.rules.maxTicks,
+        shrinkStartTick: this.rules.shrinkStartTick,
         tankRadius: this.rules.tankRadius,
         tankSpeed: this.rules.tankSpeed,
         reverseScale: this.rules.reverseScale,
@@ -257,6 +261,15 @@ export class TankSimulation {
         vy: Number(s.vy.toFixed(2)),
         bouncesLeft: s.bouncesLeft
       })),
+      safeZone:
+        this.rules.shrinkStartTick !== undefined && this.tick >= this.rules.shrinkStartTick
+          ? {
+              minX: Number(this.safeZone.minX.toFixed(1)),
+              minY: Number(this.safeZone.minY.toFixed(1)),
+              maxX: Number(this.safeZone.maxX.toFixed(1)),
+              maxY: Number(this.safeZone.maxY.toFixed(1))
+            }
+          : undefined,
       events
     };
   }
@@ -272,6 +285,23 @@ export class TankSimulation {
     const events: MatchEvent[] = [...preEvents];
     const dt = this.rules.dt;
     const minWallDist = this.rules.tankRadius + this.rules.wallThickness * 0.5;
+
+    // Late-game shrinking safe zone (breaks stalemate draws after shrinkStartTick, default 1500 = 75s)
+    if (this.rules.shrinkStartTick !== undefined && this.tick >= this.rules.shrinkStartTick) {
+      const frac = clamp(
+        (this.tick - this.rules.shrinkStartTick) / Math.max(1, this.rules.maxTicks - this.rules.shrinkStartTick),
+        0,
+        1
+      );
+      const insetX = ((this.arena.width - 180) * 0.5) * frac;
+      const insetY = ((this.arena.height - 140) * 0.5) * frac;
+      this.safeZone = {
+        minX: insetX,
+        minY: insetY,
+        maxX: this.arena.width - insetX,
+        maxY: this.arena.height - insetY
+      };
+    }
 
     for (const tank of this.tanks) {
       if (!tank.alive) continue;
@@ -468,6 +498,31 @@ export class TankSimulation {
       }
     }
     this.shells = survivingShells;
+
+    // Eliminate tanks caught outside the shrinking safe zone
+    if (this.rules.shrinkStartTick !== undefined && this.tick >= this.rules.shrinkStartTick) {
+      for (const tank of this.tanks) {
+        if (!tank.alive) continue;
+        if (
+          tank.x < this.safeZone.minX ||
+          tank.x > this.safeZone.maxX ||
+          tank.y < this.safeZone.minY ||
+          tank.y > this.safeZone.maxY
+        ) {
+          tank.alive = false;
+          events.push({
+            type: "kill",
+            tick: this.tick,
+            killerId: tank.id,
+            victimId: tank.id,
+            x: Number(tank.x.toFixed(2)),
+            y: Number(tank.y.toFixed(2)),
+            selfKill: true,
+            ricochet: false
+          });
+        }
+      }
+    }
 
     this.tick++;
     const aliveTanks = this.tanks.filter((t) => t.alive);

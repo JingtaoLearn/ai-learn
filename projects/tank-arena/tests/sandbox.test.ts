@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { BUILTIN_STRATEGIES, STARTER_TEMPLATE_CODE } from "../src/builtins/strategies.js";
+import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
 
 describe("Unified Strategy Validator & Sandbox", () => {
@@ -74,5 +75,52 @@ describe("Unified Strategy Validator & Sandbox", () => {
     `;
     const report = await validateStrategyCode(rulesChecker);
     expect(report.valid).toBe(true);
+  });
+
+  it("simulates realistic Option B thinking latency (inertial coasting) instead of instant 25ms DQ", () => {
+    const heavyStrat = {
+      id: "heavy-thinker",
+      envId: "public",
+      gameVariant: "classic" as const,
+      name: "HeavyThinker",
+      version: "1",
+      model: "test",
+      author: "test",
+      agentHarness: "test",
+      promptVersion: "v1",
+      parentStrategyId: null,
+      iterationRound: 1,
+      basedOnTournamentId: null,
+      iterationNotes: "",
+      description: "Intentionally spends ~25ms CPU per decision",
+      code: `
+        function decide(state, memory) {
+          let x = 0;
+          for (let i = 0; i < 450000; i++) x += Math.sqrt(i + 1);
+          memory.last = x;
+          return { drive: 0.8, turn: 0.1, fire: true };
+        }
+      `,
+      codeHash: "heavy-hash-1",
+      isBuiltin: false,
+      validation: { valid: true, codeHash: "heavy-hash-1", byteLength: 200, stages: [], metrics: { ticksSimulated: 0, avgTickMs: 0, maxTickMs: 0, fireCount: 0, moveCount: 0, sampleActions: [] } },
+      createdAt: new Date().toISOString()
+    };
+    const fastStrat = {
+      ...heavyStrat,
+      id: "fast-thinker",
+      name: "FastThinker",
+      code: `function decide() { return { drive: 0.5, turn: -0.2, fire: false }; }`,
+      codeHash: "fast-hash-1"
+    };
+
+    const { replay } = executeMatchInProcess([heavyStrat, fastStrat], 101, 40);
+    const heavyPart = replay.participants[0];
+    // Must NOT be DQ'd for taking ~25ms — instead it incurs realistic stalledTicks!
+    expect(heavyPart.disqualifiedReason).toBeUndefined();
+    expect(heavyPart.faults).toBe(0);
+    expect(heavyPart.stalledTicks ?? 0).toBeGreaterThan(0);
+    // And actionTape must hydrate identically with zero data loss
+    expect(replay.actionTape?.ticks.length).toBeGreaterThan(10);
   });
 });

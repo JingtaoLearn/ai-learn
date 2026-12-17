@@ -18,7 +18,12 @@ import {
   generateArena
 } from "../engine/index.js";
 import { hashCode, MAX_STRATEGY_BYTES, StrategyWorkerClient } from "./validator.js";
-import { createIsolatedRealm, runDecideInRealm, runInitInRealm } from "./isolatedRealm.js";
+import {
+  runGenericMatch,
+  TACTICAL_THINKING_CONFIG,
+  type ActorTickTelemetry,
+  type StrategyGameAdapter
+} from "./genericDriver.js";
 
 const MAX_STRIKES = 3;
 const INIT_TIMEOUT_MS = 120;
@@ -165,124 +170,106 @@ export function executeTacticalMatchInProcess(
   const started = performance.now();
   const sim = new TacticalFogSimulation(seed, { ...TACTICAL_RULES, maxTicks });
 
-  const contexts: Array<vm.Context | null> = [null, null];
-  const strikes: [number, number] = [0, 0];
-  const totalTickMs: [number, number] = [0, 0];
-  const tickCounts: [number, number] = [0, 0];
-  const maxTickMs: [number, number] = [0, 0];
-  const dqReason: [string | undefined, string | undefined] = [undefined, undefined];
-  const bootEvents: TacticalEvent[] = [];
   const tapeTicks: TacticalActionTape["ticks"] = [];
   const tapeFaults: TacticalActionTape["faults"] = [];
 
-  for (const team of [0, 1] as const) {
-    const strat = strategies[team];
-    try {
-      const ctx = createIsolatedRealm();
-      const script = getOrCompileTacticalScript(strat.codeHash || strat.id, strat.code, scriptCache);
-      const rawLoaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS });
-      const loaded =
-        typeof rawLoaded === "string"
-          ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
-          : null;
+  const adapter: StrategyGameAdapter<
+    Record<string, unknown>,
+    TacticalSquadAction,
+    TacticalEvent,
+    import("../shared/types.js").TacticalReplayFrame
+  > = {
+    variant: "tactical-fog",
+    actorCount: 2,
+    thinkingConfig: TACTICAL_THINKING_CONFIG,
+    staticPayload: { rules: sim.rules },
+    entryNames: ["decideSquad(state, memory)", "decide(state, memory)"],
 
-      if (!loaded || !loaded.hasDecide) {
-        throw new Error("Tactical strategy must define decideSquad(state, memory) or decide(state, memory).");
-      }
+    buildInitMeta(team) {
+      return {
+        seed,
+        team,
+        squadSize: sim.rules.squadSize,
+        strategyName: strategies[team].name,
+        variant: "tactical-fog"
+      };
+    },
 
-      if (loaded.hasInit) {
-        runInitInRealm(
-          ctx,
-          {
-            seed,
-            team,
-            squadSize: sim.rules.squadSize,
-            strategyName: strat.name,
-            variant: "tactical-fog"
-          },
-          INIT_TIMEOUT_MS
-        );
-      }
+    isActorActive(team) {
+      return sim.tanks.some((t) => t.team === team && t.alive);
+    },
 
-      contexts[team] = ctx;
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
-      dqReason[team] = reason;
-      sim.teamFaults[team]++;
-      sim.disqualifyTeam(team, reason, bootEvents);
-      tapeFaults.push({ tick: -1, team, reason, disqualified: true });
-    }
-  }
-
-  const tacticalFrames = [sim.captureFrame(bootEvents)];
-
-  while (!sim.done) {
-    const preEvents: TacticalEvent[] = [];
-    const teamActions: [TacticalSquadAction | null, TacticalSquadAction | null] = [null, null];
-
-    for (const team of [0, 1] as const) {
-      const aliveAllies = sim.tanks.filter((t) => t.team === team && t.alive);
-      if (aliveAllies.length === 0) continue;
-      const ctx = contexts[team];
-      if (!ctx) continue;
-
+    buildDynamicState(team, telemetry: ActorTickTelemetry) {
       const state = sim.buildStateForTeam(team);
-      const stateJson = JSON.stringify(state);
-      const t0 = performance.now();
-      let raw: unknown;
-      let errMsg: string | null = null;
-      let timedOut = false;
+      const { rules: _omittedStaticRules, ...dyn } = state;
+      return { ...dyn, telemetry };
+    },
 
-      try {
-        raw = runDecideInRealm(ctx, stateJson, TACTICAL_TICK_TIMEOUT_MS);
-      } catch (err) {
-        errMsg = err instanceof Error ? err.message : String(err);
-        if (errMsg.includes("timed out")) timedOut = true;
+    parseAction(team, raw) {
+      const aliveIds = sim.tanks.filter((t) => t.team === team && t.alive).map((t) => t.id);
+      return parseSquadAction(raw, aliveIds);
+    },
+
+    coastAction(team, last) {
+      // Option B: Inertial hull coasting while thinking (preserve drive & turn, disable fire & turretTurn)
+      const out: TacticalSquadAction = {};
+      for (const t of sim.tanks) {
+        if (t.team !== team || !t.alive) continue;
+        const prev = last?.[String(t.id)];
+        out[String(t.id)] = prev
+          ? { drive: prev.drive, turn: prev.turn, turretTurn: 0, fire: false }
+          : { drive: 0, turn: 0, turretTurn: 0, fire: false };
       }
+      return out;
+    },
 
-      const elapsedMs = performance.now() - t0;
-      tickCounts[team]++;
-      totalTickMs[team] += elapsedMs;
-      if (elapsedMs > maxTickMs[team]) maxTickMs[team] = elapsedMs;
+    disqualifyActor(team, reason, events) {
+      sim.teamFaults[team]++;
+      sim.disqualifyTeam(team, reason, events);
+    },
 
-      if (!errMsg) {
-        const parsed = parseSquadAction(
-          raw,
-          state.allies.map((a) => a.id)
-        );
-        if (parsed.ok) {
-          strikes[team] = 0;
-          teamActions[team] = parsed.action;
-        } else {
-          errMsg = parsed.error;
-        }
+    makeFaultEvent(tick, team, reason, disqualified) {
+      sim.teamFaults[team]++;
+      return { type: "fault", tick, team, reason, disqualified };
+    },
+
+    recordTick(teamActions) {
+      const tickRow: Array<[number, number, number, 0 | 1] | null> = [null, null, null, null];
+      for (let tankId = 0; tankId < 4; tankId++) {
+        const sq = teamActions[tankId < 2 ? 0 : 1];
+        const a = sq ? sq[String(tankId)] : undefined;
+        if (a) tickRow[tankId] = [a.drive, a.turn, a.turretTurn, a.fire ? 1 : 0];
       }
+      tapeTicks.push(tickRow);
+    },
 
-      if (errMsg) {
-        strikes[team]++;
-        sim.teamFaults[team]++;
-        if (timedOut || strikes[team] >= MAX_STRIKES) {
-          dqReason[team] = errMsg;
-          contexts[team] = null;
-          sim.disqualifyTeam(team, errMsg, preEvents);
-          tapeFaults.push({ tick: sim.tick, team, reason: errMsg, disqualified: true });
-        } else {
-          preEvents.push({ type: "fault", tick: sim.tick, team, reason: errMsg, disqualified: false });
-          tapeFaults.push({ tick: sim.tick, team, reason: errMsg, disqualified: false });
-        }
-      }
+    recordFault(tick, team, reason, disqualified) {
+      tapeFaults.push({ tick, team, reason, disqualified });
+    },
+
+    step(teamActions, preEvents) {
+      return sim.step([teamActions[0] ?? null, teamActions[1] ?? null], preEvents);
+    },
+
+    captureInitialFrame(bootEvents) {
+      return sim.captureFrame(bootEvents);
+    },
+
+    isDone() {
+      return sim.done;
+    },
+
+    getCurrentTick() {
+      return sim.tick;
     }
+  };
 
-    const tickRow: Array<[number, number, number, 0 | 1] | null> = [null, null, null, null];
-    for (let tankId = 0; tankId < 4; tankId++) {
-      const sq = teamActions[tankId < 2 ? 0 : 1];
-      const a = sq ? sq[String(tankId)] : undefined;
-      if (a) tickRow[tankId] = [a.drive, a.turn, a.turretTurn, a.fire ? 1 : 0];
-    }
-    tapeTicks.push(tickRow);
+  const compiled = [0, 1].map((team) => ({
+    script: getOrCompileTacticalScript(strategies[team].codeHash || strategies[team].id, strategies[team].code, scriptCache),
+    name: strategies[team].name
+  }));
 
-    tacticalFrames.push(sim.step(teamActions, preEvents));
-  }
+  const { frames: tacticalFrames, metrics } = runGenericMatch(adapter, compiled);
 
   const participants: MatchParticipant[] = [0, 1].map((team) => {
     const teamTanks = sim.tanks.filter((t) => t.team === team);
@@ -298,10 +285,11 @@ export function executeTacticalMatchInProcess(
       color: TEAM_COLORS[team],
       alive,
       kills,
-      faults: sim.teamFaults[team],
-      avgTickMs: tickCounts[team] > 0 ? Number((totalTickMs[team] / tickCounts[team]).toFixed(3)) : 0,
-      maxTickMs: Number(maxTickMs[team].toFixed(3)),
-      disqualifiedReason: dqReason[team]
+      faults: metrics[team].faults,
+      avgTickMs: metrics[team].avgTickMs,
+      maxTickMs: metrics[team].maxTickMs,
+      stalledTicks: metrics[team].stalledTicks,
+      disqualifiedReason: metrics[team].disqualifiedReason
     };
   });
 

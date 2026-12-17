@@ -303,6 +303,16 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
               <span className="badge badge-amber mono">Ammo {totalAmmo}</span>
               <span className="badge badge-blue mono">已探索 {expPct}%</span>
               <span className="badge badge-neutral mono">{p.avgTickMs}ms</span>
+              {(p.stalledTicks ?? 0) > 0 && (
+                <span className="badge badge-amber mono" title="Ticks spent coasting while AI was thinking">
+                  ⏳ {p.stalledTicks}t
+                </span>
+              )}
+              {p.disqualifiedReason && (
+                <span className="badge badge-red" title={p.disqualifiedReason}>
+                  DQ
+                </span>
+              )}
             </div>
           );
         })}

@@ -34,6 +34,7 @@ export function buildStrategyAnalysis(
   let deathsByDirect = 0;
   let deathsByRicochet = 0;
   let faults = 0;
+  let totalStalledTicks = 0;
   let totalSurvivalTicks = 0;
   let totalAvgMs = 0;
   let maxTickMs = 0;
@@ -70,6 +71,7 @@ export function buildStrategyAnalysis(
 
     kills += mePart.kills;
     faults += mePart.faults;
+    totalStalledTicks += mePart.stalledTicks ?? 0;
     totalAvgMs += mePart.avgTickMs;
     if (mePart.maxTickMs > maxTickMs) maxTickMs = mePart.maxTickMs;
 
@@ -299,6 +301,8 @@ export function buildStrategyAnalysis(
       deathsByDirect,
       deathsByRicochet,
       faults,
+      stalledTicks: totalStalledTicks,
+      avgStalledTicks: games > 0 ? Number((totalStalledTicks / games).toFixed(1)) : 0,
       avgSurvivalTicks: games > 0 ? Math.round(totalSurvivalTicks / games) : 0,
       avgTickMs: games > 0 ? Number((totalAvgMs / games).toFixed(3)) : strategy.validation.metrics.avgTickMs,
       maxTickMs: Number(Math.max(maxTickMs, strategy.validation.metrics.maxTickMs).toFixed(3))

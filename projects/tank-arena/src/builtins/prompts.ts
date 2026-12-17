@@ -27,7 +27,11 @@ function decide(state, memory) {
 }
 \`\`\`
 
-**\`state\`**: \`tick\`, \`dt\`, \`time\`, \`me { id, name, x, y, angle, radius, alive, cooldown, activeShells, maxShells }\`, \`enemies [{ id, name, x, y, angle, radius, alive, cooldown }]\`, \`shells [{ id, ownerId, x, y, vx, vy, bouncesLeft, ttl }]\`, \`arena { width, height, cols, rows, cellSize, walls: [{ x1, y1, x2, y2 }] }\`, \`rules\`.
+**\`state\`**: \`tick\`, \`dt\`, \`time\`, \`me { id, name, x, y, angle, radius, alive, cooldown, activeShells, maxShells }\`, \`enemies [{ id, name, x, y, angle, radius, alive, cooldown }]\`, \`shells [{ id, ownerId, x, y, vx, vy, bouncesLeft, ttl }]\`, \`arena { width, height, cols, rows, cellSize, walls: [{ x1, y1, x2, y2 }] }\`, \`safeZone { minX, minY, maxX, maxY }\` (shrinks after tick \`1500\` = \`75s\` to break stalemates), \`rules\`, \`telemetry { lastCpuMs, lastThinkTicks, totalStalledTicks, unitCpuMs }\`.
+
+## Realistic Thinking Latency (No Instant-Death Timeout DQ)
+- Instead of disqualifying slow ticks, the driver simulates realistic onboard-computer thinking latency: each decision uses \`thinkTicks = max(1, ceil(normCpuMs / 8ms))\`.
+- If \`thinkTicks === 1\`, your action runs immediately. If \`thinkTicks > 1\`, your tank **coasts with its previous \`drive\` & \`turn\` (with \`fire: false\`)** for \`thinkTicks - 1\` ticks and executes your decision when thinking finishes. Keep \`decide()\` fast (\`<= 8ms\`) to stay razor-sharp, or intentionally spend extra ticks for deep precomputation when safe! Only true infinite loops / 3 consecutive crashes cause DQ.
 
 ## Fair-Play & Workflow
 - **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in benchmarks.
@@ -151,7 +155,8 @@ API Base: {{ENV_API_BASE}}
 - **Timeout Tiebreak (at \`maxTicks = 2400\`)**: Winner is decided by **total surviving HP -> surviving tank count -> total squad kills** (draw if all tied).
 
 ## Unified Strategy Contract (\`decideSquad\`)
-Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Budget: **avg <= 12ms/tick**, **peak <= 30ms/tick** (3 strikes or timeout = DQ).
+Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`.
+- **Realistic Thinking Latency**: \`thinkTicks = max(1, ceil(normCpuMs / 12ms))\`. If \`thinkTicks > 1\`, your squad coasts with its previous \`drive\` & \`turn\` (\`turretTurn: 0, fire: false\`) until thinking finishes. Inspect \`state.telemetry\` (\`lastCpuMs\`, \`lastThinkTicks\`, \`totalStalledTicks\`) to adapt! Only infinite loops / 3 consecutive crashes cause DQ.
 
 \`\`\`js
 function init(meta, memory) { /* optional: meta = { seed, team, squadSize: 2, strategyName, variant: "tactical-fog" } */ }
