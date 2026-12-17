@@ -9,6 +9,55 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 const AI_SANDBOX_INDEX = path.resolve(REPO_ROOT, "projects/ai-sandbox/src/index.mjs");
 
+const TRANSIENT_SANDBOX_CRASH_RE =
+  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|connection.?closed|ECONNRESET|ETIMEDOUT|socket hang up|\b(?:429|500|502|503|504)\b/i;
+
+function isTransientSandboxCrash(runResult) {
+  if (!runResult || typeof runResult.exitCode !== "number" || runResult.exitCode === 0 || runResult.timedOut) {
+    return false;
+  }
+  return TRANSIENT_SANDBOX_CRASH_RE.test(`${runResult.stderr || ""}\n${runResult.stdout || ""}`);
+}
+
+function mergeSandboxSummaries(first, second) {
+  if (!first) return second;
+  if (!second) return first;
+  const u1 = first.usage || {};
+  const u2 = second.usage || {};
+  const inputTokens = (u1.inputTokens || 0) + (u2.inputTokens || 0);
+  const cacheReadTokens = (u1.cacheReadTokens || 0) + (u2.cacheReadTokens || 0);
+  const c1 = first.cost || {};
+  const c2 = second.cost || {};
+  const knownSource = (s) => s === "header" || s === "litellm_model_info" || s === "mixed";
+  const costSource =
+    knownSource(c1.source) && knownSource(c2.source)
+      ? c1.source === c2.source ? c1.source : "mixed"
+      : knownSource(c2.source) && (c1.source === "no_inference" || !c1.source)
+        ? c2.source
+        : knownSource(c1.source) && (c2.source === "no_inference" || !c2.source)
+          ? c1.source
+          : "unavailable";
+  return {
+    ...second,
+    usage: {
+      inputTokens,
+      outputTokens: (u1.outputTokens || 0) + (u2.outputTokens || 0),
+      cacheReadTokens,
+      reasoningTokens: (u1.reasoningTokens || 0) + (u2.reasoningTokens || 0),
+      cacheHitRate: inputTokens > 0 ? Number(((cacheReadTokens / inputTokens) * 100).toFixed(2)) : 0
+    },
+    cost: {
+      ...c2,
+      source: costSource,
+      totalUsd:
+        Number.isFinite(c1.totalUsd) && Number.isFinite(c2.totalUsd)
+          ? Number((c1.totalUsd + c2.totalUsd).toFixed(8))
+          : null
+    },
+    effortsObserved: Array.from(new Set([...(first.effortsObserved || []), ...(second.effortsObserved || [])]))
+  };
+}
+
 function readChangedStrategy(fs, workDir, parentCode, logger) {
   const root = fs.realpathSync(workDir);
   const candidates = [];
@@ -135,13 +184,12 @@ function buildHeadlessPrompt({
   const replayFields = isTactical
     ? "replay.tacticalFrames, replay.tacticalArena and replay.tacticalRules (offline only; live observations are fog-limited)"
     : "replay.frames, replay.arena and replay.rules";
-  const rivalIdsJson = JSON.stringify([parentStrategyId, ...rivals.filter((r) => r !== parentStrategyId).slice(0, 3)].filter(Boolean));
   return [
     `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round ${round} Black-Box Iteration).`,
     `Do NOT ask the user questions or wait for confirmation — diagnose, improve, validate, spar, and submit autonomously.`,
     ``,
     `[Iteration Context]`,
-    `- Environment: ${envId} (blindMode: competitor source code is hidden; your own previous strategy code is already placed at ./strategy.js)`,
+    `- Environment: ${envId} (blindMode: competitor source code is hidden and sparring against rivals is disabled by the server; your own previous strategy is placed at ./strategy.js and a read-only copy at ./prev-strategy.js)`,
     `- Game Variant: ${variant}`,
     `- Parent Strategy ID: ${parentStrategyId}`,
     `- Previous Tournament: "${prevTournamentName}" (${prevTournamentId})`,
@@ -151,10 +199,10 @@ function buildHeadlessPrompt({
     ``,
     `[Required Steps]`,
     `1. Use this assigned guide and promptVersion even if analysis links to a newer version: curl -fsS '${guideUrl}'`,
-    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays if available (tip: summarize large replay JSONs with a quick node script instead of printing raw JSON to stdout), otherwise use sparring to establish a baseline.`,
+    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays from the official tournament to diagnose rival tactics and your own weaknesses (tip: summarize large replay JSONs with a quick node script instead of printing raw JSON to stdout).`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}", opponentIds=${rivalIdsJson}, seeds=[101, 202, 303], swapSeats=true). Compare results against your parent and rivals and keep time for submission.`,
+    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against built-in benchmarks (omit opponentIds) and against your own previous version by passing baselineCode: fs.readFileSync("prev-strategy.js","utf8") (or selfPlay: true). Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
     `6. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
     `   - gameVariant: "${variant}"`,
     `   - name: "${task.strategyName}"`,
@@ -309,6 +357,7 @@ async function executeExperiment(exp, runner) {
             throw new Error("Missing or mismatched registered strategy code.");
           }
           fs.writeFileSync(path.join(workDir, "strategy.js"), code, "utf8");
+          fs.writeFileSync(path.join(workDir, "prev-strategy.js"), code, "utf8");
           parentCode = code;
         } catch (err) {
           task.status = "failed";
@@ -355,29 +404,43 @@ async function executeExperiment(exp, runner) {
       const t0 = now();
       const billing = budget.startTask();
       let runResult = null;
+      let mergedSummary = null;
       try {
-        runResult = await sandboxMod.runSandbox({
-          onInferenceCost: billing.onInferenceCost,
-          cli: task.cli,
-          model: task.model,
-          allowedModels: [task.model],
-          reasoningEffort: task.reasoningEffort,
-          allowAll: true,
-          network: "open",
-          workspace: workDir,
-          tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
-          summaryOut,
-          timeoutSec: exp.timeoutSec,
-          captureOutput: true,
-          quiet: true,
-          prompt: promptText
-        });
-        if (runResult && (runResult.stdout || runResult.stderr)) {
-          fs.writeFileSync(
-            logOutPath,
-            `=== exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`,
-            "utf8"
-          );
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const attemptPrompt =
+            attempt === 0
+              ? promptText
+              : `Your previous attempt was interrupted by a transient upstream API/streaming error. Inspect any existing ./strategy.js in this workspace, complete remaining validation/sparring, and submit your final strategy now.\n\n${promptText}`;
+          runResult = await sandboxMod.runSandbox({
+            onInferenceCost: billing.onInferenceCost,
+            cli: task.cli,
+            model: task.model,
+            allowedModels: [task.model],
+            reasoningEffort: task.reasoningEffort,
+            allowAll: true,
+            network: "open",
+            workspace: workDir,
+            tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
+            summaryOut,
+            timeoutSec: exp.timeoutSec,
+            captureOutput: true,
+            quiet: true,
+            prompt: attemptPrompt
+          });
+          if (runResult && (runResult.stdout || runResult.stderr)) {
+            const entry = `=== attempt=${attempt + 1} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
+            if (attempt === 0) fs.writeFileSync(logOutPath, entry, "utf8");
+            else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
+          }
+          mergedSummary = mergeSandboxSummaries(mergedSummary, runResult);
+          if (attempt === 0 && !terminal && !budget.exhausted() && isTransientSandboxCrash(runResult)) {
+            logger.error(
+              `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
+            );
+            await sleep(5000);
+            if (!terminal && !budget.exhausted()) continue;
+          }
+          break;
         }
       } catch (err) {
         task.error = err instanceof Error ? err.message : String(err);
@@ -388,7 +451,7 @@ async function executeExperiment(exp, runner) {
       task.finishedAt = timestamp();
 
       // Read telemetry summary directly from runSandbox result (with summaryOut file fallback)
-      let sum = runResult;
+      let sum = mergedSummary;
       if (!sum && fs.existsSync(summaryOut)) {
         try {
           sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));

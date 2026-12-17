@@ -76,6 +76,22 @@ function createFakeLiteLLM() {
 
     if (req.method === 'POST' && req.url === '/v1/responses') {
       const parsed = JSON.parse(body);
+      if (parsed.stream && parsed.input === 'trigger-translation-error') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'response.failed',
+            response: {
+              error: {
+                code: 'messages_translation_error',
+                message: 'messages_translation_error: An unexpected error occurred during streaming, retry your request.',
+              },
+            },
+          })}\n\n`
+        );
+        res.end();
+        return;
+      }
       if (parsed.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(
@@ -378,5 +394,23 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     assert.equal(trace.usage.outputTokens, 100);
     assert.equal(trace.costSource, 'litellm_model_info');
     assert.ok(Math.abs(trace.costUsd - 0.00148) < 1e-9);
+  });
+
+  it('normalizes LiteLLM mid-stream messages_translation_error SSE frames so CLI auto-retry triggers', async () => {
+    const res = await fetch(`${proxy.listenUrl}/v1/responses`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${proxy.sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gpt-6.1-sol',
+        stream: true,
+        input: 'trigger-translation-error',
+      }),
+    });
+    assert.equal(res.status, 200);
+    const body = await res.text();
+    assert.ok(body.includes('upstream_stream_read_error (server_error): messages_translation_error'));
   });
 });

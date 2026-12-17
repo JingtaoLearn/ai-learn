@@ -507,16 +507,23 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         gameVariant?: GameVariant;
         code?: string;
         opponentIds?: string[];
+        baselineCode?: string;
+        selfPlay?: boolean;
         seeds?: number[];
         swapSeats?: boolean;
         maxTicks?: number;
       };
       const code = typeof body.code === "string" ? body.code : "";
       const variant = parseVariant(body.gameVariant);
+      const blind = db.isBlindEnvironment(envId);
+      const baselineCode = typeof body.baselineCode === "string" && body.baselineCode.trim() ? body.baselineCode : "";
+      const selfPlay = Boolean(body.selfPlay);
       const defaultOpps = getGameVariantMeta(variant).defaultSparringOpponents;
-      const requestedIds =
-        Array.isArray(body.opponentIds) && body.opponentIds.length > 0
-          ? body.opponentIds.slice(0, 4)
+      const hasExplicitIds = Array.isArray(body.opponentIds) && body.opponentIds.length > 0;
+      const requestedIds = hasExplicitIds
+        ? body.opponentIds!.slice(0, 4)
+        : baselineCode || selfPlay
+          ? []
           : defaultOpps;
 
       const opponents: StrategyRecord[] = [];
@@ -528,7 +535,85 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             error: `Opponent strategy '${s.name}' belongs to variant '${s.gameVariant}', not '${variant}'.`
           });
         }
+        if (blind && !s.isBuiltin) {
+          return reply.code(403).send({
+            error:
+              "In blindMode, sparring only allows built-in benchmarks (isBuiltin), inline baselineCode (your own previous version), or selfPlay. Sparring against rival competitors is prohibited."
+          });
+        }
         opponents.push(s);
+      }
+
+      if (baselineCode) {
+        const baseVal =
+          variant === "tactical-fog"
+            ? await validateTacticalStrategyCode(baselineCode)
+            : await validateStrategyCode(baselineCode);
+        if (!baseVal.valid) {
+          return reply.code(422).send({
+            error: "baselineCode failed validation before sparring.",
+            report: baseVal
+          });
+        }
+        opponents.push({
+          id: "sparring-baseline",
+          envId,
+          gameVariant: variant,
+          name: "Baseline (Previous Self)",
+          model: "baseline",
+          author: "local",
+          agentHarness: "sparring",
+          promptVersion: "baseline",
+          version: "baseline",
+          parentStrategyId: null,
+          iterationRound: 1,
+          basedOnTournamentId: null,
+          iterationNotes: "",
+          description: "Inline previous-self baseline for fair self-play regression testing",
+          code: baselineCode,
+          codeHash: baseVal.codeHash,
+          isBuiltin: false,
+          validation: baseVal,
+          createdAt: new Date().toISOString()
+        });
+      }
+
+      if (selfPlay) {
+        const selfVal =
+          variant === "tactical-fog"
+            ? await validateTacticalStrategyCode(code)
+            : await validateStrategyCode(code);
+        if (!selfVal.valid) {
+          return reply.code(422).send({
+            error: "Strategy failed validation before sparring.",
+            report: selfVal
+          });
+        }
+        opponents.push({
+          id: "sparring-self",
+          envId,
+          gameVariant: variant,
+          name: "Self (Mirror)",
+          model: "self",
+          author: "local",
+          agentHarness: "sparring",
+          promptVersion: "self",
+          version: "self",
+          parentStrategyId: null,
+          iterationRound: 1,
+          basedOnTournamentId: null,
+          iterationNotes: "",
+          description: "Self-play mirror copy of candidate strategy",
+          code,
+          codeHash: selfVal.codeHash,
+          isBuiltin: false,
+          validation: selfVal,
+          createdAt: new Date().toISOString()
+        });
+      }
+
+      if (opponents.length === 0) {
+        return reply.code(400).send({ error: "Select at least one sparring opponent (built-in, baselineCode, or selfPlay)." });
       }
 
       const res = await runSparring(code, opponents, {
@@ -724,6 +809,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
         strategies.push(s);
       }
+      if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !verifyEvalTriggerAuth(req)) {
+        return reply.code(403).send({
+          error: "Running matches with non-builtin strategies in a blind environment requires console/runner auth."
+        });
+      }
 
       const variant = strategies[0].gameVariant;
       if (strategies.some((s) => s.gameVariant !== variant)) {
@@ -832,6 +922,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         const s = db.getStrategy(id, envId);
         if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
         strategies.push(s);
+      }
+      if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !verifyEvalTriggerAuth(req)) {
+        return reply.code(403).send({
+          error: "Creating tournaments with non-builtin strategies in a blind environment requires console/runner auth."
+        });
       }
 
       const variant = strategies[0].gameVariant;

@@ -123,6 +123,23 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
   });
 }
 
+const LITELLM_RETRYABLE_STREAM_RE =
+  /messages_translation_error|An unexpected error occurred during streaming/i;
+
+function normalizeRetryableSseChunk(chunk) {
+  const text = chunk.toString('utf8');
+  if (!LITELLM_RETRYABLE_STREAM_RE.test(text) || /upstream_stream_read_error/i.test(text)) {
+    return chunk;
+  }
+  const rewritten = text
+    .replace(/messages_translation_error/gi, 'upstream_stream_read_error (server_error): messages_translation_error')
+    .replace(
+      /(?<!upstream_stream_read_error \(server_error\): )An unexpected error occurred during streaming/gi,
+      'upstream_stream_read_error (server_error): An unexpected error occurred during streaming'
+    );
+  return Buffer.from(rewritten, 'utf8');
+}
+
 function redactSecret(text, secret) {
   if (!secret || typeof text !== 'string') return String(text || '');
   return text.split(secret).join('[REDACTED]');
@@ -817,6 +834,20 @@ export async function startLlmProxy({
           // Unpiping a closed response pauses the readable, even with the usage tap attached.
           if (res.destroyed) {
             upstreamRes.resume();
+          } else if (isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream')) {
+            res.writeHead(status, resHeaders);
+            upstreamRes.on('data', (chunk) => {
+              if (!res.destroyed && !res.writableEnded) {
+                res.write(normalizeRetryableSseChunk(chunk));
+              }
+            });
+            upstreamRes.on('end', () => {
+              if (!res.destroyed && !res.writableEnded) res.end();
+              resolve();
+            });
+            res.once('close', () => {
+              if (!upstreamRes.readableEnded) upstreamRes.resume();
+            });
           } else {
             res.writeHead(status, resHeaders);
             upstreamRes.pipe(res);
@@ -825,7 +856,9 @@ export async function startLlmProxy({
             });
           }
 
-          upstreamRes.on('end', resolve);
+          if (!(isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream'))) {
+            upstreamRes.on('end', resolve);
+          }
 
           upstreamRes.on('error', () => {
             metrics.upstreamErrors += 1;
