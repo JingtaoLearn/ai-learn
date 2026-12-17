@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { Worker } from "node:worker_threads";
 import type {
   StrategyAnalysisMatchSample,
   StrategyAnalysisReport,
@@ -6,6 +8,36 @@ import type {
 import { getGameVariantMeta } from "../shared/variants.js";
 import { hydrateMatchReplay } from "../engine/hydrateReplay.js";
 import type { ArenaDatabase } from "./db.js";
+
+export interface AnalysisRequest {
+  dbPath: string;
+  strategyId: string;
+  envId: string;
+  baseUrl: string;
+  tournamentId?: string;
+}
+
+// Hydrating 200 long replays is CPU-intensive. Serialize requests off the HTTP
+// thread, keeping only one read-only SQLite reader and one hydrated game live.
+export function createAnalysisReader(db: ArenaDatabase, dbPath: string) {
+  const workerUrl = new URL("./analysisWorker.js", import.meta.url);
+  let idle = Promise.resolve();
+  return async (strategy: StrategyRecord, baseUrl: string, envId: string, tournamentId?: string) => {
+    if (dbPath === ":memory:" || !existsSync(workerUrl)) {
+      return buildStrategyAnalysis(db, strategy, baseUrl, envId, tournamentId);
+    }
+    const workerData: AnalysisRequest = { dbPath, strategyId: strategy.id, baseUrl, envId, tournamentId };
+    const job = idle.then(() => new Promise<StrategyAnalysisReport>((resolve, reject) => {
+      const worker = new Worker(workerUrl, { workerData });
+      worker.once("message", resolve);
+      worker.once("error", reject);
+      worker.once("exit", (code) => reject(new Error(`Analysis worker exited without a result (${code}).`)));
+    }));
+    // Surface this failure to its caller without poisoning subsequent requests.
+    idle = job.then(() => undefined, () => undefined);
+    return job;
+  };
+}
 
 /**
  * Builds a structured post-mortem diagnostic report for a strategy so humans and
@@ -16,10 +48,10 @@ export function buildStrategyAnalysis(
   db: ArenaDatabase,
   strategy: StrategyRecord,
   baseUrl: string,
+  envId: string,
   tournamentId?: string
 ): StrategyAnalysisReport {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const envId = strategy.envId || "public";
   const matches = db.listMatchesForStrategy(strategy.id, tournamentId, 200, envId);
   const allStrategies = db.listStrategies({ envId, gameVariant: strategy.gameVariant });
   const stratMap = new Map<string, StrategyRecord>();
@@ -130,7 +162,9 @@ export function buildStrategyAnalysis(
           if (ev.type === "kill") {
             if (ev.victimId === mySeat) {
               deathTick = ev.tick;
-              if (ev.selfKill) {
+              if (ev.cause === "zone") {
+                cause = `Outside safe zone at tick ${ev.tick}`;
+              } else if (ev.selfKill) {
                 matchSelfKilled = true;
                 selfKills++;
                 cause = `Self-killed by own reflected shell at tick ${ev.tick}`;

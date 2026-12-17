@@ -6,9 +6,8 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { api } from "../api";
+import { api, envPrefix } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
-import { parseRoute } from "../router";
 
 interface Props {
   variant: GameVariant;
@@ -47,18 +46,7 @@ export const PromptsTab: React.FC<Props> = ({
   // Interactive Round 2+ Iteration Prompt Builder
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const [iterStrategyId, setIterStrategyId] = useState("");
-  const [iterTournamentId, setIterTournamentId] = useState("");
-
-  useEffect(() => {
-    setIterStrategyId("");
-    setIterTournamentId("");
-  }, [variant]);
-
-  useEffect(() => {
-    if (!iterStrategyId && customStrategies.length > 0) {
-      setIterStrategyId(customStrategies[0].id);
-    }
-  }, [customStrategies, iterStrategyId]);
+  const [iterTournamentId, setIterTournamentId] = useState<string>();
 
   useEffect(() => {
     const matching = prompts.filter((p) => p.kind === editorKind);
@@ -70,43 +58,21 @@ export const PromptsTab: React.FC<Props> = ({
   }, [editorKind, prompts]);
 
   const selectedIterStrategy =
-    customStrategies.find((s) => s.id === iterStrategyId) || strategies.find((s) => s.id === iterStrategyId);
+    customStrategies.find((s) => s.id === iterStrategyId) || customStrategies[0];
 
   const relevantTours = selectedIterStrategy
     ? getRelevantTournaments(tournaments, selectedIterStrategy.id)
     : [];
 
-  // Keep selected tournament valid whenever strategy changes
-  useEffect(() => {
-    if (!selectedIterStrategy) return;
-    if (iterTournamentId && relevantTours.some((rt) => rt.tournament.id === iterTournamentId)) return;
-    setIterTournamentId(relevantTours[0]?.tournament.id || "");
-  }, [selectedIterStrategy?.id, tournaments]);
-
-  const selectedTourEntry = relevantTours.find((rt) => rt.tournament.id === iterTournamentId);
-
-  const generatedIteratePrompt = selectedIterStrategy
-    ? buildClientIteratePrompt(
-        {
-          id: selectedIterStrategy.id,
-          gameVariant: selectedIterStrategy.gameVariant,
-          name: selectedIterStrategy.name,
-          version: selectedIterStrategy.version,
-          iterationRound: selectedIterStrategy.iterationRound,
-          model: selectedIterStrategy.model,
-          author: selectedIterStrategy.author
-        },
-        selectedTourEntry
-          ? {
-              id: selectedTourEntry.tournament.id,
-              name: selectedTourEntry.tournament.name,
-              matchCount: selectedTourEntry.games
-            }
-          : null
-      )
-    : "Submit at least one Round 1 strategy first to generate a targeted Round 2+ iteration prompt.";
+  const selectedTourEntry = iterTournamentId === "" ? undefined
+    : relevantTours.find((rt) => rt.tournament.id === iterTournamentId) ?? relevantTours[0];
+  const tourId = selectedTourEntry?.tournament.id;
+  const generatedIteratePrompt = selectedIterStrategy && activeIterateVersion
+    ? buildClientIteratePrompt(selectedIterStrategy, selectedTourEntry)
+    : "";
 
   const copyText = async (key: string, text: string) => {
+    if (!text.trim()) return;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(key);
@@ -180,7 +146,11 @@ export const PromptsTab: React.FC<Props> = ({
             {bootstrapPrompt}
           </pre>
           <div className="row" style={{ marginTop: 10 }}>
-            <button className="btn btn-primary btn-sm" onClick={() => copyText("boot-init", bootstrapPrompt)}>
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={!activeInitialVersion || !bootstrapPrompt.trim()}
+              onClick={() => copyText("boot-init", bootstrapPrompt)}
+            >
               {copiedKey === "boot-init" ? "Copied!" : "Copy Initial Prompt"}
             </button>
             <a className="btn btn-sm" href={llmsTxtUrl} target="_blank" rel="noreferrer">
@@ -201,7 +171,10 @@ export const PromptsTab: React.FC<Props> = ({
           <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
             <div className="field" style={{ marginBottom: 0 }}>
               <label>Base Strategy (Exact Version)</label>
-              <select value={iterStrategyId} onChange={(e) => setIterStrategyId(e.target.value)}>
+              <select value={selectedIterStrategy?.id || ""} onChange={(e) => {
+                setIterStrategyId(e.target.value);
+                setIterTournamentId(undefined);
+              }}>
                 {customStrategies.length === 0 && <option value="">No custom strategies yet</option>}
                 {customStrategies.map((s) => (
                   <option key={s.id} value={s.id}>
@@ -212,7 +185,7 @@ export const PromptsTab: React.FC<Props> = ({
             </div>
             <div className="field" style={{ marginBottom: 0 }}>
               <label>Allowed Match Scope ({relevantTours.length} tournaments)</label>
-              <select value={iterTournamentId} onChange={(e) => setIterTournamentId(e.target.value)}>
+              <select value={tourId || ""} onChange={(e) => setIterTournamentId(e.target.value)}>
                 <option value="">All recorded matches of this strategy</option>
                 {relevantTours.map((rt) => (
                   <option key={rt.tournament.id} value={rt.tournament.id}>
@@ -223,12 +196,12 @@ export const PromptsTab: React.FC<Props> = ({
             </div>
           </div>
           <pre className="spec-pre" style={{ whiteSpace: "pre-wrap" }}>
-            {generatedIteratePrompt}
+            {generatedIteratePrompt || "Submit at least one Round 1 strategy first to generate a targeted Round 2+ iteration prompt."}
           </pre>
           <div className="row" style={{ marginTop: 10 }}>
             <button
               className="btn btn-primary btn-sm"
-              disabled={!selectedIterStrategy}
+              disabled={!generatedIteratePrompt}
               onClick={() => copyText("boot-iter", generatedIteratePrompt)}
             >
               {copiedKey === "boot-iter" ? "Copied!" : "Copy Iterate Prompt"}
@@ -239,7 +212,7 @@ export const PromptsTab: React.FC<Props> = ({
             {selectedIterStrategy && (
               <a
                 className="btn btn-sm"
-                href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/strategies/${encodeURIComponent(selectedIterStrategy.id)}/analysis${iterTournamentId ? `?tournamentId=${encodeURIComponent(iterTournamentId)}` : ""}`}
+                href={`${envPrefix()}/strategies/${encodeURIComponent(selectedIterStrategy.id)}/analysis${tourId ? `?tournamentId=${encodeURIComponent(tourId)}` : ""}`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -365,7 +338,7 @@ export const PromptsTab: React.FC<Props> = ({
                   </button>
                   <a
                     className="btn btn-sm"
-                    href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/prompts/${encodeURIComponent(p.version)}?format=text`}
+                    href={`${envPrefix()}/prompts/${encodeURIComponent(p.version)}?format=text`}
                     target="_blank"
                     rel="noreferrer"
                   >

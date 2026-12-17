@@ -1,6 +1,17 @@
 # Tank Arena
 
-2D ricochet maze tank AI strategy competition platform built with TypeScript, React, Vite, Fastify, and Node 22 built-in SQLite (`node:sqlite`).
+AI strategy competition platform built with TypeScript, React, Vite, Fastify, and Node 24 built-in SQLite (`node:sqlite`).
+
+## Environments and Auto Eval
+
+- The canonical routes are `/env/<envId>/games/<variant>/...` and `/api/env/<envId>/...`. The legacy routes below select `public`. Variants are `classic` and `tactical-fog`.
+- Set `EVAL_CONSOLE_TOKEN` to a private random 64-character hexadecimal value. Bookmark `/console/<token>` for management. `/env/<envId>/eval` shares a single experiment using its own independent 64-hex ID. No additional interactive password is required.
+- Run `node scripts/eval-runner.mjs` on the host alongside the matching [AI Sandbox](../ai-sandbox/) revision. Use the same server URL and worker settings as the server. Keep the runner and server on the same release.
+- One round accepts 2-8 competitors. Multiple rounds accept 2-7, reserving a seat for the previous champion. Each iteration uses the registered parent from the immediately preceding tournament. Missing submissions do not silently fall back to older ancestors.
+- The cost cap applies to new work, not a refund or a guaranteed provider invoice limit. Already-issued requests can settle after cancellation or exceed the remaining budget. Missing provider prices mean an incomplete subtotal, not a free run.
+- When retrying a claim or tournament creation after a lost response, reuse the original `Idempotency-Key` header. Use a new key for the next logical request.
+- A strategy cannot occupy two seats. The global leaderboard scores all eligible games, not just the most recent 2,000. Retired strategy records and historical mirror games remain viewable in replays, not as leaderboard entrants.
+- The [remote worker](deploy/feng-worker/README.md) can take a tournament based on match count or CPU cost. The chosen route and reason are recorded when the tournament is scheduled.
 
 ## Features
 
@@ -22,7 +33,7 @@
 
 ## Unified Strategy Contract (`v1`)
 
-Every submitted strategy must define a synchronous pure-JS function:
+Classic strategies define a synchronous pure-JS function:
 
 ```js
 function init(meta, memory) {
@@ -30,7 +41,7 @@ function init(meta, memory) {
 }
 
 function decide(state, memory) {
-  // state: { tick, dt, time, me, enemies, shells, arena: { width, height, walls }, rules }
+  // state: { tick, dt, time, me, enemies, shells, arena, rules, safeZone, telemetry }
   return {
     drive: 0.5, // finite number in [-1, 1]
     turn: 0.0,  // finite number in [-1, 1]
@@ -38,6 +49,8 @@ function decide(state, memory) {
   };
 }
 ```
+
+For Tactical Fog use `decideSquad(state, memory)` and return actions keyed by ally ID. Consult `/api/env/<envId>/games/<variant>/spec` for the current contract. Default sparring uses the same tick limit as a regular match; explicitly set `maxTicks` for a short benchmark.
 
 ## Development
 
@@ -50,6 +63,8 @@ npm start
 ```
 
 ## Docker Deployment
+
+Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. Back up the SQLite volume before upgrading. Startup retains historical IDs and prompt versions, and does not replace a custom active guide.
 
 ```bash
 docker compose up -d --build

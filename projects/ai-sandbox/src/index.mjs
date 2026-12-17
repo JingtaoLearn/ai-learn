@@ -33,6 +33,10 @@ export {
 /**
  * Run an AI coding CLI inside an isolated Docker sandbox connected to LiteLLM
  * via an ephemeral host-side credential-injecting proxy.
+ * Optional host-only billingGuard(quote) synchronously reserves a request or
+ * throws to deny it. Quote is { inputUsd, outputUsd } (null output = unbounded)
+ * or null for unknown pricing, which is always refused. Return a callback taking
+ * the header/usage charge in USD or null if an issued request cannot be metered.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -69,6 +73,7 @@ export async function runSandbox(rawOptions = {}) {
         cli: opts.cli,
         tags: opts.tags,
         runId,
+        billingGuard: rawOptions.billingGuard,
         socketPath,
       });
       fs.chmodSync(socketPath, 0o666);
@@ -84,6 +89,7 @@ export async function runSandbox(rawOptions = {}) {
         cli: opts.cli,
         tags: opts.tags,
         runId,
+        billingGuard: rawOptions.billingGuard,
         bindHost: binding.bindHost,
       });
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
@@ -123,7 +129,10 @@ export async function runSandbox(rawOptions = {}) {
       captureOutput: opts.captureOutput,
     });
 
+    // A CLI may exit before the last streamed usage event reaches the host.
+    if (rawOptions.billingGuard) await proxy.close();
     const proxyMetrics = proxy.getMetrics();
+    if (rawOptions.billingGuard) proxy = null;
     const summary = {
       runId,
       cli: opts.cli,

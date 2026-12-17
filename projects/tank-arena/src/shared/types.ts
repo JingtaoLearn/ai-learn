@@ -150,7 +150,7 @@ export interface StrategyAction {
 export type MatchEvent =
   | { type: "fire"; tick: number; tankId: number; shellId: number; x: number; y: number }
   | { type: "bounce"; tick: number; shellId: number; ownerId: number; x: number; y: number; bouncesLeft: number }
-  | { type: "kill"; tick: number; killerId: number; victimId: number; x: number; y: number; selfKill: boolean; ricochet: boolean }
+  | { type: "kill"; tick: number; killerId: number; victimId: number; x: number; y: number; selfKill: boolean; ricochet: boolean; cause?: "zone" }
   | { type: "fault"; tick: number; tankId: number; reason: string; disqualified: boolean };
 
 export interface ReplayFrame {
@@ -563,6 +563,8 @@ export interface EvalExperimentRecord {
   competitors: EvalCompetitorSpec[];
   rounds: EvalRoundSummary[];
   totalCostUsd: number;
+  /** totalCostUsd is only the known subtotal when a provider did not report pricing. */
+  costIncomplete?: boolean;
   runnerId: string | null;
   errorMessage: string | null;
   createdAt: string;

@@ -9,6 +9,40 @@ export interface WorkloadEstimate {
   maxTanksPerMatch: number;
 }
 
+/** Stop assigning games at the first error, but let all in-flight results settle before returning. */
+export async function runTournamentSlots(
+  items: TournamentPlanItem[],
+  strategies: StrategyRecord[],
+  concurrency: number,
+  run: (item: TournamentPlanItem, participants: StrategyRecord[]) => Promise<void>,
+  shouldStop?: () => boolean
+): Promise<void> {
+  const byId = new Map(strategies.map((s) => [s.id, s]));
+  let cursor = 0;
+  let stopped = false;
+  const runSlot = async () => {
+    try {
+      while (!stopped && cursor < items.length && !shouldStop?.()) {
+        const item = items[cursor++];
+        const participants = item.strategyIds.map((id) => {
+          const strategy = byId.get(id);
+          if (!strategy) throw new Error(`Missing tournament strategy: ${id}.`);
+          return strategy;
+        });
+        await run(item, participants);
+      }
+    } catch (error) {
+      stopped = true;
+      throw error;
+    }
+  };
+
+  const slots = Math.min(concurrency, items.length);
+  const results = await Promise.allSettled(Array.from({ length: slots }, runSlot));
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
 /**
  * Estimates total CPU cost of a tournament from each strategy's validated per-tick latency
  * and realistic expected match length (strong custom strategies survive longer than built-ins).

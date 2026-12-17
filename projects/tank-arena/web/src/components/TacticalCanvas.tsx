@@ -8,53 +8,53 @@ interface Props {
 
 const LEGEND_ITEMS: Array<{ label: string; desc: string; swatchStyle: React.CSSProperties }> = [
   {
-    label: "红队实时视野",
-    desc: "Red Vision",
+    label: "Red vision",
+    desc: "Visible to Red",
     swatchStyle: { background: "rgba(228, 108, 72, 0.38)", border: "1px solid rgba(228, 108, 72, 0.85)" }
   },
   {
-    label: "蓝队实时视野",
-    desc: "Blue Vision",
+    label: "Blue vision",
+    desc: "Visible to Blue",
     swatchStyle: { background: "rgba(64, 168, 224, 0.38)", border: "1px solid rgba(64, 168, 224, 0.85)" }
   },
   {
-    label: "双方重叠视野",
+    label: "Shared vision",
     desc: "Contested",
     swatchStyle: { background: "rgba(196, 148, 255, 0.42)", border: "1px solid rgba(196, 148, 255, 0.9)" }
   },
   {
-    label: "未知黑幕",
+    label: "Fog of war",
     desc: "Unexplored",
     swatchStyle: { background: "#070a10", border: "1px solid #3a4556" }
   },
   {
-    label: "已探索记忆",
+    label: "Map memory",
     desc: "Explored",
     swatchStyle: { background: "rgba(35, 45, 58, 0.85)", border: "1px solid #6b7d94" }
   },
   {
-    label: "隐蔽草丛",
-    desc: "50%隐蔽/开火破隐",
+    label: "Bushes",
+    desc: "50% cover until firing",
     swatchStyle: { background: "rgba(74, 168, 92, 0.5)", border: "1px dashed #80e090", borderRadius: "50%" }
   },
   {
-    label: "弹药补给点",
-    desc: "静止1.5s/发",
+    label: "Ammo depot",
+    desc: "1 shell per 1.5s stopped",
     swatchStyle: { background: "rgba(235, 179, 52, 0.45)", border: "1px dashed #ffd86b", borderRadius: "50%" }
   },
   {
-    label: "10s 残骸浓烟",
-    desc: "阻断视野",
+    label: "Wreck smoke",
+    desc: "Blocks vision for 10s",
     swatchStyle: { background: "radial-gradient(circle, #ff8a2a 15%, #464448 75%)", borderRadius: "50%" }
   },
   {
-    label: "金条=正面装甲",
-    desc: "正1/侧2/背3伤",
+    label: "Gold bar: front armor",
+    desc: "Damage: front 1, side 2, rear 3",
     swatchStyle: { background: "#ffe596", border: "1px solid #101216" }
   },
   {
-    label: "声学波纹/毒圈",
-    desc: "Ping & SafeZone",
+    label: "Sound / zone",
+    desc: "Ping / safe zone edge",
     swatchStyle: { background: "linear-gradient(135deg, #ffc648 50%, #ff564a 50%)", borderRadius: "50%" }
   }
 ];
@@ -301,7 +301,7 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
                 {aliveCnt}/2 · {totalHp} HP
               </span>
               <span className="badge badge-amber mono">Ammo {totalAmmo}</span>
-              <span className="badge badge-blue mono">已探索 {expPct}%</span>
+              <span className="badge badge-blue mono">Explored {expPct}%</span>
               <span className="badge badge-neutral mono">{p.avgTickMs}ms</span>
               {(p.stalledTicks ?? 0) > 0 && (
                 <span className="badge badge-amber mono" title="Ticks spent coasting while AI was thinking">
@@ -321,24 +321,24 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
 
       <div className="row" style={{ marginBottom: 8, justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
         <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)" }}>视角切换:</span>
+          <span style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)" }}>View:</span>
           <button
             className={`btn btn-sm ${viewMode === "god" ? "btn-primary" : ""}`}
             onClick={() => setViewMode("god")}
           >
-            混合视野 (God+红蓝)
+            Full Map
           </button>
           <button
             className={`btn btn-sm ${viewMode === "team0" ? "btn-primary" : ""}`}
             onClick={() => setViewMode("team0")}
           >
-            红队迷雾 ({exploredPct0}%)
+            Red Team ({exploredPct0}%)
           </button>
           <button
             className={`btn btn-sm ${viewMode === "team1" ? "btn-primary" : ""}`}
             onClick={() => setViewMode("team1")}
           >
-            蓝队迷雾 ({exploredPct1}%)
+            Blue Team ({exploredPct1}%)
           </button>
           {viewMode === "god" && (
             <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, cursor: "pointer", marginLeft: 4 }}>
@@ -347,13 +347,13 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
                 checked={showVisionOverlay}
                 onChange={(e) => setShowVisionOverlay(e.target.checked)}
               />
-              显示红/蓝视野范围
+              Show team vision
             </label>
           )}
         </div>
 
         <button className="btn btn-sm btn-secondary" onClick={() => setFullscreenOpen(true)}>
-          ⛶ 三视角全屏同步推演 (Multi-View)
+          ⛶ Fullscreen Multi-View
         </button>
       </div>
 
@@ -443,7 +443,7 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
             <div className="warroom-header">
               <div className="row" style={{ gap: 10 }}>
                 <strong style={{ fontSize: 15, color: "#f6f3eb" }}>
-                  Tactical Fog 2v2 · 三视角同步推演战情室
+                  Tactical Fog 2v2 · Synchronized Multi-View
                 </strong>
                 <span className="badge badge-neutral mono">
                   Seed #{replay.seed} · {redName} vs {blueName}
@@ -454,7 +454,7 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
                     checked={showVisionOverlay}
                     onChange={(e) => setShowVisionOverlay(e.target.checked)}
                   />
-                  上帝视角显示红/蓝视野区域
+                  Show team vision on full map
                 </label>
               </div>
               <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -463,24 +463,24 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
                     className={`btn btn-sm ${warRoomLayout === "focus" ? "btn-primary" : ""}`}
                     onClick={() => setWarRoomLayout("focus")}
                   >
-                    1+2 主副布局
+                    1+2 Focus
                   </button>
                   <button
                     className={`btn btn-sm ${warRoomLayout === "columns" ? "btn-primary" : ""}`}
                     onClick={() => setWarRoomLayout("columns")}
                   >
-                    三列并排
+                    Three Columns
                   </button>
                 </div>
                 <button
                   className="btn btn-sm mobile-legend-btn"
                   onClick={() => setShowMobileLegend((v) => !v)}
                 >
-                  {showMobileLegend ? "收起图例" : "图例说明"}
+                  {showMobileLegend ? "Hide Legend" : "Show Legend"}
                 </button>
-                <span className="warroom-hotkey-hint">Space 播放/暂停 · ←/→ 步进 · ESC 关闭</span>
+                <span className="warroom-hotkey-hint">Space Play/Pause · ←/→ Step · Esc Close</span>
                 <button className="btn btn-sm" onClick={() => setFullscreenOpen(false)}>
-                  ✕ 关闭全屏
+                  ✕ Exit Fullscreen
                 </button>
               </div>
             </div>
@@ -488,7 +488,7 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
             <div className={`warroom-grid ${warRoomLayout === "columns" ? "layout-columns" : ""}`}>
               <div className="warroom-pane warroom-pane-main">
                 <div className="warroom-pane-title">
-                  <span>🌐 混合视野 (God View + 红蓝视野重叠)</span>
+                  <span>🌐 Full Map</span>
                   <span className="mono">
                     t={(cur.tick * rules.dt).toFixed(1)}s
                   </span>
@@ -501,8 +501,8 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
               <div className="warroom-side-stack">
                 <div className="warroom-pane">
                   <div className="warroom-pane-title" style={{ borderLeft: "3px solid #e27d5a" }}>
-                    <span title={`红队迷雾视角 · ${redName}`}>🔴 红队 · {redName}</span>
-                    <span className="mono">探索 {exploredPct0}%</span>
+                    <span title={`Red team vision · ${redName}`}>🔴 Red Team · {redName}</span>
+                    <span className="mono">Explored {exploredPct0}%</span>
                   </div>
                   <div className="warroom-canvas-box">
                     <canvas ref={modalTeam0Ref} className="warroom-canvas" />
@@ -511,8 +511,8 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
 
                 <div className="warroom-pane">
                   <div className="warroom-pane-title" style={{ borderLeft: "3px solid #4b9ec9" }}>
-                    <span title={`蓝队迷雾视角 · ${blueName}`}>🔵 蓝队 · {blueName}</span>
-                    <span className="mono">探索 {exploredPct1}%</span>
+                    <span title={`Blue team vision · ${blueName}`}>🔵 Blue Team · {blueName}</span>
+                    <span className="mono">Explored {exploredPct1}%</span>
                   </div>
                   <div className="warroom-canvas-box">
                     <canvas ref={modalTeam1Ref} className="warroom-canvas" />

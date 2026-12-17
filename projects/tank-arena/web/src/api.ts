@@ -2,6 +2,7 @@ import type {
   ArenaRules,
   ComputeStatusResponse,
   EnvironmentRecord,
+  EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
   GameVariant,
@@ -72,6 +73,7 @@ export interface EvalRunnerStatus {
     hostname: string;
     models: string[];
     clis: string[];
+    modelClis?: Record<string, EvalCli[]>;
     busy: boolean;
     activeEvalId: string | null;
     lastSeenAt: string;
@@ -86,7 +88,7 @@ function currentEnv(explicit?: string): string {
   return ENV_ID_PUBLIC;
 }
 
-function envPrefix(envId?: string): string {
+export function envPrefix(envId?: string): string {
   return `/api/env/${encodeURIComponent(currentEnv(envId))}`;
 }
 

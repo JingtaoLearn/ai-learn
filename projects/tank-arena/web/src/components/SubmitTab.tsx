@@ -8,11 +8,12 @@ import type {
   TournamentSummary,
   ValidationReport
 } from "../../../src/shared/types";
-import { api, type ApiSpec } from "../api";
+import { api, envPrefix, type ApiSpec } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
-import { gamePath, navigateTo, parseRoute } from "../router";
+import { gamePath, navigateTo } from "../router";
 
 interface Props {
+  isCurrent: () => boolean;
   variant: GameVariant;
   spec: ApiSpec | null;
   prompts: PromptRecord[];
@@ -30,6 +31,7 @@ function decide(state, memory) {
 `;
 
 export const SubmitTab: React.FC<Props> = ({
+  isCurrent,
   variant,
   spec,
   prompts,
@@ -42,9 +44,9 @@ export const SubmitTab: React.FC<Props> = ({
   const [model, setModel] = useState("human");
   const [author, setAuthor] = useState("");
   const [agentHarness, setAgentHarness] = useState("web-ui");
-  const [promptVersion, setPromptVersion] = useState("manual");
-  const [parentStrategyId, setParentStrategyId] = useState("");
-  const [basedOnTournamentId, setBasedOnTournamentId] = useState("");
+  const [promptChoice, setPromptVersion] = useState("manual");
+  const [parentChoice, setParentStrategyId] = useState("");
+  const [tourChoice, setBasedOnTournamentId] = useState("");
   const [iterationNotes, setIterationNotes] = useState("");
   const [description, setDescription] = useState("");
   const [code, setCode] = useState("");
@@ -58,42 +60,26 @@ export const SubmitTab: React.FC<Props> = ({
   // Interactive R2+ Iteration Prompt Builder (never blind-copies an arbitrary strategy!)
   const [showIterBuilder, setShowIterBuilder] = useState(false);
   const [builderStrategyId, setBuilderStrategyId] = useState("");
-  const [builderTournamentId, setBuilderTournamentId] = useState("");
+  const [builderTournamentId, setBuilderTournamentId] = useState<string>();
 
+  const apiRoot = envPrefix();
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
+  const promptVersion = prompts.some((p) => p.version === promptChoice) ? promptChoice : "manual";
+  const parentStrategyId = customStrategies.some((s) => s.id === parentChoice) ? parentChoice : "";
+  const basedOnTournamentId = tournaments.some((t) => t.id === tourChoice) ? tourChoice : "";
   const builderStrategy =
-    customStrategies.find((s) => s.id === builderStrategyId) || null;
-  const builderRelevantTours = builderStrategy
+    customStrategies.find((s) => s.id === builderStrategyId) ??
+    customStrategies.find((s) => s.id === initialStrategyId) ??
+    customStrategies.find((s) => s.id === parentStrategyId) ??
+    customStrategies[0];
+  const builderRelevantTours = showIterBuilder && builderStrategy
     ? getRelevantTournaments(tournaments, builderStrategy.id)
     : [];
-  const builderSelectedTour =
-    builderRelevantTours.find((rt) => rt.tournament.id === builderTournamentId) || null;
-
-  useEffect(() => {
-    setBuilderStrategyId("");
-    setBuilderTournamentId("");
-    setAnalysis(null);
-    setSparring(null);
-    setReport(null);
-    setStatusMsg(null);
-  }, [variant]);
-
-  useEffect(() => {
-    if (!showIterBuilder) return;
-    if (!builderStrategyId && customStrategies.length > 0) {
-      const preferred =
-        (initialStrategyId ? customStrategies.find((s) => s.id === initialStrategyId) : null) ||
-        (parentStrategyId ? customStrategies.find((s) => s.id === parentStrategyId) : null) ||
-        customStrategies[0];
-      if (preferred) setBuilderStrategyId(preferred.id);
-    }
-  }, [showIterBuilder, builderStrategyId, customStrategies, initialStrategyId, parentStrategyId]);
-
-  useEffect(() => {
-    if (!builderStrategy) return;
-    if (builderTournamentId && builderRelevantTours.some((rt) => rt.tournament.id === builderTournamentId)) return;
-    setBuilderTournamentId(builderRelevantTours[0]?.tournament.id || "");
-  }, [builderStrategy?.id, tournaments]);
+  const builderSelectedTour = builderTournamentId === "" ? undefined
+    : builderRelevantTours.find((rt) => rt.tournament.id === builderTournamentId) ?? builderRelevantTours[0];
+  const builderPrompt = showIterBuilder && builderStrategy && spec?.activeIteratePromptVersion
+    ? buildClientIteratePrompt(builderStrategy, builderSelectedTour)
+    : "";
 
   // Inline metadata edit state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -111,7 +97,7 @@ export const SubmitTab: React.FC<Props> = ({
     if (!initialStrategyId || strategies.length === 0) return;
     let cancelled = false;
     const applyLoaded = (found: StrategyRecord) => {
-      if (cancelled) return;
+      if (cancelled || !isCurrent() || found.gameVariant !== variant) return;
       setName(found.name);
       setModel(found.model);
       setAuthor(found.author);
@@ -130,7 +116,8 @@ export const SubmitTab: React.FC<Props> = ({
     };
 
     const cached = strategies.find((s) => s.id === initialStrategyId);
-    if (cached && cached.code) {
+    if (!cached) return;
+    if (cached.code) {
       applyLoaded(cached);
     } else {
       api
@@ -143,7 +130,7 @@ export const SubmitTab: React.FC<Props> = ({
     return () => {
       cancelled = true;
     };
-  }, [initialStrategyId, strategies]);
+  }, [initialStrategyId, strategies, variant, isCurrent]);
 
   const handleValidateOnly = async () => {
     setBusy("validate");
@@ -209,6 +196,7 @@ export const SubmitTab: React.FC<Props> = ({
         description: description.trim(),
         code
       });
+      if (!isCurrent()) return;
       setReport(res.report);
       setStatusMsg({
         kind: "ok",
@@ -216,8 +204,8 @@ export const SubmitTab: React.FC<Props> = ({
           ? `Identical code already registered as ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}).`
           : `Submitted ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
       });
-      navigateTo(gamePath(variant, `submit?strategy=${res.strategy.id}`));
       onStrategiesChanged();
+      navigateTo(gamePath(variant, `submit?strategy=${res.strategy.id}`));
     } catch (err) {
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
       if (e.payload?.report) setReport(e.payload.report);
@@ -228,7 +216,7 @@ export const SubmitTab: React.FC<Props> = ({
   };
 
   const handleCopyBootstrap = async () => {
-    if (!spec) return;
+    if (!isCurrent() || !spec?.activePromptVersion || !spec.bootstrapPrompt.trim()) return;
     try {
       await navigator.clipboard.writeText(spec.bootstrapPrompt);
       setCopiedKey("boot");
@@ -250,27 +238,9 @@ export const SubmitTab: React.FC<Props> = ({
   };
 
   const handleCopyBuilderPrompt = async () => {
-    if (!builderStrategy) return;
-    const text = buildClientIteratePrompt(
-      {
-        id: builderStrategy.id,
-        gameVariant: builderStrategy.gameVariant,
-        name: builderStrategy.name,
-        version: builderStrategy.version,
-        iterationRound: builderStrategy.iterationRound,
-        model: builderStrategy.model,
-        author: builderStrategy.author
-      },
-      builderSelectedTour
-        ? {
-            id: builderSelectedTour.tournament.id,
-            name: builderSelectedTour.tournament.name,
-            matchCount: builderSelectedTour.games
-          }
-        : null
-    );
+    if (!builderPrompt || !isCurrent()) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(builderPrompt);
       setCopiedKey("builder-r2");
       setStatusMsg({
         kind: "ok",
@@ -306,6 +276,7 @@ export const SubmitTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.getStrategyAnalysis(id);
+      if (!isCurrent()) return;
       setAnalysis(res.analysis);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
@@ -318,24 +289,8 @@ export const SubmitTab: React.FC<Props> = ({
   const handleCopyIterate = async (s: StrategyRecord) => {
     const rel = getRelevantTournaments(tournaments, s.id);
     const latestTour = rel[0] || null;
-    const text = buildClientIteratePrompt(
-      {
-        id: s.id,
-        gameVariant: s.gameVariant,
-        name: s.name,
-        version: s.version,
-        iterationRound: s.iterationRound,
-        model: s.model,
-        author: s.author
-      },
-      latestTour
-        ? {
-            id: latestTour.tournament.id,
-            name: latestTour.tournament.name,
-            matchCount: latestTour.games
-          }
-        : null
-    );
+    const text = buildClientIteratePrompt(s, latestTour);
+    if (!text || !spec?.activeIteratePromptVersion || !isCurrent()) return;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedKey(`iter-${s.id}`);
@@ -356,8 +311,10 @@ export const SubmitTab: React.FC<Props> = ({
   const handleDelete = async (id: string, label: string) => {
     try {
       await api.deleteStrategy(id);
+      if (!isCurrent()) return;
       setStatusMsg({ kind: "info", text: `Deleted custom strategy ${label}.` });
       onStrategiesChanged();
+      if (id === initialStrategyId) navigateTo(gamePath(variant, "submit"));
     } catch (err) {
       setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
@@ -392,7 +349,11 @@ export const SubmitTab: React.FC<Props> = ({
               >
                 Test Invalid Sample
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={handleCopyBootstrap}>
+              <button
+                className="btn btn-secondary btn-sm"
+                disabled={!spec?.activePromptVersion || !spec.bootstrapPrompt.trim()}
+                onClick={handleCopyBootstrap}
+              >
                 {copiedKey === "boot" ? "Copied R1!" : "Copy R1 Prompt (Initial)"}
               </button>
               <button className="btn btn-secondary btn-sm" onClick={handleToggleIterBuilder}>
@@ -412,7 +373,10 @@ export const SubmitTab: React.FC<Props> = ({
               <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label>Base Strategy (Exact Version)</label>
-                  <select value={builderStrategyId} onChange={(e) => setBuilderStrategyId(e.target.value)}>
+                  <select value={builderStrategy.id} onChange={(e) => {
+                    setBuilderStrategyId(e.target.value);
+                    setBuilderTournamentId(undefined);
+                  }}>
                     {customStrategies.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}
@@ -422,7 +386,7 @@ export const SubmitTab: React.FC<Props> = ({
                 </div>
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label>Allowed Match Scope ({builderRelevantTours.length} tournaments played)</label>
-                  <select value={builderTournamentId} onChange={(e) => setBuilderTournamentId(e.target.value)}>
+                  <select value={builderSelectedTour?.tournament.id || ""} onChange={(e) => setBuilderTournamentId(e.target.value)}>
                     <option value="">All recorded matches of this strategy</option>
                     {builderRelevantTours.map((rt) => (
                       <option key={rt.tournament.id} value={rt.tournament.id}>
@@ -433,32 +397,15 @@ export const SubmitTab: React.FC<Props> = ({
                 </div>
               </div>
               <pre className="spec-pre" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
-                {buildClientIteratePrompt(
-                  {
-                    id: builderStrategy.id,
-                    gameVariant: builderStrategy.gameVariant,
-                    name: builderStrategy.name,
-                    version: builderStrategy.version,
-                    iterationRound: builderStrategy.iterationRound,
-                    model: builderStrategy.model,
-                    author: builderStrategy.author
-                  },
-                  builderSelectedTour
-                    ? {
-                        id: builderSelectedTour.tournament.id,
-                        name: builderSelectedTour.tournament.name,
-                        matchCount: builderSelectedTour.games
-                      }
-                    : null
-                )}
+                {builderPrompt}
               </pre>
               <div className="row" style={{ marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" onClick={handleCopyBuilderPrompt}>
+                <button className="btn btn-primary btn-sm" disabled={!builderPrompt} onClick={handleCopyBuilderPrompt}>
                   {copiedKey === "builder-r2" ? "Copied Tailored R2+ Prompt!" : "Copy Tailored R2+ Prompt"}
                 </button>
                 <a
                   className="btn btn-sm"
-                  href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
+                  href={`${apiRoot}/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -802,13 +749,13 @@ export const SubmitTab: React.FC<Props> = ({
                 Manage Prompts
               </a>
             </div>
-            <pre className="spec-pre">{`GET  /api/games/${variant}/llms.txt          # Round 1 initial prompt
-GET  /api/games/${variant}/llms-iterate.txt  # Round 2+ iterate prompt
-GET  /api/strategies/:id/analysis            # Post-mortem diagnostics
-POST /api/strategies/validate                # 4-stage check (no save)
-POST /api/strategies/sparring                # Spar vs any rival IDs
-POST /api/strategies                         # Submit (gameVariant="${variant}")
-PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
+            <pre className="spec-pre">{`GET  ${apiRoot}/games/${variant}/llms.txt          # Round 1 initial prompt
+GET  ${apiRoot}/games/${variant}/llms-iterate.txt  # Round 2+ iterate prompt
+GET  ${apiRoot}/strategies/:id/analysis            # Post-mortem diagnostics
+POST ${apiRoot}/strategies/validate                # 4-stage check (no save)
+POST ${apiRoot}/strategies/sparring                # Spar vs any rival IDs
+POST ${apiRoot}/strategies                         # Submit (gameVariant="${variant}")
+PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</pre>
           </div>
         </div>
       </div>
@@ -964,6 +911,7 @@ PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
                             <>
                               <button
                                 className="btn btn-secondary btn-sm"
+                                disabled={!spec?.activeIteratePromptVersion}
                                 onClick={() => handleCopyIterate(s)}
                               >
                                 {copiedKey === `iter-${s.id}` ? "Copied!" : "Copy Iterate"}

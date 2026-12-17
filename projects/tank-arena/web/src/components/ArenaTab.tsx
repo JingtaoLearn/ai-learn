@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 import type { GameVariant, MatchReplay, MatchSummary, StrategyRecord } from "../../../src/shared/types";
 import { getGameVariantMeta } from "../../../src/shared/variants";
 import { api } from "../api";
@@ -8,6 +8,7 @@ import { ArenaCanvas } from "./ArenaCanvas";
 import { TacticalCanvas } from "./TacticalCanvas";
 
 interface Props {
+  isCurrent: () => boolean;
   variant: GameVariant;
   strategies: StrategyRecord[];
   matches: MatchSummary[];
@@ -21,6 +22,7 @@ interface Props {
 }
 
 export const ArenaTab: React.FC<Props> = ({
+  isCurrent,
   variant,
   strategies,
   matches,
@@ -35,66 +37,43 @@ export const ArenaTab: React.FC<Props> = ({
   const meta = getGameVariantMeta(variant);
   const isTactical = variant === "tactical-fog";
   const [seatCount, setSeatCount] = useState<2 | 3 | 4>(2);
-  const [seats, setSeats] = useState<string[]>([]);
+  const [choices, setSeats] = useState<string[]>([]);
   const [seedInput, setSeedInput] = useState<string>("");
   const [running, setRunning] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Reset seats cleanly whenever variant or its strategies list changes
-  useEffect(() => {
-    if (!meta.supportsFfa) setSeatCount(2);
-    if (strategies.length < 2) {
-      setSeats([]);
-      return;
-    }
-    const validIds = new Set(strategies.map((s) => s.id));
-    if (seats.length >= 2 && seats.slice(0, 2).every((id) => validIds.has(id))) return;
-
-    const custom = strategies.filter((s) => !s.isBuiltin);
-    if (custom.length >= 2) {
-      setSeats([
-        custom[0].id,
-        custom[1].id,
-        custom[2]?.id || strategies[0].id,
-        custom[3]?.id || strategies[1].id
-      ]);
-      return;
-    }
-    if (isTactical) {
-      const pincer = strategies.find((s) => s.name === "ShadowPincer");
-      const vanguard = strategies.find((s) => s.name === "IronVanguard");
-      setSeats([pincer?.id || strategies[0].id, vanguard?.id || strategies[1].id]);
-      return;
-    }
-    const sniper = strategies.find((s) => s.name === "RicochetSniper");
-    const dodger = strategies.find((s) => s.name === "PhantomDodger");
-    const chaser = strategies.find((s) => s.name === "ChaserBot");
-    const dummy = strategies.find((s) => s.name === "TargetDummy");
-    setSeats([
-      sniper?.id || strategies[0].id,
-      dodger?.id || strategies[1].id,
-      chaser?.id || strategies[0].id,
-      dummy?.id || strategies[1].id
-    ]);
-  }, [strategies, isTactical, meta.supportsFfa, seats]);
-
   const effectiveSeats = meta.supportsFfa ? seatCount : 2;
+  const validIds = new Set(strategies.map((s) => s.id));
+  const custom = strategies.filter((s) => !s.isBuiltin);
+  const favorites = isTactical
+    ? ["ShadowPincer", "IronVanguard"]
+    : ["RicochetSniper", "PhantomDodger", "ChaserBot", "TargetDummy"];
+  const defaults = [
+    ...(custom.length >= 2 ? custom.map((s) => s.id) : []),
+    ...favorites.map((name) => strategies.find((s) => s.name === name)?.id),
+    ...validIds
+  ];
+  // Reserve all still-valid choices before filling newly visible or vacated seats.
+  const seats = Array.from({ length: effectiveSeats }, (_, i) =>
+    validIds.has(choices[i]) && choices.indexOf(choices[i]) === i ? choices[i] : ""
+  );
+  for (let i = 0; i < seats.length; i++) {
+    seats[i] ||= defaults.find((id) => id && !seats.includes(id)) || "";
+  }
+  const ready = seats.every((id) => validIds.has(id)) && new Set(seats).size === effectiveSeats;
 
   const handleRun = async () => {
     setError(null);
-    const chosen = seats.slice(0, effectiveSeats);
-    if (chosen.length < 2 || chosen.some((id) => !id)) {
-      setError("Please select a valid strategy for every seat.");
-      return;
-    }
+    if (!ready || !isCurrent()) return;
     setRunning(true);
     try {
       const seed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
-      const res = await api.runMatch({ strategyIds: chosen, seed });
+      const res = await api.runMatch({ strategyIds: seats, seed });
+      if (!isCurrent()) return;
       onSelectReplay(res.summary, res.replay);
-      navigateTo(gamePath(res.summary.gameVariant, `matches/${res.summary.id}`));
       onMatchCreated();
+      navigateTo(gamePath(res.summary.gameVariant, `matches/${res.summary.id}`));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -131,6 +110,7 @@ export const ArenaTab: React.FC<Props> = ({
                   <button
                     key={n}
                     className={`btn btn-sm ${seatCount === n ? "btn-secondary" : ""}`}
+                    disabled={n > validIds.size}
                     onClick={() => setSeatCount(n)}
                   >
                     {n === 2 ? "1v1 Duel" : `${n}-Tank FFA`}
@@ -156,8 +136,9 @@ export const ArenaTab: React.FC<Props> = ({
                     setSeats(next);
                   }}
                 >
+                  {!seats[idx] && <option value="">Select a different strategy</option>}
                   {strategies.map((s) => (
-                    <option key={s.id} value={s.id}>
+                    <option key={s.id} value={s.id} disabled={s.id !== seats[idx] && seats.includes(s.id)}>
                       {s.name} [{s.model}] ({s.version})
                     </option>
                   ))}
@@ -175,7 +156,7 @@ export const ArenaTab: React.FC<Props> = ({
                 onChange={(e) => setSeedInput(e.target.value)}
               />
             </div>
-            <button className="btn btn-primary" disabled={running} onClick={handleRun}>
+            <button className="btn btn-primary" disabled={running || !ready} onClick={handleRun}>
               {running ? "Simulating..." : isTactical ? "Launch 2v2 Tactical Match" : "Run Match"}
             </button>
             {activeReplay && (

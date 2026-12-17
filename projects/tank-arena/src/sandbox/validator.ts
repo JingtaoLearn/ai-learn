@@ -3,6 +3,7 @@ import vm from "node:vm";
 import { Worker } from "node:worker_threads";
 import type { StrategyAction, StrategyState, ValidationReport, ValidationStage } from "../shared/types.js";
 import { TankSimulation } from "../engine/index.js";
+import { CLASSIC_THINKING_CONFIG } from "./genericDriver.js";
 import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
 
 export const MAX_STRATEGY_BYTES = 64 * 1024;
@@ -351,15 +352,18 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
         { strategyId: "candidate", name: "Candidate" },
         { strategyId: "sparring", name: "SparringDummy" }
       ]);
-      const resetRes = await client.reset({ seed, seat: 0, totalTanks: 2 });
+      const resetRes = await client.reset({ seed, seat: 0, totalTanks: 2, strategyName: sim.tanks[0].name });
       if (!resetRes.ok) {
         smokeErrors.push(`init() failed on seed ${seed}: ${resetRes.error}`);
         break;
       }
 
+      let lastCpuMs = 0;
       for (let t = 0; t < 60 && !sim.done; t++) {
         const state = sim.buildStateForTank(0);
+        state.telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: CLASSIC_THINKING_CONFIG.unitCpuMs };
         const res = await client.decide(state, 60);
+        lastCpuMs = res.elapsedMs;
         ticksRun++;
         totalMs += res.elapsedMs;
         if (res.elapsedMs > maxMs) maxMs = res.elapsedMs;

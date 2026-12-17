@@ -8,6 +8,7 @@ export interface AppRoute {
   consoleToken?: string;
   tab: TabKey;
   variant: GameVariant;
+  inferVariant?: boolean;
   path: string;
   isLegacyPath: boolean;
   matchId?: string;
@@ -19,12 +20,12 @@ export interface AppRoute {
 
 /**
  * Builds a canonical env-first path: `/env/:envId/games/:variant/:subPath`
- * (or `/env/:envId/eval` for the Auto Eval dashboard).
+ * (or `/env/:envId/eval?variant=:variant` for the Auto Eval dashboard).
  */
 export function envGamePath(envId: string, variant: GameVariant, subPath = "arena"): string {
   const cleanSub = subPath.replace(/^\/+/, "");
   if (cleanSub === "eval") {
-    return `/env/${envId}/eval`;
+    return `/env/${envId}/eval?variant=${variant}`;
   }
   return cleanSub ? `/env/${envId}/games/${variant}/${cleanSub}` : `/env/${envId}/games/${variant}/arena`;
 }
@@ -78,6 +79,7 @@ export function parseRoute(pathname: string, search: string): AppRoute {
       envId: envEvalMatch[1].toLowerCase(),
       tab: "eval",
       variant: parseGameVariant(params.get("variant")),
+      inferVariant: !isGameVariant(params.get("variant")),
       path: clean,
       isLegacyPath: false
     };

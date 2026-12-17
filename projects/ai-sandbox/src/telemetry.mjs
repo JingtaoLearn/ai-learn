@@ -187,7 +187,7 @@ export function normalizeGeminiUsage(raw) {
 /**
  * Create a lightweight observer that taps upstream response chunks without adding latency.
  */
-export function createResponseTelemetryTap({ pathname = '', contentType = '' } = {}) {
+export function createResponseTelemetryTap({ pathname = '', contentType = '', requireCompleteUsage = false } = {}) {
   const isAnthropic = pathname.endsWith('/messages');
   const isGemini = /^\/v1(?:beta)?\/models\/[^/:]+:(?:streamGenerateContent|generateContent|countTokens)$/.test(pathname);
   const isSse = contentType.toLowerCase().includes('text/event-stream');
@@ -208,6 +208,17 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
     output_tokens: 0,
   };
   let sawAnthropicUsage = false;
+  let hasInput = false;
+  let hasOutput = false;
+  const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+
+  function inspectOpenAIUsage(raw) {
+    const parsed = normalizeOpenAIUsage(raw);
+    if (!parsed) return;
+    openAiUsage = parsed;
+    hasInput = isCount(raw.input_tokens ?? raw.prompt_tokens);
+    hasOutput = isCount(raw.output_tokens ?? raw.completion_tokens);
+  }
 
   function inspectEventPayload(ev) {
     if (!ev || typeof ev !== 'object') return;
@@ -221,8 +232,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
         responseEffort = ev.response.reasoning.effort;
       }
       if (ev.response.usage) {
-        const parsed = normalizeOpenAIUsage(ev.response.usage);
-        if (parsed) openAiUsage = parsed;
+        inspectOpenAIUsage(ev.response.usage);
       }
     }
 
@@ -231,8 +241,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
       responseModel = ev.model;
     }
     if (!isAnthropic && !isGemini && ev.usage) {
-      const parsed = normalizeOpenAIUsage(ev.usage);
-      if (parsed) openAiUsage = parsed;
+      inspectOpenAIUsage(ev.usage);
     }
 
     // 2b. Google Gemini native response / SSE chunk
@@ -254,6 +263,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
         }
         if (ev.message.usage) {
           sawAnthropicUsage = true;
+          hasInput = isCount(ev.message.usage.input_tokens);
           anthropicAccum.input_tokens = Math.max(anthropicAccum.input_tokens, toInt(ev.message.usage.input_tokens));
           anthropicAccum.cache_read_input_tokens = Math.max(
             anthropicAccum.cache_read_input_tokens,
@@ -267,6 +277,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
         }
       } else if (ev.type === 'message_delta' && ev.usage) {
         sawAnthropicUsage = true;
+        hasInput ||= isCount(ev.usage.input_tokens);
+        hasOutput ||= isCount(ev.usage.output_tokens);
         if (ev.usage.input_tokens !== undefined) {
           anthropicAccum.input_tokens = Math.max(anthropicAccum.input_tokens, toInt(ev.usage.input_tokens));
         }
@@ -287,6 +299,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
         }
       } else if (ev.type === 'message' && ev.usage) {
         sawAnthropicUsage = true;
+        hasInput = isCount(ev.usage.input_tokens);
+        hasOutput = isCount(ev.usage.output_tokens);
         if (typeof ev.model === 'string' && ev.model) responseModel = ev.model;
         anthropicAccum.input_tokens = toInt(ev.usage.input_tokens);
         anthropicAccum.cache_read_input_tokens = toInt(ev.usage.cache_read_input_tokens);
@@ -359,7 +373,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
         responseModel,
         responseEffort,
         usage: usage || createEmptyUsage(),
-        hasUsage: Boolean(usage),
+        // Normalization fills missing fields with zero for display, not for billing.
+        hasUsage: Boolean(usage) && (!requireCompleteUsage || (hasInput && hasOutput && usage.totalTokens > 0)),
       };
     },
   };

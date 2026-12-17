@@ -5,6 +5,7 @@ import {
   calculateTokenCost,
   fetchLiteLLMPricing,
   lookupModelPricing,
+  quoteInference,
 } from './pricing.mjs';
 import {
   addUsage,
@@ -193,6 +194,7 @@ export async function startLlmProxy({
   socketPath = '',
   upstreamTimeoutMs = 600_000,
   pricingMap = null,
+  billingGuard = null,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
   const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
@@ -241,7 +243,50 @@ export async function startLlmProxy({
     requests: [],
   };
 
+  let incompleteCost = false;
+  let closing = false;
+  const pendingBills = new Map();
+  const billingAbort = new AbortController();
+  function reserveInference(res, model, body, bytes) {
+    if (!billingGuard) return;
+    const quote = quoteInference(lookupModelPricing(livePricing, model), body, bytes);
+    if (!quote) incompleteCost = true;
+    try {
+      if (closing) throw new Error('Sandbox is closing.');
+      const report = billingGuard(quote);
+      if (!quote || typeof report !== 'function') throw new Error('Inference not approved.');
+      const settled = Promise.withResolvers();
+      const settle = (usd) => {
+        if (!pendingBills.delete(settled.promise)) return false;
+        settled.resolve();
+        if (!Number.isFinite(usd) || usd < 0) {
+          incompleteCost = true;
+          report(null);
+        } else {
+          report(usd);
+        }
+        return true;
+      };
+      pendingBills.set(settled.promise, settle);
+      return settle;
+    } catch (err) {
+      sendJson(res, 402, { error: { type: 'billing_error', message: err.message } });
+      return false;
+    }
+  }
+
+  function recordTransportFailure(report, pathname, stream, requestedModel, requestedEffort, startMs, headerCostUsd) {
+    recordInference({
+      report, pathname, stream, requestedModel, requestedEffort,
+      responseModel: null, responseEffort: null, status: 502,
+      latencyMs: Date.now() - startMs, usage: createEmptyUsage(),
+      costBreakdown: headerCostUsd ? { totalUsd: headerCostUsd } : null,
+      costSource: headerCostUsd ? 'header' : 'unavailable',
+    });
+  }
+
   function recordInference({
+    report,
     pathname,
     stream,
     requestedModel,
@@ -254,6 +299,8 @@ export async function startLlmProxy({
     costBreakdown,
     costSource,
   }) {
+    // Request and response errors can both fire for a single interrupted stream.
+    if (report && !report(costSource === 'unavailable' ? null : costBreakdown.totalUsd)) return;
     const modelKey = responseModel || requestedModel || 'unknown';
     modelsUsedSet.add(modelKey);
 
@@ -315,7 +362,7 @@ export async function startLlmProxy({
           ...usage,
           cacheHitRate: computeCacheHitRate(usage),
         },
-        costUsd: roundUsd(totalUsd),
+        costUsd: report && costSource === 'unavailable' ? null : roundUsd(totalUsd),
         costSource: costSource || 'unavailable',
       });
     }
@@ -457,7 +504,6 @@ export async function startLlmProxy({
     const effectiveRequestedEffort = openaiBody.reasoning_effort || requestedEffort;
     const forwardBuf = Buffer.from(JSON.stringify(openaiBody), 'utf8');
 
-    metrics.allowedRequests += 1;
     const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, '/v1/chat/completions', '');
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(
@@ -466,15 +512,27 @@ export async function startLlmProxy({
       forwardBuf.length
     );
 
+    const report = reserveInference(res, requestedModel, openaiBody, forwardBuf.length);
+    if (report === false) return;
+    metrics.allowedRequests += 1;
+
     return new Promise((resolve) => {
       const upstreamReq = transport.request(
         upstreamUrl,
-        { method: 'POST', headers, timeout: upstreamTimeoutMs },
+        { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: report ? billingAbort.signal : undefined },
         (upstreamRes) => {
           const status = upstreamRes.statusCode || 502;
           const contentType = String(upstreamRes.headers['content-type'] || '');
           const headerCostRaw = Number(upstreamRes.headers['x-litellm-response-cost']);
           const headerCostUsd = Number.isFinite(headerCostRaw) && headerCostRaw > 0 ? headerCostRaw : 0;
+
+          upstreamRes.on('error', () => {
+            metrics.upstreamErrors += 1;
+            recordTransportFailure(report, parsedUrl.pathname, isStreamRequest, requestedModel,
+              effectiveRequestedEffort, startMs, headerCostUsd);
+            if (!res.writableEnded) res.end();
+            resolve();
+          });
 
           if (status >= 400) {
             metrics.upstreamErrors += 1;
@@ -486,6 +544,7 @@ export async function startLlmProxy({
                 error: { code: status, message: rawErr, status: 'INTERNAL' },
               });
               recordInference({
+                report,
                 pathname: parsedUrl.pathname,
                 stream: isStreamRequest,
                 requestedModel,
@@ -495,8 +554,8 @@ export async function startLlmProxy({
                 status,
                 latencyMs: Date.now() - startMs,
                 usage: createEmptyUsage(),
-                costBreakdown: null,
-                costSource: 'unavailable',
+                costBreakdown: headerCostUsd ? { totalUsd: headerCostUsd } : null,
+                costSource: headerCostUsd ? 'header' : 'unavailable',
               });
               resolve();
             });
@@ -506,6 +565,7 @@ export async function startLlmProxy({
           const tap = createResponseTelemetryTap({
             pathname: '/v1/chat/completions',
             contentType,
+            requireCompleteUsage: Boolean(report),
           });
 
           if (isStreamRequest) {
@@ -539,6 +599,7 @@ export async function startLlmProxy({
               }
 
               recordInference({
+                report,
                 pathname: parsedUrl.pathname,
                 stream: true,
                 requestedModel,
@@ -583,6 +644,7 @@ export async function startLlmProxy({
               }
 
               recordInference({
+                report,
                 pathname: parsedUrl.pathname,
                 stream: false,
                 requestedModel,
@@ -599,16 +661,13 @@ export async function startLlmProxy({
             });
           }
 
-          upstreamRes.on('error', () => {
-            metrics.upstreamErrors += 1;
-            if (!res.writableEnded) res.end();
-            resolve();
-          });
         }
       );
 
       req.on('close', () => {
+        if (report && req.complete) return;
         if (!upstreamReq.destroyed && !res.writableEnded) {
+          report?.(null);
           upstreamReq.destroy();
         }
       });
@@ -617,6 +676,7 @@ export async function startLlmProxy({
       });
       upstreamReq.on('error', (err) => {
         metrics.upstreamErrors += 1;
+        report?.(null);
         if (!res.headersSent) {
           sendJson(res, 502, {
             error: {
@@ -732,16 +792,21 @@ export async function startLlmProxy({
       }
     }
 
-    metrics.allowedRequests += 1;
     const upstreamSearch = stripKeyQueryParam(parsedUrl.search);
     const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, upstreamSearch);
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
 
+    const report = parsedUrl.pathname.endsWith('/messages/count_tokens')
+      ? undefined
+      : reserveInference(res, requestedModel, parsedBody, forwardBuf.length);
+    if (report === false) return;
+    metrics.allowedRequests += 1;
+
     return new Promise((resolve) => {
       const upstreamReq = transport.request(
         upstreamUrl,
-        { method: 'POST', headers, timeout: upstreamTimeoutMs },
+        { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: report ? billingAbort.signal : undefined },
         (upstreamRes) => {
           const status = upstreamRes.statusCode || 502;
           const contentType = String(upstreamRes.headers['content-type'] || '');
@@ -753,6 +818,7 @@ export async function startLlmProxy({
           const tap = createResponseTelemetryTap({
             pathname: parsedUrl.pathname,
             contentType,
+            requireCompleteUsage: Boolean(report),
           });
 
           const resHeaders = {};
@@ -802,6 +868,7 @@ export async function startLlmProxy({
             }
 
             recordInference({
+              report,
               pathname: parsedUrl.pathname,
               stream: isStreamRequest,
               requestedModel,
@@ -819,19 +886,8 @@ export async function startLlmProxy({
 
           upstreamRes.on('error', () => {
             metrics.upstreamErrors += 1;
-            recordInference({
-              pathname: parsedUrl.pathname,
-              stream: isStreamRequest,
-              requestedModel,
-              responseModel: null,
-              requestedEffort,
-              responseEffort: null,
-              status: 502,
-              latencyMs: Date.now() - startMs,
-              usage: createEmptyUsage(),
-              costBreakdown: null,
-              costSource: 'unavailable',
-            });
+            recordTransportFailure(report, parsedUrl.pathname, isStreamRequest, requestedModel,
+              requestedEffort, startMs, headerCostUsd);
             if (!res.writableEnded) res.end();
             resolve();
           });
@@ -839,7 +895,9 @@ export async function startLlmProxy({
       );
 
       req.on('close', () => {
+        if (report && req.complete) return;
         if (!upstreamReq.destroyed && !res.writableEnded) {
+          report?.(null);
           upstreamReq.destroy();
         }
       });
@@ -851,6 +909,7 @@ export async function startLlmProxy({
       upstreamReq.on('error', (err) => {
         metrics.upstreamErrors += 1;
         recordInference({
+          report,
           pathname: parsedUrl.pathname,
           stream: isStreamRequest,
           requestedModel,
@@ -972,7 +1031,7 @@ export async function startLlmProxy({
     sessionToken,
     getMetrics() {
       const costSource =
-        costSourcesSeen.size === 0
+        incompleteCost || pendingBills.size || costSourcesSeen.size === 0
           ? 'unavailable'
           : costSourcesSeen.size === 1
             ? Array.from(costSourcesSeen)[0]
@@ -1013,6 +1072,16 @@ export async function startLlmProxy({
       };
     },
     async close() {
+      closing = true;
+      if (pendingBills.size) {
+        // A streaming connection can stay active without ever sending final usage.
+        const deadline = setTimeout(() => {
+          for (const settle of pendingBills.values()) settle(null);
+          billingAbort.abort();
+        }, upstreamTimeoutMs);
+        await Promise.all(pendingBills.keys());
+        clearTimeout(deadline);
+      }
       metrics.endedAt = new Date().toISOString();
       await new Promise((resolve) => {
         server.close(() => resolve());

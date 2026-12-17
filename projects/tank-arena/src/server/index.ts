@@ -23,6 +23,7 @@ import {
   isValidEnvId,
   parseGameVariant
 } from "../shared/variants.js";
+import { isEvalModelCompatible, maxEvalCompetitors, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -37,12 +38,17 @@ import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { runSparring } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
-import { buildStrategyAnalysis } from "./analysis.js";
+import { createAnalysisReader } from "./analysis.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
+}
+
+function requestKey(req: FastifyRequest): string | undefined {
+  const key = req.headers["idempotency-key"];
+  return typeof key === "string" ? key.trim() || undefined : undefined;
 }
 
 function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
@@ -81,6 +87,7 @@ interface EvalRunnerHeartbeat {
   hostname: string;
   models: string[];
   clis: string[];
+  modelClis?: Record<string, EvalCli[]>;
   busy: boolean;
   activeEvalId: string | null;
   lastSeenMs: number;
@@ -89,6 +96,7 @@ interface EvalRunnerHeartbeat {
 export async function createServer(dbPath = DB_PATH, coordinatorOpts?: CoordinatorOptions) {
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
+  const analyze = createAnalysisReader(db, dbPath);
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
 
@@ -134,6 +142,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   let evalRunnerState: EvalRunnerHeartbeat | null = null;
   const RUNNER_TTL_MS = 30_000;
+  const evalRecovery = setInterval(() => db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS), RUNNER_TTL_MS);
+  evalRecovery.unref();
 
   const app = Fastify({
     logger: process.env.NODE_ENV !== "test",
@@ -299,7 +309,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         activeIterateVersion: activeIterate.version,
         llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms.txt`,
         llmsIterateTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms-iterate.txt`,
-        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId),
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId, kindFilter),
         prompts
       };
     };
@@ -331,7 +341,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         prompt: active,
         renderedContent,
         llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/${kind === "iterate" ? "llms-iterate.txt" : "llms.txt"}`,
-        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId)
+        bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId, kind)
       };
     });
 
@@ -446,7 +456,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const baseUrl = resolveBaseUrl(req);
       const tournamentId = q.tournamentId?.trim() || undefined;
       const tournamentRecord = tournamentId ? db.getTournament(tournamentId, envId) : null;
-      const analysis = buildStrategyAnalysis(db, strategy, baseUrl, tournamentId);
+      if (tournamentId && (!tournamentRecord || !tournamentRecord.strategyIds.includes(strategy.id))) {
+        return reply.code(404).send({ error: "No matching tournament for this strategy." });
+      }
+      const analysis = await analyze(strategy, baseUrl, envId, tournamentId);
       return {
         analysis,
         iterateBootstrapPrompt: buildIterateBootstrapInstruction(
@@ -579,10 +592,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             "Field 'promptVersion' is required (use the active YYYYMMDD-HHMMSS version from llms.txt, or 'manual')."
         });
       }
-      if (promptVersion !== "manual" && !db.getPrompt(promptVersion, envId)) {
+      if (promptVersion !== "manual" && db.getPrompt(promptVersion, envId)?.gameVariant !== gameVariant) {
         return reply.code(400).send({
-          error: `Unknown promptVersion '${promptVersion}' in environment '${envId}'.`
+          error: `Unknown promptVersion '${promptVersion}' for ${gameVariant} in this environment.`
         });
+      }
+      if (basedOnTournamentId) {
+        const tour = db.getTournament(basedOnTournamentId, envId);
+        if (!tour || tour.gameVariant !== gameVariant || !parentStrategyId || !tour.strategyIds.includes(parentStrategyId)) {
+          return reply.code(400).send({ error: "The parent must have entered the specified tournament." });
+        }
       }
       if (parentStrategyId) {
         const parent = db.getStrategy(parentStrategyId, envId);
@@ -695,8 +714,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const body = (req.body || {}) as { strategyIds?: string[]; seed?: number; maxTicks?: number };
       const ids = Array.isArray(body.strategyIds) ? body.strategyIds : [];
-      if (ids.length < 2 || ids.length > 4) {
-        return reply.code(400).send({ error: "Select between 2 and 4 strategies for a match." });
+      if (ids.length < 2 || ids.length > 4 || new Set(ids).size !== ids.length) {
+        return reply.code(400).send({ error: "Select between 2 and 4 unique strategies for a match." });
       }
 
       const strategies: StrategyRecord[] = [];
@@ -779,11 +798,33 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       };
       const rawIds = Array.isArray(body.strategyIds) ? Array.from(new Set(body.strategyIds)) : [];
       const mode = body.mode === "ffa" ? "ffa" : "1v1";
-      if (rawIds.length < 2 || rawIds.length > 8) {
-        return reply.code(400).send({ error: "Select between 2 and 8 unique strategies." });
+      if (rawIds.length < 2 || rawIds.length > MAX_TOURNAMENT_STRATEGIES || rawIds.length !== body.strategyIds?.length) {
+        return reply.code(400).send({ error: `Select between 2 and ${MAX_TOURNAMENT_STRATEGIES} unique strategies.` });
       }
       if (mode === "ffa" && rawIds.length > 4) {
         return reply.code(400).send({ error: "Free-for-all mode supports up to 4 strategies per map." });
+      }
+
+      const key = requestKey(req);
+      const tournamentId = key
+        ? `tour-${crypto.createHash("sha256").update(JSON.stringify([envId, key])).digest("hex")}`
+        : `tour-${crypto.randomUUID()}`;
+      const previous = key ? db.getTournament(tournamentId, envId) : null;
+      const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
+      const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
+        ? Math.floor(Math.abs(body.baseSeed)) % 1000000
+        : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
+      const swapSeats = body.swapSeats !== false;
+      const cupName = (variant: GameVariant) =>
+        body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`;
+      if (previous) {
+        if (previous.name !== cupName(previous.gameVariant) || previous.seeds.length !== seedCount ||
+            previous.seeds[0] !== baseSeed || previous.swapSeats !== swapSeats ||
+            previous.mode !== (previous.gameVariant === "tactical-fog" ? "1v1" : mode) ||
+            JSON.stringify(previous.strategyIds) !== JSON.stringify(rawIds)) {
+          return reply.code(409).send({ error: "Idempotency key already used for a different tournament." });
+        }
+        return reply.code(202).send({ tournament: previous, matches: db.listMatchesByTournament(previous.id, envId) });
       }
 
       const strategies: StrategyRecord[] = [];
@@ -799,24 +840,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
       const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
 
-      const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
-      const baseSeed =
-        typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
-          ? Math.floor(Math.abs(body.baseSeed)) % 1000000
-          : Math.floor(Math.random() * 50000) + 1000;
-      const swapSeats = body.swapSeats !== false;
-
       const seeds: number[] = [];
       for (let k = 0; k < seedCount; k++) {
         seeds.push(baseSeed + k * 17);
       }
 
-      const tournamentId = `tour-${crypto.randomUUID().slice(0, 8)}`;
       const summary = coordinator.enqueueTournament({
         id: tournamentId,
         envId,
         gameVariant: variant,
-        name: (body.name || "").trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`,
+        name: cupName(variant),
         mode: effectiveMode,
         strategies,
         seeds,
@@ -859,7 +892,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const q = req.query as { promptVersion?: string; round?: string };
       const allStrategies = db.listStrategies({ envId, gameVariant: variant });
       const allMatches = db.listAllMatchesForRatings(variant, envId);
-      const { standings: fullStandings, matrix } = computeRatings(allStrategies, allMatches);
+      const { standings: fullStandings, matrix, totalMatches } = computeRatings(allStrategies, allMatches);
       const filterPv = q.promptVersion?.trim() || "";
       const filterRound = q.round?.trim() || "all";
 
@@ -882,7 +915,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         gameVariant: variant,
         standings,
         matrix,
-        totalMatches: allMatches.length,
+        totalMatches,
         promptVersion: filterPv || null,
         round: filterRound,
         availablePromptVersions
@@ -948,6 +981,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             runnerId: evalRunnerState.runnerId,
             hostname: evalRunnerState.hostname,
             models: evalRunnerState.models,
+            modelClis: evalRunnerState.modelClis,
             clis: evalRunnerState.clis,
             busy: evalRunnerState.busy,
             activeEvalId: evalRunnerState.activeEvalId,
@@ -971,6 +1005,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             runnerId: evalRunnerState.runnerId,
             hostname: evalRunnerState.hostname,
             models: evalRunnerState.models,
+            modelClis: evalRunnerState.modelClis,
             clis: evalRunnerState.clis,
             busy: evalRunnerState.busy,
             activeEvalId: evalRunnerState.activeEvalId,
@@ -1012,9 +1047,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
     if (experiment.status === "queued" || experiment.status === "running") {
-      experiment.status = "cancelled";
-      experiment.errorMessage = "Cancelled by user.";
-      db.saveEvalExperiment(experiment);
+      db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };
   });
@@ -1024,6 +1057,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       runnerId?: string;
       hostname?: string;
       models?: string[];
+      modelClis?: Record<string, EvalCli[]>;
       clis?: string[];
       busy?: boolean;
       activeEvalId?: string | null;
@@ -1034,17 +1068,22 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       runnerId: (req.body?.runnerId || "ailearn-eval-runner").trim(),
       hostname: (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
+      modelClis: req.body?.modelClis,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity"],
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
       lastSeenMs: Date.now()
     };
+    if (evalRunnerState.busy && evalRunnerState.activeEvalId) {
+      const activeExperiment = db.heartbeatEvalExperiment(evalRunnerState.activeEvalId, evalRunnerState.runnerId);
+      return { ok: true, activeExperiment };
+    }
     return { ok: true };
   });
 
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
-    const recovered = db.recoverInterruptedEvalExperiments(0);
+    const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS);
     return { ok: true, recovered };
   });
 
@@ -1058,7 +1097,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
-    const experiment = db.claimNextQueuedEvalExperiment(runnerId);
+    const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req));
     return { experiment };
   });
 
@@ -1071,12 +1110,18 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!existing) return reply.code(404).send({ error: "Experiment not found." });
     if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
     const incoming = req.body.experiment;
-    // Preserve cancellation if user cancelled from web UI while runner was mid-step
-    if (existing.status === "cancelled" && incoming.status === "running") {
-      incoming.status = "cancelled";
+    if (incoming.id !== existing.id || incoming.envId !== existing.envId ||
+        incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId) {
+      return reply.code(409).send({ error: "Experiment does not match the current claim." });
     }
-    db.saveEvalExperiment(incoming);
-    return { ok: true, experiment: incoming };
+    if (existing.status === "cancelled" || existing.status === "failed") {
+      db.reconcileEvalCost(existing, incoming);
+    } else if (existing.status === "running" && incoming.status !== "queued" &&
+               incoming.totalCostUsd >= existing.totalCostUsd && incoming.currentRound >= existing.currentRound) {
+      db.saveEvalExperiment(incoming);
+      return { ok: true, experiment: incoming };
+    }
+    return { ok: true, experiment: existing };
   });
 
   app.post<{
@@ -1108,27 +1153,33 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const swapSeats = body.swapSeats !== false;
     const concurrency = Math.min(4, Math.max(1, Math.floor(Number(body.concurrency) || 2)));
     const timeoutSec = Math.min(2400, Math.max(180, Math.floor(Number(body.timeoutSec) || 900)));
-    const maxTotalCostUsd = Math.min(100, Math.max(1, Number(body.maxTotalCostUsd) || 20));
+    const maxTotalCostUsd = body.maxTotalCostUsd === undefined ? 20 : body.maxTotalCostUsd;
+    if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > 100) {
+      return reply.code(400).send({ error: "Cost cap must be between $1 and $100." });
+    }
 
     const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity"]);
     const rawCompetitors = Array.isArray(body.competitors) ? body.competitors : [];
+    const limit = maxEvalCompetitors(totalRounds);
+    if (rawCompetitors.length > limit) {
+      return reply.code(400).send({
+        error: `At most ${limit} competitors are allowed.` +
+          (totalRounds > 1 ? " Later rounds reserve a seat for the previous champion." : "")
+      });
+    }
+    const liveRunner = evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS
+      ? evalRunnerState : null;
     const competitors: EvalCompetitorSpec[] = [];
     const seenKeys = new Set<string>();
 
-    for (let i = 0; i < rawCompetitors.length && competitors.length < 8; i++) {
-      const c = rawCompetitors[i];
-      if (!c || !validClis.has(c.cli) || !c.model || !c.model.trim()) continue;
-      const model = c.model.trim();
-      const lowerModel = model.toLowerCase();
-      if (c.cli === "antigravity" && !lowerModel.includes("gemini")) {
-        return reply.code(400).send({
-          error: `Harness 'antigravity' only supports Gemini models (got '${model}').`
-        });
+    for (const c of rawCompetitors) {
+      if (!c || !validClis.has(c.cli) || typeof c.model !== "string" || !c.model.trim() || c.model.trim().length > 64) {
+        return reply.code(400).send({ error: "Each competitor needs a valid harness and a 1-64 character model ID." });
       }
-      if (c.cli === "codex" && lowerModel.endsWith("-chat")) {
-        return reply.code(400).send({
-          error: `Harness 'codex' requires a Responses-API model and does not support '${model}'.`
-        });
+      const model = c.model.trim();
+      if (!isEvalModelCompatible(c.cli, model, liveRunner?.modelClis) ||
+          (liveRunner && !liveRunner.clis.includes(c.cli))) {
+        return reply.code(400).send({ error: `Unavailable harness/model combination: ${c.cli} / ${model}.` });
       }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
@@ -1165,7 +1216,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return reply.code(201).send({
       experiment,
       urls: {
-        evalDashboard: `${baseUrl}/env/${experiment.envId}/eval`,
+        evalDashboard: `${baseUrl}/env/${experiment.envId}/eval?variant=${experiment.gameVariant}`,
         arena: `${baseUrl}/env/${experiment.envId}/games/${experiment.gameVariant}/arena`,
         leaderboard: `${baseUrl}/env/${experiment.envId}/games/${experiment.gameVariant}/leaderboard`
       }
@@ -1202,9 +1253,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
     if (experiment.status === "queued" || experiment.status === "running") {
-      experiment.status = "cancelled";
-      experiment.errorMessage = "Cancelled by user.";
-      db.saveEvalExperiment(experiment);
+      db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };
   });
@@ -1275,7 +1324,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { workerId?: string; errorMessage?: string };
   }>("/api/compute/jobs/:id/complete", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
-    const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage);
+    const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage, req.body?.workerId);
     if (!tournament) return reply.code(404).send({ error: "Tournament not found." });
     return { ok: true, tournament };
   });
@@ -1295,6 +1344,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   }
 
   app.addHook("onClose", async () => {
+    clearInterval(evalRecovery);
     coordinator.close();
     await shutdownSharedMatchPool();
     db.close();

@@ -1,85 +1,79 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
+import nodeFs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { createExperimentBudget } from "./eval-budget.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 const AI_SANDBOX_INDEX = path.resolve(REPO_ROOT, "projects/ai-sandbox/src/index.mjs");
 
-const SERVER_URL = (process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun").replace(/\/+$/, "");
-const WORKER_TOKEN = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
-const RUNNER_ID = (process.env.EVAL_RUNNER_ID || `eval-${os.hostname()}`).trim();
-const WORKSPACE_ROOT =
-  process.env.EVAL_WORKSPACE_ROOT || path.join(os.homedir(), ".cache", "tank-arena-eval");
-const POLL_MS = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));
-const HEARTBEAT_MS = Math.max(5000, Number(process.env.EVAL_HEARTBEAT_MS || 10000));
-
-function findWorkspaceStrategyFile(workDir) {
+function readChangedStrategy(fs, workDir, parentCode) {
   const rootFile = path.join(workDir, "strategy.js");
   if (fs.existsSync(rootFile) && fs.statSync(rootFile).isFile()) {
-    return rootFile;
+    const code = fs.readFileSync(rootFile, "utf8");
+    if (code.trim() && code !== parentCode) return code;
   }
   const candidates = [];
   const walk = (dir, depth) => {
     if (depth > 3) return;
-    let entries;
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
-    }
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
     for (const ent of entries) {
       if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
       const full = path.join(dir, ent.name);
       if (ent.isDirectory()) {
         walk(full, depth + 1);
-      } else if (ent.isFile() && ent.name === "strategy.js") {
-        try {
-          candidates.push({ full, mtimeMs: fs.statSync(full).mtimeMs });
-        } catch {
-          // ignore
-        }
+      } else if (depth && ent.isFile() && ent.name === "strategy.js") {
+        candidates.push({ full, mtimeMs: fs.statSync(full).mtimeMs });
       }
     }
   };
   walk(workDir, 0);
-  if (candidates.length === 0) return null;
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  return candidates[0].full;
+  for (const { full } of candidates) {
+    const code = fs.readFileSync(full, "utf8");
+    if (code.trim() && code !== parentCode) return code;
+  }
+  return null;
 }
 
-function sleep(ms) {
+function delay(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function apiJson(urlPath, init = {}, maxAttempts = 4) {
-  const headers = { ...(init.headers || {}) };
-  if (WORKER_TOKEN) headers.Authorization = `Bearer ${WORKER_TOKEN}`;
-  if (init.body !== undefined) headers["Content-Type"] = "application/json";
+const TRANSIENT_HTTP = new Set([429, 502, 503, 504]);
+const TRANSIENT_NETWORK = new Set([
+  "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH",
+  "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"
+]);
 
-  let lastErr;
-  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    try {
-      const res = await fetch(`${SERVER_URL}${urlPath}`, { ...init, headers });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok) return data;
-      const retryable = res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429;
-      const err = new Error(data.error || `HTTP ${res.status} on ${urlPath}`);
-      if (!retryable || attempt === maxAttempts) throw err;
-      lastErr = err;
-    } catch (err) {
-      if (attempt === maxAttempts) throw err;
-      lastErr = err;
-    }
-    await sleep(Math.min(8000, 600 * Math.pow(2, attempt - 1)));
-  }
-  throw lastErr;
+function transientTransportError(err) {
+  if (err.name === "TimeoutError" || err.name === "AbortError") return true;
+  const code = err.cause?.code ?? err.code;
+  return code ? TRANSIENT_NETWORK.has(code) : err instanceof TypeError && err.message === "fetch failed";
 }
 
-function sha256Text(text) {
-  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
+async function requestJson({ fetch, serverUrl, token, sleep }, urlPath, { method = "GET", body, keyed, replayable } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (keyed) headers["Idempotency-Key"] = crypto.randomUUID();
+
+  const maxAttempts = method === "GET" || keyed || replayable ? 4 : 1;
+  for (let attempt = 1; ; attempt++) {
+    let res;
+    try {
+      res = await fetch(`${serverUrl}${urlPath}`, { method, body, headers, signal: AbortSignal.timeout(15_000) });
+      if (res.ok) return await res.json();
+      const data = await res.json().catch(() => null); // Gateways can return HTML.
+      throw new Error(data?.error || `HTTP ${res.status} on ${urlPath}`);
+    } catch (err) {
+      const transient = res && !res.ok ? TRANSIENT_HTTP.has(res.status) : transientTransportError(err);
+      if (!transient || attempt >= maxAttempts) throw err;
+    }
+    await sleep(600 * 2 ** (attempt - 1));
+  }
 }
 
 async function loadSandboxModule() {
@@ -87,6 +81,7 @@ async function loadSandboxModule() {
 }
 
 function buildHeadlessPrompt({
+  serverUrl,
   envId,
   variant,
   round,
@@ -97,7 +92,7 @@ function buildHeadlessPrompt({
   prevTournamentName,
   rivals
 }) {
-  const envApi = `${SERVER_URL}/api/env/${envId}`;
+  const envApi = `${serverUrl}/api/env/${envId}`;
   const isTactical = variant === "tactical-fog";
 
   if (round === 1) {
@@ -160,44 +155,79 @@ function buildHeadlessPrompt({
   ].join("\n");
 }
 
-async function runPool(items, limit, fn) {
+async function runPool(items, limit, fn, onFailure) {
   let idx = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
     while (idx < items.length) {
       const cur = items[idx++];
-      await fn(cur);
+      try {
+        await fn(cur);
+      } catch (err) {
+        // Stop dispatch immediately, but wait for every live sandbox to account for its spend.
+        idx = items.length;
+        onFailure(err);
+      }
     }
   });
   await Promise.all(workers);
 }
 
-async function waitForTournament(envId, tournamentId, expId) {
+function isTerminal(status) {
+  return status === "cancelled" || status === "failed" || status === "completed";
+}
+
+class StateWriteError extends Error {}
+
+async function waitForTournament(apiJson, sleep, envId, tournamentId) {
   while (true) {
     await sleep(3000);
     const { tournament } = await apiJson(`/api/env/${envId}/tournaments/${tournamentId}`);
-    if (tournament.status === "completed" || tournament.status === "failed") {
-      return tournament;
-    }
-    const latest = await apiJson(`/api/env/${envId}/eval`).catch(() => null);
-    if (latest?.experiment?.status === "cancelled") {
-      throw new Error("Experiment cancelled by user.");
-    }
+    const { experiment } = await apiJson(`/api/env/${envId}/eval`);
+    if (isTerminal(experiment.status)) return { experiment };
+    if (isTerminal(tournament.status)) return { tournament };
   }
 }
 
-async function executeExperiment(exp, sandboxMod) {
-  const pushState = async () => {
-    const res = await apiJson(`/api/eval/runner/${exp.id}/state`, {
-      method: "POST",
-      body: JSON.stringify({ experiment: exp })
-    });
-    if (res.experiment?.status === "cancelled") {
-      exp.status = "cancelled";
+async function executeExperiment(exp, runner) {
+  const { sandbox: sandboxMod, apiJson, serverUrl, workspaceRoot, fs, sleep, now, logger } = runner;
+  const timestamp = () => new Date(now()).toISOString();
+  let terminal = false;
+  const budget = createExperimentBudget(exp, () => terminal);
+  const observe = (experiment) => {
+    if (isTerminal(experiment?.status)) {
+      terminal = true;
+      exp.status = experiment.status;
+      exp.errorMessage = experiment.errorMessage ?? null;
+    }
+  };
+  let interruptedDuringRun = false;
+  runner.observeActive = (status) => {
+    if (status.status === "failed") interruptedDuringRun = true;
+    observe(status);
+  };
+
+  const postState = async () => {
+    try {
+      const res = await apiJson(`/api/eval/runner/${exp.id}/state`, {
+        method: "POST",
+        replayable: true,
+        body: JSON.stringify({ experiment: exp })
+      });
+      observe(res.experiment);
+    } catch (err) {
+      throw new StateWriteError(`State update failed: ${err.message}`, { cause: err });
     }
   };
 
+  // Take each snapshot at the head of the queue, after seeing the previous acknowledgement.
+  let writes = Promise.resolve();
+  const pushState = () => {
+    writes = writes.then(() => terminal ? undefined : postState());
+    return writes;
+  };
+
   const envApi = `/api/env/${exp.envId}`;
-  const expRoot = path.join(WORKSPACE_ROOT, exp.id);
+  const expRoot = path.join(workspaceRoot, exp.id);
   fs.mkdirSync(expRoot, { recursive: true });
 
   // Fetch active prompt versions for this isolated env
@@ -205,18 +235,17 @@ async function executeExperiment(exp, sandboxMod) {
   const initialPromptVersion = spec.activePromptVersion;
   const iteratePromptVersion = spec.activeIteratePromptVersion;
 
-  // Track each competitor's latest submitted strategyId & local workspace code across rounds
-  const latestByComp = new Map(); // compKey -> { strategyId, codePath }
   let prevTournament = null;
 
   for (let rIdx = 0; rIdx < exp.rounds.length; rIdx++) {
-    if (exp.status === "cancelled") break;
+    if (terminal) break;
     const roundObj = exp.rounds[rIdx];
     const round = roundObj.round;
     exp.currentRound = round;
     roundObj.status = "coding";
-    roundObj.startedAt = new Date().toISOString();
+    roundObj.startedAt = timestamp();
     await pushState();
+    if (terminal) break;
 
     const promptVersion = round === 1 ? initialPromptVersion : iteratePromptVersion;
     const rivalsFromPrev = prevTournament
@@ -224,45 +253,64 @@ async function executeExperiment(exp, sandboxMod) {
       : [];
 
     // Execute all competitor sandboxes in this round with configured concurrency
+    let failure;
     await runPool(roundObj.tasks, exp.concurrency, async (task) => {
-      if (exp.status === "cancelled") {
-        task.status = "cancelled";
-        return;
-      }
-      if (exp.totalCostUsd >= exp.maxTotalCostUsd) {
+      if (terminal) return;
+      const skipForBudget = () => {
+        const reason = budget.skipReason();
+        if (!reason) return false;
         task.status = "failed";
-        task.error = `Skipped: experiment reached maxTotalCostUsd ($${exp.maxTotalCostUsd}).`;
-        return;
-      }
+        task.error = `Skipped: ${reason}`;
+        return true;
+      };
+      if (skipForBudget()) return;
 
-      const prevInfo = latestByComp.get(task.competitorKey);
-      if (round > 1 && !prevInfo) {
+      // A champion seat alone isn't an iteration: require this competitor's last round submission.
+      const parent = exp.rounds[rIdx - 1]?.tasks.find((t) =>
+        t.competitorKey === task.competitorKey && t.round === round - 1 && t.status === "submitted"
+      );
+      if (round > 1 && (!parent?.strategyId || !(prevTournament?.strategyIds ?? rivalsFromPrev).includes(parent.strategyId))) {
         task.status = "failed";
         task.error = "No parent strategy from previous round to iterate from.";
         await pushState();
         return;
       }
 
-      task.parentStrategyId = prevInfo?.strategyId || null;
+      task.parentStrategyId = parent?.strategyId ?? null;
       task.status = "coding";
-      task.startedAt = new Date().toISOString();
+      task.startedAt = timestamp();
       await pushState();
+      if (terminal) return;
 
       const workDir = path.join(expRoot, `round-${round}`, task.competitorKey);
       fs.mkdirSync(workDir, { recursive: true });
-      let parentCodeHash = null;
-      if (round > 1 && prevInfo?.codePath && fs.existsSync(prevInfo.codePath)) {
-        const prevSrc = fs.readFileSync(prevInfo.codePath, "utf8");
-        fs.writeFileSync(path.join(workDir, "strategy.js"), prevSrc, "utf8");
-        parentCodeHash = sha256Text(prevSrc);
+      let parentCode = null;
+      if (task.parentStrategyId) {
+        try {
+          const { id, code } = await apiJson(`/api/eval/runner/strategies/${task.parentStrategyId}/code`);
+          if (terminal) return;
+          if (id !== task.parentStrategyId || typeof code !== "string" || !code.trim()) {
+            throw new Error("Missing or mismatched registered strategy code.");
+          }
+          fs.writeFileSync(path.join(workDir, "strategy.js"), code, "utf8");
+          parentCode = code;
+        } catch (err) {
+          task.status = "failed";
+          task.error = `Cannot seed parent ${task.parentStrategyId}: ${err.message}`;
+          task.finishedAt = timestamp();
+          await pushState();
+          return;
+        }
       }
       const summaryOut = path.join(workDir, "sandbox-summary.json");
       const logOutPath = path.join(workDir, "agent.log");
 
       const beforeList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
+      if (terminal || skipForBudget()) return;
       const beforeIds = new Set(beforeList.strategies.map((s) => s.id));
 
       const promptText = buildHeadlessPrompt({
+        serverUrl,
         envId: exp.envId,
         variant: exp.gameVariant,
         round,
@@ -274,10 +322,12 @@ async function executeExperiment(exp, sandboxMod) {
         rivals: rivalsFromPrev
       });
 
-      const t0 = Date.now();
+      const t0 = now();
+      const billing = budget.startTask();
       let runResult = null;
       try {
         runResult = await sandboxMod.runSandbox({
+          billingGuard: billing.billingGuard,
           cli: task.cli,
           model: task.model,
           allowedModels: [task.model],
@@ -301,55 +351,50 @@ async function executeExperiment(exp, sandboxMod) {
         }
       } catch (err) {
         task.error = err instanceof Error ? err.message : String(err);
+        logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, task.error);
       }
 
-      task.durationSec = Math.round((Date.now() - t0) / 1000);
-      task.finishedAt = new Date().toISOString();
+      task.durationSec = Math.round((now() - t0) / 1000);
+      task.finishedAt = timestamp();
 
       // Read telemetry summary directly from runSandbox result (with summaryOut file fallback)
       let sum = runResult;
       if (!sum && fs.existsSync(summaryOut)) {
         try {
           sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));
-        } catch {
-          sum = null;
+        } catch (err) {
+          logger.error(`[eval-runner] Cannot read summary for ${task.strategyName}:`, err.message);
         }
       }
+      task.costUsd = billing.finish(sum?.cost);
       let cacheReadTokens = null;
       let reasoningTokens = null;
       if (sum) {
-        task.costUsd = typeof sum.cost?.totalUsd === "number" ? Number(sum.cost.totalUsd.toFixed(6)) : null;
         task.inputTokens = sum.usage?.inputTokens ?? null;
         task.outputTokens = sum.usage?.outputTokens ?? null;
         cacheReadTokens = sum.usage?.cacheReadTokens ?? null;
         reasoningTokens = sum.usage?.reasoningTokens ?? null;
         task.cacheHitRate = sum.usage?.cacheHitRate ?? null;
         task.effortsObserved = Array.isArray(sum.effortsObserved) ? sum.effortsObserved : [];
-        if (typeof task.costUsd === "number") {
-          exp.totalCostUsd = Number((exp.totalCostUsd + task.costUsd).toFixed(6));
-        }
       }
+
+      // Report metering even if the user cancelled while the sandbox was running.
+      await pushState();
+      if (terminal) return;
 
       // Strictly match newly submitted strategy by exact assigned strategyName to avoid cross-competitor races!
       const afterList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
+      if (terminal) return;
       const newlySubmitted = afterList.strategies.find(
         (s) => !beforeIds.has(s.id) && s.name.toLowerCase() === task.strategyName.toLowerCase()
       );
 
       let finalStrategyId = newlySubmitted?.id || null;
-      const localCodePath = findWorkspaceStrategyFile(workDir);
-
-      // Safe fallback submit: only submit if file exists AND (in R2+) was genuinely modified from parent!
-      if (!finalStrategyId && localCodePath && fs.existsSync(localCodePath)) {
-        const localCode = fs.readFileSync(localCodePath, "utf8");
-        const localHash = sha256Text(localCode);
-        const unchangedFromParent = round > 1 && parentCodeHash && localHash === parentCodeHash;
-        if (unchangedFromParent) {
-          task.error = runResult?.timedOut
-            ? `Timed out after ${exp.timeoutSec}s without modifying strategy.js.`
-            : "Agent exited without modifying parent strategy.js.";
-        } else {
-          try {
+      if (!finalStrategyId) {
+        try {
+          const localCode = readChangedStrategy(fs, workDir, parentCode);
+          if (localCode) {
+            // Registration is not keyed. Never retry an ambiguous create.
             const sub = await apiJson(`${envApi}/strategies`, {
               method: "POST",
               body: JSON.stringify({
@@ -367,35 +412,26 @@ async function executeExperiment(exp, sandboxMod) {
               })
             });
             finalStrategyId = sub.strategy?.id || null;
-          } catch (subErr) {
-            task.error = `Fallback submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`;
+          } else if (parentCode && !task.error) {
+            task.error = runResult?.timedOut
+              ? `Timed out after ${exp.timeoutSec}s without modifying strategy.js.`
+              : "Agent exited without modifying parent strategy.js.";
           }
+        } catch (subErr) {
+          task.error = `Fallback submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`;
         }
       }
 
+      if (terminal) return;
       if (finalStrategyId) {
         task.strategyId = finalStrategyId;
         task.status = "submitted";
         task.error = null;
         task.summary = `Submitted ${task.strategyName} (${finalStrategyId})${runResult?.timedOut ? " [after timeout fallback]" : ""}`;
-        // Ensure canonical ./strategy.js exists for Round 2+ seeding (even if agent POSTed directly without leaving ./strategy.js)
-        const canonicalCodePath = path.join(workDir, "strategy.js");
-        if (localCodePath && localCodePath !== canonicalCodePath && fs.existsSync(localCodePath)) {
-          fs.copyFileSync(localCodePath, canonicalCodePath);
-        } else if (!fs.existsSync(canonicalCodePath)) {
-          try {
-            const fetched = await apiJson(`/api/eval/runner/strategies/${finalStrategyId}/code`);
-            if (fetched?.code) fs.writeFileSync(canonicalCodePath, fetched.code, "utf8");
-          } catch {
-            // ignore
-          }
-        }
-        const savedCodePath = fs.existsSync(canonicalCodePath) ? canonicalCodePath : localCodePath;
-        latestByComp.set(task.competitorKey, { strategyId: finalStrategyId, codePath: savedCodePath });
-
         // Attach telemetry to the strategy record
         await apiJson(`/api/eval/runner/strategies/${finalStrategyId}/telemetry`, {
           method: "POST",
+          replayable: true,
           body: JSON.stringify({
             telemetry: {
               costUsd: task.costUsd,
@@ -409,24 +445,28 @@ async function executeExperiment(exp, sandboxMod) {
               buildDurationSec: task.durationSec
             }
           })
-        }).catch(() => {});
+        }).catch((err) => logger.error(`[eval-runner] Telemetry failed for ${finalStrategyId}:`, err.message));
       } else {
         task.status = "failed";
         if (!task.error) task.error = "Agent exited without submitting a valid strategy.";
       }
 
       await pushState();
+    }, (err) => {
+      if (terminal) logger.error(`[eval-runner] Error while stopping ${exp.id}:`, err);
+      else failure = err;
+      terminal = true;
     });
 
-    if (exp.status === "cancelled") {
-      roundObj.status = "cancelled";
-      roundObj.finishedAt = new Date().toISOString();
-      await pushState();
-      break;
+    if (failure && exp.status === "running") {
+      roundObj.status = "failed";
+      roundObj.finishedAt = timestamp();
+      throw failure;
     }
+    if (terminal) break;
 
     // Launch round tournament among all submitted strategies in this round (+ prev round champion anchor on R2+)
-    const roundStrategyIds = roundObj.tasks.map((t) => t.strategyId).filter(Boolean);
+    const roundStrategyIds = roundObj.tasks.filter((t) => t.status === "submitted").map((t) => t.strategyId).filter(Boolean);
     if (round > 1 && prevTournament?.standings?.[0]?.strategyId) {
       const anchor = prevTournament.standings[0].strategyId;
       if (!roundStrategyIds.includes(anchor)) roundStrategyIds.push(anchor);
@@ -434,7 +474,7 @@ async function executeExperiment(exp, sandboxMod) {
 
     if (roundStrategyIds.length < 2) {
       roundObj.status = "failed";
-      roundObj.finishedAt = new Date().toISOString();
+      roundObj.finishedAt = timestamp();
       exp.status = "failed";
       exp.errorMessage = `Round ${round} produced fewer than 2 valid strategies (${roundStrategyIds.length}).`;
       await pushState();
@@ -444,9 +484,11 @@ async function executeExperiment(exp, sandboxMod) {
     roundObj.status = "tournament";
     roundObj.tournamentName = `${exp.name} — Round ${round}`;
     await pushState();
+    if (terminal) break;
 
     const tourRes = await apiJson(`${envApi}/tournaments`, {
       method: "POST",
+      keyed: true,
       body: JSON.stringify({
         name: roundObj.tournamentName,
         strategyIds: roundStrategyIds,
@@ -457,11 +499,16 @@ async function executeExperiment(exp, sandboxMod) {
     });
     roundObj.tournamentId = tourRes.tournament.id;
     await pushState();
+    if (terminal) break;
 
-    const finishedTour = await waitForTournament(exp.envId, roundObj.tournamentId, exp.id);
+    const { tournament: finishedTour, experiment } = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId);
+    if (experiment) {
+      observe(experiment);
+      break;
+    }
     if (finishedTour.status !== "completed") {
       roundObj.status = "failed";
-      roundObj.finishedAt = new Date().toISOString();
+      roundObj.finishedAt = timestamp();
       exp.status = "failed";
       exp.errorMessage = `Round ${round} tournament failed: ${finishedTour.errorMessage || "unknown"}`;
       await pushState();
@@ -470,114 +517,168 @@ async function executeExperiment(exp, sandboxMod) {
 
     prevTournament = finishedTour;
     roundObj.status = "completed";
-    roundObj.finishedAt = new Date().toISOString();
+    roundObj.finishedAt = timestamp();
     await pushState();
   }
 
-  if (exp.status !== "cancelled" && exp.status !== "failed") {
+  if (exp.status === "cancelled") {
+    // Only the runner knows final metering for work already issued when the user cancelled.
+    for (const round of exp.rounds) {
+      if (["pending", "coding", "tournament"].includes(round.status)) {
+        round.status = "cancelled";
+        round.finishedAt = timestamp();
+      }
+      for (const task of round.tasks) {
+        if (task.status === "queued" || task.status === "coding") task.status = "cancelled";
+      }
+    }
+    await postState();
+  } else if (interruptedDuringRun) {
+    await postState();
+  } else if (!terminal) {
     exp.status = "completed";
+    await pushState();
   }
-  await pushState();
+}
+
+export class Runner {
+  constructor({
+    sandbox, runnerId, serverUrl, workspaceRoot, token = "",
+    fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console
+  }) {
+    this.sandbox = sandbox;
+    this.runnerId = runnerId;
+    this.serverUrl = serverUrl;
+    this.workspaceRoot = workspaceRoot;
+    this.fs = fs;
+    this.now = now;
+    this.logger = logger;
+    this.sleep = sleep;
+    this.apiJson = requestJson.bind(null, { fetch, serverUrl, token, sleep });
+    this.activeEvalId = null;
+    this.modelClis = {};
+    this.clis = [];
+  }
+
+  async refreshCapabilities() {
+    try {
+      const list = await this.sandbox.listModels();
+      this.modelClis = Object.fromEntries(
+        list.filter((m) => m.id && Array.isArray(m.clis) && m.clis.length).map((m) => [m.id, m.clis])
+      );
+    } catch (err) {
+      this.logger.error("[eval-runner] listModels failed:", err.message);
+    }
+    try {
+      const doc = await this.sandbox.runDoctor();
+      this.clis = this.sandbox.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
+    } catch (err) {
+      this.clis = [];
+      this.logger.error("[eval-runner] runDoctor failed:", err.message);
+    }
+  }
+
+  async sendHeartbeat() {
+    try {
+      const { activeExperiment } = await this.apiJson("/api/eval/runner/heartbeat", {
+        method: "POST",
+        replayable: true,
+        body: JSON.stringify({
+          runnerId: this.runnerId,
+          hostname: os.hostname(),
+          models: Object.keys(this.modelClis),
+          modelClis: this.modelClis,
+          clis: this.clis,
+          busy: Boolean(this.activeEvalId),
+          activeEvalId: this.activeEvalId
+        })
+      });
+      if (activeExperiment && activeExperiment.id === this.activeEvalId) {
+        this.observeActive?.(activeExperiment);
+      }
+    } catch (err) {
+      this.logger.error("[eval-runner] heartbeat error:", err.message);
+    }
+  }
+
+  async start() {
+    await this.refreshCapabilities();
+    this.logger.log(
+      `[eval-runner:${this.runnerId}] Online -> ${this.serverUrl} (${Object.keys(this.modelClis).length} coding models, clis=[${this.clis.join(",")}], workspace=${this.workspaceRoot})`
+    );
+    await this.sendHeartbeat();
+    try {
+      const { recovered } = await this.apiJson("/api/eval/runner/recover", {
+        method: "POST",
+        body: JSON.stringify({ runnerId: this.runnerId })
+      });
+      if (recovered > 0) this.logger.log(`[eval-runner:${this.runnerId}] Recovered ${recovered} interrupted experiment(s).`);
+    } catch (err) {
+      this.logger.error("[eval-runner] recovery failed:", err.message);
+    }
+  }
+
+  async pollOnce() {
+    const { experiment: exp } = await this.apiJson("/api/eval/runner/claim", {
+      method: "POST",
+      keyed: true,
+      body: JSON.stringify({ runnerId: this.runnerId })
+    });
+    if (!exp || exp.status !== "running") return exp ?? null;
+
+    this.activeEvalId = exp.id;
+    await this.sendHeartbeat();
+    this.logger.log(`[eval-runner:${this.runnerId}] Claimed experiment ${exp.id} (${exp.name})`);
+    try {
+      await executeExperiment(exp, this);
+      this.logger.log(`[eval-runner:${this.runnerId}] Finished experiment ${exp.id} status=${exp.status} cost=$${exp.totalCostUsd}`);
+    } catch (err) {
+      this.logger.error(`[eval-runner:${this.runnerId}] Experiment ${exp.id} crashed:`, err);
+      if (exp.status !== "running" || err instanceof StateWriteError) throw err;
+      exp.status = "failed";
+      exp.errorMessage = err instanceof Error ? err.message : String(err);
+      const { experiment } = await this.apiJson(`/api/eval/runner/${exp.id}/state`, {
+        method: "POST",
+        replayable: true,
+        body: JSON.stringify({ experiment: exp })
+      });
+      if (isTerminal(experiment?.status)) return experiment;
+    } finally {
+      this.observeActive = null;
+      this.activeEvalId = null;
+      await this.sendHeartbeat();
+    }
+    return exp;
+  }
 }
 
 async function main() {
-  const sandboxMod = await loadSandboxModule();
-  let cachedModels = [];
-  let availableClis = [];
-  let activeEvalId = null;
-
-  const refreshCapabilities = async () => {
-    try {
-      const list = await sandboxMod.listModels();
-      // Filter strictly to coding-compatible models (exclude TTS / transcription / embeddings)
-      cachedModels = list.filter((m) => Array.isArray(m.clis) && m.clis.length > 0).map((m) => m.id).filter(Boolean);
-    } catch (err) {
-      console.error("[eval-runner] listModels failed:", err.message);
-    }
-    try {
-      const doc = await sandboxMod.runDoctor();
-      availableClis = sandboxMod.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
-    } catch (err) {
-      console.error("[eval-runner] runDoctor failed:", err.message);
-      if (availableClis.length === 0) availableClis = [...sandboxMod.SUPPORTED_CLIS];
-    }
-  };
-
-  await refreshCapabilities();
-  console.log(
-    `[eval-runner:${RUNNER_ID}] Online -> ${SERVER_URL} (${cachedModels.length} coding models, clis=[${availableClis.join(",")}], workspace=${WORKSPACE_ROOT})`
-  );
-
-  const sendHeartbeat = async () => {
-    try {
-      await apiJson("/api/eval/runner/heartbeat", {
-        method: "POST",
-        body: JSON.stringify({
-          runnerId: RUNNER_ID,
-          hostname: os.hostname(),
-          models: cachedModels,
-          clis: availableClis,
-          busy: Boolean(activeEvalId),
-          activeEvalId
-        })
-      });
-    } catch (err) {
-      console.error("[eval-runner] heartbeat error:", err.message);
-    }
-  };
-
-  await sendHeartbeat();
-  // Recover any stale 'running' eval experiments left over from a prior runner restart/crash
-  await apiJson("/api/eval/runner/recover", {
-    method: "POST",
-    body: JSON.stringify({ runnerId: RUNNER_ID })
-  })
-    .then((r) => {
-      if (r.recovered > 0) console.log(`[eval-runner:${RUNNER_ID}] Recovered ${r.recovered} interrupted experiment(s).`);
-    })
-    .catch(() => {});
-
-  setInterval(sendHeartbeat, HEARTBEAT_MS);
-  setInterval(refreshCapabilities, 300_000);
+  const runner = new Runner({
+    sandbox: await loadSandboxModule(),
+    serverUrl: (process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun").replace(/\/+$/, ""),
+    token: (process.env.COMPUTE_WORKER_TOKEN || "").trim(),
+    runnerId: (process.env.EVAL_RUNNER_ID || `eval-${os.hostname()}`).trim(),
+    workspaceRoot: process.env.EVAL_WORKSPACE_ROOT || path.join(os.homedir(), ".cache", "tank-arena-eval")
+  });
+  const pollMs = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));
+  const heartbeatMs = Math.max(5000, Number(process.env.EVAL_HEARTBEAT_MS || 10000));
+  await runner.start();
+  setInterval(() => runner.sendHeartbeat(), heartbeatMs);
+  setInterval(() => runner.refreshCapabilities(), 300_000);
 
   while (true) {
     try {
-      const claimed = await apiJson("/api/eval/runner/claim", {
-        method: "POST",
-        body: JSON.stringify({ runnerId: RUNNER_ID })
-      });
-      if (claimed.experiment) {
-        const exp = claimed.experiment;
-        activeEvalId = exp.id;
-        await sendHeartbeat();
-        console.log(
-          `[eval-runner:${RUNNER_ID}] Claimed experiment ${exp.id} (${exp.name}) env=${exp.envId.slice(0, 12)}… variant=${exp.gameVariant} rounds=${exp.totalRounds}`
-        );
-        try {
-          await executeExperiment(exp, sandboxMod);
-          console.log(`[eval-runner:${RUNNER_ID}] Finished experiment ${exp.id} status=${exp.status} cost=$${exp.totalCostUsd}`);
-        } catch (err) {
-          console.error(`[eval-runner:${RUNNER_ID}] Experiment ${exp.id} crashed:`, err);
-          exp.status = "failed";
-          exp.errorMessage = err instanceof Error ? err.message : String(err);
-          await apiJson(`/api/eval/runner/${exp.id}/state`, {
-            method: "POST",
-            body: JSON.stringify({ experiment: exp })
-          }).catch(() => {});
-        } finally {
-          activeEvalId = null;
-          await sendHeartbeat();
-        }
-        continue;
-      }
+      if (await runner.pollOnce()) continue;
     } catch (err) {
       console.error("[eval-runner] poll error:", err.message);
     }
-    await sleep(POLL_MS);
+    await delay(pollMs);
   }
 }
 
-main().catch((err) => {
-  console.error("[eval-runner] fatal:", err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((err) => {
+    console.error("[eval-runner] fatal:", err);
+    process.exit(1);
+  });
+}

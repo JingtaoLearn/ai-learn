@@ -293,7 +293,6 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
       // Case A: Actor is still thinking from an earlier heavy tick -> Option B inertial coasting!
       if (stallRemaining[i] > 0) {
         stallRemaining[i]--;
-        stalledTicks[i]++;
         if (stallRemaining[i] === 0 && pendingAction[i] !== null) {
           // Thinking finished on this tick -> execute the delayed action!
           const act = pendingAction[i]!;
@@ -302,6 +301,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
           lastExecutedAction[i] = act;
         } else {
           // Still thinking -> coast with previous drive/turn and fire=false
+          stalledTicks[i]++;
           actions[i] = adapter.coastAction(i, lastExecutedAction[i]);
         }
         continue;

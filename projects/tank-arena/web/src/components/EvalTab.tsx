@@ -7,14 +7,17 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
+import { evalRoundMatches, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
 import { envGamePath, navigateTo } from "../router";
 
 interface Props {
+  isCurrent: () => boolean;
   envId: string;
   variant: GameVariant;
   consoleToken?: string;
+  onVariantInferred?: (variant: GameVariant) => void;
 }
 
 const CONSOLE_TOKEN_STORAGE_KEY = "tank_arena_console_token";
@@ -27,29 +30,15 @@ interface SavedEvalLink {
   createdAt: string;
 }
 
-const CLI_OPTIONS: Array<{ id: EvalCli; label: string; hint: string }> = [
-  { id: "pi", label: "pi", hint: "All models" },
-  { id: "codex", label: "codex", hint: "Responses API" },
-  { id: "copilot", label: "copilot", hint: "All models" },
-  { id: "claude", label: "claude", hint: "All models" },
-  { id: "antigravity", label: "antigravity (agy)", hint: "Gemini models" }
-];
-
-const DEFAULT_MODELS = [
-  "gemini-4-neon",
-  "gpt-6.3-astra",
-  "gpt-6.2-sol",
-  "gpt-6-luna",
-  "grok-4.7"
-];
+const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity"];
 
 const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompetitorSpec[] }> = [
   {
     id: "top-5-harness",
-    label: "5-Harness × Top Models (含 Antigravity)",
+    label: "5-Harness × Top Models (including Antigravity)",
     competitors: [
       { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
-      { key: "pi-gpt-6.3-astra", cli: "pi", model: "gpt-6.3-astra", reasoningEffort: "high" },
+      { key: "claude-astra", cli: "claude", model: "gpt-6.3-astra", reasoningEffort: "high" },
       { key: "codex-gpt-6.3-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
       { key: "copilot-gemini-4-neon", cli: "copilot", model: "gemini-4-neon", reasoningEffort: "high" },
       { key: "antigravity-gemini-4-neon", cli: "antigravity", model: "gemini-4-neon", reasoningEffort: "high" }
@@ -57,7 +46,7 @@ const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompe
   },
   {
     id: "pi-models",
-    label: "同 Harness (Pi) 比模型",
+    label: "Compare Models with Pi",
     competitors: [
       { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
       { key: "pi-gpt-6.3-astra", cli: "pi", model: "gpt-6.3-astra", reasoningEffort: "high" },
@@ -67,7 +56,7 @@ const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompe
   },
   {
     id: "neon-harnesses",
-    label: "同模型 (Gemini-4-Neon) 比 5 大 Harness",
+    label: "Gemini-4-Neon across 5 Harnesses",
     competitors: [
       { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
       { key: "codex-gemini-4-neon", cli: "codex", model: "gemini-4-neon", reasoningEffort: "high" },
@@ -106,18 +95,11 @@ function getRememberedConsoleToken(): string {
   }
 }
 
-function filterModelsForCli(cli: EvalCli, allModels: string[]): string[] {
-  if (cli === "antigravity") {
-    // Prefer canonical unprefixed Gemini model IDs (e.g. gemini-4-neon) for Antigravity CLI
-    const gem = allModels.filter((m) => m.toLowerCase().includes("gemini") && !m.includes("/"));
-    if (gem.length > 0) return gem;
-    const anyGem = allModels.filter((m) => m.toLowerCase().includes("gemini"));
-    return anyGem.length > 0 ? anyGem : ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
-  }
-  return allModels;
+function displayCost(exp: EvalExperimentRecord): string {
+  return `$${exp.totalCostUsd.toFixed(3)}${exp.costIncomplete ? " + unknown" : ""}`;
 }
 
-export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
+export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVariantInferred, isCurrent }) => {
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
   const isConsoleMode = Boolean(consoleToken);
 
@@ -135,10 +117,11 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
   const [timeoutSec, setTimeoutSec] = useState(900);
-  const [maxCostUsd, setMaxCostUsd] = useState(20);
+  const [costInput, setCostInput] = useState("20");
   const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(PRESET_MATRICES[0].competitors);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [runnerError, setRunnerError] = useState<string | null>(null);
 
   // Active Private Experiment Progress state
   const [experiment, setExperiment] = useState<EvalExperimentRecord | null>(null);
@@ -146,6 +129,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [loadingExp, setLoadingExp] = useState(false);
   const [expError, setExpError] = useState<string | null>(null);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
@@ -168,44 +153,43 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
 
   // Poll runner status & server-side experiment list when inside Private Console (`/console/:token`)
   useEffect(() => {
-    let active = true;
-    const load = () => {
-      if (consoleToken) {
-        api
-          .getConsoleStatus(consoleToken)
-          .then((res) => {
-            if (!active) return;
-            setConsoleDenied(false);
-            setRunnerStatus({ online: res.online, passcodeRequired: false, runner: res.runner });
-            setServerExperiments(res.experiments || []);
-          })
-          .catch((err: unknown) => {
-            if (!active) return;
-            const status = (err as { status?: number })?.status;
-            if (status === 401 || status === 403 || status === 404) {
-              setConsoleDenied(true);
-            } else {
-              setFormError(
-                `Temporary connection error while polling runner (${err instanceof Error ? err.message : String(err)}). Retrying...`
-              );
-            }
-          });
-      } else {
-        api
-          .getEvalRunnerStatus()
-          .then((res) => {
-            if (active) setRunnerStatus(res);
-          })
-          .catch(() => {});
+    const ac = new AbortController();
+    let pending = false;
+    const load = async () => {
+      if (pending || !isCurrent()) return;
+      pending = true;
+      try {
+        if (consoleToken) {
+          const res = await api.getConsoleStatus(consoleToken, ac.signal);
+          if (ac.signal.aborted || !isCurrent()) return;
+          setConsoleDenied(false);
+          setRunnerError(null);
+          setRunnerStatus({ online: res.online, passcodeRequired: false, runner: res.runner });
+          setServerExperiments(res.experiments || []);
+        } else {
+          const res = await api.getEvalRunnerStatus(ac.signal);
+          if (!ac.signal.aborted && isCurrent()) setRunnerStatus(res);
+        }
+      } catch (err) {
+        if (ac.signal.aborted || !isCurrent()) return;
+        setRunnerStatus(null);
+        const status = (err as { status?: number })?.status;
+        if (consoleToken && (status === 401 || status === 403 || status === 404)) {
+          setConsoleDenied(true);
+        } else {
+          setRunnerError(`Cannot reach runner (${err instanceof Error ? err.message : String(err)}). Retrying…`);
+        }
+      } finally {
+        pending = false;
       }
     };
     load();
     const timer = window.setInterval(load, 6000);
     return () => {
-      active = false;
+      ac.abort();
       window.clearInterval(timer);
     };
-  }, [consoleToken]);
+  }, [consoleToken, isCurrent]);
 
   // Poll active private experiment progress every 3s
   useEffect(() => {
@@ -215,16 +199,21 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
       setStrategies([]);
       return;
     }
-    let active = true;
+    if (cancelling) return;
+    const ac = new AbortController();
+    let pending = false;
     setLoadingExp(true);
     setExpError(null);
 
     const fetchProgress = () => {
+      if (pending || !isCurrent()) return;
+      pending = true;
       api
-        .getEvalExperimentByEnv(envId)
+        .getEvalExperimentByEnv(envId, ac.signal)
         .then((res) => {
-          if (!active) return;
+          if (ac.signal.aborted || !isCurrent()) return;
           setExperiment(res.experiment);
+          onVariantInferred?.(res.experiment.gameVariant);
           setTournaments(res.tournaments);
           setStrategies(res.strategies);
           setLoadingExp(false);
@@ -239,30 +228,42 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
           );
         })
         .catch((err) => {
-          if (!active) return;
+          if (ac.signal.aborted || !isCurrent()) return;
           setLoadingExp(false);
           setExpError(err instanceof Error ? err.message : String(err));
-        });
+        })
+        .finally(() => { pending = false; });
     };
 
     fetchProgress();
     const timer = window.setInterval(fetchProgress, 3000);
     return () => {
-      active = false;
+      ac.abort();
       window.clearInterval(timer);
     };
-  }, [envId, isPrivateEnv]);
+  }, [envId, isPrivateEnv, onVariantInferred, isCurrent, cancelling]);
 
-  const availableModels =
-    runnerStatus?.runner?.models && runnerStatus.runner.models.length > 0
-      ? runnerStatus.runner.models
-      : DEFAULT_MODELS;
+  const runner = runnerStatus?.online ? runnerStatus.runner : null;
+  const modelsFor = (cli: EvalCli) => runner?.clis.includes(cli)
+    ? runner.models.filter((m) => m.trim() && m.length <= 64 && isEvalModelCompatible(cli, m, runner.modelClis))
+    : [];
+  const activeClis = CLI_OPTIONS.filter((cli) => modelsFor(cli).length > 0);
+  const limit = maxEvalCompetitors(totalRounds);
+  const maxCostUsd = Number(costInput);
+  const launchIssue = !runnerStatus?.online ? "The host runner must be online."
+    : activeClis.length === 0 ? "The runner has no compatible models available."
+    : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
+    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Cost cap must be between $1 and $100."
+    : !Number.isInteger(timeoutSec) || timeoutSec < 180 || timeoutSec > 2400 ? "Timeout must be 180–2400 seconds."
+    : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
+    : null;
 
   const addCompetitor = () => {
-    const model = availableModels[0] || "gemini-4-neon";
+    const cli = activeClis[0];
+    if (!cli || competitors.length >= limit) return;
     setCompetitors((prev) => [
       ...prev,
-      { key: `comp-${Date.now()}`, cli: "pi", model, reasoningEffort: "high" }
+      { key: `comp-${Date.now()}`, cli, model: modelsFor(cli)[0], reasoningEffort: "high" }
     ]);
   };
 
@@ -271,10 +272,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
       prev.map((c, i) => {
         if (i !== idx) return c;
         const next = { ...c, ...patch };
-        // Auto-snap to Gemini model when switching CLI to antigravity
-        if (patch.cli === "antigravity" && !next.model.toLowerCase().includes("gemini")) {
-          const gemModels = filterModelsForCli("antigravity", availableModels);
-          next.model = gemModels[0] || "gemini-4-neon";
+        if (patch.cli) {
+          const models = modelsFor(patch.cli);
+          if (!models.includes(next.model)) next.model = models[0] || "";
         }
         return next;
       })
@@ -286,12 +286,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   };
 
   const handleCreate = async () => {
-    if (!consoleToken) return;
+    if (!consoleToken || !isCurrent() || submitting || launchIssue) return;
     setFormError(null);
-    if (competitors.length < 2) {
-      setFormError("Please add at least 2 Harness × Model competitors.");
-      return;
-    }
     setSubmitting(true);
     try {
       const res = await api.createConsoleExperiment(consoleToken, {
@@ -305,6 +301,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
         maxTotalCostUsd: maxCostUsd,
         competitors
       });
+      if (!isCurrent()) return;
       setRecentLinks(
         saveRecentLink({
           envId: res.experiment.envId,
@@ -313,7 +310,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
           createdAt: res.experiment.createdAt
         })
       );
-      navigateTo(`/env/${res.experiment.envId}/eval`);
+      navigateTo(envGamePath(res.experiment.envId, res.experiment.gameVariant, "eval"));
     } catch (err) {
       setFormError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -322,19 +319,23 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   };
 
   const handleCancel = async () => {
-    if (!experiment || !rememberedConsoleToken) return;
+    if (!experiment || !rememberedConsoleToken || cancelling || !isCurrent()) return;
+    setCancelling(true);
+    setCancelError(null);
     try {
       const res = await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId);
-      setExperiment(res.experiment);
+      if (isCurrent()) setExperiment(res.experiment);
     } catch (err) {
-      setExpError(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) setCancelError(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setCancelling(false);
     }
   };
 
   const handleCopyEnvLink = async () => {
     if (!experiment) return;
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}/env/${experiment.envId}/eval`);
+      await navigator.clipboard.writeText(`${window.location.origin}${envGamePath(experiment.envId, variant, "eval")}`);
       setCopiedUrl(true);
       window.setTimeout(() => setCopiedUrl(false), 1800);
     } catch {
@@ -375,11 +376,11 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
           ? "badge-red"
           : "badge-amber";
 
-    const matchesPerRound =
-      (experiment.competitors.length * (experiment.competitors.length - 1)) /
-      2 *
-      experiment.seedCount *
-      (experiment.swapSeats ? 2 : 1);
+    const round = Math.max(1, experiment.currentRound);
+    const currentTourId = experiment.rounds.find((r) => r.round === round)?.tournamentId;
+    const currentTour = tournaments.find((t) => t.id === currentTourId);
+    const roundEstimate = (n: number) =>
+      evalRoundMatches(experiment.competitors.length, experiment.seedCount, experiment.swapSeats, n);
 
     return (
       <div className="eval-shell">
@@ -426,7 +427,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
               </a>
               {rememberedConsoleToken &&
                 (experiment.status === "queued" || experiment.status === "running") && (
-                  <button className="btn btn-sm btn-danger" onClick={handleCancel}>
+                  <button className="btn btn-sm btn-danger" disabled={cancelling} onClick={handleCancel}>
                     Cancel
                   </button>
                 )}
@@ -439,16 +440,16 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
               <div className="metric-lbl">Game Variant</div>
             </div>
             <div className="metric-box">
-              <div className="metric-val">${experiment.totalCostUsd.toFixed(3)}</div>
-              <div className="metric-lbl">Cost / ${experiment.maxTotalCostUsd} Cap</div>
+              <div className="metric-val">{displayCost(experiment)}</div>
+              <div className="metric-lbl">{experiment.costIncomplete ? "Known subtotal" : "Cost"} / ${experiment.maxTotalCostUsd} Cap</div>
             </div>
             <div className="metric-box">
               <div className="metric-val">{experiment.competitors.length}</div>
               <div className="metric-lbl">Competitors</div>
             </div>
             <div className="metric-box">
-              <div className="metric-val">{matchesPerRound}</div>
-              <div className="metric-lbl">1v1 Matches / Round</div>
+              <div className="metric-val">{currentTour?.totalMatches ?? roundEstimate(round)}</div>
+              <div className="metric-lbl">{!currentTour && "Est. "}Round {round} Matches</div>
             </div>
           </div>
 
@@ -458,6 +459,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
             Competitor source code hidden by API; R2+ uses raw map + <code>actionTape</code> + black-box sparring.
           </div>
 
+          {cancelError && <div className="alert alert-err" role="alert">{cancelError}</div>}
+          {expError && <div className="alert alert-err" role="alert">{expError}</div>}
           {experiment.errorMessage && (
             <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
               {experiment.errorMessage}
@@ -492,7 +495,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                     {r.status.toUpperCase()}
                   </span>
                 </div>
-                {tour && (
+                {tour ? (
                   <a
                     className="btn btn-sm"
                     href={envGamePath(experiment.envId, experiment.gameVariant, `tournaments/${tour.id}`)}
@@ -503,6 +506,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                   >
                     Tournament: {tour.completedMatches}/{tour.totalMatches} →
                   </a>
+                ) : (
+                  <span className="badge badge-neutral">Est. {roundEstimate(r.round)} matches</span>
                 )}
               </div>
 
@@ -557,7 +562,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
                             ? `${Math.round(t.inputTokens / 1000)}k in / ${Math.round((t.outputTokens || 0) / 1000)}k out${
-                                t.cacheHitRate !== null ? ` (${Math.round(t.cacheHitRate * 100)}%)` : ""
+                                t.cacheHitRate !== null ? ` (${Math.round(t.cacheHitRate)}%)` : ""
                               }`
                             : "—"}
                         </td>
@@ -610,6 +615,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                         {t.inputTokens !== null
                           ? `${Math.round(t.inputTokens / 1000)}k/${Math.round((t.outputTokens || 0) / 1000)}k`
                           : "—"}
+                        {t.cacheHitRate !== null && ` (${Math.round(t.cacheHitRate)}% cache)`}
                       </span>
                     </div>
                     {(t.error || t.summary) && (
@@ -712,10 +718,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   }
 
   // ---- 3. Private 64-Hex Management Console (`/console/<64-hex>`) ----
-  const activeClis = runnerStatus?.runner?.clis?.length
-    ? runnerStatus.runner.clis
-    : ["claude", "codex", "copilot", "pi", "antigravity"];
-  const estMatchesPerRound = ((competitors.length * (competitors.length - 1)) / 2) * seedCount * 2;
+  const estimate = (seeds: number) =>
+    `R1: ${evalRoundMatches(competitors.length, seeds, true, 1)} matches` +
+    (totalRounds > 1 ? ` · R2+: ${evalRoundMatches(competitors.length, seeds, true, 2)} matches` : "");
 
   return (
     <div className="grid-main eval-console-grid">
@@ -751,6 +756,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
           ))}
         </div>
 
+        {runnerError && <div className="alert alert-err">{runnerError}</div>}
         {formError && <div className="alert alert-err">{formError}</div>}
 
         <div className="grid-2" style={{ gap: 10 }}>
@@ -783,7 +789,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
             <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>
               {[2, 3, 5, 8].map((n) => (
                 <option key={n} value={n}>
-                  {n} Seeds ({((competitors.length * (competitors.length - 1)) / 2) * n * 2} games)
+                  {n} Seeds ({estimate(n)})
                 </option>
               ))}
             </select>
@@ -814,8 +820,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
               type="number"
               min={1}
               max={100}
-              value={maxCostUsd}
-              onChange={(e) => setMaxCostUsd(Number(e.target.value))}
+              step="any"
+              value={costInput}
+              onChange={(e) => setCostInput(e.target.value)}
             />
           </div>
         </div>
@@ -823,28 +830,31 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
         <div className="field" style={{ marginTop: 14 }}>
           <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
             <label style={{ margin: 0 }}>
-              Harness × Model Competitor Matrix ({competitors.length} squads · {estMatchesPerRound} 1v1 games/round)
+              Harness × Model Competitor Matrix ({competitors.length}/{limit} competitors · {estimate(seedCount)})
             </label>
-            <button type="button" className="btn btn-sm btn-secondary" onClick={addCompetitor}>
+            <button type="button" className="btn btn-sm btn-secondary"
+              disabled={competitors.length >= limit || !activeClis.length} onClick={addCompetitor}>
               + Add Competitor
             </button>
           </div>
+          {totalRounds > 1 && <small>R2+ reserves one seat for the previous champion.</small>}
 
           <div className="eval-comp-list">
             {competitors.map((c, idx) => {
-              const cliModels = filterModelsForCli(c.cli, availableModels);
+              const cliModels = modelsFor(c.cli);
               return (
                 <div key={`${c.key}-${idx}`} className="eval-comp-card">
                   <div className="eval-comp-field">
                     <span className="eval-comp-sub">Harness CLI</span>
                     <select
-                      value={c.cli}
+                      value={activeClis.includes(c.cli) ? c.cli : ""}
+                      disabled={!activeClis.length}
                       onChange={(e) => updateCompetitor(idx, { cli: e.target.value as EvalCli })}
                     >
-                      {CLI_OPTIONS.map((opt) => (
-                        <option key={opt.id} value={opt.id}>
-                          {opt.label}
-                          {!activeClis.includes(opt.id) ? " (offline)" : ""}
+                      {!activeClis.includes(c.cli) && <option value="" disabled>{c.cli} (unavailable)</option>}
+                      {activeClis.map((cli) => (
+                        <option key={cli} value={cli}>
+                          {cli === "antigravity" ? "antigravity (agy)" : cli}
                         </option>
                       ))}
                     </select>
@@ -855,10 +865,11 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                       Model {c.cli === "antigravity" ? "(Gemini native bridge)" : ""}
                     </span>
                     <select
-                      value={c.model}
+                      value={cliModels.includes(c.model) ? c.model : ""}
+                      disabled={!cliModels.length}
                       onChange={(e) => updateCompetitor(idx, { model: e.target.value })}
                     >
-                      {!cliModels.includes(c.model) && <option value={c.model}>{c.model}</option>}
+                      {!cliModels.includes(c.model) && <option value="" disabled>Choose a compatible model</option>}
                       {cliModels.map((m) => (
                         <option key={m} value={m}>
                           {m}
@@ -898,9 +909,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
           </div>
         </div>
 
+        {runnerStatus?.online && launchIssue && <div className="alert alert-err">{launchIssue}</div>}
         <button
           className="btn btn-primary eval-launch-btn"
-          disabled={submitting || !runnerStatus?.online}
+          disabled={submitting || Boolean(launchIssue)}
           onClick={handleCreate}
         >
           {submitting
@@ -937,7 +949,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                 <div
                   key={exp.id}
                   className="event-row eval-exp-item"
-                  onClick={() => navigateTo(`/env/${exp.envId}/eval`)}
+                  onClick={() => navigateTo(envGamePath(exp.envId, exp.gameVariant, "eval"))}
                 >
                   <div className="matchup-stack" style={{ flex: 1 }}>
                     <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
@@ -945,8 +957,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
                       <span className={`badge ${badge} mono`}>{exp.status}</span>
                     </div>
                     <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
-                      {exp.gameVariant} · R{exp.currentRound}/{exp.totalRounds} · {exp.competitors.length} bots · $
-                      {exp.totalCostUsd.toFixed(3)}
+                      {exp.gameVariant} · R{exp.currentRound}/{exp.totalRounds} · {exp.competitors.length} bots · {displayCost(exp)}
                     </div>
                   </div>
                 </div>

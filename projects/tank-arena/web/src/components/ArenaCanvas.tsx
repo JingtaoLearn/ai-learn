@@ -195,7 +195,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
           checked={showTrails}
           onChange={(e) => setShowTrails(e.target.checked)}
         />
-        弹道拖尾
+        Shell trails
       </label>
     </div>
   );
@@ -234,7 +234,7 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
 
       <div className="row" style={{ marginBottom: 8, justifyContent: "flex-end" }}>
         <button className="btn btn-sm btn-secondary" onClick={() => setFullscreenOpen(true)}>
-          ⛶ 全屏影院观战 (Fullscreen)
+          ⛶ Fullscreen
         </button>
       </div>
 
@@ -259,7 +259,9 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
                     <span className="mono" style={{ color: "var(--ink-subtle)" }}>
                       [t={ev.tick}]
                     </span>{" "}
-                    {ev.selfKill ? (
+                    {ev.cause === "zone" ? (
+                      <strong>{victim} was eliminated outside the safe zone.</strong>
+                    ) : ev.selfKill ? (
                       <strong>{victim} destroyed itself with a reflected shell!</strong>
                     ) : (
                       <span>
@@ -295,16 +297,16 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
             <div className="warroom-header">
               <div className="row" style={{ gap: 10 }}>
                 <strong style={{ fontSize: 15, color: "#f6f3eb" }}>
-                  Classic Ricochet · 全屏观战
+                  Classic Ricochet · Fullscreen Replay
                 </strong>
                 <span className="badge badge-neutral mono">
                   Seed #{replay.seed} · {replay.participants.map((p) => p.name).join(" vs ")}
                 </span>
               </div>
               <div className="row" style={{ gap: 8 }}>
-                <span className="warroom-hotkey-hint">Space 播放/暂停 · ←/→ 步进 · ESC 关闭</span>
+                <span className="warroom-hotkey-hint">Space Play/Pause · ←/→ Step · Esc Close</span>
                 <button className="btn btn-sm" onClick={() => setFullscreenOpen(false)}>
-                  ✕ 关闭全屏
+                  ✕ Exit Fullscreen
                 </button>
               </div>
             </div>
