@@ -1,0 +1,391 @@
+import React, { useState } from "react";
+import type { GameVariant } from "../../../src/shared/types";
+import { ENV_ID_PUBLIC, GAME_VARIANT_LIST, isValidEnvId } from "../../../src/shared/variants";
+import { api } from "../api";
+import { envGamePath, hubPath, navigateTo } from "../router";
+import {
+  clearRememberedConsoleToken,
+  extractConsoleToken,
+  extractEnvId,
+  getRememberedConsoleToken,
+  loadRecentLinks,
+  saveRecentLink,
+  saveRememberedConsoleToken,
+  type SavedEvalLink
+} from "../storage";
+
+interface Props {
+  initialEnvId: string;
+}
+
+export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
+  const initialIsPrivate = initialEnvId !== ENV_ID_PUBLIC && isValidEnvId(initialEnvId);
+  const [envMode, setEnvMode] = useState<"public" | "private">(initialIsPrivate ? "private" : "public");
+  const [privateInput, setPrivateInput] = useState<string>(initialIsPrivate ? initialEnvId : "");
+  const [recentEnvs, setRecentEnvs] = useState<SavedEvalLink[]>(() => loadRecentLinks());
+
+  const [savedToken, setSavedToken] = useState<string>(() => getRememberedConsoleToken());
+  const [tokenInput, setTokenInput] = useState<string>("");
+  const [unlocking, setUnlocking] = useState<boolean>(false);
+  const [unlockError, setUnlockError] = useState<string | null>(null);
+
+  const parsedPrivateEnv = extractEnvId(privateInput);
+  const activePrivateEnv =
+    parsedPrivateEnv && parsedPrivateEnv !== ENV_ID_PUBLIC ? parsedPrivateEnv : null;
+  const effectiveEnvId = envMode === "public" ? ENV_ID_PUBLIC : activePrivateEnv;
+  const canEnterGame = Boolean(effectiveEnvId);
+
+  const switchToPublic = () => {
+    setEnvMode("public");
+    if (window.location.pathname !== "/") {
+      navigateTo("/");
+    }
+  };
+
+  const switchToPrivate = (targetEnvId?: string) => {
+    setEnvMode("private");
+    if (targetEnvId && targetEnvId !== ENV_ID_PUBLIC) {
+      setPrivateInput(targetEnvId);
+      setRecentEnvs(
+        saveRecentLink({
+          envId: targetEnvId,
+          name: `ENV ${targetEnvId.slice(0, 8)}`,
+          createdAt: new Date().toISOString()
+        })
+      );
+      if (window.location.pathname !== hubPath(targetEnvId)) {
+        navigateTo(hubPath(targetEnvId));
+      }
+    }
+  };
+
+  const handlePrivateInputChange = (val: string) => {
+    setPrivateInput(val);
+    const extracted = extractEnvId(val);
+    if (extracted === ENV_ID_PUBLIC) {
+      setEnvMode("public");
+      if (window.location.pathname !== "/") navigateTo("/");
+    } else if (extracted) {
+      setPrivateInput(extracted);
+      setRecentEnvs(
+        saveRecentLink({
+          envId: extracted,
+          name: `ENV ${extracted.slice(0, 8)}`,
+          createdAt: new Date().toISOString()
+        })
+      );
+      if (window.location.pathname !== hubPath(extracted)) {
+        navigateTo(hubPath(extracted));
+      }
+    }
+  };
+
+  const handleEnterGame = (variant: GameVariant) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (!effectiveEnvId) {
+      e.preventDefault();
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    if (effectiveEnvId !== ENV_ID_PUBLIC) {
+      setRecentEnvs(
+        saveRecentLink({
+          envId: effectiveEnvId,
+          name: `ENV ${effectiveEnvId.slice(0, 8)}`,
+          gameVariant: variant,
+          createdAt: new Date().toISOString()
+        })
+      );
+    }
+    navigateTo(envGamePath(effectiveEnvId, variant, "arena"));
+  };
+
+  const handleUnlockConsole = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setUnlockError(null);
+    const token = extractConsoleToken(tokenInput);
+    if (!token) {
+      setUnlockError("Enter a 64-character hex console token or paste a /console/<token> URL.");
+      return;
+    }
+    setUnlocking(true);
+    try {
+      await api.getConsoleStatus(token);
+      saveRememberedConsoleToken(token);
+      setSavedToken(token);
+      setTokenInput("");
+      navigateTo(`/console/${token}`);
+    } catch {
+      setUnlockError("Invalid console token or the Private Console portal is disabled on this server.");
+    } finally {
+      setUnlocking(false);
+    }
+  };
+
+  const handleForgetToken = () => {
+    clearRememberedConsoleToken();
+    setSavedToken("");
+    setUnlockError(null);
+  };
+
+  return (
+    <div className="app-shell hub-shell">
+      <header className="hub-hero">
+        <div className="hub-hero-brand">
+          <div className="brand-mark hub-mark">TA</div>
+          <div>
+            <h1>Tank Arena</h1>
+            <p>AI Strategy Competition &amp; Evaluation Platform · Pick an environment and enter a scoped game</p>
+          </div>
+        </div>
+        <div className="hub-hero-actions">
+          <span className={`badge mono ${effectiveEnvId && effectiveEnvId !== ENV_ID_PUBLIC ? "badge-amber" : "badge-neutral"}`}>
+            {effectiveEnvId
+              ? effectiveEnvId === ENV_ID_PUBLIC
+                ? "Scope: /env/public"
+                : `Scope: /env/${effectiveEnvId.slice(0, 8)}…`
+              : "Scope: awaiting 64-hex ID"}
+          </span>
+          {savedToken ? (
+            <a
+              href={`/console/${savedToken}`}
+              className="btn btn-sm btn-primary"
+              onClick={(e) => {
+                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                e.preventDefault();
+                navigateTo(`/console/${savedToken}`);
+              }}
+            >
+              Auto Eval Console →
+            </a>
+          ) : (
+            <a href="#auto-eval-entry" className="btn btn-sm">
+              Auto Eval Console
+            </a>
+          )}
+        </div>
+      </header>
+
+      <section className="card hub-env-card" aria-labelledby="hub-env-heading">
+        <div className="hub-section-head">
+          <div>
+            <div className="hub-step">STEP 1 · ENVIRONMENT</div>
+            <h2 id="hub-env-heading">Select Environment Scope</h2>
+          </div>
+          <div className="env-mode-switch" role="radiogroup" aria-label="Environment Type">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={envMode === "public"}
+              className={`env-mode-btn ${envMode === "public" ? "active" : ""}`}
+              onClick={switchToPublic}
+            >
+              Public Arena
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={envMode === "private"}
+              className={`env-mode-btn ${envMode === "private" ? "active" : ""}`}
+              onClick={() => switchToPrivate(activePrivateEnv || undefined)}
+            >
+              Private 64-Hex Env
+            </button>
+          </div>
+        </div>
+
+        {envMode === "public" ? (
+          <div className="hub-env-note">
+            <span className="badge badge-green">public</span>
+            <span>
+              Open shared sandbox at <code className="mono">/env/public/games/&lt;game&gt;</code> — strategies,
+              replays, tournaments, and leaderboards are visible to everyone.
+            </span>
+          </div>
+        ) : (
+          <div className="hub-private-box">
+            <div className="hub-private-input-row">
+              <input
+                type="text"
+                className="mono"
+                aria-label="Private 64-hex environment ID or URL"
+                placeholder="Paste 64-hex environment ID or full /env/<64-hex>/... URL"
+                value={privateInput}
+                onChange={(e) => handlePrivateInputChange(e.target.value)}
+                spellCheck={false}
+              />
+              {activePrivateEnv && (
+                <a
+                  href={`/env/${activePrivateEnv}/eval`}
+                  className="btn btn-sm"
+                  onClick={(e) => {
+                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                    e.preventDefault();
+                    navigateTo(`/env/${activePrivateEnv}/eval`);
+                  }}
+                >
+                  Experiment Progress →
+                </a>
+              )}
+            </div>
+
+            <div className="hub-private-status">
+              {activePrivateEnv ? (
+                <span className="badge badge-green mono">
+                  ✓ Isolated env ready: {activePrivateEnv.slice(0, 12)}…{activePrivateEnv.slice(-6)}
+                </span>
+              ) : privateInput.trim() ? (
+                <span className="badge badge-red">
+                  Expected a 64-character hex environment ID (or a Tank Arena /env/… link).
+                </span>
+              ) : (
+                <span className="muted">
+                  Private environments are unenumerable blind sandboxes created by Auto Eval or custom API calls.
+                </span>
+              )}
+            </div>
+
+            {recentEnvs.length > 0 && (
+              <div className="hub-recent-envs">
+                <span className="hub-recent-label">Recent environments:</span>
+                {recentEnvs.slice(0, 6).map((item) => (
+                  <button
+                    key={item.envId}
+                    type="button"
+                    className={`hub-recent-chip ${activePrivateEnv === item.envId ? "active" : ""}`}
+                    onClick={() => switchToPrivate(item.envId)}
+                    title={item.envId}
+                  >
+                    <span className="mono">{item.envId.slice(0, 8)}</span>
+                    {item.name && item.name !== `ENV ${item.envId.slice(0, 8)}` && (
+                      <span className="hub-recent-name">{item.name}</span>
+                    )}
+                    {item.gameVariant && <span className="hub-recent-var">{item.gameVariant}</span>}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      <section className="hub-games-section" aria-labelledby="hub-games-heading">
+        <div className="hub-section-head" style={{ marginBottom: 12 }}>
+          <div>
+            <div className="hub-step">STEP 2 · GAME</div>
+            <h2 id="hub-games-heading">Choose a Game</h2>
+          </div>
+          <span className="muted">Each game runs in its own isolated scope and URL namespace</span>
+        </div>
+
+        <div className="hub-games-grid">
+          {GAME_VARIANT_LIST.map((gv) => {
+            const targetUrl = effectiveEnvId ? envGamePath(effectiveEnvId, gv.id, "arena") : "#";
+            const displayPath = effectiveEnvId
+              ? `/env/${effectiveEnvId === ENV_ID_PUBLIC ? "public" : `${effectiveEnvId.slice(0, 8)}…`}/games/${gv.id}/arena`
+              : `/env/<64-hex>/games/${gv.id}/arena`;
+            return (
+              <article key={gv.id} className="card hub-game-card">
+                <div className="hub-game-top">
+                  <div className={`hub-game-mark ${gv.id === "tactical-fog" ? "hub-game-mark-fog" : ""}`}>
+                    {gv.shortMark}
+                  </div>
+                  <div className="hub-game-title-wrap">
+                    <h3>{gv.label}</h3>
+                    <div className="hub-game-slug mono">{gv.id}</div>
+                  </div>
+                </div>
+
+                <p className="hub-game-summary">{gv.summary}</p>
+
+                <div className="hub-game-tags">
+                  {gv.highlights.map((tag) => (
+                    <span key={tag} className="badge badge-neutral">
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+
+                <div className="hub-game-footer">
+                  <code className="hub-game-path mono" title={targetUrl}>
+                    {displayPath}
+                  </code>
+                  {canEnterGame ? (
+                    <a href={targetUrl} className="btn btn-primary" onClick={handleEnterGame(gv.id)}>
+                      Enter {gv.shortLabel} →
+                    </a>
+                  ) : (
+                    <button type="button" className="btn btn-primary" disabled>
+                      Enter {gv.shortLabel} →
+                    </button>
+                  )}
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      <section id="auto-eval-entry" className="card hub-eval-card" aria-labelledby="hub-eval-heading">
+        <div className="hub-eval-layout">
+          <div className="hub-eval-copy">
+            <div className="hub-step">OPERATOR PORTAL · AUTO EVAL</div>
+            <h2 id="hub-eval-heading">Automated Multi-Round AI Benchmark Console</h2>
+            <p className="muted" style={{ margin: "6px 0 0" }}>
+              Launch isolated 64-hex blind environments, run coding CLIs across multiple rounds, compare models fairly,
+              and control spend from the private Auto Eval console.
+            </p>
+          </div>
+
+          <div className="hub-eval-controls">
+            {savedToken ? (
+              <div className="hub-eval-unlocked">
+                <span className="badge badge-green">Console token remembered in this browser</span>
+                <div className="row" style={{ gap: 8 }}>
+                  <a
+                    href={`/console/${savedToken}`}
+                    className="btn btn-primary"
+                    onClick={(e) => {
+                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                      e.preventDefault();
+                      navigateTo(`/console/${savedToken}`);
+                    }}
+                  >
+                    Open Auto Eval Console →
+                  </a>
+                  <button type="button" className="btn btn-sm" onClick={handleForgetToken}>
+                    Forget Token
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <form className="hub-eval-form" onSubmit={handleUnlockConsole}>
+                <input
+                  type="password"
+                  className="mono"
+                  aria-label="64-hex Auto Eval Console Token"
+                  placeholder="Paste 64-hex Console Token or /console/... URL"
+                  value={tokenInput}
+                  onChange={(e) => {
+                    setTokenInput(e.target.value);
+                    if (unlockError) setUnlockError(null);
+                  }}
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <button type="submit" className="btn btn-primary" disabled={unlocking || !tokenInput.trim()}>
+                  {unlocking ? "Verifying…" : "Unlock Console →"}
+                </button>
+              </form>
+            )}
+            {unlockError && (
+              <div className="alert alert-err" role="alert" style={{ marginTop: 10, marginBottom: 0 }}>
+                {unlockError}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+};

@@ -11,6 +11,13 @@ import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors 
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
 import { envGamePath, navigateTo } from "../router";
+import {
+  getRememberedConsoleToken,
+  loadRecentLinks,
+  saveRecentLink,
+  saveRememberedConsoleToken,
+  type SavedEvalLink
+} from "../storage";
 
 interface Props {
   isCurrent: () => boolean;
@@ -18,16 +25,6 @@ interface Props {
   variant: GameVariant;
   consoleToken?: string;
   onVariantInferred?: (variant: GameVariant) => void;
-}
-
-const CONSOLE_TOKEN_STORAGE_KEY = "tank_arena_console_token";
-const RECENT_ENVS_KEY = "tank_arena_recent_eval_envs";
-
-interface SavedEvalLink {
-  envId: string;
-  name: string;
-  gameVariant: GameVariant;
-  createdAt: string;
 }
 
 const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity"];
@@ -66,34 +63,6 @@ const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompe
     ]
   }
 ];
-
-function loadRecentLinks(): SavedEvalLink[] {
-  try {
-    const raw = localStorage.getItem(RECENT_ENVS_KEY);
-    return raw ? (JSON.parse(raw) as SavedEvalLink[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRecentLink(item: SavedEvalLink): SavedEvalLink[] {
-  const prev = loadRecentLinks().filter((x) => x.envId !== item.envId);
-  const next = [item, ...prev].slice(0, 16);
-  try {
-    localStorage.setItem(RECENT_ENVS_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
-  }
-  return next;
-}
-
-function getRememberedConsoleToken(): string {
-  try {
-    return localStorage.getItem(CONSOLE_TOKEN_STORAGE_KEY) || "";
-  } catch {
-    return "";
-  }
-}
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
 
@@ -203,14 +172,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
     }
   }, [variant, isConsoleMode]);
 
-  // Remember valid console token locally so user can cancel/return from /env/:envId/eval seamlessly
+  // Remember valid console token locally once verified by the server
   useEffect(() => {
     if (!consoleToken) return;
-    try {
-      localStorage.setItem(CONSOLE_TOKEN_STORAGE_KEY, consoleToken);
-    } catch {
-      // ignore
-    }
+    saveRememberedConsoleToken(consoleToken);
   }, [consoleToken]);
 
   // Poll runner status & server-side experiment list when inside Private Console (`/console/:token`)

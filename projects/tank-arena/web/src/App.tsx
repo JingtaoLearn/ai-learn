@@ -9,17 +9,20 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../src/shared/types";
-import { ENV_ID_PUBLIC, GAME_VARIANT_LIST, getGameVariantMeta } from "../../src/shared/variants";
+import { ENV_ID_PUBLIC, getGameVariantMeta } from "../../src/shared/variants";
 import { api, envPrefix, type ApiSpec } from "./api";
 import {
   envGamePath,
+  hubPath,
   navigateTo,
   parseRoute,
   replaceTo,
   tabToSegment,
   type AppRoute
 } from "./router";
+import { saveRecentLink } from "./storage";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { HomeHub } from "./components/HomeHub";
 import { ArenaTab } from "./components/ArenaTab";
 import { SubmitTab } from "./components/SubmitTab";
 import { TournamentTab } from "./components/TournamentTab";
@@ -42,6 +45,14 @@ export const App: React.FC = () => {
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
+
+  if (route.tab === "hub") {
+    return (
+      <ErrorBoundary>
+        <HomeHub key={route.envId} initialEnvId={route.envId} />
+      </ErrorBoundary>
+    );
+  }
 
   // Remount the data owner, not just the tabs: even their first render must be scope-local.
   const scope = `${route.envId}:${route.variant}:${route.consoleToken || ""}`;
@@ -182,24 +193,27 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
     };
   }, [envId, variant, route.matchId, replayRetryNonce, isCurrent, selectReplay]);
 
+  // Remember visited private environments locally so the Hub can offer 1-click re-entry
+  useEffect(() => {
+    if (!isPrivateEnv) return;
+    saveRecentLink({
+      envId,
+      name: `ENV ${envId.slice(0, 8)}`,
+      gameVariant: route.tab === "eval" && route.inferVariant ? undefined : variant,
+      createdAt: new Date().toISOString()
+    });
+  }, [envId, isPrivateEnv, variant, route.tab, route.inferVariant]);
+
   const handleNavClick = (subPath: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
     e.preventDefault();
     navigateTo(envGamePath(envId, variant, subPath));
   };
 
-  const handleSwitchVariant = (nextVariant: GameVariant) => {
-    if (nextVariant === variant && !route.inferVariant) return;
-    if (route.consoleToken) {
-      navigateTo(`/console/${route.consoleToken}?variant=${nextVariant}`);
-      return;
-    }
-    if (route.tab === "eval" && isPrivateEnv) {
-      navigateTo(envGamePath(envId, nextVariant, "eval"));
-      return;
-    }
-    const nextSeg = route.tab === "eval" ? "arena" : tabToSegment(route.tab);
-    navigateTo(envGamePath(envId, nextVariant, nextSeg));
+  const handleLinkClick = (targetUrl: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    navigateTo(targetUrl);
   };
 
   const isConsoleMode = Boolean(route.consoleToken);
@@ -208,138 +222,126 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a
-          href={isConsoleMode ? `/console/${route.consoleToken}` : envGamePath(envId, variant, "arena")}
-          className="brand"
-          style={{ textDecoration: "none", color: "inherit" }}
-          onClick={(e) => {
-            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-            e.preventDefault();
-            navigateTo(isConsoleMode ? `/console/${route.consoleToken}` : envGamePath(envId, variant, "arena"));
-          }}
-        >
-          <div className="brand-mark">{isConsoleMode ? "AE" : variantMeta.shortMark}</div>
-          <div>
-            <h1>
-              Tank Arena{" "}
-              {isConsoleMode ? (
-                <span className="badge badge-blue mono">Private Console</span>
-              ) : isPrivateEnv ? (
-                <span className="badge badge-amber mono" title={`Isolated Private Environment: ${envId}`}>
-                  ENV {envId.slice(0, 8)}
+        <div className="topbar-identity">
+          <div className="scope-crumb" aria-label="Scope Breadcrumb">
+            <a href="/" className="scope-crumb-link" onClick={handleLinkClick("/")}>
+              ← Hub
+            </a>
+            {!isConsoleMode && (
+              <>
+                <span className="scope-crumb-sep">/</span>
+                <a
+                  href={hubPath(envId)}
+                  className="scope-crumb-link mono"
+                  title={isPrivateEnv ? `Isolated Private Environment: ${envId}` : "Public Environment"}
+                  onClick={handleLinkClick(hubPath(envId))}
+                >
+                  {isPrivateEnv ? `env:${envId.slice(0, 8)}` : "public"}
+                </a>
+                <span className="scope-crumb-sep">/</span>
+                <span className="scope-crumb-current mono">
+                  {route.tab === "eval" ? "eval" : variant}
                 </span>
-              ) : (
-                <span className="badge badge-neutral mono">public</span>
-              )}
-            </h1>
-            <p>
-              {isConsoleMode
-                ? "Private 64-Hex Auto Eval Console · Launch & Track Multi-Round AI Benchmarks"
-                : variantMeta.tagline}
-            </p>
-          </div>
-        </a>
-
-        <div className="row" style={{ gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-          {!isConsoleMode && (
-            <div
-              role="tablist"
-              aria-label="Game Variant Switcher"
-              style={{
-                display: "inline-flex",
-                padding: 3,
-                borderRadius: 10,
-                background: "var(--surface-2, rgba(255,255,255,0.06))",
-                border: "1px solid var(--border)",
-                gap: 4
-              }}
-            >
-              {GAME_VARIANT_LIST.map((gv) => (
-                <button
-                  key={gv.id}
-                  role="tab"
-                  aria-selected={variant === gv.id}
-                  className={`btn btn-sm ${variant === gv.id ? "btn-primary" : ""}`}
-                  onClick={() => handleSwitchVariant(gv.id)}
-                >
-                  {gv.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <nav className="nav-tabs">
-            {isConsoleMode ? (
-              <>
-                <a
-                  href={`/console/${route.consoleToken}`}
-                  className="nav-btn active"
-                  onClick={(e) => e.preventDefault()}
-                >
-                  Auto Eval Console
-                </a>
-                <a
-                  href={envGamePath(ENV_ID_PUBLIC, "tactical-fog", "arena")}
-                  className="nav-btn"
-                  onClick={(e) => {
-                    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                    e.preventDefault();
-                    navigateTo(envGamePath(ENV_ID_PUBLIC, "tactical-fog", "arena"));
-                  }}
-                >
-                  Public Arena →
-                </a>
-              </>
-            ) : (
-              <>
-                <a
-                  href={envGamePath(envId, variant, "arena")}
-                  className={`nav-btn ${route.tab === "arena" ? "active" : ""}`}
-                  onClick={handleNavClick("arena")}
-                >
-                  Arena &amp; Replay
-                </a>
-                <a
-                  href={envGamePath(envId, variant, "submit")}
-                  className={`nav-btn ${route.tab === "submit" ? "active" : ""}`}
-                  onClick={handleNavClick("submit")}
-                >
-                  Submit &amp; Validate
-                </a>
-                <a
-                  href={envGamePath(envId, variant, "tournaments")}
-                  className={`nav-btn ${route.tab === "tournament" ? "active" : ""}`}
-                  onClick={handleNavClick("tournaments")}
-                >
-                  Tournaments
-                </a>
-                <a
-                  href={envGamePath(envId, variant, "leaderboard")}
-                  className={`nav-btn ${route.tab === "leaderboard" ? "active" : ""}`}
-                  onClick={handleNavClick("leaderboard")}
-                >
-                  Leaderboard
-                </a>
-                <a
-                  href={envGamePath(envId, variant, "prompts")}
-                  className={`nav-btn ${route.tab === "prompts" ? "active" : ""}`}
-                  onClick={handleNavClick("prompts")}
-                >
-                  Prompts &amp; API
-                </a>
-                {isPrivateEnv && (
-                  <a
-                    href={envGamePath(envId, variant, "eval")}
-                    className={`nav-btn ${route.tab === "eval" ? "active" : ""}`}
-                    onClick={handleNavClick("eval")}
-                  >
-                    Auto Eval
-                  </a>
-                )}
               </>
             )}
-          </nav>
+          </div>
+
+          <a
+            href={isConsoleMode ? `/console/${route.consoleToken}` : envGamePath(envId, variant, "arena")}
+            className="brand"
+            style={{ textDecoration: "none", color: "inherit" }}
+            onClick={handleLinkClick(
+              isConsoleMode ? `/console/${route.consoleToken}` : envGamePath(envId, variant, "arena")
+            )}
+          >
+            <div className={`brand-mark ${!isConsoleMode && variant === "tactical-fog" ? "brand-mark-fog" : ""}`}>
+              {isConsoleMode ? "AE" : variantMeta.shortMark}
+            </div>
+            <div>
+              <h1>
+                {isConsoleMode ? "Auto Eval Console" : variantMeta.label}{" "}
+                {isConsoleMode ? (
+                  <span className="badge badge-blue mono">Private Console</span>
+                ) : isPrivateEnv ? (
+                  <span className="badge badge-amber mono" title={`Isolated Private Environment: ${envId}`}>
+                    ENV {envId.slice(0, 8)}
+                  </span>
+                ) : (
+                  <span className="badge badge-neutral mono">public</span>
+                )}
+              </h1>
+              <p>
+                {isConsoleMode
+                  ? "Private 64-Hex Auto Eval Console · Launch & Track Multi-Round AI Benchmarks"
+                  : variantMeta.tagline}
+              </p>
+            </div>
+          </a>
         </div>
+
+        <nav className="nav-tabs" aria-label="Scope Navigation">
+          {isConsoleMode ? (
+            <>
+              <a
+                href={`/console/${route.consoleToken}`}
+                className="nav-btn active"
+                onClick={(e) => e.preventDefault()}
+              >
+                Auto Eval Console
+              </a>
+              <a href="/" className="nav-btn" onClick={handleLinkClick("/")}>
+                Platform Hub →
+              </a>
+            </>
+          ) : (
+            <>
+              <a
+                href={envGamePath(envId, variant, "arena")}
+                className={`nav-btn ${route.tab === "arena" ? "active" : ""}`}
+                onClick={handleNavClick("arena")}
+              >
+                Arena &amp; Replay
+              </a>
+              <a
+                href={envGamePath(envId, variant, "submit")}
+                className={`nav-btn ${route.tab === "submit" ? "active" : ""}`}
+                onClick={handleNavClick("submit")}
+              >
+                Submit &amp; Validate
+              </a>
+              <a
+                href={envGamePath(envId, variant, "tournaments")}
+                className={`nav-btn ${route.tab === "tournament" ? "active" : ""}`}
+                onClick={handleNavClick("tournaments")}
+              >
+                Tournaments
+              </a>
+              <a
+                href={envGamePath(envId, variant, "leaderboard")}
+                className={`nav-btn ${route.tab === "leaderboard" ? "active" : ""}`}
+                onClick={handleNavClick("leaderboard")}
+              >
+                Leaderboard
+              </a>
+              <a
+                href={envGamePath(envId, variant, "prompts")}
+                className={`nav-btn ${route.tab === "prompts" ? "active" : ""}`}
+                onClick={handleNavClick("prompts")}
+              >
+                Prompts &amp; API
+              </a>
+              {isPrivateEnv && (
+                <a
+                  href={envGamePath(envId, variant, "eval")}
+                  className={`nav-btn ${route.tab === "eval" ? "active" : ""}`}
+                  onClick={handleNavClick("eval")}
+                >
+                  Auto Eval
+                </a>
+              )}
+            </>
+          )}
+        </nav>
       </header>
 
       {isPrivateEnv && (
@@ -352,8 +354,8 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
             <button className="btn btn-sm" onClick={() => navigateTo(envGamePath(envId, variant, "eval"))}>
               Experiment Progress
             </button>
-            <button className="btn btn-sm" onClick={() => navigateTo(envGamePath(ENV_ID_PUBLIC, variant, "arena"))}>
-              Switch to Public
+            <button className="btn btn-sm" onClick={() => navigateTo(hubPath(envId))}>
+              Change Scope
             </button>
           </div>
         </div>
