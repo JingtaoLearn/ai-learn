@@ -522,6 +522,37 @@ test("the unstarted competitor remains queued and the runner yields when the kno
   assert.equal(requests.at(-1).body.busy, false);
 });
 
+test("reports a budget rollback to queued while the already-started peer is still running", async () => {
+  const started = Promise.withResolvers();
+  let lists = 0;
+  let charged = false;
+  const { runner, states, runs } = jobHost({
+    concurrency: 2,
+    async intercept({ path, body }) {
+      if (path.endsWith("/strategies") && ++lists === 2) await started.promise;
+      if (path.endsWith("/state") && body.experiment.rounds[0].tasks[1].status === "coding" && !charged) {
+        charged = true;
+        const bill = await started.promise;
+        bill(5);
+      }
+    },
+    async run({ options, submit, name }) {
+      started.resolve(options.onInferenceCost);
+      await new Promise(setImmediate);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 5 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(runs.length, 1);
+  assert.equal(result.status, "awaiting_budget");
+  assert.ok(states().some(exp => {
+    const [active, deferred] = exp.rounds[0].tasks;
+    return exp.totalCostUsd === 5 && active.status === "coding" && active.costUsd === null &&
+      deferred.status === "queued" && !deferred.startedAt;
+  }));
+});
+
 test("a rejected claim owner stops without trying to replace server state with failed", async () => {
   const { runner, states, runs } = jobHost({
     intercept({ path }) {

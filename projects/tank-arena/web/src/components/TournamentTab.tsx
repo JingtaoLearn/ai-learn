@@ -43,6 +43,8 @@ export const TournamentTab: React.FC<Props> = ({
   const [copiedIterNotice, setCopiedIterNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loadedTour, setActiveTour] = useState<TournamentSummary | null>(null);
+  const [detailError, setDetailError] = useState<{ id: string; message: string } | null>(null);
+  const [detailRetry, setDetailRetry] = useState(0);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
   const [showBaselines, setShowBuiltins] = useState<boolean | null>(null);
 
@@ -67,6 +69,7 @@ export const TournamentTab: React.FC<Props> = ({
   useEffect(() => {
     if (!targetId || activeTour || !isCurrent()) return;
     const ac = new AbortController();
+    setDetailError(null);
     api
       .getTournament(targetId, ac.signal)
       .then((res) => {
@@ -79,14 +82,22 @@ export const TournamentTab: React.FC<Props> = ({
         setActiveTour(res.tournament);
         setActiveMatches(res.matches);
       })
-      .catch(() => {
+      .catch((err: unknown) => {
         if (ac.signal.aborted || !isCurrent()) return;
-        const local = tournaments.find((t) => t.id === targetId);
-        if (local) setActiveTour(local);
-        setActiveMatches([]);
+        const missing = err instanceof Error && "status" in err && err.status === 404;
+        const local = !missing && tournaments.find((t) => t.id === targetId);
+        if (local) {
+          setActiveTour(local);
+          setActiveMatches([]);
+        } else {
+          setDetailError({
+            id: targetId,
+            message: missing ? "Tournament not found." : "Could not load tournament details."
+          });
+        }
       });
     return () => ac.abort();
-  }, [targetId, initialTournamentId, tournaments, activeTour, variant, isCurrent]);
+  }, [targetId, initialTournamentId, tournaments, activeTour, variant, isCurrent, detailRetry]);
 
   // Live polling while active tournament is queued or running
   useEffect(() => {
@@ -383,7 +394,16 @@ export const TournamentTab: React.FC<Props> = ({
 
       {targetId && (
         <div className="grid-main">
-          {!activeTour ? <div className="card">Loading tournament details…</div> : (
+          {!activeTour ? (
+            <div className="card">
+              {detailError?.id === targetId ? (
+                <div className="alert alert-err" role="alert">
+                  {detailError.message}{" "}
+                  <button className="btn btn-sm" onClick={() => setDetailRetry(n => n + 1)}>Retry</button>
+                </div>
+              ) : "Loading tournament details…"}
+            </div>
+          ) : (
           <div className="card">
             <div className="card-title">
               <span>{activeTour.name} — Bradley-Terry Standings</span>

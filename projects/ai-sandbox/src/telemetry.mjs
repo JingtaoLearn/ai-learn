@@ -302,6 +302,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
         if (ev.usage.output_tokens !== undefined) {
           anthropicAccum.output_tokens = Math.max(anthropicAccum.output_tokens, toInt(ev.usage.output_tokens));
         }
+      } else if (ev.type === 'message_stop') {
+        hasFinalUsage = hasInput && hasOutput;
       } else if (ev.type === 'message' && ev.usage) {
         sawAnthropicUsage = true;
         hasInput = isCount(ev.usage.input_tokens);
@@ -319,7 +321,11 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) return;
     const dataStr = trimmed.slice(5).trim();
-    if (!dataStr || dataStr === '[DONE]') return;
+    if (!dataStr) return;
+    if (dataStr === '[DONE]') {
+      if (!isAnthropic && !isGemini) hasFinalUsage = hasInput && hasOutput;
+      return;
+    }
     try {
       inspectEventPayload(JSON.parse(dataStr));
     } catch {

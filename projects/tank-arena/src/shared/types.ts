@@ -530,6 +530,8 @@ export interface EvalCompetitorRoundState {
   finishedAt: string | null;
   durationSec: number | null;
   costUsd: number | null;
+  /** The task was coding at interruption, possibly before its start time was published. */
+  costPending?: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheHitRate: number | null;

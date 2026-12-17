@@ -993,7 +993,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // Private 64-hex Capability Console endpoints (zero passcode needed — URL token IS auth)
   app.get<{ Params: { token: string } }>("/api/console/:token/status", async (req, reply) => {
-    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+    if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
     }
     const online = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
@@ -1030,7 +1030,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       competitors?: EvalCompetitorSpec[];
     };
   }>("/api/console/:token/experiments", async (req, reply) => {
-    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+    if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
     }
     return createEvalExperimentHandler(req, reply);
@@ -1039,7 +1039,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.post<{
     Params: { token: string; envId: string };
   }>("/api/console/:token/env/:envId/cancel", async (req, reply) => {
-    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+    if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
     }
     const envId = resolveEnvOr404(req.params.envId, reply);
@@ -1056,7 +1056,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { token: string; envId: string };
     Body: { additionalUsd: number; expectedBudgetUsd: number };
   }>("/api/console/:token/env/:envId/resume", async (req, reply) => {
-    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+    if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
     }
     const envId = resolveEnvOr404(req.params.envId, reply);

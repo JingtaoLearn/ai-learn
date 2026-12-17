@@ -345,6 +345,7 @@ async function executeExperiment(exp, runner) {
       // A peer may have settled a bill while the state acknowledgement was in flight.
       if (budget.exhausted()) {
         task.status = "queued";
+        await pushState();
         return;
       }
       task.startedAt = timestamp();

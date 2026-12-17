@@ -6,6 +6,7 @@ AI strategy competition platform built with TypeScript, React, Vite, Fastify, an
 
 - The canonical routes are `/env/<envId>/games/<variant>/...` and `/api/env/<envId>/...`. The legacy routes below select `public`. Variants are `classic` and `tactical-fog`.
 - Set `EVAL_CONSOLE_TOKEN` to a private random 64-character hexadecimal value. Bookmark `/console/<token>` for management. `/env/<envId>/eval` shares a single experiment using its own independent 64-hex ID. No additional interactive password is required.
+- Leaving `EVAL_CONSOLE_TOKEN` empty disables Portal management, including budget top-ups. The separate CLI trigger and its optional `EVAL_TRIGGER_PASSCODE` continue to work independently.
 - Run `node scripts/eval-runner.mjs` on the host alongside the matching [AI Sandbox](../ai-sandbox/) revision. Use the same server URL and worker settings as the server. Keep the runner and server on the same release.
 - One round accepts 2-8 competitors. Multiple rounds accept 2-7, reserving a seat for the previous champion. Each iteration uses the registered parent from the immediately preceding tournament. Missing submissions do not silently fall back to older ancestors.
 - The budget controls **starting AI processes**, not individual requests. All running processes finish even if known costs reach or exceed the budget. Concurrent work can therefore overshoot it. The runner never reserves a model's maximum output or sends budget-related HTTP 402 responses.

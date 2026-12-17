@@ -1206,7 +1206,10 @@ export class ArenaDatabase {
         if (rd.status === "coding" || rd.status === "tournament") rd.status = "failed";
         for (const t of rd.tasks) {
           if (t.status === "coding") {
-            if (t.costUsd == null) exp.costIncomplete = true;
+            if (t.costUsd == null) {
+              t.costPending = true;
+              exp.costIncomplete = true;
+            }
             t.status = "failed";
             t.error = "Interrupted by runner restart.";
           }
@@ -1261,7 +1264,10 @@ export class ArenaDatabase {
       if (round.status === "completed" || round.status === "failed") continue;
       round.status = "cancelled";
       for (const task of round.tasks) {
-        if (task.status === "coding" && task.costUsd == null) exp.costIncomplete = true;
+        if (task.status === "coding" && task.costUsd == null) {
+          task.costPending = true;
+          exp.costIncomplete = true;
+        }
         if (task.status === "queued" || task.status === "coding") task.status = "cancelled";
       }
     }
@@ -1275,7 +1281,8 @@ export class ArenaDatabase {
       const incoming = report.rounds.find(r => r.round === round.round);
       for (const task of round.tasks) {
         const peer = incoming?.tasks.find(t => t.competitorKey === task.competitorKey);
-        if (!peer || peer.costUsd === null || peer.costUsd < (task.costUsd ?? 0)) continue;
+        if (!peer || peer.costUsd == null || peer.costUsd < (task.costUsd ?? 0)) continue;
+        delete task.costPending;
         task.costUsd = peer.costUsd;
         task.inputTokens = peer.inputTokens;
         task.outputTokens = peer.outputTokens;
@@ -1284,7 +1291,7 @@ export class ArenaDatabase {
     }
     existing.totalCostUsd = report.totalCostUsd;
     existing.costIncomplete = report.costIncomplete || existing.rounds.some(round =>
-      round.tasks.some(task => task.startedAt && task.costUsd == null)
+      round.tasks.some(task => (task.costPending || task.startedAt) && task.costUsd == null)
     );
     this.saveEvalExperiment(existing);
   }
