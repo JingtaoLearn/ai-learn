@@ -1464,6 +1464,10 @@ tr:last-child td {
   flex-shrink: 0;
 }
 
+.hub-game-mark-fog {
+  background: var(--blue);
+}
+
 .hub-game-title-wrap h3 {
   margin: 0;
   font-size: 18px;
@@ -1541,13 +1545,35 @@ tr:last-child td {
 
 .hub-eval-form {
   display: flex;
-  gap: 8px;
+  gap: 10px;
+  align-items: stretch;
   flex-wrap: wrap;
 }
 
-.hub-eval-form input {
+.hub-eval-form input,
+.hub-private-input-row input {
   flex: 1 1 220px;
   min-width: 0;
+  height: 38px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.hub-eval-form input:focus,
+.hub-private-input-row input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.hub-shell .muted {
+  color: var(--ink-muted);
+  font-size: 13.5px;
 }
 
 .hub-eval-unlocked {
