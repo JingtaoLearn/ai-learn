@@ -56,7 +56,12 @@ const STRATEGY_SELECT = `
 export class ArenaDatabase {
   private db: DatabaseSync;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, options: { readOnly?: boolean } = {}) {
+    if (options.readOnly) {
+      this.db = new DatabaseSync(dbPath, { readOnly: true });
+      this.db.exec("PRAGMA busy_timeout = 5000;");
+      return;
+    }
     if (dbPath !== ":memory:") {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -167,6 +172,12 @@ export class ArenaDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_tournaments_created ON tournaments(created_at DESC);
     `);
+
+    const evalCols = this.db.prepare("PRAGMA table_info(eval_experiments)").all();
+    if (!evalCols.some((column) => column.name === "claim_key")) {
+      this.db.exec("ALTER TABLE eval_experiments ADD COLUMN claim_key TEXT;");
+    }
+    this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_claim ON eval_experiments(claim_key);");
 
     // Ensure 'public' environment always exists
     this.db
@@ -335,28 +346,30 @@ export class ArenaDatabase {
       defaultVer: string,
       title: string,
       changelog: string,
-      content: string
+      content: string,
+      previousDefault?: string
     ) => {
-      const cnt = (
-        this.db
-          .prepare("SELECT COUNT(*) AS cnt FROM prompts WHERE env_id = ? AND game_variant = ? AND kind = ?")
-          .get(cleanEnv, variant, kind) as { cnt: number }
-      ).cnt;
-      if (cnt > 0) return;
-      const existingVersions = new Set(
-        (
-          this.db
-            .prepare("SELECT version FROM prompts WHERE env_id = ?")
-            .all(cleanEnv) as Array<{ version: string }>
-        ).map((r) => r.version)
-      );
+      const hash = hashCode(content);
+      const rows = this.db.prepare(
+        "SELECT version, game_variant, kind, content_hash, is_active FROM prompts WHERE env_id = ?"
+      ).all(cleanEnv);
+      const scoped = rows.filter(row => row.game_variant === variant && row.kind === kind);
+      if (scoped.some(row => row.content_hash === hash)) return;
+      // Insert each new shipped revision once. Never reset a user's chosen version on restart.
+      const active = scoped.find(row => row.is_active);
+      const activate = !active || active.version === previousDefault;
+      const existingVersions = new Set(rows.map(row => String(row.version)));
       const ver = existingVersions.has(defaultVer) ? nextUniqueVersion(existingVersions) : defaultVer;
       this.db
         .prepare(
           `INSERT INTO prompts (env_id, version, game_variant, kind, title, changelog, content, content_hash, is_active, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
-        .run(cleanEnv, ver, variant, kind, title, changelog, content, hashCode(content), new Date().toISOString());
+        .run(cleanEnv, ver, variant, kind, title, changelog, content, hash, activate ? 1 : 0, new Date().toISOString());
+      if (activate && active) {
+        this.db.prepare("UPDATE prompts SET is_active = 0 WHERE env_id = ? AND version = ?")
+          .run(cleanEnv, active.version);
+      }
     };
 
     const isHeadlessEnv = cleanEnv !== ENV_ID_PUBLIC;
@@ -369,7 +382,8 @@ export class ArenaDatabase {
       DEFAULT_PROMPT_VERSION,
       adaptTitle(DEFAULT_PROMPT_TITLE),
       DEFAULT_PROMPT_CHANGELOG,
-      adaptContent(DEFAULT_PROMPT_CONTENT)
+      adaptContent(DEFAULT_PROMPT_CONTENT),
+      "20261216-101551"
     );
     seedOne(
       "classic",
@@ -385,7 +399,8 @@ export class ArenaDatabase {
       DEFAULT_TACTICAL_PROMPT_VERSION,
       adaptTitle(DEFAULT_TACTICAL_PROMPT_TITLE),
       DEFAULT_TACTICAL_PROMPT_CHANGELOG,
-      adaptContent(DEFAULT_TACTICAL_PROMPT_CONTENT)
+      adaptContent(DEFAULT_TACTICAL_PROMPT_CONTENT),
+      "20261216-150000"
     );
     seedOne(
       "tactical-fog",
@@ -398,7 +413,16 @@ export class ArenaDatabase {
   }
 
   async seedBuiltins(): Promise<void> {
-    this.seedPrompts(ENV_ID_PUBLIC);
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const row of this.db.prepare("SELECT id FROM environments").all()) {
+        this.seedPrompts(String(row.id));
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
     const existing = this.db.prepare("SELECT id FROM strategies WHERE is_builtin = 1").all() as Array<{ id: string }>;
     const existingIds = new Set(existing.map((r) => r.id));
 
@@ -655,7 +679,7 @@ export class ArenaDatabase {
       .all(cleanEnv, gameVariant, cleanName) as Array<{ version: string }>;
     const version = nextUniqueVersion(new Set(existingVersions.map((r) => String(r.version))));
 
-    const id = `strat-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `strat-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
     const cleanModel = input.model.trim();
     const cleanAuthor = input.author.trim() || "Anonymous";
@@ -776,6 +800,16 @@ export class ArenaDatabase {
     const rec = this.getStrategy(id, envId);
     if (!rec) return { deleted: false, reason: "Strategy not found." };
     if (rec.isBuiltin) return { deleted: false, reason: "Built-in benchmark strategies cannot be deleted." };
+    const pending = this.db.prepare(`
+      SELECT 1 FROM tournaments t, json_each(t.strategy_ids_json) seat
+      WHERE t.env_id = ? AND t.status IN ('queued', 'running') AND seat.value = ? LIMIT 1
+    `).get(rec.envId, id);
+    if (pending) return { deleted: false, reason: "This strategy is entered in an active tournament." };
+    const experiment = this.getEvalExperimentByEnv(rec.envId);
+    if (experiment && ["queued", "running", "awaiting_budget"].includes(experiment.status) &&
+        experiment.rounds.some(round => round.tasks.some(task => task.strategyId === id))) {
+      return { deleted: false, reason: "This strategy is needed by an active experiment." };
+    }
     this.db.prepare("DELETE FROM strategies WHERE id = ?").run(id);
     return { deleted: true };
   }
@@ -795,7 +829,7 @@ export class ArenaDatabase {
       input.gameVariant === "tactical-fog" || input.replay.variant === "tactical-fog"
         ? "tactical-fog"
         : "classic";
-    const id = `match-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `match-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
     const winnerParticipant =
       input.replay.winnerSeat !== null ? input.replay.participants[input.replay.winnerSeat] : null;
@@ -876,12 +910,12 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  listMatchesForStrategy(
+  *listMatchesForStrategy(
     strategyId: string,
     tournamentId?: string,
     limit = 200,
     envId?: string
-  ): Array<{ summary: MatchSummary; replay: MatchReplay }> {
+  ): Iterable<{ summary: MatchSummary; replay: MatchReplay }> {
     const likePattern = `%"strategyId":"${strategyId}"%`;
     const where: string[] = ["participants_json LIKE ?"];
     const params: Array<string | number> = [likePattern];
@@ -902,30 +936,26 @@ export class ArenaDatabase {
          WHERE ${where.join(" AND ")}
          ORDER BY created_at DESC LIMIT ?`
       )
-      .all(...params) as Array<Record<string, unknown>>;
-
-    return rows.map((row) => ({
-      summary: this.mapMatchSummary(row),
-      replay: JSON.parse(String(row.replay_json)) as MatchReplay
-    }));
+      .iterate(...params);
+    for (const row of rows) {
+      yield {
+        summary: this.mapMatchSummary(row),
+        replay: JSON.parse(String(row.replay_json)) as MatchReplay
+      };
+    }
   }
 
-  listAllMatchesForRatings(variant?: GameVariant, envId: string = ENV_ID_PUBLIC): MatchSummary[] {
-    const cleanEnv = normalizeEnvId(envId);
-    const rows = variant
-      ? (this.db
-          .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(cleanEnv, variant, limitSafe(2000)) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(cleanEnv, limitSafe(2000)) as Array<Record<string, unknown>>);
-    return rows.map((r) => this.mapMatchSummary(r));
+  *listAllMatchesForRatings(variant: GameVariant, envId: string): Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">> {
+    const rows = this.db.prepare(
+      `SELECT participants_json, winner_strategy_id, outcome FROM matches WHERE env_id = ? AND game_variant = ?`
+    ).iterate(normalizeEnvId(envId), variant);
+    for (const row of rows) {
+      yield {
+        participants: JSON.parse(String(row.participants_json)),
+        winnerStrategyId: row.winner_strategy_id ? String(row.winner_strategy_id) : null,
+        outcome: row.outcome === "win" ? "win" : "draw"
+      };
+    }
   }
 
   getMatch(id: string, envId?: string): { summary: MatchSummary; replay: MatchReplay } | null {
@@ -987,12 +1017,12 @@ export class ArenaDatabase {
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
-  listAllInterruptedTournaments(limit = 100): TournamentSummary[] {
+  listAllInterruptedTournaments(): TournamentSummary[] {
     const rows = this.db
       .prepare(
-        "SELECT summary_json FROM tournaments WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT ?"
+        "SELECT summary_json FROM tournaments WHERE status IN ('queued', 'running') ORDER BY created_at DESC"
       )
-      .all(limit) as Array<{ summary_json: string }>;
+      .all() as Array<{ summary_json: string }>;
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
@@ -1022,7 +1052,7 @@ export class ArenaDatabase {
     competitors: EvalCompetitorSpec[];
   }): EvalExperimentRecord {
     const env = this.createEnvironment({ label: input.name, blindMode: true });
-    const id = `eval-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `eval-${crypto.randomUUID()}`;
     const now = new Date().toISOString();
 
     // Disambiguate strategyName when multiple competitors share (cli, model) by including effort / suffix
@@ -1151,22 +1181,35 @@ export class ArenaDatabase {
     return row ? (JSON.parse(row.state_json) as EvalExperimentRecord) : null;
   }
 
-  recoverInterruptedEvalExperiments(staleMs = 0): number {
-    const cutoff = Date.now() - staleMs;
+  heartbeatEvalExperiment(id: string, runnerId: string) {
+    const result = this.db.prepare(
+      `UPDATE eval_experiments SET updated_at = ? WHERE id = ? AND status = 'running'
+       AND json_extract(state_json, '$.runnerId') = ?`
+    ).run(new Date().toISOString(), id, runnerId);
+    if (result.changes) return { id, status: "running" };
+    const exp = this.getEvalExperiment(id);
+    if (!exp || exp.runnerId !== runnerId) return { id, status: "failed", errorMessage: "Inactive claim." };
+    return { id, status: exp.status, errorMessage: exp.errorMessage };
+  }
+
+  recoverInterruptedEvalExperiments(staleMs: number): number {
+    const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'running'")
-      .all() as Array<{ state_json: string }>;
+      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'running' AND updated_at <= ?")
+      .all(cutoff) as Array<{ state_json: string }>;
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
-      const updatedMs = Date.parse(exp.updatedAt || exp.createdAt) || 0;
-      if (staleMs > 0 && updatedMs > cutoff) continue;
       exp.status = "failed";
       exp.errorMessage = "Interrupted by eval-runner or server restart before completion.";
       for (const rd of exp.rounds) {
         if (rd.status === "coding" || rd.status === "tournament") rd.status = "failed";
         for (const t of rd.tasks) {
           if (t.status === "coding") {
+            if (t.costUsd == null) {
+              t.costPending = true;
+              exp.costIncomplete = true;
+            }
             t.status = "failed";
             t.error = "Interrupted by runner restart.";
           }
@@ -1178,17 +1221,79 @@ export class ArenaDatabase {
     return recovered;
   }
 
-  claimNextQueuedEvalExperiment(runnerId: string): EvalExperimentRecord | null {
-    const row = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'queued' ORDER BY created_at ASC LIMIT 1")
-      .get() as { state_json: string } | undefined;
-    if (!row) return null;
-    const exp = JSON.parse(row.state_json) as EvalExperimentRecord;
-    exp.status = "running";
-    exp.runnerId = runnerId;
-    exp.updatedAt = new Date().toISOString();
+  claimNextQueuedEvalExperiment(runnerId: string, key?: string): EvalExperimentRecord | null {
+    const claimKey = key ? JSON.stringify([runnerId, key]) : null;
+    if (claimKey) {
+      const prior = this.db.prepare("SELECT id, status FROM eval_experiments WHERE claim_key = ?").get(claimKey);
+      if (prior) return prior.status === "running" ? this.getEvalExperiment(String(prior.id)) : null;
+    }
+    // The receipt and the state transition must survive a dropped HTTP response together.
+    const now = new Date().toISOString();
+    const row = this.db.prepare(`
+      UPDATE eval_experiments SET status = 'running', claim_key = ?, updated_at = ?,
+        state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?)
+      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1)
+      RETURNING state_json
+    `).get(claimKey, now, runnerId, now);
+    return row ? JSON.parse(String(row.state_json)) : null;
+  }
+
+  resumeEvalExperiment(exp: EvalExperimentRecord, newBudget: number): EvalExperimentRecord | null {
+    const now = new Date().toISOString();
+    const resumed: EvalExperimentRecord = {
+      ...exp,
+      maxTotalCostUsd: newBudget,
+      status: "queued",
+      runnerId: null,
+      updatedAt: now,
+      rounds: exp.rounds.map(round => round.status === "awaiting_budget" ? { ...round, status: "pending" } : round)
+    };
+    // An old tab or a retried click cannot add the same money twice.
+    const result = this.db.prepare(`
+      UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,
+        config_json = json_set(config_json, '$.maxTotalCostUsd', ?)
+      WHERE id = ? AND status = 'awaiting_budget' AND json_extract(state_json, '$.maxTotalCostUsd') = ?
+    `).run(JSON.stringify(resumed), now, newBudget, exp.id, exp.maxTotalCostUsd);
+    return result.changes ? resumed : null;
+  }
+
+  cancelEvalExperiment(exp: EvalExperimentRecord): void {
+    exp.status = "cancelled";
+    exp.errorMessage = "Cancelled by user.";
+    for (const round of exp.rounds) {
+      if (round.status === "completed" || round.status === "failed") continue;
+      round.status = "cancelled";
+      for (const task of round.tasks) {
+        if (task.status === "coding" && task.costUsd == null) {
+          task.costPending = true;
+          exp.costIncomplete = true;
+        }
+        if (task.status === "queued" || task.status === "coding") task.status = "cancelled";
+      }
+    }
     this.saveEvalExperiment(exp);
-    return exp;
+  }
+
+  reconcileEvalCost(existing: EvalExperimentRecord, report: EvalExperimentRecord): void {
+    if (!Number.isFinite(report.totalCostUsd) || report.totalCostUsd < existing.totalCostUsd) return;
+    // Late billing must never restore an older progress snapshot or change the terminal result.
+    for (const round of existing.rounds) {
+      const incoming = report.rounds.find(r => r.round === round.round);
+      for (const task of round.tasks) {
+        const peer = incoming?.tasks.find(t => t.competitorKey === task.competitorKey);
+        if (!peer || peer.costUsd == null || peer.costUsd < (task.costUsd ?? 0)) continue;
+        delete task.costPending;
+        task.costUsd = peer.costUsd;
+        task.inputTokens = peer.inputTokens;
+        task.outputTokens = peer.outputTokens;
+        task.cacheHitRate = peer.cacheHitRate;
+      }
+    }
+    existing.totalCostUsd = report.totalCostUsd;
+    existing.costIncomplete = report.costIncomplete || existing.rounds.some(round =>
+      round.tasks.some(task => (task.costPending || task.startedAt) && task.costUsd == null)
+    );
+    this.saveEvalExperiment(existing);
   }
 
   saveEvalExperiment(exp: EvalExperimentRecord): void {
@@ -1299,8 +1404,4 @@ function formatModelTag(model: string): string {
     .map((p) => (p ? p[0].toUpperCase() + p.slice(1) : ""))
     .join("")
     .slice(0, 22);
-}
-
-function limitSafe(n: number): number {
-  return Math.max(1, Math.min(5000, Math.floor(n)));
 }

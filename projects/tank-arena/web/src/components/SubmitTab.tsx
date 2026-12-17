@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   GameVariant,
   PromptRecord,
@@ -8,11 +8,12 @@ import type {
   TournamentSummary,
   ValidationReport
 } from "../../../src/shared/types";
-import { api, type ApiSpec } from "../api";
+import { api, envPrefix, type ApiSpec } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
-import { gamePath, navigateTo, parseRoute } from "../router";
+import { gamePath, navigateTo } from "../router";
 
 interface Props {
+  isCurrent: () => boolean;
   variant: GameVariant;
   spec: ApiSpec | null;
   prompts: PromptRecord[];
@@ -30,6 +31,7 @@ function decide(state, memory) {
 `;
 
 export const SubmitTab: React.FC<Props> = ({
+  isCurrent,
   variant,
   spec,
   prompts,
@@ -42,9 +44,9 @@ export const SubmitTab: React.FC<Props> = ({
   const [model, setModel] = useState("human");
   const [author, setAuthor] = useState("");
   const [agentHarness, setAgentHarness] = useState("web-ui");
-  const [promptVersion, setPromptVersion] = useState("manual");
-  const [parentStrategyId, setParentStrategyId] = useState("");
-  const [basedOnTournamentId, setBasedOnTournamentId] = useState("");
+  const [promptChoice, setPromptVersion] = useState("manual");
+  const [parentChoice, setParentStrategyId] = useState("");
+  const [tourChoice, setBasedOnTournamentId] = useState("");
   const [iterationNotes, setIterationNotes] = useState("");
   const [description, setDescription] = useState("");
   const [code, setCode] = useState("");
@@ -58,42 +60,26 @@ export const SubmitTab: React.FC<Props> = ({
   // Interactive R2+ Iteration Prompt Builder (never blind-copies an arbitrary strategy!)
   const [showIterBuilder, setShowIterBuilder] = useState(false);
   const [builderStrategyId, setBuilderStrategyId] = useState("");
-  const [builderTournamentId, setBuilderTournamentId] = useState("");
+  const [builderTournamentId, setBuilderTournamentId] = useState<string>();
 
+  const apiRoot = envPrefix();
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
+  const promptVersion = prompts.some((p) => p.version === promptChoice) ? promptChoice : "manual";
+  const parentStrategyId = customStrategies.some((s) => s.id === parentChoice) ? parentChoice : "";
+  const basedOnTournamentId = tournaments.some((t) => t.id === tourChoice) ? tourChoice : "";
   const builderStrategy =
-    customStrategies.find((s) => s.id === builderStrategyId) || null;
-  const builderRelevantTours = builderStrategy
+    customStrategies.find((s) => s.id === builderStrategyId) ??
+    customStrategies.find((s) => s.id === initialStrategyId) ??
+    customStrategies.find((s) => s.id === parentStrategyId) ??
+    customStrategies[0];
+  const builderRelevantTours = showIterBuilder && builderStrategy
     ? getRelevantTournaments(tournaments, builderStrategy.id)
     : [];
-  const builderSelectedTour =
-    builderRelevantTours.find((rt) => rt.tournament.id === builderTournamentId) || null;
-
-  useEffect(() => {
-    setBuilderStrategyId("");
-    setBuilderTournamentId("");
-    setAnalysis(null);
-    setSparring(null);
-    setReport(null);
-    setStatusMsg(null);
-  }, [variant]);
-
-  useEffect(() => {
-    if (!showIterBuilder) return;
-    if (!builderStrategyId && customStrategies.length > 0) {
-      const preferred =
-        (initialStrategyId ? customStrategies.find((s) => s.id === initialStrategyId) : null) ||
-        (parentStrategyId ? customStrategies.find((s) => s.id === parentStrategyId) : null) ||
-        customStrategies[0];
-      if (preferred) setBuilderStrategyId(preferred.id);
-    }
-  }, [showIterBuilder, builderStrategyId, customStrategies, initialStrategyId, parentStrategyId]);
-
-  useEffect(() => {
-    if (!builderStrategy) return;
-    if (builderTournamentId && builderRelevantTours.some((rt) => rt.tournament.id === builderTournamentId)) return;
-    setBuilderTournamentId(builderRelevantTours[0]?.tournament.id || "");
-  }, [builderStrategy?.id, tournaments]);
+  const builderSelectedTour = builderTournamentId === "" ? undefined
+    : builderRelevantTours.find((rt) => rt.tournament.id === builderTournamentId) ?? builderRelevantTours[0];
+  const builderPrompt = showIterBuilder && builderStrategy && spec?.activeIteratePromptVersion
+    ? buildClientIteratePrompt(builderStrategy, builderSelectedTour)
+    : "";
 
   // Inline metadata edit state
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -101,55 +87,68 @@ export const SubmitTab: React.FC<Props> = ({
   const [editModel, setEditModel] = useState("");
   const [editDesc, setEditDesc] = useState("");
 
-  useEffect(() => {
-    if (spec && !initialStrategyId) {
-      setCode(spec.starterTemplate);
-    }
-  }, [spec?.gameVariant, spec?.starterTemplate, initialStrategyId]);
+  // popstate may render before the submit/delete state updates have committed.
+  const carryDraftTo = useRef<string | null>(null);
+  const [draftId, setDraftId] = useState<string | null>(null);
+  const targetId = initialStrategyId ?? "";
+  const switching = draftId !== targetId;
+  const selected = strategies.find((s) => s.id === targetId);
+  const hiddenSource = spec?.blindMode && selected && !selected.isBuiltin;
+  const canRun = !busy && !switching && !!code.trim();
 
   useEffect(() => {
-    if (!initialStrategyId || strategies.length === 0) return;
+    if (!spec || !isCurrent()) return;
+    if (carryDraftTo.current === targetId) {
+      setDraftId(targetId);
+      return;
+    }
+    carryDraftTo.current = null;
+    if (!switching) return;
     let cancelled = false;
-    const applyLoaded = (found: StrategyRecord) => {
-      if (cancelled) return;
-      setName(found.name);
-      setModel(found.model);
-      setAuthor(found.author);
-      setAgentHarness(found.agentHarness);
-      setPromptVersion(found.promptVersion === "builtin" ? "manual" : found.promptVersion);
-      setParentStrategyId(found.parentStrategyId || "");
-      setBasedOnTournamentId(found.basedOnTournamentId || "");
-      setIterationNotes(found.iterationNotes || "");
-      setDescription(found.description);
-      setCode(found.code);
-      setReport(found.validation);
-      setStatusMsg({
+    const applyLoaded = (found?: StrategyRecord) => {
+      if (cancelled || !isCurrent()) return;
+      if (found && (found.id !== targetId || found.gameVariant !== variant)) return;
+      setDraftId(targetId);
+      setName(found?.name ?? "");
+      setModel(found?.model ?? "human");
+      setAuthor(found?.author ?? "");
+      setAgentHarness(found?.agentHarness ?? "web-ui");
+      setPromptVersion(found && !found.isBuiltin ? found.promptVersion : "manual");
+      setParentStrategyId(found?.parentStrategyId || "");
+      setBasedOnTournamentId(found?.basedOnTournamentId || "");
+      setIterationNotes(found?.iterationNotes || "");
+      setDescription(found?.description ?? "");
+      setCode(!targetId ? spec.starterTemplate : hiddenSource ? "" : found?.code ?? "");
+      setReport(hiddenSource ? null : found?.validation ?? null);
+      setSparring(null);
+      setAnalysis(null);
+      setBuilderStrategyId("");
+      setBuilderTournamentId(undefined);
+      setStatusMsg(found ? {
         kind: "info",
         text: `Loaded ${found.name} R${found.iterationRound} (${found.version}) · model=${found.model} · prompt=${found.promptVersion}`
-      });
+      } : targetId ? { kind: "err", text: "Strategy not found in this game." } : null);
     };
 
-    const cached = strategies.find((s) => s.id === initialStrategyId);
-    if (cached && cached.code) {
-      applyLoaded(cached);
+    if (!selected || hiddenSource || selected.code) {
+      applyLoaded(selected);
     } else {
       api
-        .getStrategy(initialStrategyId, true)
+        .getStrategy(targetId, true, spec.envId)
         .then((res) => applyLoaded(res.strategy))
-        .catch(() => {
-          if (cached) applyLoaded(cached);
-        });
+        .catch(() => applyLoaded(selected));
     }
     return () => {
       cancelled = true;
     };
-  }, [initialStrategyId, strategies]);
+  }, [targetId, switching, selected, hiddenSource, spec, variant, isCurrent]);
 
   const handleValidateOnly = async () => {
     setBusy("validate");
     setStatusMsg(null);
     try {
       const res = await api.validateStrategy(code, variant);
+      if (!isCurrent()) return;
       setReport(res.report);
       setStatusMsg({
         kind: res.report.valid ? "ok" : "err",
@@ -158,7 +157,7 @@ export const SubmitTab: React.FC<Props> = ({
           : "Validation failed. Review the diagnostics on the right."
       });
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(false);
     }
@@ -169,6 +168,7 @@ export const SubmitTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.runSparring({ gameVariant: variant, code, seeds: [101, 202], swapSeats: true });
+      if (!isCurrent()) return;
       setReport(res.report.validation);
       setSparring(res.report);
       setStatusMsg({
@@ -176,6 +176,7 @@ export const SubmitTab: React.FC<Props> = ({
         text: `Sparring complete (${res.report.totalGames} ephemeral games, not saved to leaderboard): Win Rate ${res.report.winRate}%, Self-Kills ${res.report.selfKills}, Ricochet Kills ${res.report.ricochetKills}.`
       });
     } catch (err) {
+      if (!isCurrent()) return;
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
       if (e.payload?.report) setReport(e.payload.report);
       setStatusMsg({ kind: "err", text: e.payload?.error || e.message });
@@ -209,6 +210,8 @@ export const SubmitTab: React.FC<Props> = ({
         description: description.trim(),
         code
       });
+      if (!isCurrent()) return;
+      carryDraftTo.current = res.strategy.id;
       setReport(res.report);
       setStatusMsg({
         kind: "ok",
@@ -216,9 +219,10 @@ export const SubmitTab: React.FC<Props> = ({
           ? `Identical code already registered as ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}).`
           : `Submitted ${res.strategy.name} R${res.strategy.iterationRound} (${res.strategy.version}) · model=${res.strategy.model} · prompt=${res.strategy.promptVersion}.`
       });
-      navigateTo(gamePath(variant, `submit?strategy=${res.strategy.id}`));
       onStrategiesChanged();
+      navigateTo(gamePath(variant, `submit?strategy=${res.strategy.id}`));
     } catch (err) {
+      if (!isCurrent()) return;
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
       if (e.payload?.report) setReport(e.payload.report);
       setStatusMsg({ kind: "err", text: e.payload?.error || e.message });
@@ -228,13 +232,14 @@ export const SubmitTab: React.FC<Props> = ({
   };
 
   const handleCopyBootstrap = async () => {
-    if (!spec) return;
+    if (!isCurrent() || !spec?.activePromptVersion || !spec.bootstrapPrompt.trim()) return;
     try {
       await navigator.clipboard.writeText(spec.bootstrapPrompt);
+      if (!isCurrent()) return;
       setCopiedKey("boot");
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 1 prompt." });
+      if (isCurrent()) setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 1 prompt." });
     }
   };
 
@@ -250,27 +255,10 @@ export const SubmitTab: React.FC<Props> = ({
   };
 
   const handleCopyBuilderPrompt = async () => {
-    if (!builderStrategy) return;
-    const text = buildClientIteratePrompt(
-      {
-        id: builderStrategy.id,
-        gameVariant: builderStrategy.gameVariant,
-        name: builderStrategy.name,
-        version: builderStrategy.version,
-        iterationRound: builderStrategy.iterationRound,
-        model: builderStrategy.model,
-        author: builderStrategy.author
-      },
-      builderSelectedTour
-        ? {
-            id: builderSelectedTour.tournament.id,
-            name: builderSelectedTour.tournament.name,
-            matchCount: builderSelectedTour.games
-          }
-        : null
-    );
+    if (!builderPrompt || !isCurrent()) return;
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(builderPrompt);
+      if (!isCurrent()) return;
       setCopiedKey("builder-r2");
       setStatusMsg({
         kind: "ok",
@@ -282,7 +270,7 @@ export const SubmitTab: React.FC<Props> = ({
       });
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Clipboard unavailable; copy the preview text manually." });
+      if (isCurrent()) setStatusMsg({ kind: "info", text: "Clipboard unavailable; copy the preview text manually." });
     }
   };
 
@@ -293,11 +281,12 @@ export const SubmitTab: React.FC<Props> = ({
         model: editModel.trim(),
         description: editDesc.trim()
       });
+      if (!isCurrent()) return;
       setEditingId(null);
       setStatusMsg({ kind: "ok", text: "Updated strategy metadata (code & version preserved)." });
       onStrategiesChanged();
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -306,10 +295,11 @@ export const SubmitTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.getStrategyAnalysis(id);
+      if (!isCurrent()) return;
       setAnalysis(res.analysis);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(false);
     }
@@ -318,26 +308,11 @@ export const SubmitTab: React.FC<Props> = ({
   const handleCopyIterate = async (s: StrategyRecord) => {
     const rel = getRelevantTournaments(tournaments, s.id);
     const latestTour = rel[0] || null;
-    const text = buildClientIteratePrompt(
-      {
-        id: s.id,
-        gameVariant: s.gameVariant,
-        name: s.name,
-        version: s.version,
-        iterationRound: s.iterationRound,
-        model: s.model,
-        author: s.author
-      },
-      latestTour
-        ? {
-            id: latestTour.tournament.id,
-            name: latestTour.tournament.name,
-            matchCount: latestTour.games
-          }
-        : null
-    );
+    const text = buildClientIteratePrompt(s, latestTour);
+    if (!text || !spec?.activeIteratePromptVersion || !isCurrent()) return;
     try {
       await navigator.clipboard.writeText(text);
+      if (!isCurrent()) return;
       setCopiedKey(`iter-${s.id}`);
       setStatusMsg({
         kind: "ok",
@@ -349,17 +324,20 @@ export const SubmitTab: React.FC<Props> = ({
       });
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Visit /prompts to copy the iteration prompt." });
+      if (isCurrent()) setStatusMsg({ kind: "info", text: "Visit /prompts to copy the iteration prompt." });
     }
   };
 
   const handleDelete = async (id: string, label: string) => {
     try {
       await api.deleteStrategy(id);
+      if (!isCurrent()) return;
       setStatusMsg({ kind: "info", text: `Deleted custom strategy ${label}.` });
+      if (id === initialStrategyId) carryDraftTo.current = "";
       onStrategiesChanged();
+      if (id === initialStrategyId) navigateTo(gamePath(variant, "submit"));
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -392,7 +370,11 @@ export const SubmitTab: React.FC<Props> = ({
               >
                 Test Invalid Sample
               </button>
-              <button className="btn btn-secondary btn-sm" onClick={handleCopyBootstrap}>
+              <button
+                className="btn btn-secondary btn-sm"
+                disabled={!spec?.activePromptVersion || !spec.bootstrapPrompt.trim()}
+                onClick={handleCopyBootstrap}
+              >
                 {copiedKey === "boot" ? "Copied R1!" : "Copy R1 Prompt (Initial)"}
               </button>
               <button className="btn btn-secondary btn-sm" onClick={handleToggleIterBuilder}>
@@ -412,7 +394,10 @@ export const SubmitTab: React.FC<Props> = ({
               <div className="grid-2" style={{ gap: 8, marginBottom: 8 }}>
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label>Base Strategy (Exact Version)</label>
-                  <select value={builderStrategyId} onChange={(e) => setBuilderStrategyId(e.target.value)}>
+                  <select value={builderStrategy.id} onChange={(e) => {
+                    setBuilderStrategyId(e.target.value);
+                    setBuilderTournamentId(undefined);
+                  }}>
                     {customStrategies.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}
@@ -422,7 +407,7 @@ export const SubmitTab: React.FC<Props> = ({
                 </div>
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label>Allowed Match Scope ({builderRelevantTours.length} tournaments played)</label>
-                  <select value={builderTournamentId} onChange={(e) => setBuilderTournamentId(e.target.value)}>
+                  <select value={builderSelectedTour?.tournament.id || ""} onChange={(e) => setBuilderTournamentId(e.target.value)}>
                     <option value="">All recorded matches of this strategy</option>
                     {builderRelevantTours.map((rt) => (
                       <option key={rt.tournament.id} value={rt.tournament.id}>
@@ -433,32 +418,15 @@ export const SubmitTab: React.FC<Props> = ({
                 </div>
               </div>
               <pre className="spec-pre" style={{ whiteSpace: "pre-wrap", marginTop: 4 }}>
-                {buildClientIteratePrompt(
-                  {
-                    id: builderStrategy.id,
-                    gameVariant: builderStrategy.gameVariant,
-                    name: builderStrategy.name,
-                    version: builderStrategy.version,
-                    iterationRound: builderStrategy.iterationRound,
-                    model: builderStrategy.model,
-                    author: builderStrategy.author
-                  },
-                  builderSelectedTour
-                    ? {
-                        id: builderSelectedTour.tournament.id,
-                        name: builderSelectedTour.tournament.name,
-                        matchCount: builderSelectedTour.games
-                      }
-                    : null
-                )}
+                {builderPrompt}
               </pre>
               <div className="row" style={{ marginTop: 8 }}>
-                <button className="btn btn-primary btn-sm" onClick={handleCopyBuilderPrompt}>
+                <button className="btn btn-primary btn-sm" disabled={!builderPrompt} onClick={handleCopyBuilderPrompt}>
                   {copiedKey === "builder-r2" ? "Copied Tailored R2+ Prompt!" : "Copy Tailored R2+ Prompt"}
                 </button>
                 <a
                   className="btn btn-sm"
-                  href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
+                  href={`${apiRoot}/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
                   target="_blank"
                   rel="noreferrer"
                 >
@@ -468,7 +436,12 @@ export const SubmitTab: React.FC<Props> = ({
             </div>
           )}
 
-          {statusMsg && (
+          {hiddenSource && (switching || !code.trim()) && (
+            <div className="alert alert-info">
+              Source code is hidden in blind mode. Paste your own code or load the template to continue.
+            </div>
+          )}
+          {!switching && statusMsg && (
             <div
               className={`alert ${
                 statusMsg.kind === "ok"
@@ -589,19 +562,20 @@ export const SubmitTab: React.FC<Props> = ({
             <textarea
               className="code-editor"
               spellCheck={false}
-              value={code}
+              disabled={switching}
+              value={switching ? "" : code}
               onChange={(e) => setCode(e.target.value)}
             />
           </div>
 
           <div className="row">
-            <button className="btn btn-secondary" disabled={Boolean(busy)} onClick={handleValidateOnly}>
+            <button className="btn btn-secondary" disabled={!canRun} onClick={handleValidateOnly}>
               {busy === "validate" ? "Validating..." : "Validate Code"}
             </button>
-            <button className="btn" disabled={Boolean(busy)} onClick={handleSparring}>
+            <button className="btn" disabled={!canRun} onClick={handleSparring}>
               {busy === "sparring" ? "Sparring vs Built-ins..." : "Run Sparring Benchmark"}
             </button>
-            <button className="btn btn-primary" disabled={Boolean(busy)} onClick={handleSubmit}>
+            <button className="btn btn-primary" disabled={!canRun} onClick={handleSubmit}>
               {busy === "submit" ? "Submitting..." : "Validate & Submit Strategy"}
             </button>
           </div>
@@ -802,13 +776,13 @@ export const SubmitTab: React.FC<Props> = ({
                 Manage Prompts
               </a>
             </div>
-            <pre className="spec-pre">{`GET  /api/games/${variant}/llms.txt          # Round 1 initial prompt
-GET  /api/games/${variant}/llms-iterate.txt  # Round 2+ iterate prompt
-GET  /api/strategies/:id/analysis            # Post-mortem diagnostics
-POST /api/strategies/validate                # 4-stage check (no save)
-POST /api/strategies/sparring                # Spar vs any rival IDs
-POST /api/strategies                         # Submit (gameVariant="${variant}")
-PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
+            <pre className="spec-pre">{`GET  ${apiRoot}/games/${variant}/llms.txt          # Round 1 initial prompt
+GET  ${apiRoot}/games/${variant}/llms-iterate.txt  # Round 2+ iterate prompt
+GET  ${apiRoot}/strategies/:id/analysis            # Post-mortem diagnostics
+POST ${apiRoot}/strategies/validate                # 4-stage check (no save)
+POST ${apiRoot}/strategies/sparring                # Spar vs any rival IDs
+POST ${apiRoot}/strategies                         # Submit (gameVariant="${variant}")
+PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</pre>
           </div>
         </div>
       </div>
@@ -964,6 +938,7 @@ PATCH /api/strategies/:id                    # Fix name/model metadata`}</pre>
                             <>
                               <button
                                 className="btn btn-secondary btn-sm"
+                                disabled={!spec?.activeIteratePromptVersion}
                                 onClick={() => handleCopyIterate(s)}
                               >
                                 {copiedKey === `iter-${s.id}` ? "Copied!" : "Copy Iterate"}

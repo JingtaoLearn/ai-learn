@@ -17,6 +17,61 @@ describe("Tank Arena REST API", () => {
     await app.close();
   });
 
+  it("reuses a tournament when the client retries a committed request", async () => {
+    const run = (name = "Cup") => app.inject({
+      method: "POST", url: "/api/tournaments",
+      headers: { "idempotency-key": "round-2" },
+      payload: { name, strategyIds: ["builtin-target-dummy", "builtin-chaser-bot"], seedCount: 1, swapSeats: false }
+    });
+    const first = await run();
+    expect(first.statusCode).toBe(202);
+    expect((await run()).json().tournament.id).toBe(first.json().tournament.id);
+    expect((await run("Different cup")).statusCode).toBe(409);
+  });
+
+  it("isolates shared benchmark analysis, iteration guidance, and prompt versions by scope", async () => {
+    const env = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json().environment;
+    const prefix = `/api/env/${env.id}`;
+    const response = await app.inject({
+      method: "POST", url: `${prefix}/matches`,
+      payload: { strategyIds: ["builtin-target-dummy", "builtin-chaser-bot"], seed: 101, maxTicks: 100 }
+    });
+    const { analysis } = (await app.inject(`${prefix}/strategies/builtin-target-dummy/analysis`)).json();
+    expect(analysis.scope.matchesAnalyzed).toBe(1);
+    expect(analysis.sampleLossesAndDraws[0].matchId).toBe(response.json().summary.id);
+    expect(analysis.sampleLossesAndDraws[0].replayApiUrl).toContain(`${prefix}/matches/`);
+    const guide = (await app.inject(`${prefix}/prompts/latest?kind=iterate&variant=tactical-fog`)).json();
+    expect(guide.bootstrapPrompt).toContain(`${prefix}/games/tactical-fog/llms-iterate.txt`);
+    expect(guide.bootstrapPrompt).not.toContain("confirm with me");
+    const wrong = await app.inject({
+      method: "POST", url: `${prefix}/strategies`,
+      payload: { name: "Classic", model: "test", code: STARTER_TEMPLATE_CODE, promptVersion: guide.prompt.version }
+    });
+    expect(wrong.statusCode).toBe(400);
+  });
+
+  it("does not let a mirror match or a deleted entrant appear in the global standings", async () => {
+    const mirror = await app.inject({
+      method: "POST", url: "/api/matches",
+      payload: { strategyIds: ["builtin-target-dummy", "builtin-target-dummy"], maxTicks: 100 }
+    });
+    expect(mirror.statusCode).toBe(400);
+    const { strategy } = (await app.inject({
+      method: "POST", url: "/api/strategies",
+      payload: { name: "Retired", model: "test", promptVersion: "manual", code: STARTER_TEMPLATE_CODE }
+    })).json();
+    const { summary } = (await app.inject({
+      method: "POST", url: "/api/matches",
+      payload: { strategyIds: ["builtin-target-dummy", strategy.id], maxTicks: 100 }
+    })).json();
+    const del = await app.inject({ method: "DELETE", url: `/api/strategies/${strategy.id}` });
+    expect(del.statusCode).toBe(200);
+    const result = (await app.inject("/api/leaderboard")).json();
+    expect(result.standings).not.toContainEqual(expect.objectContaining({ strategyId: strategy.id }));
+    expect(result.matrix).not.toHaveProperty(strategy.id);
+    expect((await app.inject(`/api/matches/${summary.id}`)).statusCode).toBe(200);
+  });
+
   it("seeds built-in strategies, prompt registry, and serves /llms.txt", async () => {
     const health = await app.inject({ method: "GET", url: "/api/health" });
     expect(health.statusCode).toBe(200);

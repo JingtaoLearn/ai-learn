@@ -7,10 +7,11 @@ import type { HeadToHeadCell, MatchSummary, RatingEntry, StrategyRecord } from "
  */
 export function computeRatings(
   strategies: StrategyRecord[],
-  matches: MatchSummary[]
+  matches: Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">>
 ): {
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
+  totalMatches: number;
 } {
   const byId = new Map<string, StrategyRecord>();
   for (const s of strategies) byId.set(s.id, s);
@@ -35,9 +36,7 @@ export function computeRatings(
   const pairGames = new Map<string, Map<string, number>>();
 
   const addPair = (a: string, b: string, scoreA: number) => {
-    if (a === b) return;
-    ensure(a);
-    ensure(b);
+    if (a === b || !byId.has(a) || !byId.has(b)) return;
     if (!pairWins.has(a)) pairWins.set(a, new Map());
     if (!pairGames.has(a)) pairGames.set(a, new Map());
     pairWins.get(a)!.set(b, (pairWins.get(a)!.get(b) ?? 0) + scoreA);
@@ -50,10 +49,14 @@ export function computeRatings(
     else matrix[a][b].losses++;
   };
 
+  let totalMatches = 0;
   for (const m of matches) {
+    // Legacy self-play stays watchable but must not generate two scores for one player.
+    if (new Set(m.participants.map(p => p.strategyId)).size !== m.participants.length) continue;
+    totalMatches++;
     for (const p of m.participants) {
-      ensure(p.strategyId);
-      const st = stats.get(p.strategyId)!;
+      const st = stats.get(p.strategyId);
+      if (!st) continue;
       st.games++;
       st.kills += p.kills;
       st.faults += p.faults;
@@ -126,7 +129,7 @@ export function computeRatings(
 
   const standings: RatingEntry[] = ids
     .map((id) => {
-      const rec = byId.get(id);
+      const rec = byId.get(id)!;
       const st = stats.get(id)!;
       const rating = ratingById.get(id) ?? 1000;
       const parentId = rec?.parentStrategyId ?? null;
@@ -139,14 +142,14 @@ export function computeRatings(
 
       return {
         strategyId: id,
-        name: rec?.name ?? id,
-        version: rec?.version ?? "20261216-000000",
-        model: rec?.model ?? "unknown",
-        promptVersion: rec?.promptVersion ?? "manual",
-        iterationRound: rec?.iterationRound ?? 1,
+        name: rec.name,
+        version: rec.version,
+        model: rec.model,
+        promptVersion: rec.promptVersion,
+        iterationRound: rec.iterationRound,
         parentStrategyId: parentId,
         ratingDelta,
-        isBuiltin: rec?.isBuiltin ?? false,
+        isBuiltin: rec.isBuiltin,
         rating,
         wins: st.wins,
         draws: st.draws,
@@ -159,5 +162,5 @@ export function computeRatings(
     })
     .sort((a, b) => b.rating - a.rating || b.winRate - a.winRate || b.kills - a.kills);
 
-  return { standings, matrix };
+  return { standings, matrix, totalMatches };
 }

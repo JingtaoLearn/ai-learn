@@ -1,0 +1,201 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, expect, it, vi } from "vitest";
+import type { MatchReplay, StrategyRecord, TournamentSummary } from "../src/shared/types";
+import { App } from "../web/src/App";
+import { api, type ApiSpec } from "../web/src/api";
+import { ArenaTab } from "../web/src/components/ArenaTab";
+import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
+import { EvalBudget } from "../web/src/components/EvalTab";
+import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
+import { PromptsTab } from "../web/src/components/PromptsTab";
+import { SubmitTab } from "../web/src/components/SubmitTab";
+import { TournamentTab } from "../web/src/components/TournamentTab";
+import { parseRoute } from "../web/src/router";
+
+const envId = "a".repeat(64);
+
+function strategy(id: string): StrategyRecord {
+  return { id, envId, gameVariant: "classic", name: id, version: "20261201-010000", model: "human",
+    iterationRound: 1, isBuiltin: false } as StrategyRecord;
+}
+
+function page(path: string) {
+  vi.stubGlobal("localStorage", { getItem: () => null });
+  vi.stubGlobal("window", { location: new URL(path, "https://arena.test") });
+  return renderToStaticMarkup(createElement(App));
+}
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("keeps Tactical Fog on the Auto Eval round trip and respects an explicit Classic choice", () => {
+  const dashboard = `/env/${envId}/eval`;
+  const arena = `/env/${envId}/games/tactical-fog/arena`;
+  expect(page(arena)).toContain(`href="${dashboard}?variant=tactical-fog"`);
+  expect(page(`${dashboard}?variant=tactical-fog`)).toContain(`href="${arena}"`);
+  expect(page(`${dashboard}?variant=classic`)).toContain(`href="/env/${envId}/games/classic/arena"`);
+  expect(parseRoute(dashboard, "")).toMatchObject({ tab: "eval", envId });
+});
+
+it("does not offer public guides or empty prompts while a private scope loads", () => {
+  const root = `/env/${envId}/games/tactical-fog`;
+  const prompts = page(`${root}/prompts`);
+  expect(prompts).toContain(`href="/api${root}/llms.txt"`);
+  expect(prompts).toContain(`href="/api${root}/llms-iterate.txt"`);
+  expect(prompts).toMatch(/<button[^>]*disabled[^>]*>Copy Initial Prompt/);
+  expect(prompts).toMatch(/<button[^>]*disabled[^>]*>Copy Iterate Prompt/);
+  expect(page(`${root}/submit`)).toMatch(/<button[^>]*disabled[^>]*>Copy R1 Prompt/);
+});
+
+it("uses the same private namespace for Submit examples and autonomous iteration, unlike public prompts", () => {
+  const submit = page(`/env/${envId}/games/classic/submit`);
+  expect(submit).toContain(`/api/env/${envId}/games/classic/llms.txt`);
+  expect(submit).toContain(`/api/env/${envId}/strategies/validate`);
+  expect(submit).not.toContain("/api/strategies");
+  const prompts = (scope: string) => {
+    const root = `/env/${scope}/games/classic`;
+    vi.stubGlobal("window", { location: new URL(`${root}/prompts`, "https://arena.test") });
+    return renderToStaticMarkup(createElement(PromptsTab, {
+      variant: "classic", prompts: [], tournaments: [], strategies: [{ ...strategy("A"), envId: scope }],
+      activeInitialVersion: "20261201-010000", activeIterateVersion: "20261201-020000",
+      llmsTxtUrl: `/api${root}/llms.txt`, llmsIterateTxtUrl: `/api${root}/llms-iterate.txt`,
+      bootstrapPrompt: `Read /api${root}/llms.txt first.`, onPromptsChanged: () => {}
+    }));
+  };
+  const privateGuide = prompts(envId);
+  expect(privateGuide).toContain(`/api/env/${envId}/strategies/A/analysis`);
+  expect(privateGuide).toContain("./strategy.js");
+  expect(privateGuide).not.toMatch(/subfolder|confirm .*with me/i);
+  expect(prompts("public")).toMatch(/confirm .*with me/i);
+});
+
+it("explains hidden custom source and requires fresh code when loading a blind strategy", () => {
+  const location = new URL(`https://arena.test/env/${envId}/games/classic/submit?strategy=hidden`);
+  vi.stubGlobal("window", { location });
+  const hidden = strategy("hidden");
+  hidden.code = "";
+  hidden.validation = { metrics: { avgTickMs: 1 } } as StrategyRecord["validation"];
+  const submit = renderToStaticMarkup(createElement(SubmitTab, {
+    variant: "classic", initialStrategyId: hidden.id, strategies: [hidden], tournaments: [], prompts: [],
+    spec: { envId, gameVariant: "classic", blindMode: true, starterTemplate: "Example code" } as ApiSpec,
+    onStrategiesChanged: () => {}, isCurrent: () => true
+  }));
+  expect(submit).toMatch(/source code is hidden in blind mode/i);
+  expect(submit).not.toContain("Example code");
+  expect(submit).toMatch(/<button[^>]*disabled[^>]*>Validate &amp; Submit Strategy/);
+});
+
+it("counts current tournament entrants without promising local execution below the match threshold", () => {
+  const view = (strategies: StrategyRecord[]) => renderToStaticMarkup(createElement(TournamentTab, {
+    variant: "classic", strategies, tournaments: [], onTournamentCreated: () => {}, isCurrent: () => true,
+    computeStatus: { remoteOnline: true, workers: [], heavyThreshold: 10, heavyCpuSecThreshold: 4 }
+  }));
+  expect(view([])).toMatch(/<button[^>]*disabled[^>]*>Run Tournament/);
+  const cup = view([strategy("A"), strategy("B")]);
+  expect(cup).toContain("2 selected");
+  expect(cup).toContain("Est. 6 matches");
+  expect(cup).not.toContain("→ local");
+  expect(cup).toMatch(/more than 10 matches or at least 4 CPU seconds/i);
+});
+
+it("keeps past tournaments available while another tournament's details are loading", () => {
+  const tournaments = ["Spring", "Summer"].map((name): TournamentSummary => ({
+    id: name, name, envId, gameVariant: "classic", status: "completed", standings: [],
+    totalMatches: 2, completedMatches: 2, computeTarget: "local", mode: "1v1", strategyIds: ["A", "B"],
+    seeds: [1], swapSeats: true, matrix: {}, matchIds: ["one", "two"], createdAt: "2026-12-01T00:00:00Z"
+  }));
+  const view = renderToStaticMarkup(createElement(TournamentTab, {
+    variant: "classic", strategies: [], tournaments, initialTournamentId: "Spring", computeStatus: null,
+    onTournamentCreated: () => {}, isCurrent: () => true
+  }));
+  expect(view).toContain("Past Tournaments (2)");
+  expect(view).toContain("Summer");
+});
+
+it("reserves each strategy for one seat and blocks a duel with only one entrant", () => {
+  const view = (strategies: StrategyRecord[]) => renderToStaticMarkup(createElement(ArenaTab, {
+    variant: "classic", strategies, matches: [], activeMatchId: null, activeReplay: null,
+    loadingReplay: false, replayError: null, isCurrent: () => true,
+    onRetryReplay: () => {}, onSelectReplay: () => {}, onMatchCreated: () => {}
+  }));
+  expect(view([strategy("A")])).toMatch(/<button[^>]*disabled[^>]*>Run Match/);
+  const duel = view([strategy("A"), strategy("B")]);
+  expect(duel).toMatch(/<option[^>]*selected[^>]*>A .*?<option[^>]*disabled[^>]*>B /);
+  expect(duel).toMatch(/<option[^>]*disabled[^>]*>A .*?<option[^>]*selected[^>]*>B /);
+});
+
+it("opens the bookmarked console directly and estimates the extra champion in rounds 2 and 3", () => {
+  const console = page(`/console/${"b".repeat(64)}`);
+  expect(console).toContain("Auto Eval Private Console");
+  expect(console).toContain("5/7 competitors");
+  expect(console).toContain("R1: 100 matches");
+  expect(console).toContain("R2+: 150 matches");
+  expect(console).toMatch(/<button[^>]*disabled[^>]*>Waiting for Host Eval Runner/);
+  expect(console).not.toMatch(/\p{Script=Han}/u);
+});
+
+it("explains the AI start threshold before launch and keeps seed choices short", () => {
+  const portal = page(`/console/${"b".repeat(64)}`);
+  expect(portal).toContain("Start threshold (USD)");
+  expect(portal).toMatch(/running AI tasks finish and can exceed the threshold/i);
+  expect(portal).toContain("5 Seeds</option>");
+  expect(portal).not.toContain("Cost Cap");
+});
+
+it("keeps selected model names visible without offering a launch before runner status is current", () => {
+  const portal = page(`/console/${"b".repeat(64)}`);
+  expect(portal).toMatch(/<option[^>]*disabled[^>]*>gemini-4-neon/);
+  expect(portal).toMatch(/<option[^>]*disabled[^>]*>gpt-6\.3-astra/);
+  expect(portal).toMatch(/<button[^>]*disabled[^>]*>Waiting for Host Eval Runner/);
+});
+
+it("resumes the paused environment against the threshold the operator saw", async () => {
+  const token = "b".repeat(64);
+  vi.stubGlobal("fetch", async (url: string, request: RequestInit) => {
+    expect(url).toBe(`/api/console/${token}/env/${envId}/resume`);
+    expect(request.method).toBe("POST");
+    expect(JSON.parse(String(request.body))).toEqual({ additionalUsd: 3.25, expectedBudgetUsd: 12 });
+    return Response.json({ ok: true, experiment: { envId, status: "queued", maxTotalCostUsd: 15.25 } });
+  });
+  const result = await api.resumeConsoleExperiment(token, { envId, maxTotalCostUsd: 12 }, 3.25);
+  expect(result.experiment.status).toBe("queued");
+});
+
+it("lets only operators resume queued AI work above known spend, even with unknown costs", () => {
+  const budget = (amount: string, operator = true, totalCostUsd = 12.25) => renderToStaticMarkup(createElement(EvalBudget, {
+    experiment: { status: "awaiting_budget", maxTotalCostUsd: 10, totalCostUsd, costIncomplete: true },
+    amount, onAmountChange: () => {}, onAction: operator ? () => {} : undefined, pending: false
+  }));
+  const paused = budget("2.26");
+  expect(paused).toContain("Overage: $2.25");
+  expect(paused).toMatch(/only queued AI tasks resume/i);
+  expect(paused).toMatch(/unknown.*known subtotal/i);
+  expect(paused).toContain("Add budget &amp; resume");
+  expect(paused).toContain("Cancel");
+  const blocked = /<button[^>]*disabled[^>]*>Add budget &amp; resume/;
+  expect(paused).not.toMatch(blocked);
+  expect(budget("2.25")).toMatch(blocked);
+  expect(budget("2.250000001")).toMatch(blocked);
+  expect(budget("102.26")).toMatch(blocked);
+  expect(budget("101", true, 110)).not.toMatch(blocked);
+  expect(budget("100")).not.toMatch(blocked);
+  expect(budget("2.26", false)).not.toMatch(/<button|<input/);
+});
+
+it("shows English replay controls and attributes a zone elimination to the zone, not a player", () => {
+  const replay = {
+    seed: 7, totalTicks: 1600, participants: [{ seat: 0, name: "A" }], rules: { dt: 0.05 },
+    arena: { width: 800, height: 600 }, winnerSeat: null, winnerStrategyId: null, outcome: "draw",
+    frames: [{ tick: 1600, tanks: [], events: [
+      { type: "kill", tick: 1600, killerId: 0, victimId: 0, cause: "zone", selfKill: false, ricochet: false, x: 10, y: 10 }
+    ] }],
+    tacticalArena: { cols: 2, rows: 2 }, tacticalRules: { dt: 0.05 },
+    tacticalFrames: [{ tick: 1, exploredCells: [[1], [2]], tanks: [], events: [] }]
+  } as unknown as MatchReplay;
+  const classic = renderToStaticMarkup(createElement(ArenaCanvas, { replay }));
+  const tactical = renderToStaticMarkup(createElement(TacticalCanvas, { replay }));
+  expect(classic).toMatch(/outside the safe zone/i);
+  expect(classic).not.toMatch(/itself|reflected shell|A<\/strong> eliminated/);
+  expect(tactical).toContain("Explored 25%");
+  expect(classic + tactical).not.toMatch(/\p{Script=Han}/u);
+});

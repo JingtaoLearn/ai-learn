@@ -446,7 +446,8 @@ export function renderClassicFrame(
           ctx.stroke();
         }
 
-        const label = ev.selfKill ? "SELF-KILL!" : ev.ricochet ? "BANK-SHOT KILL!" : "ELIMINATED!";
+        const label = ev.cause === "zone" ? "OUTSIDE SAFE ZONE!" :
+          ev.selfKill ? "SELF-KILL!" : ev.ricochet ? "BANK-SHOT KILL!" : "ELIMINATED!";
         ctx.fillStyle = ev.selfKill
           ? `rgba(255, 112, 104, ${a.toFixed(2)})`
           : ev.ricochet

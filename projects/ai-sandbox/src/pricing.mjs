@@ -3,6 +3,7 @@
  */
 
 function toFiniteNumber(value) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null;
   const n = Number(value);
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
@@ -21,16 +22,16 @@ export function parseLiteLLMModelInfo(payload) {
 
     const inputCostPerToken = toFiniteNumber(info.input_cost_per_token);
     const outputCostPerToken = toFiniteNumber(info.output_cost_per_token);
-    if (inputCostPerToken === null && outputCostPerToken === null) continue;
+    if (inputCostPerToken === null || outputCostPerToken === null) continue;
 
     const cacheReadCostPerToken =
-      toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken ?? 0;
+      toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken;
     const cacheWriteCostPerToken =
-      toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken ?? 0;
+      toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken;
 
     table.set(name, {
-      inputCostPerToken: inputCostPerToken ?? 0,
-      outputCostPerToken: outputCostPerToken ?? 0,
+      inputCostPerToken,
+      outputCostPerToken,
       cacheReadCostPerToken,
       cacheWriteCostPerToken,
       maxInputTokens: toFiniteNumber(info.max_input_tokens),

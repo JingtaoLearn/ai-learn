@@ -73,34 +73,6 @@ export function executeMatchInProcess(
     { ...DEFAULT_RULES, maxTicks }
   );
 
-  const staticPayload = {
-    arena: {
-      width: sim.arena.width,
-      height: sim.arena.height,
-      cols: sim.arena.cols,
-      rows: sim.arena.rows,
-      cellSize: sim.arena.cellSize,
-      walls: sim.arena.walls
-    },
-    rules: {
-      dt: sim.rules.dt,
-      maxTicks: sim.rules.maxTicks,
-      shrinkStartTick: sim.rules.shrinkStartTick,
-      tankRadius: sim.rules.tankRadius,
-      tankSpeed: sim.rules.tankSpeed,
-      reverseScale: sim.rules.reverseScale,
-      turnSpeed: sim.rules.turnSpeed,
-      shellRadius: sim.rules.shellRadius,
-      shellSpeed: sim.rules.shellSpeed,
-      maxBounces: sim.rules.maxBounces,
-      shellTtl: sim.rules.shellTtl,
-      fireCooldown: sim.rules.fireCooldown,
-      maxActiveShells: sim.rules.maxActiveShells,
-      selfDamageGrace: sim.rules.selfDamageGrace,
-      wallThickness: sim.rules.wallThickness
-    }
-  };
-
   const tapeTicks: ClassicActionTape["ticks"] = [];
   const tapeFaults: ClassicActionTape["faults"] = [];
 
@@ -108,7 +80,7 @@ export function executeMatchInProcess(
     variant: "classic",
     actorCount: strategies.length,
     thinkingConfig: CLASSIC_THINKING_CONFIG,
-    staticPayload,
+    staticPayload: sim.staticState(),
     entryNames: ["decide(state, memory)"],
 
     buildInitMeta(seat) {
@@ -125,62 +97,7 @@ export function executeMatchInProcess(
     },
 
     buildDynamicState(seat, telemetry: ActorTickTelemetry) {
-      const tank = sim.tanks[seat];
-      const enemies = [];
-      for (let j = 0; j < sim.tanks.length; j++) {
-        if (j === seat) continue;
-        const e = sim.tanks[j];
-        enemies.push({
-          id: e.id,
-          name: e.name,
-          x: e.x,
-          y: e.y,
-          angle: e.angle,
-          radius: e.radius,
-          alive: e.alive,
-          cooldown: e.cooldown
-        });
-      }
-      const safeZone =
-        sim.rules.shrinkStartTick !== undefined && sim.tick >= sim.rules.shrinkStartTick
-          ? {
-              minX: Number(sim.safeZone.minX.toFixed(1)),
-              minY: Number(sim.safeZone.minY.toFixed(1)),
-              maxX: Number(sim.safeZone.maxX.toFixed(1)),
-              maxY: Number(sim.safeZone.maxY.toFixed(1))
-            }
-          : { minX: 0, minY: 0, maxX: sim.arena.width, maxY: sim.arena.height };
-
-      return {
-        tick: sim.tick,
-        dt: sim.rules.dt,
-        time: Number((sim.tick * sim.rules.dt).toFixed(4)),
-        me: {
-          id: tank.id,
-          name: tank.name,
-          x: tank.x,
-          y: tank.y,
-          angle: tank.angle,
-          radius: tank.radius,
-          alive: tank.alive,
-          cooldown: tank.cooldown,
-          activeShells: tank.activeShells,
-          maxShells: tank.maxShells
-        },
-        enemies,
-        shells: sim.shells.map((s) => ({
-          id: s.id,
-          ownerId: s.ownerId,
-          x: s.x,
-          y: s.y,
-          vx: s.vx,
-          vy: s.vy,
-          bouncesLeft: s.bouncesLeft,
-          ttl: s.ttl
-        })),
-        safeZone,
-        telemetry
-      };
+      return { ...sim.dynamicState(seat), telemetry };
     },
 
     parseAction(_seat, raw) {

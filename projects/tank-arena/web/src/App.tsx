@@ -1,17 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type {
   ComputeStatusResponse,
   GameVariant,
   HeadToHeadCell,
   MatchReplay,
   MatchSummary,
-  PromptRecord,
   RatingEntry,
   StrategyRecord,
   TournamentSummary
 } from "../../src/shared/types";
 import { ENV_ID_PUBLIC, GAME_VARIANT_LIST, getGameVariantMeta } from "../../src/shared/variants";
-import { api, type ApiSpec } from "./api";
+import { api, envPrefix, type ApiSpec } from "./api";
 import {
   envGamePath,
   navigateTo,
@@ -32,13 +31,26 @@ export const App: React.FC = () => {
   const [route, setRoute] = useState<AppRoute>(() =>
     parseRoute(window.location.pathname, window.location.search)
   );
+  const latestRoute = useRef(route);
+  const isCurrent = useCallback(() => latestRoute.current === route, [route]);
+
+  useLayoutEffect(() => {
+    const onPop = () => {
+      latestRoute.current = parseRoute(window.location.pathname, window.location.search);
+      setRoute(latestRoute.current);
+    };
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+
+  // Remount the data owner, not just the tabs: even their first render must be scope-local.
+  const scope = `${route.envId}:${route.variant}:${route.consoleToken || ""}`;
+  return <ScopedApp key={scope} route={route} isCurrent={isCurrent} />;
+};
+
+const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ route, isCurrent }) => {
   const [spec, setSpec] = useState<ApiSpec | null>(null);
-  const [prompts, setPrompts] = useState<PromptRecord[]>([]);
-  const [activePromptVersion, setActivePromptVersion] = useState("");
-  const [activeIterateVersion, setActiveIterateVersion] = useState("");
-  const [llmsTxtUrl, setLlmsTxtUrl] = useState("/llms.txt");
-  const [llmsIterateTxtUrl, setLlmsIterateTxtUrl] = useState("/llms-iterate.txt");
-  const [bootstrapPrompt, setBootstrapPrompt] = useState("");
+  const [guide, setGuide] = useState<Awaited<ReturnType<typeof api.listPrompts>> | null>(null);
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [matches, setMatches] = useState<MatchSummary[]>([]);
   const [tournaments, setTournaments] = useState<TournamentSummary[]>([]);
@@ -54,24 +66,22 @@ export const App: React.FC = () => {
   const [replayRetryNonce, setReplayRetryNonce] = useState(0);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const prevScopeRef = useRef<string>(`${route.envId}:${route.variant}`);
-  const refreshSeqRef = useRef(0);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const refreshAll = useCallback(() => {
+    if (isCurrent()) setRefreshNonce((n) => n + 1);
+  }, [isCurrent]);
   const matchCacheRef = useRef<Map<string, { summary: MatchSummary; replay: MatchReplay }>>(new Map());
 
-  useEffect(() => {
-    const onPop = () => setRoute(parseRoute(window.location.pathname, window.location.search));
-    window.addEventListener("popstate", onPop);
-    return () => window.removeEventListener("popstate", onPop);
-  }, []);
-
+  const [inferred, setInferred] = useState<GameVariant>();
   const envId = route.envId;
-  const variant = route.variant;
+  const variant = route.inferVariant && inferred ? inferred : route.variant;
   const variantMeta = getGameVariantMeta(variant);
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
+  const guidePath = `${envPrefix(envId)}/games/${variant}`;
 
   // Auto-canonicalize legacy paths to canonical `/env/:envId/games/:variant/...` (or `/env/:envId/eval`)
   useEffect(() => {
-    if (!route.isLegacyPath) return;
+    if (!route.isLegacyPath || !isCurrent()) return;
     if (route.matchId || route.tournamentId) return;
     let target = envGamePath(route.envId, route.variant, tabToSegment(route.tab));
     const q = new URLSearchParams();
@@ -81,49 +91,28 @@ export const App: React.FC = () => {
     const qs = q.toString();
     if (qs) target += `?${qs}`;
     replaceTo(target);
-  }, [route]);
+  }, [route, isCurrent]);
 
-  // Wipe scope-bound collections immediately on envId or variant change
+  // Callbacks only request a refresh. The current view owns its filters and requests.
   useEffect(() => {
-    const scopeKey = `${envId}:${variant}`;
-    if (prevScopeRef.current === scopeKey) return;
-    prevScopeRef.current = scopeKey;
-    setSpec(null);
-    setPrompts([]);
-    setStrategies([]);
-    setMatches([]);
-    setTournaments([]);
-    setStandings([]);
-    setMatrix({});
-    setTotalMatches(0);
-    setAvailablePromptVersions([]);
-    if (!route.matchId) {
-      setActiveMatchId(null);
-      setActiveReplay(null);
-      setReplayError(null);
-    }
-  }, [envId, variant, route.matchId]);
-
-  const refreshAll = useCallback(async () => {
-    const seq = ++refreshSeqRef.current;
-    try {
-      const [sp, pr, st, ms, ts, lb, cs] = await Promise.all([
-        api.getSpec(variant, undefined, envId),
-        api.listPrompts(variant, undefined, undefined, envId),
-        api.listStrategies({ envId, variant }),
-        api.listMatches(30, variant, undefined, envId),
-        api.listTournaments(variant, undefined, envId),
-        api.getLeaderboard(variant, route.promptVersion, route.round, undefined, envId),
-        api.getComputeStatus()
-      ]);
-      if (seq !== refreshSeqRef.current) return;
+    if (route.tab === "eval") return;
+    const ac = new AbortController();
+    const { signal } = ac;
+    Promise.all([
+      api.getSpec(variant, signal, envId),
+      api.listPrompts(variant, undefined, signal, envId),
+      api.listStrategies({ envId, variant }, signal),
+      api.listMatches(30, variant, signal, envId),
+      api.listTournaments(variant, signal, envId),
+      api.getLeaderboard(variant, route.promptVersion, route.round, signal, envId),
+      api.getComputeStatus(signal)
+    ]).then(([sp, pr, st, ms, ts, lb, cs]) => {
+      if (signal.aborted) return;
+      if (sp.envId !== envId || pr.envId !== envId || sp.gameVariant !== variant || pr.gameVariant !== variant) {
+        throw new Error("Guide does not match the current environment and game.");
+      }
       setSpec(sp);
-      setPrompts(pr.prompts);
-      setActivePromptVersion(pr.activeInitialVersion || pr.activeVersion);
-      setActiveIterateVersion(pr.activeIterateVersion || "");
-      setLlmsTxtUrl(pr.llmsTxtUrl);
-      setLlmsIterateTxtUrl(pr.llmsIterateTxtUrl || variantMeta.llmsIteratePath);
-      setBootstrapPrompt(pr.bootstrapPrompt);
+      setGuide(pr);
       setStrategies(st.strategies);
       setMatches(ms.matches);
       setTournaments(ts.tournaments);
@@ -133,18 +122,25 @@ export const App: React.FC = () => {
       setAvailablePromptVersions(lb.availablePromptVersions);
       setComputeStatus(cs);
       setLoadError(null);
-    } catch (err) {
-      if (seq !== refreshSeqRef.current) return;
-      setLoadError(err instanceof Error ? err.message : String(err));
+    }).catch((err) => {
+      if (!signal.aborted) setLoadError(err instanceof Error ? err.message : String(err));
+    });
+    return () => ac.abort();
+  }, [envId, variant, route.promptVersion, route.round, route.tab, refreshNonce]);
+
+  const selectReplay = useCallback((summary: MatchSummary, replay: MatchReplay) => {
+    const cache = matchCacheRef.current;
+    cache.set(summary.id, { summary, replay });
+    if (cache.size > 12) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
     }
-  }, [envId, variant, variantMeta.llmsIteratePath, route.promptVersion, route.round]);
+    setActiveMatchId(summary.id);
+    setActiveReplay(replay);
+    setLoadingReplay(false);
+    setReplayError(null);
+  }, []);
 
-  useEffect(() => {
-    if (route.tab === "eval") return;
-    refreshAll();
-  }, [refreshAll, route.tab]);
-
-  // Bulletproof Watch Replay Loader scoped to envId
   useEffect(() => {
     const targetMatchId = route.matchId;
     if (!targetMatchId) {
@@ -153,15 +149,11 @@ export const App: React.FC = () => {
       return;
     }
 
-    const cacheKey = `${envId}:${targetMatchId}`;
-    const cached = matchCacheRef.current.get(cacheKey);
+    const cached = matchCacheRef.current.get(targetMatchId);
     if (cached) {
-      setActiveMatchId(cached.summary.id);
-      setActiveReplay(cached.replay);
-      setLoadingReplay(false);
-      setReplayError(null);
+      selectReplay(cached.summary, cached.replay);
       const canonical = envGamePath(cached.summary.envId, cached.summary.gameVariant, `matches/${cached.summary.id}`);
-      if (window.location.pathname !== canonical) replaceTo(canonical);
+      if (isCurrent() && window.location.pathname !== canonical) replaceTo(canonical);
       return;
     }
 
@@ -174,24 +166,13 @@ export const App: React.FC = () => {
     api
       .getMatch(targetMatchId, ac.signal, envId)
       .then((res) => {
-        if (ac.signal.aborted) return;
-        if (matchCacheRef.current.size >= 12) {
-          const oldest = matchCacheRef.current.keys().next().value;
-          if (oldest) matchCacheRef.current.delete(oldest);
-        }
-        matchCacheRef.current.set(`${res.summary.envId}:${res.summary.id}`, res);
-        setActiveMatchId(res.summary.id);
-        setActiveReplay(res.replay);
-        setLoadingReplay(false);
-        setReplayError(null);
-
+        if (ac.signal.aborted || !isCurrent()) return;
         const canonical = envGamePath(res.summary.envId, res.summary.gameVariant, `matches/${res.summary.id}`);
-        if (window.location.pathname !== canonical) {
-          replaceTo(canonical);
-        }
+        if (window.location.pathname !== canonical) replaceTo(canonical);
+        if (res.summary.envId === envId && res.summary.gameVariant === variant) selectReplay(res.summary, res.replay);
       })
       .catch((err) => {
-        if (ac.signal.aborted) return;
+        if (ac.signal.aborted || !isCurrent()) return;
         setLoadingReplay(false);
         setReplayError(err instanceof Error ? err.message : String(err));
       });
@@ -199,7 +180,7 @@ export const App: React.FC = () => {
     return () => {
       ac.abort();
     };
-  }, [envId, route.matchId, replayRetryNonce]);
+  }, [envId, variant, route.matchId, replayRetryNonce, isCurrent, selectReplay]);
 
   const handleNavClick = (subPath: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
@@ -208,13 +189,13 @@ export const App: React.FC = () => {
   };
 
   const handleSwitchVariant = (nextVariant: GameVariant) => {
-    if (nextVariant === variant) return;
+    if (nextVariant === variant && !route.inferVariant) return;
     if (route.consoleToken) {
       navigateTo(`/console/${route.consoleToken}?variant=${nextVariant}`);
       return;
     }
     if (route.tab === "eval" && isPrivateEnv) {
-      navigateTo(`/env/${envId}/eval?variant=${nextVariant}`);
+      navigateTo(envGamePath(envId, nextVariant, "eval"));
       return;
     }
     const nextSeg = route.tab === "eval" ? "arena" : tabToSegment(route.tab);
@@ -222,6 +203,7 @@ export const App: React.FC = () => {
   };
 
   const isConsoleMode = Boolean(route.consoleToken);
+  const switchingReplay = Boolean(route.matchId && route.matchId !== activeMatchId);
 
   return (
     <div className="app-shell">
@@ -367,7 +349,7 @@ export const App: React.FC = () => {
             tournaments, prompts, and ratings here are 100% isolated from <code>public</code>.
           </span>
           <div className="row" style={{ gap: 6 }}>
-            <button className="btn btn-sm" onClick={() => navigateTo(`/env/${envId}/eval`)}>
+            <button className="btn btn-sm" onClick={() => navigateTo(envGamePath(envId, variant, "eval"))}>
               Experiment Progress
             </button>
             <button className="btn btn-sm" onClick={() => navigateTo(envGamePath(ENV_ID_PUBLIC, variant, "arena"))}>
@@ -377,38 +359,41 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {loadError && <div className="alert alert-err">API Error: {loadError}</div>}
+      {route.tab !== "eval" && loadError && <div className="alert alert-err">API Error: {loadError}</div>}
 
-      <ErrorBoundary key={`${envId}:${variant}`}>
+      <ErrorBoundary>
         {route.tab === "eval" && (
-          <EvalTab envId={envId} variant={variant} consoleToken={route.consoleToken} />
+          <EvalTab
+            envId={envId}
+            variant={variant}
+            consoleToken={route.consoleToken}
+            isCurrent={isCurrent}
+            onVariantInferred={route.inferVariant ? setInferred : undefined}
+          />
         )}
 
         {route.tab === "arena" && (
           <ArenaTab
             variant={variant}
+            isCurrent={isCurrent}
             strategies={strategies}
             matches={matches}
-            activeMatchId={activeMatchId}
-            activeReplay={activeReplay}
-            loadingReplay={loadingReplay}
+            activeMatchId={route.matchId ?? activeMatchId}
+            activeReplay={switchingReplay ? null : activeReplay}
+            loadingReplay={switchingReplay || loadingReplay}
             replayError={replayError}
             onRetryReplay={() => setReplayRetryNonce((n) => n + 1)}
-            onSelectReplay={(summary, rep) => {
-              matchCacheRef.current.set(`${summary.envId}:${summary.id}`, { summary, replay: rep });
-              setActiveMatchId(summary.id);
-              setActiveReplay(rep);
-              setReplayError(null);
-            }}
+            onSelectReplay={selectReplay}
             onMatchCreated={refreshAll}
           />
         )}
 
         {route.tab === "submit" && (
           <SubmitTab
+            isCurrent={isCurrent}
             variant={variant}
             spec={spec}
-            prompts={prompts}
+            prompts={guide?.prompts ?? []}
             strategies={strategies}
             tournaments={tournaments}
             initialStrategyId={route.strategyId}
@@ -419,6 +404,7 @@ export const App: React.FC = () => {
         {route.tab === "tournament" && (
           <TournamentTab
             variant={variant}
+            isCurrent={isCurrent}
             strategies={strategies}
             tournaments={tournaments}
             computeStatus={computeStatus}
@@ -451,14 +437,14 @@ export const App: React.FC = () => {
         {route.tab === "prompts" && (
           <PromptsTab
             variant={variant}
-            prompts={prompts}
+            prompts={guide?.prompts ?? []}
             strategies={strategies}
             tournaments={tournaments}
-            activeInitialVersion={activePromptVersion}
-            activeIterateVersion={activeIterateVersion}
-            llmsTxtUrl={llmsTxtUrl}
-            llmsIterateTxtUrl={llmsIterateTxtUrl}
-            bootstrapPrompt={bootstrapPrompt}
+            activeInitialVersion={guide?.activeInitialVersion || guide?.activeVersion || ""}
+            activeIterateVersion={guide?.activeIterateVersion || ""}
+            llmsTxtUrl={guide?.llmsTxtUrl || `${guidePath}/llms.txt`}
+            llmsIterateTxtUrl={guide?.llmsIterateTxtUrl || `${guidePath}/llms-iterate.txt`}
+            bootstrapPrompt={guide?.bootstrapPrompt || ""}
             onPromptsChanged={refreshAll}
           />
         )}

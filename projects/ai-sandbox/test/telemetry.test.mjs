@@ -109,6 +109,9 @@ describe('Protocol telemetry extraction (SSE & JSON)', () => {
       )
     );
 
+    assert.equal(tap.hasFinalUsage, false);
+    tap.push(Buffer.from('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+    assert.equal(tap.hasFinalUsage, true);
     const out = tap.finish();
     assert.equal(out.hasUsage, true);
     assert.equal(out.responseModel, 'gpt-6.1-sol');
@@ -118,6 +121,25 @@ describe('Protocol telemetry extraction (SSE & JSON)', () => {
     assert.equal(out.usage.inputTokens, 970);
     assert.equal(out.usage.outputTokens, 42);
     assert.equal(out.usage.totalTokens, 1012);
+  });
+
+  it('recognizes a split Chat Completions terminator only with complete usage', () => {
+    const tap = createResponseTelemetryTap({ pathname: '/v1/chat/completions', contentType: 'text/event-stream' });
+    tap.push(Buffer.from('data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":20,"completion_tokens":3}}\n\n'));
+    tap.push(Buffer.from('data: [DO'));
+    assert.equal(tap.hasFinalUsage, false);
+    tap.push(Buffer.from('NE]\r\n\r\n'));
+    assert.equal(tap.hasFinalUsage, true);
+    assert.equal(tap.finish().usage.totalTokens, 23);
+  });
+
+  it('keeps waiting for usage when a terminator follows partial counts', () => {
+    const messages = createResponseTelemetryTap({ pathname: '/v1/messages', contentType: 'text/event-stream' });
+    messages.push(Buffer.from('data: {"type":"message_start","message":{"usage":{"input_tokens":20}}}\n\ndata: {"type":"message_stop"}\n\n'));
+    assert.equal(messages.hasFinalUsage, false);
+    const chat = createResponseTelemetryTap({ pathname: '/v1/chat/completions', contentType: 'text/event-stream' });
+    chat.push(Buffer.from('data: {"usage":{"prompt_tokens":20}}\n\ndata: [DONE]\n\n'));
+    assert.equal(chat.hasFinalUsage, false);
   });
 
   it('formats a concise human-readable telemetry summary', () => {

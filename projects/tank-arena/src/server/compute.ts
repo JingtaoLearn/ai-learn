@@ -3,14 +3,16 @@ import type {
   ComputeStatusResponse,
   ComputeWorkerInfo,
   MatchReplay,
+  MatchSummary,
   StrategyRecord,
   TournamentPlanItem,
   TournamentSummary
 } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
+import { matchHardTimeoutMs } from "../sandbox/matchPool.js";
 import type { ArenaDatabase } from "./db.js";
 import { computeRatings } from "./rating.js";
-import { chooseDynamicConcurrency, estimateTournamentCost } from "./scheduler.js";
+import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "./scheduler.js";
 
 export interface CoordinatorOptions {
   heavyThreshold?: number;
@@ -39,6 +41,34 @@ interface JobRuntimeState {
   lastProgressMs: number;
   claimedBy: string | null;
   localRunning: boolean;
+}
+
+function ownsRemoteJob(t: TournamentSummary, rt: JobRuntimeState, workerId?: string): boolean {
+  return (
+    t.computeTarget === "feng-learn" &&
+    t.status === "running" &&
+    !rt.localRunning &&
+    rt.claimedBy !== null &&
+    rt.claimedBy === t.workerId &&
+    rt.claimedBy === workerId
+  );
+}
+
+function matchesPlanItem(
+  item: TournamentPlanItem,
+  mode: string,
+  match: Pick<MatchReplay, "seed" | "participants">
+): boolean {
+  return (
+    mode === item.mode &&
+    match.seed === item.seed &&
+    Array.isArray(match.participants) &&
+    match.participants.length === item.strategyIds.length &&
+    item.strategyIds.every((id, seat) => {
+      const participant = match.participants[seat];
+      return participant?.seat === seat && participant.strategyId === id;
+    })
+  );
 }
 
 /**
@@ -89,6 +119,19 @@ export function buildTournamentPlan(
   return items;
 }
 
+function coversPlan(t: TournamentSummary, matches: MatchSummary[]): boolean {
+  if (!t.totalMatches || matches.length !== t.totalMatches) return false;
+  const remaining = buildTournamentPlan(t.mode, t.strategyIds, t.seeds, t.swapSeats);
+  if (remaining.length !== matches.length) return false;
+  // Rows are in finish order and have no plan index. Consume each planned game at most once.
+  for (const match of matches) {
+    const index = remaining.findIndex((item) => matchesPlanItem(item, match.mode, match));
+    if (index < 0 || match.gameVariant !== t.gameVariant) return false;
+    remaining.splice(index, 1);
+  }
+  return true;
+}
+
 /**
  * Coordinates asynchronous tournament execution across local `ailearn` workers
  * and optional remote `feng-learn` compute workers using dynamic workload cost
@@ -114,9 +157,13 @@ export class TournamentCoordinator {
     this.heavyThreshold = options.heavyThreshold ?? Number(process.env.HEAVY_TOURNAMENT_THRESHOLD || 8);
     this.heavyCpuSecThreshold =
       options.heavyCpuSecThreshold ?? Number(process.env.HEAVY_CPU_SEC_THRESHOLD || 5);
-    this.localConcurrencyOverride = options.localConcurrency;
+    const localConcurrency = options.localConcurrency ?? Number(process.env.LOCAL_TOURNAMENT_CONCURRENCY);
+    this.localConcurrencyOverride = Number.isFinite(localConcurrency) && localConcurrency >= 1
+      ? localConcurrency
+      : undefined;
     this.workerOnlineTtlMs = options.workerOnlineTtlMs ?? 35_000;
-    this.remoteLeaseTimeoutMs = options.remoteLeaseTimeoutMs ?? 65_000;
+    // Allow a full match plus time to transfer its replay. Heartbeats only establish presence.
+    this.remoteLeaseTimeoutMs = options.remoteLeaseTimeoutMs ?? matchHardTimeoutMs() + 30_000;
 
     const watchdogMs = options.watchdogIntervalMs ?? 15_000;
     if (watchdogMs > 0) {
@@ -138,24 +185,8 @@ export class TournamentCoordinator {
    * stale jobs never stay spinning indefinitely after container restarts.
    */
   recoverInterruptedJobs(): void {
-    const interrupted = this.db.listAllInterruptedTournaments(100);
-    for (const t of interrupted) {
-      const matches = this.db.listMatchesByTournament(t.id, t.envId);
-      const strategies = t.strategyIds
-        .map((id) => this.db.getStrategy(id, t.envId))
-        .filter((s): s is StrategyRecord => Boolean(s));
-      const { standings, matrix } = computeRatings(strategies, matches);
-      const completed = matches.length >= t.totalMatches && t.totalMatches > 0;
-      this.db.updateTournament({
-        ...t,
-        status: completed ? "completed" : "failed",
-        completedMatches: matches.length,
-        matchIds: matches.map((m) => m.id),
-        standings,
-        matrix,
-        errorMessage: completed ? null : "Interrupted by server restart before completion.",
-        updatedAt: new Date().toISOString()
-      });
+    for (const t of this.db.listAllInterruptedTournaments()) {
+      this.updateProgress(t.id, "completed", "Interrupted by server restart before completion.");
     }
   }
 
@@ -184,13 +215,6 @@ export class TournamentCoordinator {
       lastSeenMs: now
     };
     this.workers.set(state.workerId, state);
-
-    if (state.activeJobId) {
-      const rt = this.jobs.get(state.activeJobId);
-      if (rt && rt.claimedBy === state.workerId) {
-        rt.lastProgressMs = now;
-      }
-    }
 
     return this.toWorkerInfo(state, now);
   }
@@ -336,13 +360,12 @@ export class TournamentCoordinator {
 
       const remainingItems = rt.plan.filter((item) => !rt.completedIndices.has(item.index));
       if (remainingItems.length === 0) {
-        this.finalizeTournament(tourId);
+        this.updateProgress(tourId, "completed");
         continue;
       }
 
-      const strategies = t.strategyIds
-        .map((id) => this.db.getStrategy(id))
-        .filter((s): s is StrategyRecord => Boolean(s));
+      const strategies = this.loadParticipants(t);
+      if (!strategies) continue;
 
       rt.claimedBy = workerId;
       rt.lastProgressMs = now;
@@ -378,53 +401,60 @@ export class TournamentCoordinator {
   ): { ok: boolean; completedMatches: number; totalMatches: number; done: boolean; error?: string } {
     const t = this.db.getTournament(tournamentId);
     const rt = this.jobs.get(tournamentId);
-    if (!t || !rt) {
+    if (!t || !rt || !ownsRemoteJob(t, rt, input.workerId)) {
       return { ok: false, completedMatches: 0, totalMatches: 0, done: false, error: "Tournament job not active." };
     }
-    if (t.status === "completed" || t.status === "failed") {
-      return { ok: true, completedMatches: t.completedMatches, totalMatches: t.totalMatches, done: true };
+    const item = rt.plan[input.planIndex];
+    if (
+      !item || item.index !== input.planIndex ||
+      (input.replay.variant ?? "classic") !== t.gameVariant ||
+      !matchesPlanItem(item, input.mode, input.replay)
+    ) {
+      return {
+        ok: false,
+        completedMatches: t.completedMatches,
+        totalMatches: t.totalMatches,
+        done: false,
+        error: "Match does not match the tournament plan."
+      };
     }
 
-    if (!rt.completedIndices.has(input.planIndex)) {
-      rt.completedIndices.add(input.planIndex);
-      rt.lastProgressMs = Date.now();
-      this.db.saveMatch({
-        envId: t.envId,
-        gameVariant: t.gameVariant,
-        tournamentId,
-        mode: input.mode,
-        replay: input.replay,
-        durationMs: input.durationMs
-      });
-      this.refreshTournamentProgress(tournamentId, input.workerId);
+    if (rt.completedIndices.has(input.planIndex)) {
+      return { ok: true, completedMatches: t.completedMatches, totalMatches: t.totalMatches, done: false };
     }
 
-    const done = rt.completedIndices.size >= rt.plan.length;
-    if (done) {
-      this.finalizeTournament(tournamentId);
-    }
+    this.db.saveMatch({
+      envId: t.envId,
+      gameVariant: t.gameVariant,
+      tournamentId,
+      mode: input.mode,
+      replay: input.replay,
+      durationMs: input.durationMs
+    });
+    rt.completedIndices.add(input.planIndex);
+    rt.lastProgressMs = Date.now();
 
-    const updated = this.db.getTournament(tournamentId)!;
+    const done = rt.completedIndices.size === rt.plan.length;
+    const updated = this.updateProgress(tournamentId, done ? "completed" : "running")!;
     return {
-      ok: true,
+      ok: updated.status !== "failed",
       completedMatches: updated.completedMatches,
       totalMatches: updated.totalMatches,
-      done
+      done: updated.status === "completed",
+      error: updated.status === "failed" ? updated.errorMessage ?? undefined : undefined
     };
   }
 
-  completeRemoteJob(tournamentId: string, errorMessage?: string): TournamentSummary | null {
+  completeRemoteJob(tournamentId: string, errorMessage?: string, workerId?: string): TournamentSummary | null {
     const t = this.db.getTournament(tournamentId);
-    if (!t) return null;
-    if (errorMessage) {
-      // Fall back to local for remaining matches instead of discarding progress
-      const rt = this.jobs.get(tournamentId);
-      if (rt && rt.completedIndices.size < rt.plan.length) {
-        this.failoverToLocal(tournamentId, `Remote worker reported error (${errorMessage}); resuming locally.`);
-        return this.db.getTournament(tournamentId);
-      }
+    const rt = this.jobs.get(tournamentId);
+    if (!t || !rt || !ownsRemoteJob(t, rt, workerId)) return t;
+    if (rt.completedIndices.size < rt.plan.length) {
+      const reason = errorMessage ? `reported error (${errorMessage})` : "finished without all results";
+      this.failoverToLocal(tournamentId, `Remote worker ${reason}; resuming locally.`);
+      return this.db.getTournament(tournamentId);
     }
-    return this.finalizeTournament(tournamentId);
+    return this.updateProgress(tournamentId, "completed");
   }
 
   // ---- Stale-Lease Watchdog (handles Feng scheduled shutdowns seamlessly) ----
@@ -439,7 +469,7 @@ export class TournamentCoordinator {
       if (t.status !== "queued" && t.status !== "running") continue;
 
       const noRemoteOnline = !this.hasOnlineRemoteWorker();
-      const stale = now - rt.lastProgressMs > this.remoteLeaseTimeoutMs;
+      const stale = now - rt.lastProgressMs >= this.remoteLeaseTimeoutMs;
 
       if ((t.status === "queued" && noRemoteOnline) || stale) {
         this.failoverToLocal(
@@ -471,6 +501,19 @@ export class TournamentCoordinator {
 
   // ---- Local Async Worker Pool ----
 
+  private loadParticipants(t: TournamentSummary): StrategyRecord[] | null {
+    const strategies: StrategyRecord[] = [];
+    for (const id of t.strategyIds) {
+      const strategy = this.db.getStrategy(id, t.envId);
+      if (!strategy) {
+        this.updateProgress(t.id, "failed", `Missing tournament strategy: ${id}.`);
+        return null;
+      }
+      strategies.push(strategy);
+    }
+    return strategies;
+  }
+
   private scheduleLocal(tournamentId: string): void {
     if (!this.localQueue.includes(tournamentId)) {
       this.localQueue.push(tournamentId);
@@ -499,21 +542,8 @@ export class TournamentCoordinator {
 
     rt.localRunning = true;
     try {
-      this.db.updateTournament({
-        ...t,
-        status: "running",
-        computeTarget: "local",
-        workerId: "ailearn-local",
-        updatedAt: new Date().toISOString()
-      });
-
-      const strategyMap = new Map<string, StrategyRecord>();
-      for (const id of t.strategyIds) {
-        const s = this.db.getStrategy(id);
-        if (s) strategyMap.set(id, s);
-      }
-
-      const strategyList = Array.from(strategyMap.values());
+      const strategyList = this.loadParticipants(t);
+      if (!strategyList) return;
       const pending = rt.plan.filter((item) => !rt.completedIndices.has(item.index));
       const est = estimateTournamentCost(pending, strategyList);
       const chosen = chooseDynamicConcurrency({
@@ -524,24 +554,24 @@ export class TournamentCoordinator {
         isPrimaryServer: true,
         overrideConcurrency: this.localConcurrencyOverride
       });
-      let cursor = 0;
+      this.db.updateTournament({
+        ...t,
+        status: "running",
+        computeTarget: "local",
+        workerId: "ailearn-local",
+        effectiveConcurrency: chosen.concurrency,
+        updatedAt: new Date().toISOString()
+      });
 
-      const workerFn = async () => {
-        while (!this.closed) {
-          const idx = cursor++;
-          if (idx >= pending.length) break;
-          const item = pending[idx];
-          const pair = item.strategyIds
-            .map((id) => strategyMap.get(id))
-            .filter((s): s is StrategyRecord => Boolean(s));
-          if (pair.length < 2) continue;
-
-          const { replay, durationMs } = await runMatch(pair, item.seed);
+      await runTournamentSlots(
+        pending,
+        strategyList,
+        chosen.concurrency,
+        async (item, participants) => {
+          const { replay, durationMs } = await runMatch(participants, item.seed);
           if (this.closed) return;
 
           if (!rt.completedIndices.has(item.index)) {
-            rt.completedIndices.add(item.index);
-            rt.lastProgressMs = Date.now();
             this.db.saveMatch({
               envId: t.envId,
               gameVariant: t.gameVariant,
@@ -550,76 +580,55 @@ export class TournamentCoordinator {
               replay,
               durationMs
             });
-            this.refreshTournamentProgress(tournamentId, "ailearn-local");
+            rt.completedIndices.add(item.index);
+            rt.lastProgressMs = Date.now();
+            this.updateProgress(tournamentId, "running");
           }
-        }
-      };
-
-      const slots = Math.min(chosen.concurrency, Math.max(1, pending.length));
-      await Promise.all(Array.from({ length: slots }, () => workerFn()));
+        },
+        () => this.closed
+      );
 
       if (!this.closed) {
-        this.finalizeTournament(tournamentId);
+        this.updateProgress(tournamentId, "completed");
       }
     } catch (err) {
       if (!this.closed) {
-        const cur = this.db.getTournament(tournamentId);
-        if (cur) {
-          this.db.updateTournament({
-            ...cur,
-            status: "failed",
-            errorMessage: err instanceof Error ? err.message : String(err),
-            updatedAt: new Date().toISOString()
-          });
-        }
+        this.updateProgress(tournamentId, "failed", err instanceof Error ? err.message : String(err));
       }
     } finally {
       rt.localRunning = false;
     }
   }
 
-  private refreshTournamentProgress(tournamentId: string, workerId: string): void {
+  private updateProgress(
+    tournamentId: string,
+    status: "running" | "completed" | "failed",
+    errorMessage?: string
+  ): TournamentSummary | null {
     const t = this.db.getTournament(tournamentId);
-    if (!t) return;
-    const matches = this.db.listMatchesByTournament(tournamentId);
+    if (!t || t.status === "completed" || t.status === "failed") return t;
+    const matches = this.db.listMatchesByTournament(tournamentId, t.envId);
     const strategies = t.strategyIds
-      .map((id) => this.db.getStrategy(id))
+      .map((id) => this.db.getStrategy(id, t.envId))
       .filter((s): s is StrategyRecord => Boolean(s));
     const { standings, matrix } = computeRatings(strategies, matches);
 
-    this.db.updateTournament({
-      ...t,
-      status: matches.length >= t.totalMatches ? "completed" : "running",
-      completedMatches: matches.length,
-      workerId,
-      standings,
-      matrix,
-      matchIds: matches.map((m) => m.id),
-      updatedAt: new Date().toISOString()
-    });
-  }
-
-  private finalizeTournament(tournamentId: string): TournamentSummary | null {
-    const t = this.db.getTournament(tournamentId);
-    if (!t) return null;
-    const matches = this.db.listMatchesByTournament(tournamentId);
-    const strategies = t.strategyIds
-      .map((id) => this.db.getStrategy(id))
-      .filter((s): s is StrategyRecord => Boolean(s));
-    const { standings, matrix } = computeRatings(strategies, matches);
-
+    if (status === "completed" && !coversPlan(t, matches)) {
+      status = "failed";
+      errorMessage ??= "Persisted matches do not cover the tournament plan.";
+    }
     const updated: TournamentSummary = {
       ...t,
-      status: "completed",
+      status,
       completedMatches: matches.length,
       standings,
       matrix,
       matchIds: matches.map((m) => m.id),
-      errorMessage: null,
+      errorMessage: status === "completed" ? null : errorMessage ?? t.errorMessage,
       updatedAt: new Date().toISOString()
     };
     this.db.updateTournament(updated);
-    this.jobs.delete(tournamentId);
+    if (status !== "running") this.jobs.delete(tournamentId);
     return updated;
   }
 

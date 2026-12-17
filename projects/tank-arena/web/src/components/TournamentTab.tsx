@@ -6,12 +6,14 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
+import { MAX_TOURNAMENT_STRATEGIES } from "../../../src/shared/evaluation";
 import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
 import { shortStrategyName, stripVersionSuffix } from "../format";
 
 interface Props {
+  isCurrent: () => boolean;
   variant: GameVariant;
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
@@ -21,6 +23,7 @@ interface Props {
 }
 
 export const TournamentTab: React.FC<Props> = ({
+  isCurrent,
   variant,
   strategies,
   tournaments,
@@ -29,7 +32,7 @@ export const TournamentTab: React.FC<Props> = ({
   onTournamentCreated
 }) => {
   const [name, setName] = useState("");
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selection, setSelectedIds] = useState<string[] | null>(null);
   const [mode, setMode] = useState<"1v1" | "ffa">("1v1");
   const [seedCount, setSeedCount] = useState(3);
   const [baseSeed, setBaseSeed] = useState("");
@@ -39,64 +42,62 @@ export const TournamentTab: React.FC<Props> = ({
   const [copiedIterId, setCopiedIterId] = useState<string | null>(null);
   const [copiedIterNotice, setCopiedIterNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [activeTour, setActiveTour] = useState<TournamentSummary | null>(null);
+  const [loadedTour, setActiveTour] = useState<TournamentSummary | null>(null);
+  const [detailError, setDetailError] = useState<{ id: string; message: string } | null>(null);
+  const [detailRetry, setDetailRetry] = useState(0);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
-
-  const [selectionInitialized, setSelectionInitialized] = useState(false);
-  const [showBuiltins, setShowBuiltins] = useState(false);
+  const [showBaselines, setShowBuiltins] = useState<boolean | null>(null);
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
-
-  useEffect(() => {
-    setSelectionInitialized(false);
-    setActiveTour(null);
-    setActiveMatches([]);
-    if (variant === "tactical-fog") setMode("1v1");
-  }, [variant]);
-
-  useEffect(() => {
-    if (selectionInitialized || strategies.length < 2) return;
-    setSelectionInitialized(true);
-    if (customStrategies.length >= 2) {
-      // Never auto-select built-ins once real submitted strategies exist
-      setSelectedIds(customStrategies.slice(0, 8).map((s) => s.id));
-    } else if (customStrategies.length === 1) {
-      const sniper = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
-      setSelectedIds(sniper ? [customStrategies[0].id, sniper.id] : [customStrategies[0].id]);
-      setShowBuiltins(true);
-    } else {
-      setSelectedIds(strategies.slice(0, Math.min(4, strategies.length)).map((s) => s.id));
-      setShowBuiltins(true);
-    }
-  }, [strategies, customStrategies, builtinStrategies, selectionInitialized]);
+  const showBuiltins = showBaselines ?? customStrategies.length < 2;
+  const limit = mode === "ffa" ? 4 : MAX_TOURNAMENT_STRATEGIES;
+  const baseline = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
+  const defaults = customStrategies.length === 0
+    ? builtinStrategies.slice(0, 4)
+    : customStrategies.length === 1 && baseline
+      ? [customStrategies[0], baseline]
+      : customStrategies.slice(0, limit);
+  // null follows the current roster; an explicit Clear must stay empty on refresh.
+  const validIds = new Set(strategies.map((s) => s.id));
+  const selectedIds = [...new Set(selection ?? defaults.map((s) => s.id))].filter((id) => validIds.has(id));
+  const validSelection = selectedIds.length >= 2 && selectedIds.length <= limit;
+  const targetId = initialTournamentId || tournaments[0]?.id;
+  const activeTour = loadedTour?.id === targetId ? loadedTour : null;
 
   // Initial load or route change for /tournaments/:id
   useEffect(() => {
-    const targetId = initialTournamentId || (!activeTour && tournaments[0]?.id);
-    if (!targetId) return;
-    if (activeTour?.id === targetId && (activeMatches.length > 0 || activeTour.status === "queued")) return;
-    let cancelled = false;
+    if (!targetId || activeTour || !isCurrent()) return;
+    const ac = new AbortController();
+    setDetailError(null);
     api
-      .getTournament(targetId)
+      .getTournament(targetId, ac.signal)
       .then((res) => {
-        if (cancelled) return;
-        setActiveTour(res.tournament);
-        setActiveMatches(res.matches);
+        if (ac.signal.aborted || !isCurrent()) return;
         if (initialTournamentId) {
           const canonical = gamePath(res.tournament.gameVariant, `tournaments/${res.tournament.id}`);
           if (window.location.pathname !== canonical) replaceTo(canonical);
         }
+        if (res.tournament.gameVariant !== variant) return;
+        setActiveTour(res.tournament);
+        setActiveMatches(res.matches);
       })
-      .catch(() => {
-        if (cancelled) return;
-        const local = tournaments.find((t) => t.id === targetId);
-        if (local) setActiveTour(local);
+      .catch((err: unknown) => {
+        if (ac.signal.aborted || !isCurrent()) return;
+        const missing = err instanceof Error && "status" in err && err.status === 404;
+        const local = !missing && tournaments.find((t) => t.id === targetId);
+        if (local) {
+          setActiveTour(local);
+          setActiveMatches([]);
+        } else {
+          setDetailError({
+            id: targetId,
+            message: missing ? "Tournament not found." : "Could not load tournament details."
+          });
+        }
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [initialTournamentId, tournaments, activeTour?.id, activeMatches.length, activeTour?.status]);
+    return () => ac.abort();
+  }, [targetId, initialTournamentId, tournaments, activeTour, variant, isCurrent, detailRetry]);
 
   // Live polling while active tournament is queued or running
   useEffect(() => {
@@ -105,28 +106,32 @@ export const TournamentTab: React.FC<Props> = ({
 
     const id = activeTour.id;
     let cancelled = false;
+    let pending = false;
     const timer = window.setInterval(() => {
+      if (pending || !isCurrent()) return;
+      pending = true;
       api
         .getTournament(id)
         .then((res) => {
-          if (cancelled) return;
+          if (cancelled || !isCurrent()) return;
           setActiveTour(res.tournament);
           setActiveMatches(res.matches);
           if (res.tournament.status === "completed" || res.tournament.status === "failed") {
             onTournamentCreated();
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => { pending = false; });
     }, 1500);
 
     return () => {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [activeTour?.id, activeTour?.status, onTournamentCreated]);
+  }, [activeTour?.id, activeTour?.status, onTournamentCreated, isCurrent]);
 
   const toggleId = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setSelectedIds(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
   };
 
   const estimatedGames =
@@ -134,20 +139,11 @@ export const TournamentTab: React.FC<Props> = ({
       ? ((selectedIds.length * (selectedIds.length - 1)) / 2) * seedCount * (swapSeats ? 2 : 1)
       : seedCount * (swapSeats ? selectedIds.length : 1);
 
-  const heavyThreshold = computeStatus?.heavyThreshold ?? 8;
-  const isHeavy = estimatedGames > heavyThreshold;
-  const willUseFeng = isHeavy && Boolean(computeStatus?.remoteOnline);
+  const remoteByCount = validSelection && computeStatus?.remoteOnline && estimatedGames > computeStatus.heavyThreshold;
 
   const handleRun = async () => {
     setError(null);
-    if (selectedIds.length < 2) {
-      setError("Select at least 2 strategies.");
-      return;
-    }
-    if (mode === "ffa" && selectedIds.length > 4) {
-      setError("Free-for-all mode supports at most 4 strategies per map.");
-      return;
-    }
+    if (!validSelection || !isCurrent()) return;
     setSubmitting(true);
     try {
       const res = await api.runTournament({
@@ -158,10 +154,11 @@ export const TournamentTab: React.FC<Props> = ({
         baseSeed: baseSeed.trim() ? Number(baseSeed.trim()) : undefined,
         swapSeats
       });
+      if (!isCurrent()) return;
       setActiveTour(res.tournament);
       setActiveMatches(res.matches || []);
-      navigateTo(gamePath(res.tournament.gameVariant, `tournaments/${res.tournament.id}`));
       onTournamentCreated();
+      navigateTo(gamePath(res.tournament.gameVariant, `tournaments/${res.tournament.id}`));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -183,24 +180,11 @@ export const TournamentTab: React.FC<Props> = ({
   };
 
   const handleCopyIterateForRow = async (r: TournamentSummary["standings"][number]) => {
-    if (!activeTour) return;
-    const strat = strategies.find((s) => s.id === r.strategyId);
-    const text = buildClientIteratePrompt(
-      {
-        id: r.strategyId,
-        gameVariant: variant,
-        name: r.name,
-        version: r.version,
-        iterationRound: r.iterationRound,
-        model: r.model,
-        author: strat?.author
-      },
-      {
-        id: activeTour.id,
-        name: activeTour.name,
-        matchCount: r.games
-      }
-    );
+    if (!activeTour || !isCurrent()) return;
+    const strat = customStrategies.find((s) => s.id === r.strategyId);
+    if (!strat) return;
+    const text = buildClientIteratePrompt(strat, { tournament: activeTour, games: r.games });
+    if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       setCopiedIterId(r.strategyId);
@@ -241,18 +225,23 @@ export const TournamentTab: React.FC<Props> = ({
                 feng-learn online ({onlineWorker?.cores ?? "?"}c · load {onlineWorker?.loadAvg1m ?? 0})
               </span>
             ) : (
-              <span className="badge badge-neutral">feng-learn offline · local async</span>
+              <span className="badge badge-neutral">{computeStatus ? "feng-learn offline" : "Checking workers…"}</span>
             )}
             <span className="badge badge-blue mono">
-              Est. {Math.max(0, estimatedGames)} matches → {willUseFeng ? "feng-learn" : "local"}
+              Est. {validSelection ? estimatedGames : 0} matches · {remoteByCount ? "remote eligible" : "server decides"}
             </span>
           </div>
         </div>
 
         <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
-          All tournaments run asynchronously with live progress (no 60s timeout). Light cups (&le; {heavyThreshold}{" "}
-          matches) always stay on local <code>ailearn</code>; heavy cups (&gt; {heavyThreshold} matches) automatically
-          offload to <code>feng-learn</code> whenever it is online and gracefully fall back to local if it powers off.
+          Tournaments run asynchronously with live progress.{" "}
+          {computeStatus && (
+            <>When online, <code>feng-learn</code> handles cups with more than {computeStatus.heavyThreshold} matches or{" "}
+              {computeStatus.heavyCpuSecThreshold != null
+                ? `at least ${computeStatus.heavyCpuSecThreshold} CPU seconds`
+                : "a CPU estimate at or above the server threshold"}. The server estimates CPU time at queueing;
+              other cups and offline fallback run locally.</>
+          )}
         </p>
 
         {error && <div className="alert alert-err">{error}</div>}
@@ -260,7 +249,7 @@ export const TournamentTab: React.FC<Props> = ({
         <div className="field">
           <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
             <label style={{ margin: 0 }}>
-              Submitted AI Strategies ({selectedIds.length} selected)
+              Submitted AI Strategies ({selectedIds.length} selected) · Choose 2–{limit}
             </label>
             <div className="row" style={{ gap: 6 }}>
               {customStrategies.length > 0 && (
@@ -268,9 +257,9 @@ export const TournamentTab: React.FC<Props> = ({
                   <button
                     className="btn btn-sm"
                     type="button"
-                    onClick={() => setSelectedIds(customStrategies.slice(0, 8).map((s) => s.id))}
+                    onClick={() => setSelectedIds(customStrategies.slice(0, limit).map((s) => s.id))}
                   >
-                    Select All Custom ({Math.min(8, customStrategies.length)})
+                    Select All Custom ({Math.min(limit, customStrategies.length)})
                   </button>
                   <button
                     className="btn btn-sm"
@@ -284,7 +273,7 @@ export const TournamentTab: React.FC<Props> = ({
                           latestByName.set(key, s);
                         }
                       }
-                      setSelectedIds(Array.from(latestByName.values()).slice(0, 8).map((s) => s.id));
+                      setSelectedIds(Array.from(latestByName.values()).slice(0, limit).map((s) => s.id));
                     }}
                   >
                     Latest Version Each
@@ -297,7 +286,7 @@ export const TournamentTab: React.FC<Props> = ({
               <button
                 className="btn btn-sm"
                 type="button"
-                onClick={() => setShowBuiltins((v) => !v)}
+                onClick={() => setShowBuiltins(!showBuiltins)}
               >
                 {showBuiltins ? "Hide Built-ins" : `Show Built-ins (${builtinStrategies.length})`}
               </button>
@@ -314,7 +303,7 @@ export const TournamentTab: React.FC<Props> = ({
                 const checked = selectedIds.includes(s.id);
                 return (
                   <label key={s.id} className={`check-card ${checked ? "selected" : ""}`} title={`${s.name} [${s.model}] (${s.version})`}>
-                    <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
+                    <input type="checkbox" checked={checked} disabled={!checked && selectedIds.length >= limit} onChange={() => toggleId(s.id)} />
                     <div className="check-card-body">
                       <span className="check-card-name">{s.name}</span>
                       <div className="check-card-meta">
@@ -335,14 +324,14 @@ export const TournamentTab: React.FC<Props> = ({
           {showBuiltins && builtinStrategies.length > 0 && (
             <div style={{ marginTop: 8 }}>
               <label style={{ display: "block", marginBottom: 6 }}>
-                Built-in Baselines (Optional — unchecked by default)
+                Built-in Baselines (Optional)
               </label>
               <div className="checklist-grid" style={{ marginBottom: 0 }}>
                 {builtinStrategies.map((s) => {
                   const checked = selectedIds.includes(s.id);
                   return (
                     <label key={s.id} className={`check-card ${checked ? "selected" : ""}`}>
-                      <input type="checkbox" checked={checked} onChange={() => toggleId(s.id)} />
+                      <input type="checkbox" checked={checked} disabled={!checked && selectedIds.length >= limit} onChange={() => toggleId(s.id)} />
                       <span>
                         <strong>{s.name}</strong>{" "}
                         <span className="badge badge-blue">Built-in</span>
@@ -397,14 +386,24 @@ export const TournamentTab: React.FC<Props> = ({
             <input type="checkbox" checked={swapSeats} onChange={(e) => setSwapSeats(e.target.checked)} />
             Swap Seats
           </label>
-          <button className="btn btn-primary" disabled={submitting} onClick={handleRun}>
+          <button className="btn btn-primary" disabled={submitting || !validSelection} onClick={handleRun}>
             {submitting ? "Queueing..." : "Run Tournament"}
           </button>
         </div>
       </div>
 
-      {activeTour && (
+      {targetId && (
         <div className="grid-main">
+          {!activeTour ? (
+            <div className="card">
+              {detailError?.id === targetId ? (
+                <div className="alert alert-err" role="alert">
+                  {detailError.message}{" "}
+                  <button className="btn btn-sm" onClick={() => setDetailRetry(n => n + 1)}>Retry</button>
+                </div>
+              ) : "Loading tournament details…"}
+            </div>
+          ) : (
           <div className="card">
             <div className="card-title">
               <span>{activeTour.name} — Bradley-Terry Standings</span>
@@ -532,6 +531,7 @@ export const TournamentTab: React.FC<Props> = ({
                         {!r.isBuiltin ? (
                           <button
                             className="btn btn-secondary btn-sm"
+                            disabled={!customStrategies.some((s) => s.id === r.strategyId)}
                             onClick={() => handleCopyIterateForRow(r)}
                           >
                             {copiedIterId === r.strategyId ? "Copied!" : "Copy Iterate"}
@@ -592,12 +592,13 @@ export const TournamentTab: React.FC<Props> = ({
               </div>
             )}
           </div>
+          )}
 
           <div className="card">
             <div className="card-title">
               <span>Tournament Matches &amp; History</span>
             </div>
-            {activeMatches.length > 0 && (
+            {activeTour && activeMatches.length > 0 && (
               <div style={{ marginBottom: 14 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
                   Click any match to open 2D Replay ({activeMatches.length})

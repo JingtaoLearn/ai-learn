@@ -1,7 +1,23 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
+import { Runner } from "../scripts/eval-runner.mjs";
 import { createServer } from "../src/server/index.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../src/builtins/tacticalStrategies.js";
+
+const portalToken = "a".repeat(64);
+const portal = `/api/console/${portalToken}`;
+
+async function createPortalServer() {
+  vi.stubEnv("EVAL_CONSOLE_TOKEN", portalToken);
+  try {
+    return await createServer(":memory:");
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}
 
 describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API", () => {
   let app: FastifyInstance;
@@ -12,6 +28,28 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
   afterAll(async () => {
     await app.close();
+  });
+
+  it("rejects invalid budgets and oversized matrices before reserving a champion seat", async () => {
+    const create = (count: number, totalRounds: number, maxTotalCostUsd = 5) =>
+      app.inject({
+        method: "POST",
+        url: "/api/eval/experiments",
+        payload: {
+          totalRounds, maxTotalCostUsd,
+          competitors: Array.from({ length: count }, (_, i) => ({ cli: "pi", model: `model-${i}` }))
+        }
+      });
+    expect((await create(2, 1, 0)).statusCode).toBe(400);
+    expect((await create(9, 1)).statusCode).toBe(400);
+    expect((await create(8, 2)).statusCode).toBe(400);
+    for (const [count, rounds] of [[8, 1], [7, 2]]) {
+      const reply = await create(count, rounds);
+      expect(reply.statusCode).toBe(201);
+      const { experiment } = reply.json();
+      expect(experiment.competitors).toHaveLength(count);
+      await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+    }
   });
 
   it("isolates strategies, prompts, matches, and tournaments across environments and enforces blindMode", async () => {
@@ -174,12 +212,214 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(cancelRes.json().experiment.status).toBe("cancelled");
   });
 
+  it("resumes only unstarted work across a budget pause, lost claim and lost tournament response", async () => {
+    const arena = await createPortalServer();
+    const workspaceRoot = mkdtempSync(join(tmpdir(), "arena-rounds-"));
+    const dropped = new Set<string>();
+    const launches: string[] = [];
+    const runner = new Runner({
+      workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost",
+      sleep: () => new Promise(resolve => setTimeout(resolve, 50)),
+      fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
+        const endpoint = new URL(url).pathname;
+        const result = await arena.inject({ url: endpoint, method: init.method, headers: init.headers, payload: init.body });
+        if (init.method === "POST" && /\/(claim|tournaments)$/.test(endpoint) && !dropped.has(endpoint)) {
+          dropped.add(endpoint);
+          throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
+        }
+        return new Response(result.body, { status: result.statusCode });
+      },
+      sandbox: {
+        SUPPORTED_CLIS: ["pi"],
+        listModels: async () => ["A", "B"].map(id => ({ id, clis: ["pi"] })),
+        runDoctor: async () => ({ images: { pi: { present: true } } }),
+        async runSandbox({ workspace, model, tags, onInferenceCost }) {
+          launches.push(`${tags[2]} ${model}`);
+          const path = join(workspace, "strategy.js");
+          if (tags.includes("round:2") && !readFileSync(path, "utf8").includes(`round:1 ${model}`)) {
+            throw new Error("Missing canonical parent");
+          }
+          onInferenceCost(0.40);
+          writeFileSync(path, `// ${tags[2]} ${model}\nfunction decide() {return {drive:0,turn:0,fire:false}}`);
+          return { exitCode: 0, cost: { source: "header", totalUsd: 0.40 } };
+        }
+      }
+    });
+    try {
+      await runner.start();
+      const { experiment } = (await arena.inject({
+        method: "POST", url: `${portal}/experiments`,
+        payload: {
+          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1,
+          competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }]
+        }
+      })).json();
+      const paused = await runner.pollOnce();
+      expect(paused).toMatchObject({ status: "awaiting_budget", currentRound: 2, totalCostUsd: 1.2 });
+      expect(paused.rounds[1].tasks.map(t => t.status), paused.rounds[1].tasks[0].error).toEqual(["submitted", "queued"]);
+      expect(await runner.pollOnce()).toBeNull();
+      const remove = await arena.inject({
+        method: "DELETE", url: `/api/env/${experiment.envId}/strategies/${paused.rounds[1].tasks[0].strategyId}`,
+        headers: { "x-eval-console-token": portalToken }
+      });
+      expect(remove.json().error).toContain("active experiment");
+      const resume = (amount: number) => arena.inject({
+        method: "POST", url: `${portal}/env/${experiment.envId}/resume`,
+        payload: { additionalUsd: amount, expectedBudgetUsd: 1 }
+      });
+      expect((await resume(0.2)).statusCode).toBe(400);
+      expect((await resume(101)).statusCode).toBe(400);
+      expect((await resume(1)).json().experiment).toMatchObject({ maxTotalCostUsd: 2, status: "queued" });
+      expect((await resume(1)).statusCode).toBe(409);
+      await runner.pollOnce();
+      const view = (await arena.inject(`/api/env/${experiment.envId}/eval`)).json();
+      expect(launches).toEqual(["round:1 A", "round:1 B", "round:2 A", "round:2 B"]);
+      expect(dropped.size).toBe(2);
+      expect(view.experiment).toMatchObject({ status: "completed", totalCostUsd: 1.6 });
+      expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 3]);
+      const [initial, child] = view.experiment.rounds;
+      expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
+    } finally {
+      await arena.close();
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("replays a lost claim response and preserves cancellation even when final usage arrives late", async () => {
+    const { experiment } = (await app.inject({
+      method: "POST", url: "/api/eval/experiments",
+      payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
+    })).json();
+    const claim = () => app.inject({
+      method: "POST", url: "/api/eval/runner/claim",
+      headers: { "idempotency-key": "claim-1" }, payload: { runnerId: "runner-a" }
+    });
+    const running = (await claim()).json().experiment;
+    expect((await claim()).json().experiment?.id).toBe(experiment.id);
+    const recovery = await app.inject({
+      method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "runner-b" }
+    });
+    expect(recovery.json().recovered).toBe(0);
+    await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+    const report = await app.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`,
+      payload: { experiment: { ...running, status: "failed", totalCostUsd: 0.5 } }
+    });
+    expect(report.json().experiment).toMatchObject({
+      status: "cancelled", totalCostUsd: 0.5, errorMessage: "Cancelled by user."
+    });
+  });
+
+  it("keeps a paused experiment out of the queue until the operator explicitly ends or funds it", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { maxTotalCostUsd: 1, competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
+    })).json();
+    const claim = () => arena.inject({
+      method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "budget-test" }
+    });
+    const state = (await claim()).json().experiment;
+    state.status = state.rounds[0].status = "awaiting_budget";
+    state.totalCostUsd = 1.1;
+    await arena.inject({ method: "POST", url: `/api/eval/runner/${state.id}/state`, payload: { experiment: state } });
+    expect((await claim()).json().experiment).toBeNull();
+    const path = `${portal}/env/${experiment.envId}`;
+    const ended = (await arena.inject({ method: "POST", url: `${path}/cancel` })).json().experiment;
+    expect(ended).toMatchObject({ status: "cancelled", totalCostUsd: 1.1 });
+    expect(ended.rounds[0].tasks.every(t => t.status === "cancelled")).toBe(true);
+    const staleClick = await arena.inject({
+      method: "POST", url: `${path}/resume`, payload: { additionalUsd: 1, expectedBudgetUsd: 1 }
+    });
+    expect(staleClick.statusCode).toBe(409);
+  });
+
+  it.each(["cancelled", "failed"])("keeps the subtotal incomplete until both in-flight tasks settle after %s", async (status) => {
+    await app.inject({
+      method: "POST", url: "/api/eval/experiments",
+      payload: { competitors: ["A", "B", "C"].map(model => ({ cli: "pi", model })) }
+    });
+    const { experiment } = (await app.inject({
+      method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "parallel" }
+    })).json();
+    const report = async () => (await app.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment }
+    })).json().experiment;
+    const [first, second] = experiment.rounds[0].tasks;
+    // The last acknowledged snapshot precedes the local process start timestamps.
+    first.status = second.status = "coding";
+    await report();
+    if (status === "cancelled") {
+      await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+    } else {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      try {
+        vi.setSystemTime(Date.now() + 120_000);
+        await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "parallel" } });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+    experiment.totalCostUsd = first.costUsd = 0.37;
+    expect(await report()).toMatchObject({ status, costIncomplete: true, totalCostUsd: 0.37 });
+    second.costUsd = 0;
+    expect(await report()).toMatchObject({ status, costIncomplete: false, totalCostUsd: 0.37 });
+  });
+
+  it("records a late provider bill after lease expiry without reviving the experiment", async () => {
+    const runner = { runnerId: "delayed" };
+    await app.inject({
+      method: "POST", url: "/api/eval/experiments",
+      payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
+    });
+    const { experiment } = (await app.inject({
+      method: "POST", url: "/api/eval/runner/claim", payload: runner
+    })).json();
+    const state = () => app.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment }
+    });
+    const task = experiment.rounds[0].tasks[0];
+    task.status = "coding";
+    await state();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 120_000);
+      await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: runner });
+      const view = await app.inject(`/api/env/${experiment.envId}/eval`);
+      expect(view.json().experiment).toMatchObject({ status: "failed", costIncomplete: true });
+      experiment.totalCostUsd = task.costUsd = 0.37;
+      const updated = (await state()).json().experiment;
+      expect(updated).toMatchObject({ status: "failed", totalCostUsd: 0.37 });
+      expect(updated.rounds[0].tasks[0]).toMatchObject({ status: "failed", costUsd: 0.37 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the Portal disabled on a CLI-only deployment", async ({ onTestFinished }) => {
+    const passcode = "fixture";
+    vi.stubEnv("EVAL_CONSOLE_TOKEN", "");
+    vi.stubEnv("EVAL_TRIGGER_PASSCODE", passcode);
+    onTestFinished(() => vi.unstubAllEnvs());
+    const cli = await createServer(":memory:");
+    onTestFinished(() => cli.close());
+    const created = await cli.inject({
+      method: "POST", url: "/api/eval/experiments", headers: { "x-eval-passcode": passcode },
+      payload: { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
+    });
+    expect(created.statusCode).toBe(201);
+    const envPath = `${portal}/env/${created.json().experiment.envId}`;
+    expect((await cli.inject(`${portal}/status`)).statusCode).toBe(404);
+    for (const url of [`${portal}/experiments`, `${envPath}/cancel`, `${envPath}/resume`]) {
+      expect((await cli.inject({ method: "POST", url, payload: {} })).statusCode).toBe(404);
+    }
+  });
+
   it("gates /api/console/:token/* strictly behind EVAL_CONSOLE_TOKEN when configured", async () => {
-    const prevToken = process.env.EVAL_CONSOLE_TOKEN;
-    const validToken = "a".repeat(64);
+    const validToken = portalToken;
     const badToken = "b".repeat(64);
-    process.env.EVAL_CONSOLE_TOKEN = validToken;
-    const gatedApp = await createServer(":memory:");
+    const gatedApp = await createPortalServer();
     try {
       const denied = await gatedApp.inject({ method: "GET", url: `/api/console/${badToken}/status` });
       expect(denied.statusCode).toBe(404);
@@ -255,8 +495,6 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(delDenied.statusCode).toBe(403);
     } finally {
       await gatedApp.close();
-      if (prevToken === undefined) delete process.env.EVAL_CONSOLE_TOKEN;
-      else process.env.EVAL_CONSOLE_TOKEN = prevToken;
     }
   });
 });

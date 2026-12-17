@@ -111,6 +111,9 @@ function parseSquadAction(
 
   const out: TacticalSquadAction = {};
   const isArr = Array.isArray(raw);
+  if (!isArr && Object.keys(raw).length > 0 && !allyIds.some(id => Object.hasOwn(raw, id))) {
+    return { ok: false, error: "Squad actions must be keyed by ally ID, not a single Classic action." };
+  }
 
   for (let idx = 0; idx < allyIds.length; idx++) {
     const id = allyIds[idx];
@@ -206,8 +209,9 @@ export function executeTacticalMatchInProcess(
     },
 
     parseAction(team, raw) {
-      const aliveIds = sim.tanks.filter((t) => t.team === team && t.alive).map((t) => t.id);
-      return parseSquadAction(raw, aliveIds);
+      // Positional arrays index state.allies, which includes inactive members.
+      const allyIds = sim.tanks.filter((t) => t.team === team).map((t) => t.id);
+      return parseSquadAction(raw, allyIds);
     },
 
     coastAction(team, last) {
@@ -450,9 +454,12 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
         break;
       }
 
+      let lastCpuMs = 0;
       for (let t = 0; t < 60 && !sim.done; t++) {
         const state = sim.buildStateForTeam(0);
-        const tickRes = await client.tickRaw(state, 120);
+        const telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: TACTICAL_THINKING_CONFIG.unitCpuMs };
+        const tickRes = await client.tickRaw({ ...state, telemetry }, 120);
+        lastCpuMs = tickRes.elapsedMs;
         ticksRun++;
         totalMs += tickRes.elapsedMs;
         if (tickRes.elapsedMs > maxMs) maxMs = tickRes.elapsedMs;

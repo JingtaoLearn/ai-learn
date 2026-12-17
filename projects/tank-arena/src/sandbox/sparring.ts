@@ -1,4 +1,5 @@
 import os from "node:os";
+import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import type {
   GameVariant,
   SparringMatchDiagnostic,
@@ -41,7 +42,7 @@ export async function runSparring(
       ? options.seeds.slice(0, 6).map((s) => Math.floor(Math.abs(s)) % 1000000)
       : [101, 202];
   const swapSeats = options.swapSeats !== false;
-  const defaultMaxTicks = variant === "tactical-fog" ? 1800 : 1200;
+  const defaultMaxTicks = (variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES).maxTicks;
   const maxTicks =
     typeof options.maxTicks === "number" && options.maxTicks >= 120 && options.maxTicks <= 2400
       ? Math.floor(options.maxTicks)
@@ -133,7 +134,9 @@ export async function runSparring(
             if (ev.type === "fire" && ev.tankId === candidateSeat) shotsFired++;
             if (ev.type === "bounce" && ev.ownerId === candidateSeat) bouncesTriggered++;
             if (ev.type === "kill") {
-              if (ev.victimId === candidateSeat && ev.selfKill) {
+              if (ev.cause === "zone") {
+                if (ev.victimId === candidateSeat) killNote = `Outside safe zone at tick ${ev.tick}`;
+              } else if (ev.victimId === candidateSeat && ev.selfKill) {
                 selfKilled = true;
                 killNote = `Self-killed by own reflected shell at tick ${ev.tick}`;
               } else if (ev.victimId === candidateSeat) {

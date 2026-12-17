@@ -11,6 +11,10 @@ import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_JS_PATH = path.resolve(__dirname, "matchWorker.js");
 
+export function matchHardTimeoutMs(maxTicks = DEFAULT_RULES.maxTicks): number {
+  return Math.max(30_000, maxTicks * 45);
+}
+
 interface QueuedTask {
   id: number;
   strategies: StrategyRecord[];
@@ -100,8 +104,7 @@ export class MatchWorkerPool {
     slot.busy = true;
     slot.currentTask = task;
 
-    // Hard safety net per full match (2400 ticks * 25ms * 4 bots upper ceiling = 90s)
-    const hardTimeoutMs = Math.max(30_000, task.maxTicks * 45);
+    const hardTimeoutMs = matchHardTimeoutMs(task.maxTicks);
     slot.timer = setTimeout(() => {
       const timedOutTask = slot!.currentTask;
       this.recycleSlot(slot!);
@@ -193,6 +196,8 @@ export class MatchWorkerPool {
     await Promise.all(
       existing.map((s) => {
         if (s.timer) clearTimeout(s.timer);
+        s.currentTask?.reject(new Error("MatchWorkerPool closed."));
+        s.currentTask = null;
         return s.worker.terminate().catch(() => {});
       })
     );

@@ -5,7 +5,7 @@ import type { StrategyRecord, TournamentPlanItem } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { compactReplayForStorage } from "../engine/hydrateReplay.js";
-import { chooseDynamicConcurrency, estimateTournamentCost } from "../server/scheduler.js";
+import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "../server/scheduler.js";
 
 export interface RemoteWorkerConfig {
   serverUrl: string;
@@ -44,7 +44,7 @@ export class RemoteComputeWorker {
   private readonly token?: string;
   private readonly overrideConcurrency?: number;
   private activeJobId: string | null = null;
-  private running = false;
+  private running = true;
 
   constructor(config: RemoteWorkerConfig) {
     this.baseUrl = config.serverUrl.replace(/\/+$/, "");
@@ -71,6 +71,7 @@ export class RemoteComputeWorker {
   }
 
   async pollAndExecuteOnce(): Promise<boolean> {
+    if (!this.running) return false;
     const claimed = await postJson<{ job: ClaimedJob | null }>(
       `${this.baseUrl}/api/compute/claim`,
       { workerId: this.workerId },
@@ -96,45 +97,27 @@ export class RemoteComputeWorker {
     );
 
     try {
-      const byId = new Map<string, StrategyRecord>();
-      for (const s of job.strategies) byId.set(s.id, s);
-
-      let cursor = 0;
-      const runSlot = async () => {
-        while (true) {
-          const idx = cursor++;
-          if (idx >= job.remainingItems.length) break;
-          const item = job.remainingItems[idx];
-          const pair = item.strategyIds
-            .map((id) => byId.get(id))
-            .filter((s): s is StrategyRecord => Boolean(s));
-          if (pair.length < 2) continue;
-
-          const { replay, durationMs } = await runMatch(pair, item.seed);
-          const compactReplay = compactReplayForStorage(replay);
-          await postJson(
-            `${this.baseUrl}/api/compute/jobs/${encodeURIComponent(job.tournamentId)}/match`,
-            {
-              workerId: this.workerId,
-              planIndex: item.index,
-              mode: item.mode,
-              replay: compactReplay,
-              durationMs
-            },
-            this.token
-          );
-        }
-      };
-
-      const slots = Math.min(chosen.concurrency, Math.max(1, job.remainingItems.length));
-      await Promise.all(Array.from({ length: slots }, () => runSlot()));
+      await runTournamentSlots(job.remainingItems, job.strategies, chosen.concurrency, async (item, participants) => {
+        const { replay, durationMs } = await runMatch(participants, item.seed);
+        await postJson(
+          `${this.baseUrl}/api/compute/jobs/${encodeURIComponent(job.tournamentId)}/match`,
+          {
+            workerId: this.workerId,
+            planIndex: item.index,
+            mode: item.mode,
+            replay: compactReplayForStorage(replay),
+            durationMs
+          },
+          this.token
+        );
+      }, () => !this.running);
 
       await postJson(
         `${this.baseUrl}/api/compute/jobs/${encodeURIComponent(job.tournamentId)}/complete`,
-        { workerId: this.workerId },
+        { workerId: this.workerId, errorMessage: this.running ? undefined : "Worker stopping; resume pending matches." },
         this.token
       );
-      console.log(`[worker:${this.workerId}] Completed tournament ${job.tournamentId}`);
+      console.log(`[worker:${this.workerId}] ${this.running ? "Completed" : "Drained"} tournament ${job.tournamentId}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[worker:${this.workerId}] Failed tournament ${job.tournamentId}: ${msg}`);

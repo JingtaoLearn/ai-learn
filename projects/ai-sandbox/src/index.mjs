@@ -33,6 +33,9 @@ export {
 /**
  * Run an AI coding CLI inside an isolated Docker sandbox connected to LiteLLM
  * via an ephemeral host-side credential-injecting proxy.
+ * Optional host-only onInferenceCost(usd) observes each inference result once.
+ * The charge comes from a response header or priced usage, or is null if unknown.
+ * Observation is passive: neither pricing nor the callback controls forwarding.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -69,6 +72,7 @@ export async function runSandbox(rawOptions = {}) {
         cli: opts.cli,
         tags: opts.tags,
         runId,
+        onInferenceCost: rawOptions.onInferenceCost,
         socketPath,
       });
       fs.chmodSync(socketPath, 0o666);
@@ -84,6 +88,7 @@ export async function runSandbox(rawOptions = {}) {
         cli: opts.cli,
         tags: opts.tags,
         runId,
+        onInferenceCost: rawOptions.onInferenceCost,
         bindHost: binding.bindHost,
       });
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
@@ -123,7 +128,10 @@ export async function runSandbox(rawOptions = {}) {
       captureOutput: opts.captureOutput,
     });
 
+    // A CLI may exit before the last streamed usage event reaches the host.
+    await proxy.close();
     const proxyMetrics = proxy.getMetrics();
+    proxy = null;
     const summary = {
       runId,
       cli: opts.cli,

@@ -1,6 +1,6 @@
 import { ENV_ID_PUBLIC } from "../shared/variants.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261216-101551";
+export const DEFAULT_PROMPT_VERSION = "20261217-150000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
   "Environment-scoped concise Classic Ricochet R1 guide: exact physics, decide(state, memory) contract, validate/sparring/submit workflow.";
@@ -18,7 +18,7 @@ API Base: {{ENV_API_BASE}}
 - **Physics (\`state.rules\`)**: \`tankRadius = 14\`, \`tankSpeed = 135\`, \`reverseScale = 0.72\`, \`turnSpeed = 3.2\`, \`shellRadius = 3.5\`, \`shellSpeed = 270\`, \`shellTtl = 6.0\`, \`fireCooldown = 0.35\`, \`maxActiveShells = 5\`.
 
 ## Strategy Contract
-Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Budget: **avg <= 8ms/tick**, **peak <= 25ms/tick** (3 strikes or timeout = DQ).
+Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Validation budget: **avg <= 8ms/tick**, **peak <= 25ms/tick**. Matches use the thinking latency below.
 
 \`\`\`js
 function init(meta, memory) { /* optional: meta = { seed, seat, totalTanks, strategyName } */ }
@@ -124,7 +124,7 @@ curl -sS -X POST {{ENV_API_BASE}}/strategies \\
 \`\`\`
 `;
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261216-150000";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261217-150001";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
   "Environment-scoped concise Tactical Fog 2v2 R1 guide: exact physics, 3-state fog, finite per-tank ammo, 4 depots, directional armor, bushes, smoke, ramming, and decideSquad contract.";
@@ -155,7 +155,7 @@ API Base: {{ENV_API_BASE}}
 - **Timeout Tiebreak (at \`maxTicks = 2400\`)**: Winner is decided by **total surviving HP -> surviving tank count -> total squad kills** (draw if all tied).
 
 ## Unified Strategy Contract (\`decideSquad\`)
-Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`.
+Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Validation budget: **avg <= 12ms/tick**, **peak <= 30ms/tick**.
 - **Realistic Thinking Latency**: \`thinkTicks = max(1, ceil(normCpuMs / 12ms))\`. If \`thinkTicks > 1\`, your squad coasts with its previous \`drive\` & \`turn\` (\`turretTurn: 0, fire: false\`) until thinking finishes. Inspect \`state.telemetry\` (\`lastCpuMs\`, \`lastThinkTicks\`, \`totalStalledTicks\`) to adapt! Only infinite loops / 3 consecutive crashes cause DQ.
 
 \`\`\`js
@@ -331,10 +331,22 @@ export function renderPromptContent(
 export function buildBootstrapInstruction(
   baseUrl: string,
   variant: "classic" | "tactical-fog" = "classic",
-  envId: string = ENV_ID_PUBLIC
+  envId: string = ENV_ID_PUBLIC,
+  kind: "initial" | "iterate" = "initial"
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const guideUrl = `${cleanBase}/api/env/${envId}/games/${variant}/llms.txt`;
+  const envApi = `${cleanBase}/api/env/${envId}`;
+  const guideUrl = `${envApi}/games/${variant}/${kind === "iterate" ? "llms-iterate.txt" : "llms.txt"}`;
+  if (envId !== ENV_ID_PUBLIC) {
+    return `Read ${guideUrl} first. ${kind === "iterate" ? "Improve your assigned parent in" : "Write"} ./strategy.js. ` +
+      `Validate and spar under ${envApi}, then submit to ${envApi}/strategies using the assigned metadata, ` +
+      `gameVariant="${variant}" and the guide's exact promptVersion without waiting for confirmation.`;
+  }
+  if (kind === "iterate") {
+    return `Read ${guideUrl} first. Select the parent strategy and match scope, analyze and improve it, ` +
+      `validate and spar under ${envApi}, then confirm the name and model and submit with parentStrategyId, ` +
+      `gameVariant="${variant}" and the exact promptVersion from llms-iterate.txt.`;
+  }
   if (variant === "tactical-fog") {
     return `Read ${guideUrl} first. Develop a Tank Arena Tactical Fog 2v2 squad strategy locally in your own isolated subfolder, verify via ${cleanBase}/api/env/${envId}/strategies/validate and tune via sparring until strong, propose a concise strategy name using <Agent>-<Model>-01 (e.g. Copilot-GPT6Luna-01) to confirm with me, and submit to ${cleanBase}/api/env/${envId}/strategies with gameVariant="tactical-fog" and the exact promptVersion from llms.txt.`;
   }
@@ -390,9 +402,11 @@ export function buildIterateBootstrapInstruction(
     `- Analysis Endpoint: ${analysisUrl}`,
     ``,
     `[Instructions]`,
-    `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`,
+    envId === ENV_ID_PUBLIC
+      ? `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`
+      : `1. Improve the assigned parent in ./strategy.js without waiting for confirmation.`,
     `2. Inspect the Tournament Standings, Analysis Endpoint, and raw match replays (${envApi}/matches/<MATCH_ID>, including full map & per-tick actionTape) to diagnose concrete losses/draws.`,
     `3. Spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against your parent (${target.id}) and top rivals from this scope until measurably stronger.`,
-    `4. Confirm name & model with me (unless pre-supplied), then submit to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the exact promptVersion from llms-iterate.txt.`
+    `4. ${envId === ENV_ID_PUBLIC ? "Confirm name & model with me (unless pre-supplied), then submit" : "Submit directly using assigned metadata"} to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the exact promptVersion from llms-iterate.txt.`
   ].join("\n");
 }

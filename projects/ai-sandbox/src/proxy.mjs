@@ -22,6 +22,7 @@ import {
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB safety limit for inference payloads
 const MAX_TRACE_ENTRIES = 500;
+const METERING_DRAIN_MS = 20_000;
 
 const ALLOWED_GET_PATHS = new Set(['/v1/models', '/models', '/v1beta/models']);
 const ALLOWED_POST_PATHS = new Set([
@@ -193,6 +194,7 @@ export async function startLlmProxy({
   socketPath = '',
   upstreamTimeoutMs = 600_000,
   pricingMap = null,
+  onInferenceCost,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
   const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
@@ -240,6 +242,101 @@ export async function startLlmProxy({
     byModel: {},
     requests: [],
   };
+
+  let incompleteCost = false;
+  let closing = false;
+  const pendingBills = new Map();
+  const drainAbort = new AbortController();
+
+  async function notifyCost(usd) {
+    try {
+      await onInferenceCost(usd);
+    } catch {
+      console.warn('[ai-sandbox] onInferenceCost observer failed; proxy metrics are still available.');
+    }
+  }
+
+  // Meter the provider stream, not the downstream connection. Both protocols
+  // may deliver their final usage after the consuming CLI has already exited.
+  function trackInference({ pathname, usagePath = pathname, stream, requestedModel, requestedEffort, startMs }) {
+    const done = Promise.withResolvers();
+    let response;
+    let tap;
+
+    function finish(interrupted) {
+      // End, transport errors and shutdown can all race for the same inference.
+      if (!pendingBills.delete(done.promise)) return;
+      const tapped = tap?.finish();
+      const headers = response?.headers ?? {};
+      const rawCost = headers['x-litellm-response-cost'];
+      const headerCost = String(rawCost ?? '').trim() ? Number(rawCost) : NaN;
+      const pricing = lookupModelPricing(livePricing, tapped?.responseModel, requestedModel);
+      const calculated = tapped?.hasUsage && pricing ? calculateTokenCost(tapped.usage, pricing) : null;
+      let costBreakdown = null;
+      let costSource = 'unavailable';
+      if (Number.isFinite(headerCost) && headerCost >= 0) {
+        costSource = 'header';
+        costBreakdown = headerCost === 0 ? { totalUsd: 0 } : {
+          totalUsd: headerCost,
+          inputUsd: Number(headers['x-litellm-response-cost-input']) || calculated?.inputUsd || 0,
+          cacheReadUsd: calculated?.cacheReadUsd || 0,
+          cacheWriteUsd: calculated?.cacheWriteUsd || 0,
+          outputUsd: Number(headers['x-litellm-response-cost-output']) || calculated?.outputUsd || 0,
+        };
+      } else if (response?.statusCode >= 400) {
+        // Only an actual provider error is uncharged, not a local transport failure.
+        costSource = 'no_charge';
+        costBreakdown = { totalUsd: 0 };
+      } else if (calculated && Number.isFinite(calculated.totalUsd) && calculated.totalUsd >= 0) {
+        costSource = 'litellm_model_info';
+        costBreakdown = calculated;
+      } else {
+        incompleteCost = true;
+      }
+
+      recordInference({
+        pathname, stream, requestedModel, requestedEffort,
+        responseModel: tapped?.responseModel,
+        responseEffort: tapped?.responseEffort,
+        status: interrupted ? 502 : response.statusCode,
+        latencyMs: Date.now() - startMs,
+        usage: tapped?.usage ?? createEmptyUsage(),
+        costBreakdown, costSource,
+      });
+      done.resolve();
+      if (onInferenceCost) void notifyCost(costBreakdown?.totalUsd ?? null);
+    }
+
+    const interrupt = () => finish(true);
+    pendingBills.set(done.promise, interrupt);
+    return {
+      interrupt,
+      observe(upstream, client) {
+        response = upstream;
+        tap = createResponseTelemetryTap({
+          pathname: usagePath,
+          contentType: String(response.headers['content-type'] || ''),
+          requireCompleteUsage: true,
+        });
+        // A CLI can close after the terminal SSE event but before HTTP EOF.
+        // If usage has not arrived yet, keep draining instead of losing the bill.
+        const finishDisconnected = () => {
+          if (!client.writableFinished && tap.hasFinalUsage && !response.readableEnded) {
+            finish(false);
+            response.destroy();
+          }
+        };
+        client.once('close', finishDisconnected);
+        response.on('data', (chunk) => {
+          tap.push(chunk);
+          if (client.destroyed) finishDisconnected();
+        });
+        response.once('end', () => finish(false));
+        response.once('error', interrupt);
+        response.once('close', () => finish(!response.readableEnded && !tap.hasFinalUsage));
+      },
+    };
+  }
 
   function recordInference({
     pathname,
@@ -315,7 +412,7 @@ export async function startLlmProxy({
           ...usage,
           cacheHitRate: computeCacheHitRate(usage),
         },
-        costUsd: roundUsd(totalUsd),
+        costUsd: costSource === 'unavailable' ? null : roundUsd(totalUsd),
         costSource: costSource || 'unavailable',
       });
     }
@@ -457,7 +554,6 @@ export async function startLlmProxy({
     const effectiveRequestedEffort = openaiBody.reasoning_effort || requestedEffort;
     const forwardBuf = Buffer.from(JSON.stringify(openaiBody), 'utf8');
 
-    metrics.allowedRequests += 1;
     const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, '/v1/chat/completions', '');
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(
@@ -466,91 +562,47 @@ export async function startLlmProxy({
       forwardBuf.length
     );
 
+    if (closing) return res.destroy();
+    const meter = trackInference({
+      pathname: parsedUrl.pathname,
+      usagePath: '/v1/chat/completions',
+      stream: isStreamRequest,
+      requestedModel,
+      requestedEffort: effectiveRequestedEffort,
+      startMs,
+    });
+    metrics.allowedRequests += 1;
+
     return new Promise((resolve) => {
-      let finalized = false;
-      let clientDisconnected = false;
-
-      const finishOnce = (fn) => {
-        if (finalized) return;
-        finalized = true;
-        try {
-          fn();
-        } finally {
-          resolve();
-        }
-      };
-
       const upstreamReq = transport.request(
         upstreamUrl,
-        { method: 'POST', headers, timeout: upstreamTimeoutMs },
+        { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
         (upstreamRes) => {
+          meter.observe(upstreamRes, res);
+          upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
-          const contentType = String(upstreamRes.headers['content-type'] || '');
-          const headerCostRaw = Number(upstreamRes.headers['x-litellm-response-cost']);
-          const headerCostUsd = Number.isFinite(headerCostRaw) && headerCostRaw > 0 ? headerCostRaw : 0;
+
+          upstreamRes.on('error', () => {
+            metrics.upstreamErrors += 1;
+            if (!res.writableEnded) res.end();
+            resolve();
+          });
 
           if (status >= 400) {
             metrics.upstreamErrors += 1;
             const errChunks = [];
             upstreamRes.on('data', (c) => errChunks.push(c));
             upstreamRes.on('end', () => {
-              finishOnce(() => {
+              if (!res.destroyed && !res.headersSent) {
                 const rawErr = redactSecret(Buffer.concat(errChunks).toString('utf8'), litellmApiKey);
-                if (!res.headersSent) {
-                  sendJson(res, status, {
-                    error: { code: status, message: rawErr, status: 'INTERNAL' },
-                  });
-                }
-                recordInference({
-                  pathname: parsedUrl.pathname,
-                  stream: isStreamRequest,
-                  requestedModel,
-                  responseModel: null,
-                  requestedEffort: effectiveRequestedEffort,
-                  responseEffort: null,
-                  status,
-                  latencyMs: Date.now() - startMs,
-                  usage: createEmptyUsage(),
-                  costBreakdown: null,
-                  costSource: 'unavailable',
+                sendJson(res, status, {
+                  error: { code: status, message: rawErr, status: 'INTERNAL' },
                 });
-              });
+              }
+              resolve();
             });
             return;
           }
-
-          const tap = createResponseTelemetryTap({
-            pathname: '/v1/chat/completions',
-            contentType,
-          });
-
-          const recordTappedGemini = (streamFlag) => {
-            const tapped = tap.finish();
-            const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
-            let costBreakdown = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0 };
-            let costSource = 'unavailable';
-            if (headerCostUsd > 0) {
-              costSource = 'header';
-              costBreakdown = { ...costBreakdown, totalUsd: headerCostUsd };
-            } else if (tapped.hasUsage && pricing) {
-              costSource = 'litellm_model_info';
-              costBreakdown = calculateTokenCost(tapped.usage, pricing);
-            }
-
-            recordInference({
-              pathname: parsedUrl.pathname,
-              stream: streamFlag,
-              requestedModel,
-              responseModel: tapped.responseModel,
-              requestedEffort: effectiveRequestedEffort,
-              responseEffort: tapped.responseEffort,
-              status,
-              latencyMs: Date.now() - startMs,
-              usage: tapped.usage,
-              costBreakdown,
-              costSource,
-            });
-          };
 
           if (isStreamRequest) {
             const translator = createOpenAISseToGeminiSseTranslator();
@@ -560,91 +612,58 @@ export async function startLlmProxy({
             });
 
             upstreamRes.on('data', (chunk) => {
-              tap.push(chunk);
+              if (res.destroyed) return;
               const translated = translator.push(chunk);
               if (translated && !res.writableEnded) res.write(translated);
             });
 
             upstreamRes.on('end', () => {
-              finishOnce(() => {
-                if (!res.writableEnded) {
-                  const tail = translator.finish();
-                  if (tail) res.write(tail);
-                  res.end();
-                }
-                recordTappedGemini(true);
-              });
-            });
-
-            upstreamRes.on('close', () => {
-              finishOnce(() => {
-                recordTappedGemini(true);
-              });
+              if (!res.destroyed) {
+                const tail = translator.finish();
+                if (tail) res.write(tail);
+                res.end();
+              }
+              resolve();
             });
           } else {
             const chunks = [];
-            upstreamRes.on('data', (chunk) => {
-              tap.push(chunk);
-              chunks.push(chunk);
-            });
+            upstreamRes.on('data', (chunk) => chunks.push(chunk));
             upstreamRes.on('end', () => {
-              finishOnce(() => {
-                try {
-                  const openaiJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-                  const geminiJson = openAIChatToGeminiResponse(openaiJson);
-                  if (!res.headersSent) sendJson(res, 200, geminiJson);
-                } catch (err) {
-                  if (!res.headersSent) {
-                    sendJson(res, 502, {
-                      error: { code: 502, message: `Failed to translate upstream response: ${err.message}` },
-                    });
-                  }
-                }
-                recordTappedGemini(false);
-              });
-            });
-            upstreamRes.on('close', () => {
-              finishOnce(() => {
-                recordTappedGemini(false);
-              });
+              if (res.destroyed) return resolve();
+              try {
+                const openaiJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                const geminiJson = openAIChatToGeminiResponse(openaiJson);
+                sendJson(res, 200, geminiJson);
+              } catch (err) {
+                sendJson(res, 502, {
+                  error: { code: 502, message: `Failed to translate upstream response: ${err.message}` },
+                });
+              }
+
+              resolve();
             });
           }
 
-          upstreamRes.on('error', () => {
-            finishOnce(() => {
-              if (!clientDisconnected) metrics.upstreamErrors += 1;
-              if (!res.writableEnded) res.end();
-              recordTappedGemini(isStreamRequest);
-            });
-          });
         }
       );
 
-      res.on('close', () => {
-        if (!res.writableFinished) {
-          clientDisconnected = true;
-          if (!upstreamReq.destroyed) {
-            upstreamReq.destroy();
-          }
-        }
-      });
       upstreamReq.on('timeout', () => {
         upstreamReq.destroy(new Error('Upstream LLM request timed out'));
       });
       upstreamReq.on('error', (err) => {
-        finishOnce(() => {
-          if (!clientDisconnected) metrics.upstreamErrors += 1;
-          if (!res.headersSent) {
-            sendJson(res, 502, {
-              error: {
-                code: 502,
-                message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
-              },
-            });
-          } else if (!res.writableEnded) {
-            res.end();
-          }
-        });
+        metrics.upstreamErrors += 1;
+        meter.interrupt();
+        if (!res.headersSent) {
+          sendJson(res, 502, {
+            error: {
+              code: 502,
+              message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
+            },
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        resolve();
       });
       upstreamReq.end(forwardBuf);
     });
@@ -749,41 +768,25 @@ export async function startLlmProxy({
       }
     }
 
-    metrics.allowedRequests += 1;
     const upstreamSearch = stripKeyQueryParam(parsedUrl.search);
     const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, upstreamSearch);
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
 
+    if (closing) return res.destroy();
+    const meter = parsedUrl.pathname.endsWith('/messages/count_tokens')
+      ? null
+      : trackInference({ pathname: parsedUrl.pathname, stream: isStreamRequest, requestedModel, requestedEffort, startMs });
+    metrics.allowedRequests += 1;
+
     return new Promise((resolve) => {
-      let finalized = false;
-      let clientDisconnected = false;
-
-      const finishOnce = (fn) => {
-        if (finalized) return;
-        finalized = true;
-        try {
-          fn();
-        } finally {
-          resolve();
-        }
-      };
-
       const upstreamReq = transport.request(
         upstreamUrl,
-        { method: 'POST', headers, timeout: upstreamTimeoutMs },
+        { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
         (upstreamRes) => {
+          meter?.observe(upstreamRes, res);
+          upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
-          const contentType = String(upstreamRes.headers['content-type'] || '');
-          const headerCostRaw = Number(upstreamRes.headers['x-litellm-response-cost']);
-          const headerCostUsd = Number.isFinite(headerCostRaw) && headerCostRaw > 0 ? headerCostRaw : 0;
-          const headerInputCost = Number(upstreamRes.headers['x-litellm-response-cost-input']) || 0;
-          const headerOutputCost = Number(upstreamRes.headers['x-litellm-response-cost-output']) || 0;
-
-          const tap = createResponseTelemetryTap({
-            pathname: parsedUrl.pathname,
-            contentType,
-          });
 
           const resHeaders = {};
           for (const [k, v] of Object.entries(upstreamRes.headers)) {
@@ -796,118 +799,45 @@ export async function startLlmProxy({
             metrics.upstreamErrors += 1;
           }
 
-          const recordTapped = (effectiveStatus = status) => {
-            const tapped = tap.finish();
-            const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
-            let costBreakdown;
-            let costSource = 'unavailable';
-
-            if (headerCostUsd > 0) {
-              costSource = 'header';
-              const calc = tapped.hasUsage && pricing ? calculateTokenCost(tapped.usage, pricing) : null;
-              costBreakdown = {
-                totalUsd: headerCostUsd,
-                inputUsd: headerInputCost || calc?.inputUsd || 0,
-                cacheReadUsd: calc?.cacheReadUsd || 0,
-                cacheWriteUsd: calc?.cacheWriteUsd || 0,
-                outputUsd: headerOutputCost || calc?.outputUsd || 0,
-              };
-            } else if (tapped.hasUsage && pricing) {
-              costSource = 'litellm_model_info';
-              costBreakdown = calculateTokenCost(tapped.usage, pricing);
-            } else {
-              costBreakdown = {
-                totalUsd: 0,
-                inputUsd: 0,
-                cacheReadUsd: 0,
-                cacheWriteUsd: 0,
-                outputUsd: 0,
-              };
-            }
-
-            recordInference({
-              pathname: parsedUrl.pathname,
-              stream: isStreamRequest,
-              requestedModel,
-              responseModel: tapped.responseModel,
-              requestedEffort,
-              responseEffort: tapped.responseEffort,
-              status: effectiveStatus,
-              latencyMs: Date.now() - startMs,
-              usage: tapped.usage,
-              costBreakdown,
-              costSource,
+          // Unpiping a closed response pauses the readable, even with the usage tap attached.
+          if (res.destroyed) {
+            upstreamRes.resume();
+          } else {
+            res.writeHead(status, resHeaders);
+            upstreamRes.pipe(res);
+            res.once('close', () => {
+              if (!upstreamRes.readableEnded) upstreamRes.resume();
             });
-          };
+          }
 
-          res.writeHead(status, resHeaders);
-          upstreamRes.on('data', (chunk) => {
-            tap.push(chunk);
-          });
-          upstreamRes.pipe(res);
-
-          upstreamRes.on('end', () => {
-            finishOnce(() => recordTapped(status));
-          });
-
-          // Handle clients (such as Codex CLI on SSE) that close the TCP connection immediately
-          // after receiving the terminal response.completed event before upstream sends HTTP EOF.
-          upstreamRes.on('close', () => {
-            finishOnce(() => recordTapped(status));
-          });
+          upstreamRes.on('end', resolve);
 
           upstreamRes.on('error', () => {
-            finishOnce(() => {
-              if (!clientDisconnected) metrics.upstreamErrors += 1;
-              if (!res.writableEnded) res.end();
-              recordTapped(clientDisconnected ? status : 502);
-            });
+            metrics.upstreamErrors += 1;
+            if (!res.writableEnded) res.end();
+            resolve();
           });
         }
       );
-
-      res.on('close', () => {
-        if (!res.writableFinished) {
-          clientDisconnected = true;
-          if (!upstreamReq.destroyed) {
-            upstreamReq.destroy();
-          }
-        }
-      });
 
       upstreamReq.on('timeout', () => {
         upstreamReq.destroy(new Error('Upstream LLM request timed out'));
       });
 
       upstreamReq.on('error', (err) => {
-        finishOnce(() => {
-          if (!clientDisconnected) {
-            metrics.upstreamErrors += 1;
-            recordInference({
-              pathname: parsedUrl.pathname,
-              stream: isStreamRequest,
-              requestedModel,
-              responseModel: null,
-              requestedEffort,
-              responseEffort: null,
-              status: 502,
-              latencyMs: Date.now() - startMs,
-              usage: createEmptyUsage(),
-              costBreakdown: null,
-              costSource: 'unavailable',
-            });
-          }
-          if (!res.headersSent) {
-            sendJson(res, 502, {
-              error: {
-                type: 'proxy_error',
-                message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
-              },
-            });
-          } else if (!res.writableEnded) {
-            res.end();
-          }
-        });
+        metrics.upstreamErrors += 1;
+        meter?.interrupt();
+        if (!res.headersSent) {
+          sendJson(res, 502, {
+            error: {
+              type: 'proxy_error',
+              message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
+            },
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        resolve();
       });
 
       upstreamReq.end(forwardBuf);
@@ -1005,12 +935,10 @@ export async function startLlmProxy({
     listenUrl,
     sessionToken,
     getMetrics() {
-      const costSource =
-        costSourcesSeen.size === 0
-          ? 'unavailable'
-          : costSourcesSeen.size === 1
-            ? Array.from(costSourcesSeen)[0]
-            : 'mixed';
+      let costSource = 'no_inference';
+      if (incompleteCost || pendingBills.size) costSource = 'unavailable';
+      else if (costSourcesSeen.size === 1) costSource = Array.from(costSourcesSeen)[0];
+      else if (costSourcesSeen.size > 1) costSource = 'mixed';
 
       const byModelOut = {};
       for (const [modelName, entry] of Object.entries(metrics.byModel)) {
@@ -1047,6 +975,16 @@ export async function startLlmProxy({
       };
     },
     async close() {
+      closing = true;
+      if (pendingBills.size) {
+        // A streaming connection can stay active without ever sending final usage.
+        const deadline = setTimeout(() => {
+          for (const interrupt of pendingBills.values()) interrupt();
+          drainAbort.abort();
+        }, METERING_DRAIN_MS);
+        await Promise.all(pendingBills.keys());
+        clearTimeout(deadline);
+      }
       metrics.endedAt = new Date().toISOString();
       await new Promise((resolve) => {
         server.close(() => resolve());

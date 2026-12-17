@@ -150,7 +150,7 @@ export interface StrategyAction {
 export type MatchEvent =
   | { type: "fire"; tick: number; tankId: number; shellId: number; x: number; y: number }
   | { type: "bounce"; tick: number; shellId: number; ownerId: number; x: number; y: number; bouncesLeft: number }
-  | { type: "kill"; tick: number; killerId: number; victimId: number; x: number; y: number; selfKill: boolean; ricochet: boolean }
+  | { type: "kill"; tick: number; killerId: number; victimId: number; x: number; y: number; selfKill: boolean; ricochet: boolean; cause?: "zone" }
   | { type: "fault"; tick: number; tankId: number; reason: string; disqualified: boolean };
 
 export interface ReplayFrame {
@@ -504,6 +504,7 @@ export interface EvalCompetitorSpec {
 export type EvalRunStatus =
   | "queued"
   | "running"
+  | "awaiting_budget"
   | "completed"
   | "failed"
   | "cancelled";
@@ -529,6 +530,8 @@ export interface EvalCompetitorRoundState {
   finishedAt: string | null;
   durationSec: number | null;
   costUsd: number | null;
+  /** The task was coding at interruption, possibly before its start time was published. */
+  costPending?: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheHitRate: number | null;
@@ -539,7 +542,7 @@ export interface EvalCompetitorRoundState {
 
 export interface EvalRoundSummary {
   round: number;
-  status: "pending" | "coding" | "tournament" | "completed" | "failed" | "cancelled";
+  status: "pending" | "coding" | "awaiting_budget" | "tournament" | "completed" | "failed" | "cancelled";
   tournamentId: string | null;
   tournamentName: string | null;
   startedAt: string | null;
@@ -563,6 +566,8 @@ export interface EvalExperimentRecord {
   competitors: EvalCompetitorSpec[];
   rounds: EvalRoundSummary[];
   totalCostUsd: number;
+  /** totalCostUsd is only the known subtotal when a provider did not report pricing. */
+  costIncomplete?: boolean;
   runnerId: string | null;
   errorMessage: string | null;
   createdAt: string;

@@ -174,6 +174,15 @@ export class TankSimulation {
   }
 
   buildStateForTank(tankId: number): StrategyState {
+    return { ...this.staticState(), ...this.dynamicState(tankId) };
+  }
+
+  staticState(): Pick<StrategyState, "arena" | "rules"> {
+    const { seed: _seed, ...arena } = this.arena;
+    return { arena: { ...arena, walls: arena.walls.map((wall) => ({ ...wall })) }, rules: { ...this.rules } };
+  }
+
+  dynamicState(tankId: number): Omit<StrategyState, "arena" | "rules"> {
     const me = this.tanks[tankId];
     return {
       tick: this.tick,
@@ -213,30 +222,11 @@ export class TankSimulation {
         bouncesLeft: s.bouncesLeft,
         ttl: s.ttl
       })),
-      arena: {
-        width: this.arena.width,
-        height: this.arena.height,
-        cols: this.arena.cols,
-        rows: this.arena.rows,
-        cellSize: this.arena.cellSize,
-        walls: this.arena.walls.map((w) => ({ ...w }))
-      },
-      rules: {
-        dt: this.rules.dt,
-        maxTicks: this.rules.maxTicks,
-        shrinkStartTick: this.rules.shrinkStartTick,
-        tankRadius: this.rules.tankRadius,
-        tankSpeed: this.rules.tankSpeed,
-        reverseScale: this.rules.reverseScale,
-        turnSpeed: this.rules.turnSpeed,
-        shellRadius: this.rules.shellRadius,
-        shellSpeed: this.rules.shellSpeed,
-        maxBounces: this.rules.maxBounces,
-        shellTtl: this.rules.shellTtl,
-        fireCooldown: this.rules.fireCooldown,
-        maxActiveShells: this.rules.maxActiveShells,
-        selfDamageGrace: this.rules.selfDamageGrace,
-        wallThickness: this.rules.wallThickness
+      safeZone: {
+        minX: Number(this.safeZone.minX.toFixed(1)),
+        minY: Number(this.safeZone.minY.toFixed(1)),
+        maxX: Number(this.safeZone.maxX.toFixed(1)),
+        maxY: Number(this.safeZone.maxY.toFixed(1))
       }
     };
   }
@@ -517,7 +507,8 @@ export class TankSimulation {
             victimId: tank.id,
             x: Number(tank.x.toFixed(2)),
             y: Number(tank.y.toFixed(2)),
-            selfKill: true,
+            cause: "zone",
+            selfKill: false,
             ricochet: false
           });
         }

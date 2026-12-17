@@ -11,7 +11,7 @@
     "start": "node dist/server/index.js",
     "worker": "node dist/worker/remoteWorker.js",
     "dev:web": "vite",
-    "test": "vitest run",
+    "test": "node --test tests/eval-runner.test.mjs && vitest run",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit"
   },
   "dependencies": {
