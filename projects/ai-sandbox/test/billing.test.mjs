@@ -9,11 +9,55 @@ import { startLlmProxy } from '../src/proxy.mjs';
 const modelInfo = {
   input_cost_per_token: 0.001,
   output_cost_per_token: 0.01,
-  max_output_tokens: 100,
 };
 
+async function disconnectDuringStream(t, route, body) {
+  let providerResponse;
+  const provider = http.createServer((req, res) => {
+    req.resume();
+    providerResponse = res;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"hello"}}]}\n\n');
+  });
+  provider.listen(0, '127.0.0.1');
+  await once(provider, 'listening');
+  t.after(() => { provider.close(); provider.closeAllConnections(); });
+  const bills = [];
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: `http://127.0.0.1:${provider.address().port}`,
+    litellmApiKey: 'fake',
+    allowedModels: ['text'],
+    pricingMap: parseLiteLLMModelInfo({ data: [{ model_name: 'text', model_info: modelInfo }] }),
+    onInferenceCost: (usd) => bills.push(usd),
+  });
+  t.after(() => proxy.close());
+  const disconnected = Promise.withResolvers();
+  proxy.server.once('request', (_, res) => res.once('close', disconnected.resolve));
+  const client = http.request(proxy.listenUrl + route, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+  });
+  client.end(JSON.stringify(body));
+  const [response] = await once(client, 'response');
+  await once(response, 'data');
+  response.destroy();
+  await disconnected.promise;
+  const closing = proxy.close();
+  providerResponse.end('data: {"usage":{"prompt_tokens":20,"completion_tokens":3}}\n\ndata: [DONE]\n\n');
+  await closing;
+  assert.deepEqual(bills, [0.05]);
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.05);
+}
+
+test('client disconnect still drains the final upstream usage event before close', async (t) => {
+  await disconnectDuringStream(t, '/v1/chat/completions', { model: 'text', stream: true });
+});
+
+test('Gemini client disconnect still drains usage from the translated stream', async (t) => {
+  await disconnectDuringStream(t, '/v1beta/models/text:streamGenerateContent', { contents: [] });
+});
+
 // Use the public proxy with in-memory HTTP streams at both ends. No ports or connections.
-async function localProxy(t, { billingGuard, replies = [], pricing = modelInfo }) {
+async function localProxy(t, { onInferenceCost, replies = [], pricing = modelInfo }) {
   const forwarded = [];
   t.mock.method(http.Server.prototype, 'listen', function (...args) {
     args.at(-1)();
@@ -40,7 +84,7 @@ async function localProxy(t, { billingGuard, replies = [], pricing = modelInfo }
     litellmApiKey: 'fake',
     allowedModels: ['text'],
     pricingMap: parseLiteLLMModelInfo({ data: [{ model_name: 'text', model_info: pricing }] }),
-    billingGuard,
+    onInferenceCost,
   });
   t.after(() => proxy.close());
   async function post(url, body) {
@@ -59,129 +103,83 @@ async function localProxy(t, { billingGuard, replies = [], pricing = modelInfo }
   return { post, forwarded, proxy };
 }
 
-test('checks each inference before forwarding and settles header or metered usage before the next request', async (t) => {
-  const quotes = [];
+test('missing pricing never blocks inference or hides later charges on either protocol', async (t) => {
   const bills = [];
   const { post, forwarded, proxy } = await localProxy(t, {
-    billingGuard(quote) {
-      quotes.push(quote);
-      if (bills.length === 2) throw new Error('No budget left');
-      return (usd) => bills.push(usd);
+    pricing: { input_cost_per_token: 0.002, output_cost_per_token: null },
+    onInferenceCost: (usd) => bills.push(usd),
+    replies: [
+      { json: { usage: { input_tokens: 12, output_tokens: 8 } } },
+      { headers: { 'x-litellm-response-cost': '0.3' } },
+      { headers: { 'x-litellm-response-cost': '0.17' } },
+    ],
+  });
+  assert.equal(await post('/v1/responses', { model: 'text' }), 200);
+  assert.equal(await post('/v1beta/models/text:generateContent', { contents: [] }), 200);
+  assert.equal(await post('/chat/completions', { model: 'text' }), 200);
+  assert.equal(forwarded.length, 3);
+  assert.deepEqual(bills, [null, 0.3, 0.17]);
+  assert.deepEqual(proxy.getMetrics().requests.map((r) => r.costUsd), [null, 0.3, 0.17]);
+  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.47);
+});
+
+test('an explicit zero overrides usage; provider errors cost zero unless a charge was returned', async (t) => {
+  const bills = [];
+  const { post, proxy } = await localProxy(t, {
+    onInferenceCost: (usd) => bills.push(usd),
+    replies: [
+      { headers: { 'x-litellm-response-cost': '0' }, json: { usage: { input_tokens: 50, output_tokens: 20 } } },
+      { status: 429 },
+      { status: 503 },
+      { status: 502, headers: { 'x-litellm-response-cost': '0.18' } },
+    ],
+  });
+  assert.equal(await post('/v1/responses', { model: 'text' }), 200);
+  assert.equal(await post('/v1/messages', { model: 'text' }), 429);
+  assert.equal(await post('/v1beta/models/text:generateContent', { contents: [] }), 503);
+  assert.equal(await post('/v1beta/models/text:generateContent', { contents: [] }), 502);
+  assert.deepEqual(bills, [0, 0, 0, 0.18]);
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.18);
+  assert.notEqual(proxy.getMetrics().cost.source, 'unavailable');
+});
+
+test('an idle or token-count-only sandbox has no inference, zero spend and no observer calls', async (t) => {
+  const bills = [];
+  const { post, proxy } = await localProxy(t, { onInferenceCost: (usd) => bills.push(usd) });
+  assert.equal(proxy.getMetrics().cost.source, 'no_inference');
+  await post('/v1/messages/count_tokens', { model: 'text' });
+  await post('/v1beta/models/text:countTokens', { contents: [] });
+  await proxy.close();
+  assert.deepEqual(bills, []);
+  assert.deepEqual(proxy.getMetrics().requests, []);
+  assert.equal(proxy.getMetrics().cost.source, 'no_inference');
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0);
+});
+
+test('a throwing or rejecting observer cannot affect responses or change metered usage', async (t) => {
+  const bills = [];
+  const { post, proxy } = await localProxy(t, {
+    onInferenceCost(usd) {
+      bills.push(usd);
+      if (bills.length === 1) throw new Error('Observer unavailable');
+      return Promise.reject(new Error('Observer unavailable'));
     },
     replies: [
-      { headers: { 'x-litellm-response-cost': '0.17' } },
+      { json: { usage: { input_tokens: 50, output_tokens: 20 } } },
       { sse: 'data: {"choices":[],"usage":{"prompt_tokens":20,"completion_tokens":3}}\n\ndata: [DONE]\n\n' },
     ],
   });
-  assert.equal(await post('/v1/responses', { model: 'text', max_output_tokens: 20 }), 200);
-  assert.equal(await post('/v1/chat/completions', { model: 'text', stream: true, max_completion_tokens: 7 }), 200);
-  assert.equal(await post('/v1/messages', { model: 'text', max_tokens: 1 }), 402);
-  assert.equal(forwarded.length, 2);
-  assert.deepEqual(quotes.map((q) => q.outputUsd), [0.2, 0.07, 0.01]);
-  assert.ok(quotes.every((q) => q.inputUsd > 0));
-  assert.deepEqual(bills, [0.17, 0.05]);
-  assert.equal(proxy.getMetrics().cost.totalUsd, 0.22);
-});
-
-test('Gemini streaming and JSON use the same admission rule; counting tokens is not generation', async (t) => {
-  const bills = [];
-  const { post, forwarded } = await localProxy(t, {
-    billingGuard() {
-      if (bills.length === 2) throw new Error('Budget spent');
-      return (usd) => bills.push(usd);
-    },
-    replies: [
-      { json: { choices: [], usage: { prompt_tokens: 10, completion_tokens: 8 } } },
-      { sse: 'data: [DONE]\n\n', headers: { 'x-litellm-response-cost': '0.12' } },
-    ],
-  });
-  const route = '/v1beta/models/text:';
-  const body = { contents: [{ role: 'user', parts: [{ text: 'Hello' }] }] };
-  assert.equal(await post(route + 'generateContent', body), 200);
-  assert.equal(await post(route + 'streamGenerateContent', body), 200);
-  assert.equal(await post(route + 'countTokens', body), 200);
-  assert.equal(await post(route + 'generateContent', body), 402);
-  assert.equal(forwarded.length, 2);
-  assert.deepEqual(bills, [0.09, 0.12]);
-});
-
-test('partial pricing signals an unknown quote before any paid request can leave the proxy', async (t) => {
-  const quotes = [];
-  const { post, forwarded, proxy } = await localProxy(t, {
-    pricing: { input_cost_per_token: 0.002, output_cost_per_token: null },
-    billingGuard(quote) {
-      quotes.push(quote);
-      return () => {};
-    },
-  });
-  assert.equal(await post('/v1/responses', { model: 'text', max_output_tokens: 80 }), 402);
-  assert.deepEqual(quotes, [null]);
-  assert.deepEqual(forwarded, []);
-  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
-});
-
-test('a partial response after a known charge reports unknown, not a zero or a complete subtotal', async (t) => {
-  const bills = [];
-  const { post, forwarded, proxy } = await localProxy(t, {
-    billingGuard() {
-      if (bills.includes(null)) throw new Error('Unknown bill');
-      return (usd) => bills.push(usd);
-    },
-    replies: [
-      { headers: { 'x-litellm-response-cost': '0.3' } },
-      { json: { usage: { input_tokens: 12 } } },
-    ],
-  });
-  await post('/responses', { model: 'text' });
-  await post('/responses', { model: 'text' });
-  assert.deepEqual(bills, [0.3, null]);
-  assert.equal(await post('/chat/completions', { model: 'text' }), 402);
-  assert.equal(forwarded.length, 2);
-  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+  assert.equal(await post('/v1/responses', { model: 'text' }), 200);
+  assert.equal(await post('/v1beta/models/text:streamGenerateContent', { contents: [] }), 200);
+  assert.deepEqual(bills, [0.25, 0.05]);
   assert.equal(proxy.getMetrics().cost.totalUsd, 0.3);
-});
-
-test('guarded shutdown waits for an already-issued inference before taking final metrics', async (t) => {
-  const issued = Promise.withResolvers();
-  const upstream = Promise.withResolvers();
-  const bills = [];
-  const { post, proxy } = await localProxy(t, {
-    billingGuard() {
-      issued.resolve();
-      return (usd) => bills.push(usd);
-    },
-    replies: [{ wait: upstream.promise, json: { usage: { input_tokens: 50, output_tokens: 20 } } }],
-  });
-  const response = post('/v1/responses', { model: 'text' });
-  await issued.promise;
-  const closing = proxy.close();
-  setImmediate(upstream.resolve);
-  await closing;
-  assert.deepEqual(bills, [0.25]);
-  assert.equal(proxy.getMetrics().cost.totalUsd, 0.25);
-  await response;
-});
-
-test('a provider error reconciles a reported charge or freezes billing if the charge is unknown', async (t) => {
-  const bills = [];
-  const { post, proxy } = await localProxy(t, {
-    billingGuard: () => (usd) => bills.push(usd),
-    replies: [
-      { status: 502, headers: { 'x-litellm-response-cost': '0.18' } },
-      { status: 503 },
-    ],
-  });
-  await post('/v1beta/models/text:generateContent', { contents: [] });
-  await post('/v1/messages', { model: 'text', max_tokens: 10 });
-  assert.deepEqual(bills, [0.18, null]);
-  assert.equal(proxy.getMetrics().cost.totalUsd, 0.18);
-  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
 });
 
 test('an interrupted Gemini stream retains its header charge in both settlement and trace', async (t) => {
   const bills = [];
   const { post, proxy } = await localProxy(t, {
-    billingGuard: () => (usd) => bills.push(usd),
+    onInferenceCost: (usd) => bills.push(usd),
     replies: [{ sse: 'data: {}\n\n', interrupt: true, headers: { 'x-litellm-response-cost': '0.3' } }],
   });
   await post('/v1beta/models/text:streamGenerateContent', { contents: [] });
@@ -190,25 +188,35 @@ test('an interrupted Gemini stream retains its header charge in both settlement 
   assert.equal(proxy.getMetrics().cost.totalUsd, 0.3);
 });
 
-test('a stream that never settles cannot hold guarded shutdown open indefinitely', async (t) => {
+test('close drains for 15–30s, preserves known headers and ignores late results on both paths', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const issued = Promise.withResolvers();
-  const upstream = Promise.withResolvers();
+  const release = Promise.withResolvers();
   const bills = [];
   const { post, proxy } = await localProxy(t, {
-    billingGuard() {
-      issued.resolve();
-      return (usd) => bills.push(usd);
-    },
-    replies: [{ wait: upstream.promise }],
+    onInferenceCost: (usd) => bills.push(usd),
+    replies: [
+      { wait: release.promise, json: { usage: { input_tokens: 50, output_tokens: 20 } } },
+      { wait: release.promise, headers: { 'x-litellm-response-cost': '0.21' }, sse: 'data: [DONE]\n\n' },
+    ],
   });
-  const response = post('/v1/responses', { model: 'text' });
-  await issued.promise;
-  const closing = proxy.close();
-  t.mock.timers.tick(600_000);
-  const atDeadline = bills.slice();
-  upstream.resolve();
-  await Promise.all([closing, response]);
-  assert.deepEqual(atDeadline, [null]);
-  assert.deepEqual(bills, [null]);
+  const responses = [
+    post('/v1/responses', { model: 'text' }),
+    post('/v1beta/models/text:streamGenerateContent', { contents: [] }),
+  ];
+  await new Promise(setImmediate);
+  let closed = false;
+  const closing = proxy.close().then(() => { closed = true; });
+  t.mock.timers.tick(14_999);
+  const early = bills.slice();
+  t.mock.timers.tick(15_001);
+  await new Promise(setImmediate);
+  const closedByDeadline = closed;
+  release.resolve();
+  await Promise.all([closing, ...responses]);
+  assert.deepEqual(early, []);
+  assert.equal(closedByDeadline, true);
+  assert.deepEqual(bills, [null, 0.21]);
+  assert.equal(proxy.getMetrics().requests.length, 2);
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.21);
+  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
 });

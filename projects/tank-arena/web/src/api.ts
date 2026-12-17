@@ -343,6 +343,18 @@ export const api = {
       `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(envId)}/cancel`,
       { method: "POST" }
     ),
+  resumeConsoleExperiment: (
+    consoleToken: string,
+    experiment: Pick<EvalExperimentRecord, "envId" | "maxTotalCostUsd">,
+    additionalUsd: number
+  ) =>
+    request<{ ok: true; experiment: EvalExperimentRecord }>(
+      `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(experiment.envId)}/resume`,
+      {
+        method: "POST",
+        body: JSON.stringify({ additionalUsd, expectedBudgetUsd: experiment.maxTotalCostUsd })
+      }
+    ),
   createEvalExperiment: (
     input: {
       name?: string;

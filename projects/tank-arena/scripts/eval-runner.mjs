@@ -9,31 +9,44 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 const AI_SANDBOX_INDEX = path.resolve(REPO_ROOT, "projects/ai-sandbox/src/index.mjs");
 
-function readChangedStrategy(fs, workDir, parentCode) {
-  const rootFile = path.join(workDir, "strategy.js");
-  if (fs.existsSync(rootFile) && fs.statSync(rootFile).isFile()) {
-    const code = fs.readFileSync(rootFile, "utf8");
-    if (code.trim() && code !== parentCode) return code;
-  }
+function readChangedStrategy(fs, workDir, parentCode, logger) {
+  const root = fs.realpathSync(workDir);
   const candidates = [];
   const walk = (dir, depth) => {
     if (depth > 3) return;
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (err) {
+      logger.error(`[eval-runner] Cannot list ${dir}:`, err.message);
+      return;
+    }
     for (const ent of entries) {
       if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
       const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) {
-        walk(full, depth + 1);
-      } else if (depth && ent.isFile() && ent.name === "strategy.js") {
-        candidates.push({ full, mtimeMs: fs.statSync(full).mtimeMs });
+      if (!ent.isDirectory() && ent.name !== "strategy.js") continue;
+      try {
+        const stat = fs.lstatSync(full);
+        if (stat.isSymbolicLink()) continue;
+        const real = fs.realpathSync(full);
+        const rel = path.relative(root, real);
+        if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+        if (stat.isDirectory()) walk(full, depth + 1);
+        else if (stat.isFile()) candidates.push({ real, atRoot: depth === 0, mtimeMs: stat.mtimeMs });
+      } catch (err) {
+        logger.error(`[eval-runner] Cannot inspect ${full}:`, err.message);
       }
     }
   };
   walk(workDir, 0);
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  for (const { full } of candidates) {
-    const code = fs.readFileSync(full, "utf8");
-    if (code.trim() && code !== parentCode) return code;
+  candidates.sort((a, b) => Number(b.atRoot) - Number(a.atRoot) || b.mtimeMs - a.mtimeMs);
+  for (const { real } of candidates) {
+    try {
+      const code = fs.readFileSync(real, "utf8");
+      if (code.trim() && code !== parentCode) return code;
+    } catch (err) {
+      logger.error(`[eval-runner] Cannot read ${real}:`, err.message);
+    }
   }
   return null;
 }
@@ -192,19 +205,19 @@ async function executeExperiment(exp, runner) {
   const { sandbox: sandboxMod, apiJson, serverUrl, workspaceRoot, fs, sleep, now, logger } = runner;
   const timestamp = () => new Date(now()).toISOString();
   let terminal = false;
-  const budget = createExperimentBudget(exp, () => terminal);
+  const budget = createExperimentBudget(exp);
+  let interruptedDuringRun = false;
   const observe = (experiment) => {
     if (isTerminal(experiment?.status)) {
+      if (experiment.status === "failed" && exp.rounds.some(r => r.tasks.some(t => t.status === "coding"))) {
+        interruptedDuringRun = true;
+      }
       terminal = true;
       exp.status = experiment.status;
       exp.errorMessage = experiment.errorMessage ?? null;
     }
   };
-  let interruptedDuringRun = false;
-  runner.observeActive = (status) => {
-    if (status.status === "failed") interruptedDuringRun = true;
-    observe(status);
-  };
+  runner.observeActive = observe;
 
   const postState = async () => {
     try {
@@ -240,10 +253,19 @@ async function executeExperiment(exp, runner) {
   for (let rIdx = 0; rIdx < exp.rounds.length; rIdx++) {
     if (terminal) break;
     const roundObj = exp.rounds[rIdx];
+    if (roundObj.status === "completed") continue;
+    if (rIdx > 0 && !prevTournament) {
+      const previousId = exp.rounds[rIdx - 1].tournamentId;
+      const { tournament } = await apiJson(`${envApi}/tournaments/${previousId}`);
+      if (tournament?.id !== previousId || tournament.status !== "completed") {
+        throw new Error("Cannot resume without the completed previous tournament.");
+      }
+      prevTournament = tournament;
+    }
     const round = roundObj.round;
     exp.currentRound = round;
     roundObj.status = "coding";
-    roundObj.startedAt = timestamp();
+    roundObj.startedAt ??= timestamp();
     await pushState();
     if (terminal) break;
 
@@ -254,16 +276,9 @@ async function executeExperiment(exp, runner) {
 
     // Execute all competitor sandboxes in this round with configured concurrency
     let failure;
-    await runPool(roundObj.tasks, exp.concurrency, async (task) => {
+    const queued = roundObj.tasks.filter(task => task.status === "queued");
+    await runPool(queued, exp.concurrency, async (task) => {
       if (terminal) return;
-      const skipForBudget = () => {
-        const reason = budget.skipReason();
-        if (!reason) return false;
-        task.status = "failed";
-        task.error = `Skipped: ${reason}`;
-        return true;
-      };
-      if (skipForBudget()) return;
 
       // A champion seat alone isn't an iteration: require this competitor's last round submission.
       const parent = exp.rounds[rIdx - 1]?.tasks.find((t) =>
@@ -272,15 +287,13 @@ async function executeExperiment(exp, runner) {
       if (round > 1 && (!parent?.strategyId || !(prevTournament?.strategyIds ?? rivalsFromPrev).includes(parent.strategyId))) {
         task.status = "failed";
         task.error = "No parent strategy from previous round to iterate from.";
+        task.costUsd = 0;
         await pushState();
         return;
       }
 
+      if (budget.exhausted()) return;
       task.parentStrategyId = parent?.strategyId ?? null;
-      task.status = "coding";
-      task.startedAt = timestamp();
-      await pushState();
-      if (terminal) return;
 
       const workDir = path.join(expRoot, `round-${round}`, task.competitorKey);
       fs.mkdirSync(workDir, { recursive: true });
@@ -296,6 +309,7 @@ async function executeExperiment(exp, runner) {
           parentCode = code;
         } catch (err) {
           task.status = "failed";
+          task.costUsd = 0;
           task.error = `Cannot seed parent ${task.parentStrategyId}: ${err.message}`;
           task.finishedAt = timestamp();
           await pushState();
@@ -306,7 +320,7 @@ async function executeExperiment(exp, runner) {
       const logOutPath = path.join(workDir, "agent.log");
 
       const beforeList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
-      if (terminal || skipForBudget()) return;
+      if (terminal || budget.exhausted()) return;
       const beforeIds = new Set(beforeList.strategies.map((s) => s.id));
 
       const promptText = buildHeadlessPrompt({
@@ -322,12 +336,24 @@ async function executeExperiment(exp, runner) {
         rivals: rivalsFromPrev
       });
 
+      task.status = "coding";
+      await pushState();
+      if (terminal) {
+        task.costUsd = 0;
+        return;
+      }
+      // A peer may have settled a bill while the state acknowledgement was in flight.
+      if (budget.exhausted()) {
+        task.status = "queued";
+        return;
+      }
+      task.startedAt = timestamp();
       const t0 = now();
       const billing = budget.startTask();
       let runResult = null;
       try {
         runResult = await sandboxMod.runSandbox({
-          billingGuard: billing.billingGuard,
+          onInferenceCost: billing.onInferenceCost,
           cli: task.cli,
           model: task.model,
           allowedModels: [task.model],
@@ -366,7 +392,7 @@ async function executeExperiment(exp, runner) {
           logger.error(`[eval-runner] Cannot read summary for ${task.strategyName}:`, err.message);
         }
       }
-      task.costUsd = billing.finish(sum?.cost);
+      task.costUsd = billing.finish(sum);
       let cacheReadTokens = null;
       let reasoningTokens = null;
       if (sum) {
@@ -392,7 +418,7 @@ async function executeExperiment(exp, runner) {
       let finalStrategyId = newlySubmitted?.id || null;
       if (!finalStrategyId) {
         try {
-          const localCode = readChangedStrategy(fs, workDir, parentCode);
+          const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
           if (localCode) {
             // Registration is not keyed. Never retry an ambiguous create.
             const sub = await apiJson(`${envApi}/strategies`, {
@@ -458,12 +484,22 @@ async function executeExperiment(exp, runner) {
       terminal = true;
     });
 
+    await writes.catch(err => { failure ??= err; });
     if (failure && exp.status === "running") {
       roundObj.status = "failed";
       roundObj.finishedAt = timestamp();
       throw failure;
     }
     if (terminal) break;
+
+    // Pause only after draining every started process. The checkpoint contains
+    // the submitted IDs, and no other runner can claim it until the user resumes.
+    if (roundObj.tasks.some(task => task.status === "queued")) {
+      roundObj.status = "awaiting_budget";
+      exp.status = "awaiting_budget";
+      await pushState();
+      return;
+    }
 
     // Launch round tournament among all submitted strategies in this round (+ prev round champion anchor on R2+)
     const roundStrategyIds = roundObj.tasks.filter((t) => t.status === "submitted").map((t) => t.strategyId).filter(Boolean);
@@ -578,11 +614,20 @@ export class Runner {
     }
   }
 
-  async sendHeartbeat() {
+  sendHeartbeat() {
+    if (this.heartbeat && this.heartbeatId === this.activeEvalId) return this.heartbeat;
+    this.heartbeatId = this.activeEvalId;
+    const pending = (this.heartbeat ?? Promise.resolve()).then(() => this.postHeartbeat());
+    this.heartbeat = pending;
+    return pending.finally(() => {
+      if (this.heartbeat === pending) this.heartbeat = null;
+    });
+  }
+
+  async postHeartbeat() {
     try {
       const { activeExperiment } = await this.apiJson("/api/eval/runner/heartbeat", {
         method: "POST",
-        replayable: true,
         body: JSON.stringify({
           runnerId: this.runnerId,
           hostname: os.hostname(),

@@ -44,7 +44,7 @@ export class RemoteComputeWorker {
   private readonly token?: string;
   private readonly overrideConcurrency?: number;
   private activeJobId: string | null = null;
-  private running = false;
+  private running = true;
 
   constructor(config: RemoteWorkerConfig) {
     this.baseUrl = config.serverUrl.replace(/\/+$/, "");
@@ -71,6 +71,7 @@ export class RemoteComputeWorker {
   }
 
   async pollAndExecuteOnce(): Promise<boolean> {
+    if (!this.running) return false;
     const claimed = await postJson<{ job: ClaimedJob | null }>(
       `${this.baseUrl}/api/compute/claim`,
       { workerId: this.workerId },
@@ -109,14 +110,14 @@ export class RemoteComputeWorker {
           },
           this.token
         );
-      });
+      }, () => !this.running);
 
       await postJson(
         `${this.baseUrl}/api/compute/jobs/${encodeURIComponent(job.tournamentId)}/complete`,
-        { workerId: this.workerId },
+        { workerId: this.workerId, errorMessage: this.running ? undefined : "Worker stopping; resume pending matches." },
         this.token
       );
-      console.log(`[worker:${this.workerId}] Completed tournament ${job.tournamentId}`);
+      console.log(`[worker:${this.workerId}] ${this.running ? "Completed" : "Drained"} tournament ${job.tournamentId}`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[worker:${this.workerId}] Failed tournament ${job.tournamentId}: ${msg}`);

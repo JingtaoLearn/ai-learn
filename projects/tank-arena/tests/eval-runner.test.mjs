@@ -4,18 +4,29 @@ import { test } from "node:test";
 import { Runner } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
-test("a local refusal releases no money and does not freeze future affordable requests", () => {
+test("only actual spend affects launch decisions; known zero and unknown cost are distinct", () => {
   const exp = { totalCostUsd: 0, maxTotalCostUsd: 1 };
-  const budget = createExperimentBudget(exp, () => false);
-  const first = budget.startTask().billingGuard({ inputUsd: 0.1, outputUsd: 0.7 });
-  const other = budget.startTask();
-  assert.throws(() => other.billingGuard({ inputUsd: 0.3, outputUsd: 0.2 }), /budget/);
-  assert.equal(other.finish({ source: "unavailable", totalUsd: 0 }), 0);
-  first(0.1);
-  budget.startTask().billingGuard({ inputUsd: 0.3, outputUsd: 0.2 })(0.5);
-  assert.equal(exp.totalCostUsd, 0.6);
-  assert.throws(() => budget.startTask().billingGuard({ inputUsd: 0.01, outputUsd: null }), /pricing/);
-  assert.ok(budget.skipReason());
+  const budget = createExperimentBudget(exp);
+  assert.equal(budget.startTask().finish({ cost: { source: "unavailable", totalUsd: 0 }, proxy: { requests: [] } }), 0);
+  assert.equal(budget.startTask().finish({ cost: { source: "header", totalUsd: 0 } }), 0);
+  assert.ok(!exp.costIncomplete);
+  const task = budget.startTask();
+  task.onInferenceCost(0.4);
+  task.onInferenceCost(null);
+  assert.equal(task.finish({ cost: { source: "unavailable", totalUsd: 0.4 } }), null);
+  assert.equal(exp.costIncomplete, true);
+  assert.equal(exp.totalCostUsd, 0.4);
+  assert.equal(budget.exhausted(), false);
+});
+
+test("rounding individual calls never leaves room for an extra process at the threshold", () => {
+  const exp = { totalCostUsd: 0, maxTotalCostUsd: 1 };
+  const budget = createExperimentBudget(exp);
+  const task = budget.startTask();
+  for (const usd of [0.333333333, 0.333333333, 0.333333334]) task.onInferenceCost(usd);
+  task.finish({ cost: { source: "header", totalUsd: 1 } });
+  assert.equal(budget.exhausted(), true);
+  assert.equal(exp.totalCostUsd, 1);
 });
 
 function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }) } = {}) {
@@ -66,6 +77,36 @@ test("startup advertises coding compatibility separately from verified local ima
   assert.deepEqual(heartbeat.clis, []);
   assert.match(errors.join("\n"), /Doctor offline/);
   assert.deepEqual(requests.find((r) => r.path === "/api/eval/runner/recover").body, { runnerId: "local-runner" });
+});
+
+test("heartbeats never overlap and the idle notification follows a slow busy heartbeat", async () => {
+  const pending = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const events = [];
+  let active = 0;
+  let peak = 0;
+  const { runner } = runnerHost({
+    async respond({ body }) {
+      peak = Math.max(peak, ++active);
+      if (body.busy) {
+        started.resolve();
+        await pending.promise;
+      }
+      events.push(body.busy);
+      active--;
+      return { ok: true };
+    }
+  });
+  runner.activeEvalId = "active";
+  const first = runner.sendHeartbeat();
+  await started.promise;
+  const periodic = runner.sendHeartbeat();
+  runner.activeEvalId = null;
+  const last = runner.sendHeartbeat();
+  pending.resolve();
+  await Promise.all([first, periodic, last]);
+  assert.equal(peak, 1);
+  assert.deepEqual(events, [true, false]);
 });
 
 test("a lost claim retries transient failures with a deadline and the same key; a new claim is distinct", async () => {
@@ -120,10 +161,13 @@ function jobHost({ rounds = 1, concurrency = 1, intercept, run } = {}) {
   const files = new Map();
   const fs = {
     mkdirSync() {},
+    realpathSync: (file) => file,
     existsSync: (file) => files.has(file),
     readFileSync: (file) => files.get(file),
     writeFileSync: (file, value) => files.set(file, value),
-    statSync: (file) => ({ isFile: () => files.has(file), mtimeMs: 1 }),
+    lstatSync: (file) => ({
+      isFile: () => files.has(file), isDirectory: () => !files.has(file), isSymbolicLink: () => false, mtimeMs: 1
+    }),
     readdirSync(dir) {
       const entries = new Map();
       for (const file of files.keys()) {
@@ -319,6 +363,29 @@ test("iteration uses registered direct submissions, not stale files or an old ch
   assert.equal(result.rounds[2].tasks[1].parentStrategyId, "s-b-R2");
 });
 
+test("fallback skips non-regular files and unreadable entries while preserving a usable submission", async () => {
+  const { runner, requests } = jobHost({
+    run({ name, files, root, options }) {
+      files.set(root, "ignore");
+      files.set(path.join(options.workspace, "unreadable", "strategy.js"), "ignore");
+      files.set(path.join(options.workspace, "src", "strategy.js"), `valid ${name}`);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const stat = runner.fs.lstatSync;
+  runner.fs.lstatSync = (file) => {
+    const folder = path.basename(path.dirname(file));
+    if (folder === "unreadable") throw new Error("Cannot read file");
+    if (folder === "a" || folder === "b") {
+      if (path.basename(file) === "strategy.js") return { isSymbolicLink: () => true };
+    }
+    return stat(file);
+  };
+  await runner.pollOnce();
+  const submitted = requests.filter(r => r.method === "POST" && r.path.endsWith("/strategies"));
+  assert.deepEqual(submitted.map(r => r.body.code), ["valid a-R1", "valid b-R1"]);
+});
+
 test("an unchanged root allows a changed subfolder fallback with parent linkage, never an unsafe replay", async () => {
   const { runner, requests } = jobHost({
     rounds: 2,
@@ -342,7 +409,7 @@ test("an unchanged root allows a changed subfolder fallback with parent linkage,
   assert.equal(result.status, "completed");
 });
 
-test("unavailable or invalid cost is not zero: keep the known subtotal and stop subsequent work", async () => {
+test("missing charges leave a known subtotal and do not stop sibling processes or later rounds", async () => {
   for (const cost of [{ source: "unavailable", totalUsd: 0 }, { source: "header", totalUsd: NaN }, undefined]) {
     const { runner, runs, requests, states } = jobHost({
       rounds: 2,
@@ -356,39 +423,53 @@ test("unavailable or invalid cost is not zero: keep the known subtotal and stop 
     assert.equal(last.rounds[0].tasks[1].costUsd, null);
     assert.equal(last.costIncomplete, true);
     assert.equal(last.totalCostUsd, 0.3);
-    assert.equal(runs.length, 2);
+    assert.equal(runs.length, 4);
+    assert.equal(last.status, "completed");
     const telemetry = requests.find((r) => r.path.endsWith("/s-b-R1/telemetry"));
     assert.equal(telemetry.body.telemetry.costUsd, null);
   }
 });
 
-test("concurrent sandboxes reserve the same $5 budget per inference and reconcile actuals only once", async () => {
-  const decisions = [];
-  let settleFirst;
+test("running processes finish beyond the budget and the final tournament still runs", async () => {
+  const calls = [];
   const { runner } = jobHost({
     concurrency: 2,
     async run({ name, options, submit }) {
-      const reserve = (outputUsd) => options.billingGuard({ inputUsd: 0.5, outputUsd });
+      await new Promise(setImmediate);
+      calls.push(name);
+      options.onInferenceCost(3);
+      await new Promise(setImmediate);
+      options.onInferenceCost(0.5);
       submit(name, name);
-      if (name === "a-R1") {
-        settleFirst = reserve(2.5);
-        await new Promise(setImmediate);
-        return { cost: { source: "header", totalUsd: 1 } };
-      }
-      try { reserve(2.5); } catch (err) { decisions.push(err.message); }
-      settleFirst(1); // releases $2, so $4 now fits
-      const settleSecond = reserve(3.5);
-      settleSecond(4.2); // a higher bill for an already-issued request is not clipped
-      try { reserve(0.1); } catch (err) { decisions.push(err.message); }
-      return { cost: { source: "header", totalUsd: 4.2 } };
+      return { cost: { source: "header", totalUsd: 3.5 } };
     }
   });
   const result = await runner.pollOnce();
-  assert.equal(decisions.length, 2);
-  for (const reason of decisions) assert.match(reason, /budget|maxTotalCostUsd/);
-  assert.equal(result.totalCostUsd, 5.2);
-  assert.deepEqual(result.rounds[0].tasks.map((t) => t.costUsd), [1, 4.2]);
+  assert.equal(calls.length, 2);
+  assert.equal(result.totalCostUsd, 7);
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds[0].tournamentId, "tour-1");
+  assert.deepEqual(result.rounds[0].tasks.map((t) => t.costUsd), [3.5, 3.5]);
   assert.ok(!result.costIncomplete);
+});
+
+test("a failed state acknowledgement still reconciles a slower peer's charge before releasing the runner", async () => {
+  const { runner, states } = jobHost({
+    concurrency: 2,
+    async run({ name }) {
+      await new Promise(setImmediate);
+      if (name === "b-R1") await new Promise(setImmediate);
+      return { cost: { source: "header", totalUsd: 0.35 } };
+    },
+    intercept({ path, body }) {
+      if (path.endsWith("/state") && body.experiment.totalCostUsd > 0) {
+        return { experiment: { ...body.experiment, status: "failed", errorMessage: "Lease expired." } };
+      }
+    }
+  });
+  await runner.pollOnce();
+  assert.equal(states().at(-1).totalCostUsd, 0.7);
+  assert.equal(states().at(-1).status, "failed");
 });
 
 test("a failed server read drains concurrent sandboxes and publishes the late bill before going idle", async () => {
@@ -426,30 +507,19 @@ test("a failed telemetry upload is visible without losing the registration or re
   assert.match(errors.join("\n"), /s-a-R1.*Telemetry rejected/);
 });
 
-test("an unsettled inference makes the task incomplete and freezes peer calls, not their already-issued bills", async () => {
-  let refusal;
-  const { runner } = jobHost({
-    concurrency: 2,
-    async run({ name, options }) {
-      const reserve = () => options.billingGuard({ inputUsd: 0.05, outputUsd: 0.5 });
-      if (name === "a-R1") {
-        reserve()(0.15);
-        reserve(); // No report for the second request when the sandbox exits.
-        await new Promise(setImmediate);
-        return { cost: { source: "header", totalUsd: 0.15 } };
-      }
-      const issued = reserve();
-      await new Promise(setImmediate);
-      try { reserve(); } catch (err) { refusal = err.message; }
-      issued(0.4);
-      return { cost: { source: "header", totalUsd: 0.4 } };
+test("the unstarted competitor remains queued and the runner yields when the known subtotal reaches the cap", async () => {
+  const { runner, runs, requests } = jobHost({
+    run({ name, submit }) {
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 5 } };
     }
   });
   const result = await runner.pollOnce();
-  assert.match(refusal ?? "", /unavailable/);
-  assert.equal(result.costIncomplete, true);
-  assert.equal(result.totalCostUsd, 0.55);
-  assert.deepEqual(result.rounds[0].tasks.map((t) => t.costUsd), [null, 0.4]);
+  assert.equal(result.status, "awaiting_budget");
+  assert.equal(runs.length, 1);
+  assert.deepEqual(result.rounds[0].tasks.map(t => t.status), ["submitted", "queued"]);
+  assert.ok(!result.rounds[0].tasks[1].startedAt);
+  assert.equal(requests.at(-1).body.busy, false);
 });
 
 test("a rejected claim owner stops without trying to replace server state with failed", async () => {
@@ -463,9 +533,8 @@ test("a rejected claim owner stops without trying to replace server state with f
   assert.deepEqual(runs, []);
 });
 
-test("a cancellation received by heartbeat stops new calls while the current request settles", async () => {
+test("a cancellation received by heartbeat stops new processes but records the active process's final bill", async () => {
   let coding = false;
-  let denied = false;
   const { runner, runs } = jobHost({
     intercept({ path, body }) {
       if (coding && path.endsWith("/heartbeat") && body.activeEvalId) {
@@ -474,16 +543,12 @@ test("a cancellation received by heartbeat stops new calls while the current req
     },
     async run({ options }) {
       coding = true;
-      const quote = { inputUsd: 0.1, outputUsd: 0.1 };
-      const settle = options.billingGuard(quote);
       await runner.sendHeartbeat();
-      try { options.billingGuard(quote); } catch { denied = true; }
-      settle(0.13);
+      options.onInferenceCost(0.13);
       return { cost: { source: "header", totalUsd: 0.13 } };
     }
   });
   const result = await runner.pollOnce();
-  assert.equal(denied, true);
   assert.equal(result.status, "cancelled");
   assert.equal(result.totalCostUsd, 0.13);
   assert.equal(runs.length, 1);

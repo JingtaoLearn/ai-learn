@@ -1,6 +1,6 @@
 # Feng-Learn Remote Compute Worker
 
-Stateless Node 24 pull worker for offloading heavy Tank Arena tournaments when `feng-learn` is online.
+Stateless Node 22+ pull worker (Node 24 recommended) for offloading heavy Tank Arena tournaments when `feng-learn` is online.
 
 ## Behavior
 
@@ -9,6 +9,7 @@ Stateless Node 24 pull worker for offloading heavy Tank Arena tournaments when `
   - If `feng-learn` has sent a heartbeat within the last 35 seconds, `ailearn` routes the tournament to `feng-learn` (`computeTarget: "feng-learn"`).
   - If `feng-learn` is powered off or goes offline mid-tournament, `ailearn` automatically runs or resumes the remaining unplayed matches locally without losing already-saved matches.
   - A heartbeat confirms presence, not progress. An expired progress deadline also triggers local fallback.
+  - On shutdown the worker reports in-flight matches and returns the remaining games to the server.
 
 Leave `LOCAL_TOURNAMENT_CONCURRENCY` empty for automatic scheduling. Set it on the server to override the number of local slots; `WORKER_CONCURRENCY` is the corresponding worker setting.
 

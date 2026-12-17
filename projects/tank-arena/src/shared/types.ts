@@ -504,6 +504,7 @@ export interface EvalCompetitorSpec {
 export type EvalRunStatus =
   | "queued"
   | "running"
+  | "awaiting_budget"
   | "completed"
   | "failed"
   | "cancelled";
@@ -539,7 +540,7 @@ export interface EvalCompetitorRoundState {
 
 export interface EvalRoundSummary {
   round: number;
-  status: "pending" | "coding" | "tournament" | "completed" | "failed" | "cancelled";
+  status: "pending" | "coding" | "awaiting_budget" | "tournament" | "completed" | "failed" | "cancelled";
   tournamentId: string | null;
   tournamentName: string | null;
   startedAt: string | null;

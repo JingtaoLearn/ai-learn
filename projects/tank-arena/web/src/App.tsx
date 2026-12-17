@@ -390,7 +390,6 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
 
         {route.tab === "submit" && (
           <SubmitTab
-            key={route.strategyId}
             isCurrent={isCurrent}
             variant={variant}
             spec={spec}

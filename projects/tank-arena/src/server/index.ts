@@ -23,7 +23,7 @@ import {
   isValidEnvId,
   parseGameVariant
 } from "../shared/variants.js";
-import { isEvalModelCompatible, maxEvalCompetitors, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
+import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -1046,9 +1046,30 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
-    if (experiment.status === "queued" || experiment.status === "running") {
+    if (["queued", "running", "awaiting_budget"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
+    return { ok: true, experiment };
+  });
+
+  app.post<{
+    Params: { token: string; envId: string };
+    Body: { additionalUsd: number; expectedBudgetUsd: number };
+  }>("/api/console/:token/env/:envId/resume", async (req, reply) => {
+    if (evalConsoleToken && !verifyConsoleToken(req.params.token)) {
+      return reply.code(404).send({ error: "Not found." });
+    }
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const exp = db.getEvalExperimentByEnv(envId);
+    if (!exp) return reply.code(404).send({ error: "No experiment found." });
+    if (exp.status !== "awaiting_budget" || req.body?.expectedBudgetUsd !== exp.maxTotalCostUsd) {
+      return reply.code(409).send({ error: "Budget or experiment status changed. Refresh before resuming." });
+    }
+    const { nextThreshold, issue } = evalTopUp(exp.maxTotalCostUsd, exp.totalCostUsd, req.body.additionalUsd);
+    if (issue) return reply.code(400).send({ error: issue });
+    const experiment = db.resumeEvalExperiment(exp, nextThreshold);
+    if (!experiment) return reply.code(409).send({ error: "This experiment is no longer waiting for a budget." });
     return { ok: true, experiment };
   });
 
@@ -1111,7 +1132,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
     const incoming = req.body.experiment;
     if (incoming.id !== existing.id || incoming.envId !== existing.envId ||
-        incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId) {
+        incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId ||
+        incoming.maxTotalCostUsd !== existing.maxTotalCostUsd) {
       return reply.code(409).send({ error: "Experiment does not match the current claim." });
     }
     if (existing.status === "cancelled" || existing.status === "failed") {
@@ -1252,7 +1274,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
-    if (experiment.status === "queued" || experiment.status === "running") {
+    if (["queued", "running", "awaiting_budget"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };
@@ -1324,7 +1346,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { workerId?: string; errorMessage?: string };
   }>("/api/compute/jobs/:id/complete", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
-    const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage, req.body?.workerId);
+    const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.trim() : "";
+    if (!workerId) return reply.code(400).send({ error: "workerId is required to complete a job." });
+    const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage, workerId);
     if (!tournament) return reply.code(404).send({ error: "Tournament not found." });
     return { ok: true, tournament };
   });

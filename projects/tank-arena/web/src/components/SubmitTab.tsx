@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type {
   GameVariant,
   PromptRecord,
@@ -87,56 +87,68 @@ export const SubmitTab: React.FC<Props> = ({
   const [editModel, setEditModel] = useState("");
   const [editDesc, setEditDesc] = useState("");
 
-  useEffect(() => {
-    if (spec && !initialStrategyId) {
-      setCode(spec.starterTemplate);
-    }
-  }, [spec?.gameVariant, spec?.starterTemplate, initialStrategyId]);
+  // popstate may render before the submit/delete state updates have committed.
+  const carryDraftTo = useRef<string | null>(null);
+  const [draftId, setDraftId] = useState<string | null>(null);
+  const targetId = initialStrategyId ?? "";
+  const switching = draftId !== targetId;
+  const selected = strategies.find((s) => s.id === targetId);
+  const hiddenSource = spec?.blindMode && selected && !selected.isBuiltin;
+  const canRun = !busy && !switching && !!code.trim();
 
   useEffect(() => {
-    if (!initialStrategyId || strategies.length === 0) return;
+    if (!spec || !isCurrent()) return;
+    if (carryDraftTo.current === targetId) {
+      setDraftId(targetId);
+      return;
+    }
+    carryDraftTo.current = null;
+    if (!switching) return;
     let cancelled = false;
-    const applyLoaded = (found: StrategyRecord) => {
-      if (cancelled || !isCurrent() || found.gameVariant !== variant) return;
-      setName(found.name);
-      setModel(found.model);
-      setAuthor(found.author);
-      setAgentHarness(found.agentHarness);
-      setPromptVersion(found.promptVersion === "builtin" ? "manual" : found.promptVersion);
-      setParentStrategyId(found.parentStrategyId || "");
-      setBasedOnTournamentId(found.basedOnTournamentId || "");
-      setIterationNotes(found.iterationNotes || "");
-      setDescription(found.description);
-      setCode(found.code);
-      setReport(found.validation);
-      setStatusMsg({
+    const applyLoaded = (found?: StrategyRecord) => {
+      if (cancelled || !isCurrent()) return;
+      if (found && (found.id !== targetId || found.gameVariant !== variant)) return;
+      setDraftId(targetId);
+      setName(found?.name ?? "");
+      setModel(found?.model ?? "human");
+      setAuthor(found?.author ?? "");
+      setAgentHarness(found?.agentHarness ?? "web-ui");
+      setPromptVersion(found && !found.isBuiltin ? found.promptVersion : "manual");
+      setParentStrategyId(found?.parentStrategyId || "");
+      setBasedOnTournamentId(found?.basedOnTournamentId || "");
+      setIterationNotes(found?.iterationNotes || "");
+      setDescription(found?.description ?? "");
+      setCode(!targetId ? spec.starterTemplate : hiddenSource ? "" : found?.code ?? "");
+      setReport(hiddenSource ? null : found?.validation ?? null);
+      setSparring(null);
+      setAnalysis(null);
+      setBuilderStrategyId("");
+      setBuilderTournamentId(undefined);
+      setStatusMsg(found ? {
         kind: "info",
         text: `Loaded ${found.name} R${found.iterationRound} (${found.version}) · model=${found.model} · prompt=${found.promptVersion}`
-      });
+      } : targetId ? { kind: "err", text: "Strategy not found in this game." } : null);
     };
 
-    const cached = strategies.find((s) => s.id === initialStrategyId);
-    if (!cached) return;
-    if (cached.code) {
-      applyLoaded(cached);
+    if (!selected || hiddenSource || selected.code) {
+      applyLoaded(selected);
     } else {
       api
-        .getStrategy(initialStrategyId, true)
+        .getStrategy(targetId, true, spec.envId)
         .then((res) => applyLoaded(res.strategy))
-        .catch(() => {
-          if (cached) applyLoaded(cached);
-        });
+        .catch(() => applyLoaded(selected));
     }
     return () => {
       cancelled = true;
     };
-  }, [initialStrategyId, strategies, variant, isCurrent]);
+  }, [targetId, switching, selected, hiddenSource, spec, variant, isCurrent]);
 
   const handleValidateOnly = async () => {
     setBusy("validate");
     setStatusMsg(null);
     try {
       const res = await api.validateStrategy(code, variant);
+      if (!isCurrent()) return;
       setReport(res.report);
       setStatusMsg({
         kind: res.report.valid ? "ok" : "err",
@@ -145,7 +157,7 @@ export const SubmitTab: React.FC<Props> = ({
           : "Validation failed. Review the diagnostics on the right."
       });
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(false);
     }
@@ -156,6 +168,7 @@ export const SubmitTab: React.FC<Props> = ({
     setStatusMsg(null);
     try {
       const res = await api.runSparring({ gameVariant: variant, code, seeds: [101, 202], swapSeats: true });
+      if (!isCurrent()) return;
       setReport(res.report.validation);
       setSparring(res.report);
       setStatusMsg({
@@ -163,6 +176,7 @@ export const SubmitTab: React.FC<Props> = ({
         text: `Sparring complete (${res.report.totalGames} ephemeral games, not saved to leaderboard): Win Rate ${res.report.winRate}%, Self-Kills ${res.report.selfKills}, Ricochet Kills ${res.report.ricochetKills}.`
       });
     } catch (err) {
+      if (!isCurrent()) return;
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
       if (e.payload?.report) setReport(e.payload.report);
       setStatusMsg({ kind: "err", text: e.payload?.error || e.message });
@@ -197,6 +211,7 @@ export const SubmitTab: React.FC<Props> = ({
         code
       });
       if (!isCurrent()) return;
+      carryDraftTo.current = res.strategy.id;
       setReport(res.report);
       setStatusMsg({
         kind: "ok",
@@ -207,6 +222,7 @@ export const SubmitTab: React.FC<Props> = ({
       onStrategiesChanged();
       navigateTo(gamePath(variant, `submit?strategy=${res.strategy.id}`));
     } catch (err) {
+      if (!isCurrent()) return;
       const e = err as Error & { payload?: { report?: ValidationReport; error?: string } };
       if (e.payload?.report) setReport(e.payload.report);
       setStatusMsg({ kind: "err", text: e.payload?.error || e.message });
@@ -219,10 +235,11 @@ export const SubmitTab: React.FC<Props> = ({
     if (!isCurrent() || !spec?.activePromptVersion || !spec.bootstrapPrompt.trim()) return;
     try {
       await navigator.clipboard.writeText(spec.bootstrapPrompt);
+      if (!isCurrent()) return;
       setCopiedKey("boot");
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 1 prompt." });
+      if (isCurrent()) setStatusMsg({ kind: "info", text: "Visit /prompts to view and copy the Round 1 prompt." });
     }
   };
 
@@ -241,6 +258,7 @@ export const SubmitTab: React.FC<Props> = ({
     if (!builderPrompt || !isCurrent()) return;
     try {
       await navigator.clipboard.writeText(builderPrompt);
+      if (!isCurrent()) return;
       setCopiedKey("builder-r2");
       setStatusMsg({
         kind: "ok",
@@ -252,7 +270,7 @@ export const SubmitTab: React.FC<Props> = ({
       });
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Clipboard unavailable; copy the preview text manually." });
+      if (isCurrent()) setStatusMsg({ kind: "info", text: "Clipboard unavailable; copy the preview text manually." });
     }
   };
 
@@ -263,11 +281,12 @@ export const SubmitTab: React.FC<Props> = ({
         model: editModel.trim(),
         description: editDesc.trim()
       });
+      if (!isCurrent()) return;
       setEditingId(null);
       setStatusMsg({ kind: "ok", text: "Updated strategy metadata (code & version preserved)." });
       onStrategiesChanged();
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -280,7 +299,7 @@ export const SubmitTab: React.FC<Props> = ({
       setAnalysis(res.analysis);
       window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(false);
     }
@@ -293,6 +312,7 @@ export const SubmitTab: React.FC<Props> = ({
     if (!text || !spec?.activeIteratePromptVersion || !isCurrent()) return;
     try {
       await navigator.clipboard.writeText(text);
+      if (!isCurrent()) return;
       setCopiedKey(`iter-${s.id}`);
       setStatusMsg({
         kind: "ok",
@@ -304,7 +324,7 @@ export const SubmitTab: React.FC<Props> = ({
       });
       window.setTimeout(() => setCopiedKey(null), 2000);
     } catch {
-      setStatusMsg({ kind: "info", text: "Visit /prompts to copy the iteration prompt." });
+      if (isCurrent()) setStatusMsg({ kind: "info", text: "Visit /prompts to copy the iteration prompt." });
     }
   };
 
@@ -313,10 +333,11 @@ export const SubmitTab: React.FC<Props> = ({
       await api.deleteStrategy(id);
       if (!isCurrent()) return;
       setStatusMsg({ kind: "info", text: `Deleted custom strategy ${label}.` });
+      if (id === initialStrategyId) carryDraftTo.current = "";
       onStrategiesChanged();
       if (id === initialStrategyId) navigateTo(gamePath(variant, "submit"));
     } catch (err) {
-      setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
+      if (isCurrent()) setStatusMsg({ kind: "err", text: err instanceof Error ? err.message : String(err) });
     }
   };
 
@@ -415,7 +436,12 @@ export const SubmitTab: React.FC<Props> = ({
             </div>
           )}
 
-          {statusMsg && (
+          {hiddenSource && (switching || !code.trim()) && (
+            <div className="alert alert-info">
+              Source code is hidden in blind mode. Paste your own code or load the template to continue.
+            </div>
+          )}
+          {!switching && statusMsg && (
             <div
               className={`alert ${
                 statusMsg.kind === "ok"
@@ -536,19 +562,20 @@ export const SubmitTab: React.FC<Props> = ({
             <textarea
               className="code-editor"
               spellCheck={false}
-              value={code}
+              disabled={switching}
+              value={switching ? "" : code}
               onChange={(e) => setCode(e.target.value)}
             />
           </div>
 
           <div className="row">
-            <button className="btn btn-secondary" disabled={Boolean(busy)} onClick={handleValidateOnly}>
+            <button className="btn btn-secondary" disabled={!canRun} onClick={handleValidateOnly}>
               {busy === "validate" ? "Validating..." : "Validate Code"}
             </button>
-            <button className="btn" disabled={Boolean(busy)} onClick={handleSparring}>
+            <button className="btn" disabled={!canRun} onClick={handleSparring}>
               {busy === "sparring" ? "Sparring vs Built-ins..." : "Run Sparring Benchmark"}
             </button>
-            <button className="btn btn-primary" disabled={Boolean(busy)} onClick={handleSubmit}>
+            <button className="btn btn-primary" disabled={!canRun} onClick={handleSubmit}>
               {busy === "submit" ? "Submitting..." : "Validate & Submit Strategy"}
             </button>
           </div>

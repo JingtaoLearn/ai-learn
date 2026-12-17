@@ -7,7 +7,7 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { evalRoundMatches, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
+import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
 import { envGamePath, navigateTo } from "../router";
@@ -95,9 +95,70 @@ function getRememberedConsoleToken(): string {
   }
 }
 
-function displayCost(exp: EvalExperimentRecord): string {
-  return `$${exp.totalCostUsd.toFixed(3)}${exp.costIncomplete ? " + unknown" : ""}`;
+const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
+
+function statusLabel(status: string): string {
+  return status === "awaiting_budget" ? "Paused: awaiting budget" : status;
 }
+
+type EvalAction = "cancel" | { additionalUsd: number };
+
+export const EvalBudget: React.FC<{
+  experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete">;
+  amount: string;
+  onAmountChange: (amount: string) => void;
+  onAction?: (action: EvalAction) => void;
+  pending: boolean;
+}> = ({ experiment, amount, onAmountChange, onAction, pending }) => {
+  const { maxTotalCostUsd, totalCostUsd, costIncomplete } = experiment;
+  const paused = experiment.status === "awaiting_budget";
+  const overage = Math.max(0, totalCostUsd - maxTotalCostUsd);
+  if (!paused && !costIncomplete && !overage) return null;
+
+  const additionalUsd = Number(amount);
+  const { maximum, nextThreshold, issue } = evalTopUp(maxTotalCostUsd, totalCostUsd, additionalUsd);
+
+  return (
+    <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
+      {costIncomplete && <div>Some costs are unknown. Only the known subtotal counts toward the start threshold.</div>}
+      {(paused || overage > 0) && (
+        <div>
+          <strong>Overage: {usd.format(overage)}</strong> · Running AI tasks finish even if they exceed the threshold.
+        </div>
+      )}
+      {paused && <div>Only queued AI tasks resume. Completed work is kept and the runner has been released.</div>}
+      {paused && onAction && (
+        <>
+          <div className="row" style={{ marginTop: 8 }}>
+            <label htmlFor="eval-additional">Additional budget (USD)</label>
+            <input
+              id="eval-additional"
+              style={{ width: 115 }}
+              type="number"
+              min={0.01}
+              max={maximum}
+              step="any"
+              value={amount}
+              disabled={pending}
+              onChange={(e) => onAmountChange(e.target.value)}
+            />
+            <button
+              className="btn btn-primary btn-sm"
+              disabled={pending || !!issue}
+              onClick={() => onAction({ additionalUsd })}
+            >
+              Add budget &amp; resume
+            </button>
+            <button className="btn btn-sm btn-danger" disabled={pending} onClick={() => onAction("cancel")}>
+              Cancel
+            </button>
+          </div>
+          <small aria-live="polite">{issue ?? `New start threshold: ${usd.format(nextThreshold)}`}</small>
+        </>
+      )}
+    </div>
+  );
+};
 
 export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVariantInferred, isCurrent }) => {
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
@@ -129,8 +190,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [loadingExp, setLoadingExp] = useState(false);
   const [expError, setExpError] = useState<string | null>(null);
-  const [cancelError, setCancelError] = useState<string | null>(null);
-  const [cancelling, setCancelling] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionPending, setActionPending] = useState(false);
+  const [additionalBudget, setAdditionalBudget] = useState("");
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
@@ -168,11 +230,12 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
           setServerExperiments(res.experiments || []);
         } else {
           const res = await api.getEvalRunnerStatus(ac.signal);
-          if (!ac.signal.aborted && isCurrent()) setRunnerStatus(res);
+          if (ac.signal.aborted || !isCurrent()) return;
+          setRunnerError(null);
+          setRunnerStatus(res);
         }
       } catch (err) {
         if (ac.signal.aborted || !isCurrent()) return;
-        setRunnerStatus(null);
         const status = (err as { status?: number })?.status;
         if (consoleToken && (status === 401 || status === 403 || status === 404)) {
           setConsoleDenied(true);
@@ -199,7 +262,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
       setStrategies([]);
       return;
     }
-    if (cancelling) return;
+    if (actionPending) return;
     const ac = new AbortController();
     let pending = false;
     setLoadingExp(true);
@@ -213,6 +276,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
         .then((res) => {
           if (ac.signal.aborted || !isCurrent()) return;
           setExperiment(res.experiment);
+          if (res.experiment.status !== "awaiting_budget") setAdditionalBudget("");
           onVariantInferred?.(res.experiment.gameVariant);
           setTournaments(res.tournaments);
           setStrategies(res.strategies);
@@ -241,7 +305,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
       ac.abort();
       window.clearInterval(timer);
     };
-  }, [envId, isPrivateEnv, onVariantInferred, isCurrent, cancelling]);
+  }, [envId, isPrivateEnv, onVariantInferred, isCurrent, actionPending]);
 
   const runner = runnerStatus?.online ? runnerStatus.runner : null;
   const modelsFor = (cli: EvalCli) => runner?.clis.includes(cli)
@@ -250,10 +314,11 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
   const activeClis = CLI_OPTIONS.filter((cli) => modelsFor(cli).length > 0);
   const limit = maxEvalCompetitors(totalRounds);
   const maxCostUsd = Number(costInput);
-  const launchIssue = !runnerStatus?.online ? "The host runner must be online."
+  const runnerReady = runnerStatus?.online && !runnerError;
+  const launchIssue = !runnerReady ? "The host runner must be online."
     : activeClis.length === 0 ? "The runner has no compatible models available."
     : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
-    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Cost cap must be between $1 and $100."
+    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Start threshold must be between $1 and $100."
     : !Number.isInteger(timeoutSec) || timeoutSec < 180 || timeoutSec > 2400 ? "Timeout must be 180–2400 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
     : null;
@@ -318,24 +383,28 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
     }
   };
 
-  const handleCancel = async () => {
-    if (!experiment || !rememberedConsoleToken || cancelling || !isCurrent()) return;
-    setCancelling(true);
-    setCancelError(null);
+  const handleAction = async (action: EvalAction) => {
+    if (!experiment || !rememberedConsoleToken || actionPending || !isCurrent()) return;
+    setActionPending(true);
+    setActionError(null);
     try {
-      const res = await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId);
-      if (isCurrent()) setExperiment(res.experiment);
+      const res = action === "cancel"
+        ? await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId)
+        : await api.resumeConsoleExperiment(rememberedConsoleToken, experiment, action.additionalUsd);
+      if (!isCurrent()) return;
+      setExperiment(res.experiment);
+      setAdditionalBudget("");
     } catch (err) {
-      if (isCurrent()) setCancelError(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
+      if (isCurrent()) setActionError(`${action === "cancel" ? "Cancel" : "Resume"} failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setCancelling(false);
+      setActionPending(false);
     }
   };
 
   const handleCopyEnvLink = async () => {
     if (!experiment) return;
     try {
-      await navigator.clipboard.writeText(`${window.location.origin}${envGamePath(experiment.envId, variant, "eval")}`);
+      await navigator.clipboard.writeText(`${window.location.origin}${envGamePath(experiment.envId, experiment.gameVariant, "eval")}`);
       setCopiedUrl(true);
       window.setTimeout(() => setCopiedUrl(false), 1800);
     } catch {
@@ -388,7 +457,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
           <div className="card-title" style={{ marginBottom: 10 }}>
             <div className="row" style={{ gap: 8, minWidth: 0 }}>
               <span className="name-wrap" style={{ fontSize: 17 }}>{experiment.name}</span>
-              <span className={`badge ${statusBadge} mono`}>{experiment.status.toUpperCase()}</span>
+              <span className={`badge ${statusBadge} mono`}>{statusLabel(experiment.status).toUpperCase()}</span>
               <span className="badge badge-blue mono">
                 Round {experiment.currentRound}/{experiment.totalRounds}
               </span>
@@ -427,7 +496,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
               </a>
               {rememberedConsoleToken &&
                 (experiment.status === "queued" || experiment.status === "running") && (
-                  <button className="btn btn-sm btn-danger" disabled={cancelling} onClick={handleCancel}>
+                  <button className="btn btn-sm btn-danger" disabled={actionPending} onClick={() => handleAction("cancel")}>
                     Cancel
                   </button>
                 )}
@@ -440,8 +509,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
               <div className="metric-lbl">Game Variant</div>
             </div>
             <div className="metric-box">
-              <div className="metric-val">{displayCost(experiment)}</div>
-              <div className="metric-lbl">{experiment.costIncomplete ? "Known subtotal" : "Cost"} / ${experiment.maxTotalCostUsd} Cap</div>
+              <div className="metric-val">{usd.format(experiment.totalCostUsd)}</div>
+              <div className="metric-lbl">
+                {experiment.costIncomplete ? "Known subtotal" : "Spent"} / {usd.format(experiment.maxTotalCostUsd)} start threshold
+              </div>
             </div>
             <div className="metric-box">
               <div className="metric-val">{experiment.competitors.length}</div>
@@ -453,20 +524,28 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
             </div>
           </div>
 
+          <EvalBudget
+            experiment={experiment}
+            amount={additionalBudget}
+            onAmountChange={setAdditionalBudget}
+            onAction={rememberedConsoleToken ? handleAction : undefined}
+            pending={actionPending}
+          />
           <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
             <strong>Isolated Blind Environment</strong> ·{" "}
             <code className="mono">{experiment.envId.slice(0, 12)}…{experiment.envId.slice(-6)}</code> ·
             Competitor source code hidden by API; R2+ uses raw map + <code>actionTape</code> + black-box sparring.
           </div>
 
-          {cancelError && <div className="alert alert-err" role="alert">{cancelError}</div>}
+          {actionError && <div className="alert alert-err" role="alert">{actionError}</div>}
           {expError && <div className="alert alert-err" role="alert">{expError}</div>}
           {experiment.errorMessage && (
             <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
               {experiment.errorMessage}
             </div>
           )}
-          {!runnerStatus?.online && (experiment.status === "queued" || experiment.status === "running") && (
+          {runnerError && <div className="alert alert-info">{runnerError}</div>}
+          {!runnerError && runnerStatus && !runnerStatus.online && (experiment.status === "queued" || experiment.status === "running") && (
             <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
               Host Eval Runner offline — waiting for <code>ailearn</code> runner heartbeat.
             </div>
@@ -492,7 +571,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
                             : "badge-amber"
                     } mono`}
                   >
-                    {r.status.toUpperCase()}
+                    {statusLabel(r.status).toUpperCase()}
                   </span>
                 </div>
                 {tour ? (
@@ -732,8 +811,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
               Zero-passcode 64-hex capability console · Bookmark this page for desktop &amp; mobile
             </div>
           </div>
-          <span className={`badge ${runnerStatus?.online ? "badge-green" : "badge-red"} mono`}>
-            {runnerStatus?.online
+          <span className={`badge ${runnerError ? "badge-amber" : runnerStatus?.online ? "badge-green" : "badge-red"} mono`}>
+            {runnerError
+              ? `Runner status stale${runnerStatus?.runner ? ` · ${runnerStatus.runner.hostname}` : ""}`
+              : runnerStatus?.online
               ? `Runner Online · ${runnerStatus.runner?.hostname}${runnerStatus.runner?.busy ? " (BUSY)" : " (IDLE)"}`
               : "Host Eval Runner Offline"}
           </span>
@@ -789,7 +870,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
             <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>
               {[2, 3, 5, 8].map((n) => (
                 <option key={n} value={n}>
-                  {n} Seeds ({estimate(n)})
+                  {n} Seeds
                 </option>
               ))}
             </select>
@@ -815,8 +896,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
             />
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Cost Cap (USD)</label>
+            <label htmlFor="eval-threshold">Start threshold (USD)</label>
             <input
+              id="eval-threshold"
               type="number"
               min={1}
               max={100}
@@ -826,6 +908,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
             />
           </div>
         </div>
+        <small>
+          Only known costs count toward starting new AI tasks. Running AI tasks finish and can exceed the threshold.
+        </small>
 
         <div className="field" style={{ marginTop: 14 }}>
           <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
@@ -869,7 +954,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
                       disabled={!cliModels.length}
                       onChange={(e) => updateCompetitor(idx, { model: e.target.value })}
                     >
-                      {!cliModels.includes(c.model) && <option value="" disabled>Choose a compatible model</option>}
+                      {!cliModels.includes(c.model) && <option value="" disabled>{c.model} (unavailable)</option>}
                       {cliModels.map((m) => (
                         <option key={m} value={m}>
                           {m}
@@ -909,7 +994,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
           </div>
         </div>
 
-        {runnerStatus?.online && launchIssue && <div className="alert alert-err">{launchIssue}</div>}
+        {runnerReady && launchIssue && <div className="alert alert-err">{launchIssue}</div>}
         <button
           className="btn btn-primary eval-launch-btn"
           disabled={submitting || Boolean(launchIssue)}
@@ -917,7 +1002,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
         >
           {submitting
             ? "Creating Isolated 64-Hex Environment..."
-            : !runnerStatus?.online
+            : !runnerReady
               ? "Waiting for Host Eval Runner..."
               : `Launch ${totalRounds}-Round Experiment (${competitors.length} Competitors)`}
         </button>
@@ -954,10 +1039,13 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
                   <div className="matchup-stack" style={{ flex: 1 }}>
                     <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
                       <strong className="name-wrap">{exp.name}</strong>
-                      <span className={`badge ${badge} mono`}>{exp.status}</span>
+                      <span className={`badge ${badge} mono`}>{statusLabel(exp.status)}</span>
                     </div>
                     <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
-                      {exp.gameVariant} · R{exp.currentRound}/{exp.totalRounds} · {exp.competitors.length} bots · {displayCost(exp)}
+                      {exp.gameVariant} · R{exp.currentRound}/{exp.totalRounds} · {exp.competitors.length} bots ·{" "}
+                      {exp.costIncomplete ? "Known subtotal" : "Spent"} {usd.format(exp.totalCostUsd)}
+                      {exp.costIncomplete && " + unknown"}
+                      {exp.totalCostUsd > exp.maxTotalCostUsd && ` · Overage: ${usd.format(exp.totalCostUsd - exp.maxTotalCostUsd)}`}
                     </div>
                   </div>
                 </div>

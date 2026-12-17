@@ -50,7 +50,7 @@ function ownsRemoteJob(t: TournamentSummary, rt: JobRuntimeState, workerId?: str
     !rt.localRunning &&
     rt.claimedBy !== null &&
     rt.claimedBy === t.workerId &&
-    (workerId === undefined || rt.claimedBy === workerId)
+    rt.claimedBy === workerId
   );
 }
 

@@ -805,6 +805,11 @@ export class ArenaDatabase {
       WHERE t.env_id = ? AND t.status IN ('queued', 'running') AND seat.value = ? LIMIT 1
     `).get(rec.envId, id);
     if (pending) return { deleted: false, reason: "This strategy is entered in an active tournament." };
+    const experiment = this.getEvalExperimentByEnv(rec.envId);
+    if (experiment && ["queued", "running", "awaiting_budget"].includes(experiment.status) &&
+        experiment.rounds.some(round => round.tasks.some(task => task.strategyId === id))) {
+      return { deleted: false, reason: "This strategy is needed by an active experiment." };
+    }
     this.db.prepare("DELETE FROM strategies WHERE id = ?").run(id);
     return { deleted: true };
   }
@@ -1228,6 +1233,25 @@ export class ArenaDatabase {
       RETURNING state_json
     `).get(claimKey, now, runnerId, now);
     return row ? JSON.parse(String(row.state_json)) : null;
+  }
+
+  resumeEvalExperiment(exp: EvalExperimentRecord, newBudget: number): EvalExperimentRecord | null {
+    const now = new Date().toISOString();
+    const resumed: EvalExperimentRecord = {
+      ...exp,
+      maxTotalCostUsd: newBudget,
+      status: "queued",
+      runnerId: null,
+      updatedAt: now,
+      rounds: exp.rounds.map(round => round.status === "awaiting_budget" ? { ...round, status: "pending" } : round)
+    };
+    // An old tab or a retried click cannot add the same money twice.
+    const result = this.db.prepare(`
+      UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,
+        config_json = json_set(config_json, '$.maxTotalCostUsd', ?)
+      WHERE id = ? AND status = 'awaiting_budget' AND json_extract(state_json, '$.maxTotalCostUsd') = ?
+    `).run(JSON.stringify(resumed), now, newBudget, exp.id, exp.maxTotalCostUsd);
+    return result.changes ? resumed : null;
   }
 
   cancelEvalExperiment(exp: EvalExperimentRecord): void {

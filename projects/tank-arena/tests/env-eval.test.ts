@@ -200,10 +200,11 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(cancelRes.json().experiment.status).toBe("cancelled");
   });
 
-  it("finishes two metered rounds exactly once across a lost claim and tournament response", async () => {
+  it("resumes only unstarted work across a budget pause, lost claim and lost tournament response", async () => {
     const arena = await createServer(":memory:");
     const workspaceRoot = mkdtempSync(join(tmpdir(), "arena-rounds-"));
     const dropped = new Set<string>();
+    const launches: string[] = [];
     const runner = new Runner({
       workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost",
       sleep: () => new Promise(resolve => setTimeout(resolve, 50)),
@@ -220,15 +221,15 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         SUPPORTED_CLIS: ["pi"],
         listModels: async () => ["A", "B"].map(id => ({ id, clis: ["pi"] })),
         runDoctor: async () => ({ images: { pi: { present: true } } }),
-        async runSandbox({ workspace, model, tags, billingGuard }) {
+        async runSandbox({ workspace, model, tags, onInferenceCost }) {
+          launches.push(`${tags[2]} ${model}`);
           const path = join(workspace, "strategy.js");
           if (tags.includes("round:2") && !readFileSync(path, "utf8").includes(`round:1 ${model}`)) {
             throw new Error("Missing canonical parent");
           }
-          const settle = billingGuard({ inputUsd: 0.05, outputUsd: 0.10 });
-          settle(0.10);
+          onInferenceCost(0.40);
           writeFileSync(path, `// ${tags[2]} ${model}\nfunction decide() {return {drive:0,turn:0,fire:false}}`);
-          return { exitCode: 0, cost: { source: "header", totalUsd: 0.10 } };
+          return { exitCode: 0, cost: { source: "header", totalUsd: 0.40 } };
         }
       }
     });
@@ -237,14 +238,31 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const { experiment } = (await arena.inject({
         method: "POST", url: "/api/eval/experiments",
         payload: {
-          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 2, maxTotalCostUsd: 1,
+          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }]
         }
       })).json();
+      const paused = await runner.pollOnce();
+      expect(paused).toMatchObject({ status: "awaiting_budget", currentRound: 2, totalCostUsd: 1.2 });
+      expect(paused.rounds[1].tasks.map(t => t.status), paused.rounds[1].tasks[0].error).toEqual(["submitted", "queued"]);
+      expect(await runner.pollOnce()).toBeNull();
+      const remove = await arena.inject({
+        method: "DELETE", url: `/api/env/${experiment.envId}/strategies/${paused.rounds[1].tasks[0].strategyId}`
+      });
+      expect(remove.json().error).toContain("active experiment");
+      const resume = (amount: number) => arena.inject({
+        method: "POST", url: `/api/console/${"a".repeat(64)}/env/${experiment.envId}/resume`,
+        payload: { additionalUsd: amount, expectedBudgetUsd: 1 }
+      });
+      expect((await resume(0.2)).statusCode).toBe(400);
+      expect((await resume(101)).statusCode).toBe(400);
+      expect((await resume(1)).json().experiment).toMatchObject({ maxTotalCostUsd: 2, status: "queued" });
+      expect((await resume(1)).statusCode).toBe(409);
       await runner.pollOnce();
       const view = (await arena.inject(`/api/env/${experiment.envId}/eval`)).json();
+      expect(launches).toEqual(["round:1 A", "round:1 B", "round:2 A", "round:2 B"]);
       expect(dropped.size).toBe(2);
-      expect(view.experiment).toMatchObject({ status: "completed", totalCostUsd: 0.4 });
+      expect(view.experiment).toMatchObject({ status: "completed", totalCostUsd: 1.6 });
       expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 3]);
       const [initial, child] = view.experiment.rounds;
       expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
@@ -277,6 +295,30 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(report.json().experiment).toMatchObject({
       status: "cancelled", totalCostUsd: 0.5, errorMessage: "Cancelled by user."
     });
+  });
+
+  it("keeps a paused experiment out of the queue until the operator explicitly ends or funds it", async () => {
+    const portal = `/api/console/${"a".repeat(64)}`;
+    const { experiment } = (await app.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { maxTotalCostUsd: 1, competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
+    })).json();
+    const claim = () => app.inject({
+      method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "budget-test" }
+    });
+    const state = (await claim()).json().experiment;
+    state.status = state.rounds[0].status = "awaiting_budget";
+    state.totalCostUsd = 1.1;
+    await app.inject({ method: "POST", url: `/api/eval/runner/${state.id}/state`, payload: { experiment: state } });
+    expect((await claim()).json().experiment).toBeNull();
+    const path = `${portal}/env/${experiment.envId}`;
+    const ended = (await app.inject({ method: "POST", url: `${path}/cancel` })).json().experiment;
+    expect(ended).toMatchObject({ status: "cancelled", totalCostUsd: 1.1 });
+    expect(ended.rounds[0].tasks.every(t => t.status === "cancelled")).toBe(true);
+    const staleClick = await app.inject({
+      method: "POST", url: `${path}/resume`, payload: { additionalUsd: 1, expectedBudgetUsd: 1 }
+    });
+    expect(staleClick.statusCode).toBe(409);
   });
 
   it("records a late provider bill after lease expiry without reviving the experiment", async () => {

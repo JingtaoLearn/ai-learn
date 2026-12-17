@@ -381,8 +381,9 @@ export const TournamentTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {activeTour && (
+      {targetId && (
         <div className="grid-main">
+          {!activeTour ? <div className="card">Loading tournament details…</div> : (
           <div className="card">
             <div className="card-title">
               <span>{activeTour.name} — Bradley-Terry Standings</span>
@@ -571,12 +572,13 @@ export const TournamentTab: React.FC<Props> = ({
               </div>
             )}
           </div>
+          )}
 
           <div className="card">
             <div className="card-title">
               <span>Tournament Matches &amp; History</span>
             </div>
-            {activeMatches.length > 0 && (
+            {activeTour && activeMatches.length > 0 && (
               <div style={{ marginBottom: 14 }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
                   Click any match to open 2D Replay ({activeMatches.length})

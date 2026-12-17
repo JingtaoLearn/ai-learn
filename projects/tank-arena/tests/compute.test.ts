@@ -66,6 +66,7 @@ describe("Tournament execution and recovery", () => {
     coordinator.claimRemoteJob(heartbeat.workerId);
     const late = await report(0, 101);
     coordinator.completeRemoteJob(id, undefined, "other-worker");
+    coordinator.completeRemoteJob(id, "no claimant");
     expect(db.getTournament(id)).toMatchObject({ status: "running", workerId: heartbeat.workerId });
 
     const resumed = coordinator.completeRemoteJob(id, undefined, heartbeat.workerId);
@@ -205,6 +206,34 @@ describe("Tournament execution and recovery", () => {
 
     await worker.pollAndExecuteOnce();
     expect(events).toEqual(["match", "match", "complete: Write failed"]);
+  });
+
+  it("drains the current match on stop without dispatching the remaining games", async () => {
+    start();
+    const { id } = coordinator.enqueueTournament(tournament("stop-remote", [101, 202]));
+    const worker = new RemoteComputeWorker({ serverUrl: "memory://arena", workerId: heartbeat.workerId, concurrency: 1 });
+    const reports: number[] = [];
+    let remoteMatchId: string | undefined;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/claim")) return Response.json(coordinator.claimRemoteJob(heartbeat.workerId));
+      const body = JSON.parse(String(init?.body));
+      if (String(url).endsWith("/match")) {
+        worker.stop();
+        reports.push(body.planIndex);
+        const result = coordinator.recordRemoteMatch(id, body);
+        remoteMatchId = db.getTournament(id)?.matchIds[0];
+        return Response.json(result);
+      }
+      return Response.json(coordinator.completeRemoteJob(id, body.errorMessage, body.workerId));
+    });
+    await worker.pollAndExecuteOnce();
+    expect(reports).toEqual([0]);
+    expect(await worker.pollAndExecuteOnce()).toBe(false);
+    expect(remoteMatchId).toBeTruthy();
+    await vi.waitFor(() => expect(db.getTournament(id)).toMatchObject({
+      status: "completed", completedMatches: 2, computeTarget: "local"
+    }), { timeout: 10_000 });
+    expect(db.listMatchesByTournament(id)).toMatchObject([{ id: remoteMatchId, seed: 101 }, { seed: 202 }]);
   });
 
   it("reports an incomplete FFA roster instead of submitting a reduced game from the worker", async () => {

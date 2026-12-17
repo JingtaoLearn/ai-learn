@@ -79,21 +79,6 @@ export function lookupModelPricing(pricingMap, ...candidates) {
   return null;
 }
 
-// Estimate text input at one token per wire byte, at the highest input rate.
-// Tool framing, prior server-side context and provider routing can change actual
-// usage. A null output estimate means no declared limit, not zero output.
-export function quoteInference(pricing, body, bytes) {
-  if (!pricing || toFiniteNumber(pricing.inputCostPerToken) === null || toFiniteNumber(pricing.outputCostPerToken) === null) {
-    return null;
-  }
-  const inputRate = Math.max(pricing.inputCostPerToken, pricing.cacheReadCostPerToken ?? 0, pricing.cacheWriteCostPerToken ?? 0);
-  const maxTokens = body.max_output_tokens ?? body.max_completion_tokens ?? body.max_tokens ?? pricing.maxOutputTokens;
-  return {
-    inputUsd: bytes * inputRate,
-    outputUsd: maxTokens > 0 ? maxTokens * (body.n ?? 1) * pricing.outputCostPerToken : null,
-  };
-}
-
 /**
  * Compute USD breakdown for a normalized token usage record.
  */

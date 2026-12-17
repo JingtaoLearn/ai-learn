@@ -2,6 +2,16 @@ import type { EvalCli } from "./types.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 8;
 
+// The $100 limit is for fresh spend, not for covering an overrun already incurred.
+export function evalTopUp(threshold: number, spent: number, additional: number) {
+  const maximum = Number((Math.max(0, spent - threshold) + 100).toFixed(8));
+  const nextThreshold = Number.isFinite(additional) ? Number((threshold + additional).toFixed(8)) : threshold;
+  const issue = !Number.isFinite(additional) || additional < 0.01 || additional > maximum
+    ? `Add $0.01 to $${maximum}.`
+    : nextThreshold <= spent ? "The new threshold must exceed known spending." : null;
+  return { maximum, nextThreshold, issue };
+}
+
 // R2+ includes the previous champion as a separate reference entry.
 export function maxEvalCompetitors(rounds: number): number {
   return MAX_TOURNAMENT_STRATEGIES - (rounds > 1 ? 1 : 0);
