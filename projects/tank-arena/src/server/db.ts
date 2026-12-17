@@ -22,6 +22,7 @@ import { ENV_ID_PUBLIC, normalizeEnvId } from "../shared/variants.js";
 import { BUILTIN_STRATEGIES } from "../builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../builtins/tacticalStrategies.js";
 import {
+  buildHeadlessPromptContent,
   DEFAULT_ITERATE_PROMPT_CHANGELOG,
   DEFAULT_ITERATE_PROMPT_CONTENT,
   DEFAULT_ITERATE_PROMPT_TITLE,
@@ -358,37 +359,41 @@ export class ArenaDatabase {
         .run(cleanEnv, ver, variant, kind, title, changelog, content, hashCode(content), new Date().toISOString());
     };
 
+    const isHeadlessEnv = cleanEnv !== ENV_ID_PUBLIC;
+    const adaptContent = (raw: string) => (isHeadlessEnv ? buildHeadlessPromptContent(raw) : raw);
+    const adaptTitle = (raw: string) => (isHeadlessEnv ? `${raw} [Headless Auto Eval]` : raw);
+
     seedOne(
       "classic",
       "initial",
       DEFAULT_PROMPT_VERSION,
-      DEFAULT_PROMPT_TITLE,
+      adaptTitle(DEFAULT_PROMPT_TITLE),
       DEFAULT_PROMPT_CHANGELOG,
-      DEFAULT_PROMPT_CONTENT
+      adaptContent(DEFAULT_PROMPT_CONTENT)
     );
     seedOne(
       "classic",
       "iterate",
       DEFAULT_ITERATE_PROMPT_VERSION,
-      DEFAULT_ITERATE_PROMPT_TITLE,
+      adaptTitle(DEFAULT_ITERATE_PROMPT_TITLE),
       DEFAULT_ITERATE_PROMPT_CHANGELOG,
-      DEFAULT_ITERATE_PROMPT_CONTENT
+      adaptContent(DEFAULT_ITERATE_PROMPT_CONTENT)
     );
     seedOne(
       "tactical-fog",
       "initial",
       DEFAULT_TACTICAL_PROMPT_VERSION,
-      DEFAULT_TACTICAL_PROMPT_TITLE,
+      adaptTitle(DEFAULT_TACTICAL_PROMPT_TITLE),
       DEFAULT_TACTICAL_PROMPT_CHANGELOG,
-      DEFAULT_TACTICAL_PROMPT_CONTENT
+      adaptContent(DEFAULT_TACTICAL_PROMPT_CONTENT)
     );
     seedOne(
       "tactical-fog",
       "iterate",
       DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION,
-      DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE,
+      adaptTitle(DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE),
       DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG,
-      DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT
+      adaptContent(DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT)
     );
   }
 

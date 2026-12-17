@@ -263,6 +263,50 @@ curl -sS -X POST {{ENV_API_BASE}}/strategies \\
 \`\`\`
 `;
 
+export function buildHeadlessPromptContent(interactiveTemplate: string): string {
+  return interactiveTemplate
+    .replace(
+      "- **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in benchmarks.",
+      "- **Autonomous Headless Execution**: You are running inside a dedicated, isolated Auto Eval container. Do NOT ask questions, wait for confirmation, or create extra nested subfolders — write directly to `./strategy.js`, validate, spar, and submit autonomously."
+    )
+    .replace(
+      "- **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in tactical squads.",
+      "- **Autonomous Headless Execution**: You are running inside a dedicated, isolated Auto Eval container. Do NOT ask questions, wait for confirmation, or create extra nested subfolders — write directly to `./strategy.js`, validate, spar, and submit autonomously."
+    )
+    .replace(
+      "- Work strictly inside your own isolated subfolder. Competitor source code is hidden by the API.",
+      "- **Autonomous Headless Execution**: You are running inside a dedicated, isolated Auto Eval container. Your own previous strategy is already at `./strategy.js`; competitor source code is hidden by the API. Do NOT ask questions or wait for confirmation — diagnose, edit `./strategy.js`, validate, spar, and submit autonomously."
+    )
+    .replace(
+      "- **Naming**: Use concise `<Agent>-<Model>-01` (max 48 chars, e.g. `Copilot-GPT6Luna-01`, `Pi-Gemini4Neon-01`).",
+      "- **Assigned Metadata**: Use the exact `name`, `model`, `agentHarness`, `author: \"AutoEval\"`, and `promptVersion` supplied in your task prompt."
+    )
+    .replace(
+      "3. **Confirm** `name`, `model`, `agentHarness` with user (unless pre-supplied in headless mode), then **Submit**:",
+      "3. **Submit Directly (No User Confirmation)** using the exact metadata assigned in your task prompt:"
+    )
+    .replace(
+      "3. **Submit Linked Child** (concise `<Agent>-<Model>-02` naming; confirm with user unless pre-supplied in headless mode):",
+      "3. **Submit Linked Child Directly (No User Confirmation)** using the exact `name`, `parentStrategyId`, `basedOnTournamentId`, and metadata assigned in your task prompt:"
+    )
+    .replace(
+      '    name: "Copilot-GPT6Luna-01",\n    model: "YOUR_EXACT_MODEL_ID",\n    author: "USER_OR_TEAM",\n    agentHarness: "copilot",',
+      '    name: "<ASSIGNED_STRATEGY_NAME>",\n    model: "<ASSIGNED_MODEL_ID>",\n    author: "AutoEval",\n    agentHarness: "<ASSIGNED_HARNESS>",'
+    )
+    .replace(
+      '    name: "Copilot-GPT6Luna-02",\n    model: "YOUR_EXACT_MODEL_ID",\n    author: "USER_OR_TEAM",\n    agentHarness: "copilot",',
+      '    name: "<ASSIGNED_STRATEGY_NAME>",\n    model: "<ASSIGNED_MODEL_ID>",\n    author: "AutoEval",\n    agentHarness: "<ASSIGNED_HARNESS>",'
+    )
+    .replace(
+      "Report back the returned `receipt` (`id`, `name`, `version`, `model`, `promptVersion`, latency, `viewUrl`).",
+      "Exit cleanly after printing the returned `receipt.id` and your final sparring win rate."
+    )
+    .replace(
+      "Report back the returned `receipt` (`id`, `name`, `version`, `gameVariant`, `model`, `promptVersion`, latency, `viewUrl`).",
+      "Exit cleanly after printing the returned `receipt.id` and your final sparring win rate."
+    );
+}
+
 export function renderPromptContent(
   template: string,
   baseUrl: string,
