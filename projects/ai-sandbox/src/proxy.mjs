@@ -311,16 +311,29 @@ export async function startLlmProxy({
     pendingBills.set(done.promise, interrupt);
     return {
       interrupt,
-      observe(upstream) {
+      observe(upstream, client) {
         response = upstream;
         tap = createResponseTelemetryTap({
           pathname: usagePath,
           contentType: String(response.headers['content-type'] || ''),
           requireCompleteUsage: true,
         });
-        response.on('data', (chunk) => tap.push(chunk));
+        // A CLI can close after the terminal SSE event but before HTTP EOF.
+        // If usage has not arrived yet, keep draining instead of losing the bill.
+        const finishDisconnected = () => {
+          if (!client.writableFinished && tap.hasFinalUsage && !response.readableEnded) {
+            finish(false);
+            response.destroy();
+          }
+        };
+        client.once('close', finishDisconnected);
+        response.on('data', (chunk) => {
+          tap.push(chunk);
+          if (client.destroyed) finishDisconnected();
+        });
         response.once('end', () => finish(false));
         response.once('error', interrupt);
+        response.once('close', () => finish(!response.readableEnded && !tap.hasFinalUsage));
       },
     };
   }
@@ -565,7 +578,8 @@ export async function startLlmProxy({
         upstreamUrl,
         { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
         (upstreamRes) => {
-          meter.observe(upstreamRes);
+          meter.observe(upstreamRes, res);
+          upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
 
           upstreamRes.on('error', () => {
@@ -579,10 +593,12 @@ export async function startLlmProxy({
             const errChunks = [];
             upstreamRes.on('data', (c) => errChunks.push(c));
             upstreamRes.on('end', () => {
-              const rawErr = redactSecret(Buffer.concat(errChunks).toString('utf8'), litellmApiKey);
-              sendJson(res, status, {
-                error: { code: status, message: rawErr, status: 'INTERNAL' },
-              });
+              if (!res.destroyed && !res.headersSent) {
+                const rawErr = redactSecret(Buffer.concat(errChunks).toString('utf8'), litellmApiKey);
+                sendJson(res, status, {
+                  error: { code: status, message: rawErr, status: 'INTERNAL' },
+                });
+              }
               resolve();
             });
             return;
@@ -598,7 +614,7 @@ export async function startLlmProxy({
             upstreamRes.on('data', (chunk) => {
               if (res.destroyed) return;
               const translated = translator.push(chunk);
-              if (translated) res.write(translated);
+              if (translated && !res.writableEnded) res.write(translated);
             });
 
             upstreamRes.on('end', () => {
@@ -768,7 +784,8 @@ export async function startLlmProxy({
         upstreamUrl,
         { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
         (upstreamRes) => {
-          meter?.observe(upstreamRes);
+          meter?.observe(upstreamRes, res);
+          upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
 
           const resHeaders = {};

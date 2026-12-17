@@ -95,6 +95,14 @@ function createFakeLiteLLM() {
             },
           })}\n\n`
         );
+        if (parsed.input === 'hold_open_after_completed') {
+          // Simulate LiteLLM 1.114+ keeping SSE stream open briefly after response.completed
+          const timer = setTimeout(() => {
+            if (!res.writableEnded) res.end();
+          }, 5000);
+          req.on('close', () => clearTimeout(timer));
+          return;
+        }
         res.end();
         return;
       }
@@ -319,5 +327,56 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     const sent = JSON.parse(upstream.received[0].body);
     assert.equal(sent.reasoning_effort, 'xhigh');
     assert.deepEqual(sent.allowed_openai_params, ['reasoning_effort']);
+  });
+
+  it('records streaming SSE tokens and cost even when client disconnects right after response.completed', async () => {
+    const beforeCount = proxy.getMetrics().requests.length;
+    const beforeErrors = proxy.getMetrics().upstreamErrors;
+
+    await new Promise((resolve, reject) => {
+      const u = new URL(`${proxy.listenUrl}/v1/responses`);
+      const payload = JSON.stringify({
+        model: 'gpt-6.1-sol',
+        stream: true,
+        reasoning: { effort: 'low' },
+        input: 'hold_open_after_completed',
+      });
+      const req = http.request(
+        u,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${proxy.sessionToken}`,
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+          },
+        },
+        (res) => {
+          let buf = '';
+          res.on('data', (chunk) => {
+            buf += chunk.toString('utf8');
+            if (buf.includes('response.completed')) {
+              // Immediately drop TCP socket like Codex CLI without waiting for upstream EOF
+              req.destroy();
+              setTimeout(resolve, 60);
+            }
+          });
+        }
+      );
+      req.on('error', (err) => {
+        if (err.code !== 'ECONNRESET') reject(err);
+      });
+      req.end(payload);
+    });
+
+    const m = proxy.getMetrics();
+    assert.equal(m.requests.length, beforeCount + 1);
+    assert.equal(m.upstreamErrors, beforeErrors);
+    const trace = m.requests[m.requests.length - 1];
+    assert.equal(trace.usage.inputTokens, 1000);
+    assert.equal(trace.usage.cacheReadTokens, 800);
+    assert.equal(trace.usage.outputTokens, 100);
+    assert.equal(trace.costSource, 'litellm_model_info');
+    assert.ok(Math.abs(trace.costUsd - 0.00148) < 1e-9);
   });
 });

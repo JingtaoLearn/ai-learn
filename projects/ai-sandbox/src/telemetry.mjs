@@ -210,6 +210,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
   let sawAnthropicUsage = false;
   let hasInput = false;
   let hasOutput = false;
+  let hasFinalUsage = false;
   const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 
   function inspectOpenAIUsage(raw) {
@@ -233,6 +234,9 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
       }
       if (ev.response.usage) {
         inspectOpenAIUsage(ev.response.usage);
+        if (ev.type === 'response.completed' || ev.type === 'response.incomplete') {
+          hasFinalUsage = hasInput && hasOutput;
+        }
       }
     }
 
@@ -242,6 +246,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
     }
     if (!isAnthropic && !isGemini && ev.usage) {
       inspectOpenAIUsage(ev.usage);
+      if (ev.choices?.length === 0) hasFinalUsage = hasInput && hasOutput;
     }
 
     // 2b. Google Gemini native response / SSE chunk
@@ -323,6 +328,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
   }
 
   return {
+    get hasFinalUsage() { return hasFinalUsage; },
     push(chunk) {
       if (!chunk || chunk.length === 0) return;
       if (isSse) {
