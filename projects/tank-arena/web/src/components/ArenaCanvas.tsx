@@ -114,8 +114,9 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
   };
 
   useEffect(() => {
+    if (fullscreenOpen) return;
     paintCanvas(canvasRef.current);
-  }, [replay, floatFrame, showTrails]);
+  }, [replay, floatFrame, showTrails, fullscreenOpen]);
 
   useEffect(() => {
     if (!fullscreenOpen) return;

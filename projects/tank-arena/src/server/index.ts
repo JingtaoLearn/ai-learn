@@ -655,6 +655,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.patch(`${prefix}/strategies/:id`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
+      if (db.isBlindEnvironment(envId) && !verifyEvalTriggerAuth(req)) {
+        return reply.code(403).send({ error: "Modifying strategies in a blind environment requires admin/console auth." });
+      }
       const id = (req.params as { id: string }).id;
       const body = (req.body || {}) as {
         name?: string;
@@ -675,6 +678,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.delete(`${prefix}/strategies/:id`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
+      if (db.isBlindEnvironment(envId) && !verifyEvalTriggerAuth(req)) {
+        return reply.code(403).send({ error: "Deleting strategies in a blind environment requires admin/console auth." });
+      }
       const id = (req.params as { id: string }).id;
       const res = db.deleteStrategy(id, envId);
       if (!res.deleted) {
@@ -1036,6 +1042,19 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { ok: true };
   });
 
+  app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const recovered = db.recoverInterruptedEvalExperiments(0);
+    return { ok: true, recovered };
+  });
+
+  app.get<{ Params: { id: string } }>("/api/eval/runner/strategies/:id/code", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const strat = db.getStrategy(req.params.id);
+    if (!strat) return reply.code(404).send({ error: "Strategy not found." });
+    return { id: strat.id, code: strat.code };
+  });
+
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
@@ -1100,6 +1119,17 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const c = rawCompetitors[i];
       if (!c || !validClis.has(c.cli) || !c.model || !c.model.trim()) continue;
       const model = c.model.trim();
+      const lowerModel = model.toLowerCase();
+      if (c.cli === "antigravity" && !lowerModel.includes("gemini")) {
+        return reply.code(400).send({
+          error: `Harness 'antigravity' only supports Gemini models (got '${model}').`
+        });
+      }
+      if (c.cli === "codex" && lowerModel.endsWith("-chat")) {
+        return reply.code(400).send({
+          error: `Harness 'codex' requires a Responses-API model and does not support '${model}'.`
+        });
+      }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
       let key = baseKey;

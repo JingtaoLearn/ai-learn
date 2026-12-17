@@ -198,10 +198,11 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
     ctx.restore();
   };
 
-  // Paint main inline canvas
+  // Paint main inline canvas (pause while fullscreen modal covers it to save mobile GPU)
   useEffect(() => {
+    if (fullscreenOpen) return;
     paintCanvas(mainCanvasRef.current, viewMode, false);
-  }, [replay, floatFrame, viewMode, showVisionOverlay]);
+  }, [replay, floatFrame, viewMode, showVisionOverlay, fullscreenOpen]);
 
   // Paint all 3 synchronized panes when Fullscreen Multi-View War Room is open!
   useEffect(() => {

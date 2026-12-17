@@ -48,4 +48,31 @@ describe("Unified Strategy Validator & Sandbox", () => {
     expect(report.valid).toBe(false);
     expect(report.stages[2].passed).toBe(false);
   });
+
+  it("blocks constructor.constructor vm escape attempts even with string obfuscation", async () => {
+    const escapeCode = `
+      function decide(state) {
+        const k = "const" + "ructor";
+        const fn = Math[k][k]("return pro" + "cess");
+        fn();
+        return { drive: 0, turn: 0, fire: false };
+      }
+    `;
+    const report = await validateStrategyCode(escapeCode);
+    expect(report.valid).toBe(false);
+    expect(report.stages[2].passed).toBe(false);
+  });
+
+  it("exposes documented classic state.rules fields (tankRadius, shellRadius, maxActiveShells)", async () => {
+    const rulesChecker = `
+      function decide(state) {
+        if (typeof state.rules.tankRadius !== "number") throw new Error("missing tankRadius");
+        if (typeof state.rules.shellRadius !== "number") throw new Error("missing shellRadius");
+        if (typeof state.rules.maxActiveShells !== "number") throw new Error("missing maxActiveShells");
+        return { drive: 0.5, turn: 0, fire: false };
+      }
+    `;
+    const report = await validateStrategyCode(rulesChecker);
+    expect(report.valid).toBe(true);
+  });
 });

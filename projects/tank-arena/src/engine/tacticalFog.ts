@@ -821,10 +821,11 @@ export class TacticalFogSimulation {
       tank.x += tank.vx * dt;
       tank.y += tank.vy * dt;
 
-      // Stationary ammo depot resupply (moving cancels reload immediately!)
+      // Stationary ammo depot resupply (moving OR attempting to fire cancels reload immediately!)
       const inDepot = this.arena.depots.some((d) => Math.hypot(tank.x - d.x, tank.y - d.y) <= d.radius);
       const moved = Math.abs(drive) >= 0.05 || Math.hypot(tank.x - prevX, tank.y - prevY) >= 0.5;
-      if (inDepot && !moved && tank.ammo < tank.maxAmmo) {
+      const attemptingFire = Boolean(act?.fire);
+      if (inDepot && !moved && !attemptingFire && tank.ammo < tank.maxAmmo) {
         tank.reloadTicks++;
         if (tank.reloadTicks >= reloadReqTicks) {
           tank.reloadTicks = 0;
@@ -905,10 +906,11 @@ export class TacticalFogSimulation {
                   y: Number(cy.toFixed(1))
                 });
 
-                // Acoustic ping if ram occurs in fog
-                const enemyTeamForA = 1 - a.team;
-                if (!this.canTeamSeePoint(enemyTeamForA, cx, cy)) {
-                  this.emitPing(cx, cy, enemyTeamForA, "ram");
+                // Acoustic ping for EVERY team that cannot see the collision point (symmetric!)
+                for (const listenerTeam of [0, 1] as const) {
+                  if (!this.canTeamSeePoint(listenerTeam, cx, cy)) {
+                    this.emitPing(cx, cy, listenerTeam, "ram");
+                  }
                 }
 
                 const friendlyRam = a.team === b.team;

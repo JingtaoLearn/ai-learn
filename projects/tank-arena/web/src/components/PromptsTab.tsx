@@ -8,6 +8,7 @@ import type {
 } from "../../../src/shared/types";
 import { api } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
+import { parseRoute } from "../router";
 
 interface Props {
   variant: GameVariant;
@@ -238,7 +239,7 @@ export const PromptsTab: React.FC<Props> = ({
             {selectedIterStrategy && (
               <a
                 className="btn btn-sm"
-                href={`/api/strategies/${encodeURIComponent(selectedIterStrategy.id)}/analysis${iterTournamentId ? `?tournamentId=${encodeURIComponent(iterTournamentId)}` : ""}`}
+                href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/strategies/${encodeURIComponent(selectedIterStrategy.id)}/analysis${iterTournamentId ? `?tournamentId=${encodeURIComponent(iterTournamentId)}` : ""}`}
                 target="_blank"
                 rel="noreferrer"
               >
@@ -364,7 +365,7 @@ export const PromptsTab: React.FC<Props> = ({
                   </button>
                   <a
                     className="btn btn-sm"
-                    href={`/api/prompts/${encodeURIComponent(p.version)}?format=text`}
+                    href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/prompts/${encodeURIComponent(p.version)}?format=text`}
                     target="_blank"
                     rel="noreferrer"
                   >

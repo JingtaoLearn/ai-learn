@@ -219,14 +219,20 @@ export class TankSimulation {
         walls: this.arena.walls.map((w) => ({ ...w }))
       },
       rules: {
+        dt: this.rules.dt,
+        maxTicks: this.rules.maxTicks,
+        tankRadius: this.rules.tankRadius,
         tankSpeed: this.rules.tankSpeed,
         reverseScale: this.rules.reverseScale,
         turnSpeed: this.rules.turnSpeed,
+        shellRadius: this.rules.shellRadius,
         shellSpeed: this.rules.shellSpeed,
         maxBounces: this.rules.maxBounces,
         shellTtl: this.rules.shellTtl,
         fireCooldown: this.rules.fireCooldown,
-        selfDamageGrace: this.rules.selfDamageGrace
+        maxActiveShells: this.rules.maxActiveShells,
+        selfDamageGrace: this.rules.selfDamageGrace,
+        wallThickness: this.rules.wallThickness
       }
     };
   }

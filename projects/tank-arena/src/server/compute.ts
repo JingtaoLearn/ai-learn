@@ -138,26 +138,24 @@ export class TournamentCoordinator {
    * stale jobs never stay spinning indefinitely after container restarts.
    */
   recoverInterruptedJobs(): void {
-    const recent = this.db.listTournaments(50);
-    for (const t of recent) {
-      if (t.status === "queued" || t.status === "running") {
-        const matches = this.db.listMatchesByTournament(t.id);
-        const strategies = t.strategyIds
-          .map((id) => this.db.getStrategy(id))
-          .filter((s): s is StrategyRecord => Boolean(s));
-        const { standings, matrix } = computeRatings(strategies, matches);
-        const completed = matches.length >= t.totalMatches && t.totalMatches > 0;
-        this.db.updateTournament({
-          ...t,
-          status: completed ? "completed" : "failed",
-          completedMatches: matches.length,
-          matchIds: matches.map((m) => m.id),
-          standings,
-          matrix,
-          errorMessage: completed ? null : "Interrupted by server restart before completion.",
-          updatedAt: new Date().toISOString()
-        });
-      }
+    const interrupted = this.db.listAllInterruptedTournaments(100);
+    for (const t of interrupted) {
+      const matches = this.db.listMatchesByTournament(t.id, t.envId);
+      const strategies = t.strategyIds
+        .map((id) => this.db.getStrategy(id, t.envId))
+        .filter((s): s is StrategyRecord => Boolean(s));
+      const { standings, matrix } = computeRatings(strategies, matches);
+      const completed = matches.length >= t.totalMatches && t.totalMatches > 0;
+      this.db.updateTournament({
+        ...t,
+        status: completed ? "completed" : "failed",
+        completedMatches: matches.length,
+        matchIds: matches.map((m) => m.id),
+        standings,
+        matrix,
+        errorMessage: completed ? null : "Interrupted by server restart before completion.",
+        updatedAt: new Date().toISOString()
+      });
     }
   }
 

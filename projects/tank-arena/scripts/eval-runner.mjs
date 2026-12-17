@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,16 +54,32 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function apiJson(urlPath, init = {}) {
+async function apiJson(urlPath, init = {}, maxAttempts = 4) {
   const headers = { ...(init.headers || {}) };
   if (WORKER_TOKEN) headers.Authorization = `Bearer ${WORKER_TOKEN}`;
   if (init.body !== undefined) headers["Content-Type"] = "application/json";
-  const res = await fetch(`${SERVER_URL}${urlPath}`, { ...init, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `HTTP ${res.status} on ${urlPath}`);
+
+  let lastErr;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const res = await fetch(`${SERVER_URL}${urlPath}`, { ...init, headers });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) return data;
+      const retryable = res.status === 502 || res.status === 503 || res.status === 504 || res.status === 429;
+      const err = new Error(data.error || `HTTP ${res.status} on ${urlPath}`);
+      if (!retryable || attempt === maxAttempts) throw err;
+      lastErr = err;
+    } catch (err) {
+      if (attempt === maxAttempts) throw err;
+      lastErr = err;
+    }
+    await sleep(Math.min(8000, 600 * Math.pow(2, attempt - 1)));
   }
-  return data;
+  throw lastErr;
+}
+
+function sha256Text(text) {
+  return crypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
 async function loadSandboxModule() {
@@ -233,10 +250,14 @@ async function executeExperiment(exp, sandboxMod) {
 
       const workDir = path.join(expRoot, `round-${round}`, task.competitorKey);
       fs.mkdirSync(workDir, { recursive: true });
+      let parentCodeHash = null;
       if (round > 1 && prevInfo?.codePath && fs.existsSync(prevInfo.codePath)) {
-        fs.copyFileSync(prevInfo.codePath, path.join(workDir, "strategy.js"));
+        const prevSrc = fs.readFileSync(prevInfo.codePath, "utf8");
+        fs.writeFileSync(path.join(workDir, "strategy.js"), prevSrc, "utf8");
+        parentCodeHash = sha256Text(prevSrc);
       }
       const summaryOut = path.join(workDir, "sandbox-summary.json");
+      const logOutPath = path.join(workDir, "agent.log");
 
       const beforeList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
       const beforeIds = new Set(beforeList.strategies.map((s) => s.id));
@@ -267,9 +288,17 @@ async function executeExperiment(exp, sandboxMod) {
           tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
           summaryOut,
           timeoutSec: exp.timeoutSec,
+          captureOutput: true,
           quiet: true,
           prompt: promptText
         });
+        if (runResult && (runResult.stdout || runResult.stderr)) {
+          fs.writeFileSync(
+            logOutPath,
+            `=== exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`,
+            "utf8"
+          );
+        }
       } catch (err) {
         task.error = err instanceof Error ? err.message : String(err);
       }
@@ -301,40 +330,46 @@ async function executeExperiment(exp, sandboxMod) {
         }
       }
 
-      // Verify if the agent submitted its strategy to this env; if it wrote strategy.js (in root or subfolder)
-      // but forgot to POST, auto-submit as fallback!
+      // Strictly match newly submitted strategy by exact assigned strategyName to avoid cross-competitor races!
       const afterList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
       const newlySubmitted = afterList.strategies.find(
         (s) => !beforeIds.has(s.id) && s.name.toLowerCase() === task.strategyName.toLowerCase()
-      ) || afterList.strategies.find(
-        (s) => !beforeIds.has(s.id) && s.model.toLowerCase() === task.model.toLowerCase() && s.agentHarness === task.cli
       );
 
       let finalStrategyId = newlySubmitted?.id || null;
       const localCodePath = findWorkspaceStrategyFile(workDir);
 
+      // Safe fallback submit: only submit if file exists AND (in R2+) was genuinely modified from parent!
       if (!finalStrategyId && localCodePath && fs.existsSync(localCodePath)) {
         const localCode = fs.readFileSync(localCodePath, "utf8");
-        try {
-          const sub = await apiJson(`${envApi}/strategies`, {
-            method: "POST",
-            body: JSON.stringify({
-              gameVariant: exp.gameVariant,
-              name: task.strategyName,
-              model: task.model,
-              author: "AutoEval",
-              agentHarness: task.cli,
-              promptVersion,
-              parentStrategyId: task.parentStrategyId || undefined,
-              basedOnTournamentId: prevTournament?.id || undefined,
-              iterationNotes: round > 1 ? `Round ${round} automated iteration` : "",
-              description: `AutoEval R${round} (${task.cli} / ${task.model})`,
-              code: localCode
-            })
-          });
-          finalStrategyId = sub.strategy?.id || null;
-        } catch (subErr) {
-          task.error = `Fallback submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`;
+        const localHash = sha256Text(localCode);
+        const unchangedFromParent = round > 1 && parentCodeHash && localHash === parentCodeHash;
+        if (unchangedFromParent) {
+          task.error = runResult?.timedOut
+            ? `Timed out after ${exp.timeoutSec}s without modifying strategy.js.`
+            : "Agent exited without modifying parent strategy.js.";
+        } else {
+          try {
+            const sub = await apiJson(`${envApi}/strategies`, {
+              method: "POST",
+              body: JSON.stringify({
+                gameVariant: exp.gameVariant,
+                name: task.strategyName,
+                model: task.model,
+                author: "AutoEval",
+                agentHarness: task.cli,
+                promptVersion,
+                parentStrategyId: task.parentStrategyId || undefined,
+                basedOnTournamentId: prevTournament?.id || undefined,
+                iterationNotes: round > 1 ? `Round ${round} automated iteration` : "",
+                description: `AutoEval R${round} (${task.cli} / ${task.model})`,
+                code: localCode
+              })
+            });
+            finalStrategyId = sub.strategy?.id || null;
+          } catch (subErr) {
+            task.error = `Fallback submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`;
+          }
         }
       }
 
@@ -342,11 +377,18 @@ async function executeExperiment(exp, sandboxMod) {
         task.strategyId = finalStrategyId;
         task.status = "submitted";
         task.error = null;
-        task.summary = `Submitted ${task.strategyName} (${finalStrategyId})`;
-        // Ensure a canonical ./strategy.js exists for Round 2+ seeding even if the agent worked in a subfolder
+        task.summary = `Submitted ${task.strategyName} (${finalStrategyId})${runResult?.timedOut ? " [after timeout fallback]" : ""}`;
+        // Ensure canonical ./strategy.js exists for Round 2+ seeding (even if agent POSTed directly without leaving ./strategy.js)
         const canonicalCodePath = path.join(workDir, "strategy.js");
         if (localCodePath && localCodePath !== canonicalCodePath && fs.existsSync(localCodePath)) {
           fs.copyFileSync(localCodePath, canonicalCodePath);
+        } else if (!fs.existsSync(canonicalCodePath)) {
+          try {
+            const fetched = await apiJson(`/api/eval/runner/strategies/${finalStrategyId}/code`);
+            if (fetched?.code) fs.writeFileSync(canonicalCodePath, fetched.code, "utf8");
+          } catch {
+            // ignore
+          }
         }
         const savedCodePath = fs.existsSync(canonicalCodePath) ? canonicalCodePath : localCodePath;
         latestByComp.set(task.competitorKey, { strategyId: finalStrategyId, codePath: savedCodePath });
@@ -485,6 +527,16 @@ async function main() {
   };
 
   await sendHeartbeat();
+  // Recover any stale 'running' eval experiments left over from a prior runner restart/crash
+  await apiJson("/api/eval/runner/recover", {
+    method: "POST",
+    body: JSON.stringify({ runnerId: RUNNER_ID })
+  })
+    .then((r) => {
+      if (r.recovered > 0) console.log(`[eval-runner:${RUNNER_ID}] Recovered ${r.recovered} interrupted experiment(s).`);
+    })
+    .catch(() => {});
+
   setInterval(sendHeartbeat, HEARTBEAT_MS);
   setInterval(refreshCapabilities, 300_000);
 
