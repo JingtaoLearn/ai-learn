@@ -11,6 +11,13 @@ import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors 
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
 import { envGamePath, navigateTo } from "../router";
+import {
+  getRememberedConsoleToken,
+  loadRecentLinks,
+  saveRecentLink,
+  saveRememberedConsoleToken,
+  type SavedEvalLink
+} from "../storage";
 
 interface Props {
   isCurrent: () => boolean;
@@ -18,16 +25,6 @@ interface Props {
   variant: GameVariant;
   consoleToken?: string;
   onVariantInferred?: (variant: GameVariant) => void;
-}
-
-const CONSOLE_TOKEN_STORAGE_KEY = "tank_arena_console_token";
-const RECENT_ENVS_KEY = "tank_arena_recent_eval_envs";
-
-interface SavedEvalLink {
-  envId: string;
-  name: string;
-  gameVariant: GameVariant;
-  createdAt: string;
 }
 
 const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity"];
@@ -66,34 +63,6 @@ const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompe
     ]
   }
 ];
-
-function loadRecentLinks(): SavedEvalLink[] {
-  try {
-    const raw = localStorage.getItem(RECENT_ENVS_KEY);
-    return raw ? (JSON.parse(raw) as SavedEvalLink[]) : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRecentLink(item: SavedEvalLink): SavedEvalLink[] {
-  const prev = loadRecentLinks().filter((x) => x.envId !== item.envId);
-  const next = [item, ...prev].slice(0, 16);
-  try {
-    localStorage.setItem(RECENT_ENVS_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
-  }
-  return next;
-}
-
-function getRememberedConsoleToken(): string {
-  try {
-    return localStorage.getItem(CONSOLE_TOKEN_STORAGE_KEY) || "";
-  } catch {
-    return "";
-  }
-}
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
 
@@ -177,7 +146,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
-  const [timeoutSec, setTimeoutSec] = useState(900);
+  const [timeoutSec, setTimeoutSec] = useState(0);
   const [costInput, setCostInput] = useState("20");
   const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(PRESET_MATRICES[0].competitors);
   const [submitting, setSubmitting] = useState(false);
@@ -203,14 +172,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
     }
   }, [variant, isConsoleMode]);
 
-  // Remember valid console token locally so user can cancel/return from /env/:envId/eval seamlessly
+  // Remember valid console token locally once verified by the server
   useEffect(() => {
     if (!consoleToken) return;
-    try {
-      localStorage.setItem(CONSOLE_TOKEN_STORAGE_KEY, consoleToken);
-    } catch {
-      // ignore
-    }
+    saveRememberedConsoleToken(consoleToken);
   }, [consoleToken]);
 
   // Poll runner status & server-side experiment list when inside Private Console (`/console/:token`)
@@ -319,7 +284,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
     : activeClis.length === 0 ? "The runner has no compatible models available."
     : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
     : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Start threshold must be between $1 and $100."
-    : !Number.isInteger(timeoutSec) || timeoutSec < 180 || timeoutSec > 2400 ? "Timeout must be 180–2400 seconds."
+    : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
+      ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
     : null;
 
@@ -886,14 +852,13 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Timeout / Run (s)</label>
-            <input
-              type="number"
-              min={180}
-              max={2400}
-              value={timeoutSec}
-              onChange={(e) => setTimeoutSec(Number(e.target.value))}
-            />
+            <label>Run Time Limit</label>
+            <select value={timeoutSec} onChange={(e) => setTimeoutSec(Number(e.target.value))}>
+              <option value={0}>No limit (let AI finish)</option>
+              <option value={900}>15 min</option>
+              <option value={1800}>30 min</option>
+              <option value={3600}>60 min</option>
+            </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="eval-threshold">Start threshold (USD)</label>

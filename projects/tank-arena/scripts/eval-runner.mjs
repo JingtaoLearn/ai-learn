@@ -151,7 +151,7 @@ function buildHeadlessPrompt({
     ``,
     `[Required Steps]`,
     `1. Use this assigned guide and promptVersion even if analysis links to a newer version: curl -fsS '${guideUrl}'`,
-    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays if available, otherwise use sparring to establish a baseline.`,
+    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays if available (tip: summarize large replay JSONs with a quick node script instead of printing raw JSON to stdout), otherwise use sparring to establish a baseline.`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
     `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}", opponentIds=${rivalIdsJson}, seeds=[101, 202, 303], swapSeats=true). Compare results against your parent and rivals and keep time for submission.`,
@@ -420,7 +420,13 @@ async function executeExperiment(exp, runner) {
       );
 
       let finalStrategyId = newlySubmitted?.id || null;
-      if (!finalStrategyId) {
+      const agentCrashed = Boolean(runResult && typeof runResult.exitCode === "number" && runResult.exitCode !== 0 && !runResult.timedOut);
+      if (!finalStrategyId && agentCrashed) {
+        const stderrHint = (runResult?.stderr || "").trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
+        task.error = stderrHint
+          ? `Agent crashed (exit=${runResult.exitCode}): ${stderrHint.slice(0, 220)}`
+          : `Agent crashed with exit code ${runResult.exitCode} without submitting a strategy.`;
+      } else if (!finalStrategyId) {
         try {
           const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
           if (localCode) {

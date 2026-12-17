@@ -1,7 +1,7 @@
 import type { GameVariant } from "../../src/shared/types";
 import { ENV_ID_PUBLIC, isGameVariant, isValidEnvId, parseGameVariant } from "../../src/shared/variants";
 
-export type TabKey = "arena" | "submit" | "tournament" | "leaderboard" | "prompts" | "eval";
+export type TabKey = "hub" | "arena" | "submit" | "tournament" | "leaderboard" | "prompts" | "eval";
 
 export interface AppRoute {
   envId: string;
@@ -16,6 +16,14 @@ export interface AppRoute {
   tournamentId?: string;
   promptVersion?: string;
   round?: "all" | "initial" | "iterated";
+}
+
+/**
+ * Builds a canonical Platform Hub URL: `/` for `public`, or `/env/:envId` for a specific environment.
+ */
+export function hubPath(envId?: string): string {
+  if (!envId || envId === ENV_ID_PUBLIC) return "/";
+  return `/env/${envId}`;
 }
 
 /**
@@ -40,6 +48,8 @@ export function gamePath(variant: GameVariant, subPath = "arena", envId?: string
 
 export function tabToSegment(tab: TabKey): string {
   switch (tab) {
+    case "hub":
+      return "";
     case "arena":
       return "arena";
     case "submit":
@@ -59,7 +69,18 @@ export function parseRoute(pathname: string, search: string): AppRoute {
   const clean = pathname.replace(/\/+$/, "") || "/";
   const params = new URLSearchParams(search);
 
-  // 0. Private 64-hex Auto Eval Management Console: /console/:token (optional /env/:envId)
+  // 0. Platform Hub (root `/` or bare `/env/:envId`) — select environment & game scope
+  if (clean === "/") {
+    return {
+      envId: ENV_ID_PUBLIC,
+      tab: "hub",
+      variant: parseGameVariant(params.get("variant")),
+      path: "/",
+      isLegacyPath: false
+    };
+  }
+
+  // 1. Private 64-hex Auto Eval Management Console: /console/:token
   const consoleMatch = clean.match(/^\/console\/([0-9a-f]{64})$/i);
   if (consoleMatch) {
     return {
@@ -72,7 +93,7 @@ export function parseRoute(pathname: string, search: string): AppRoute {
     };
   }
 
-  // 1. Canonical env-first URL: /env/:envId/eval OR /env/:envId/games/:variant/...
+  // 2. Canonical env-first URL: /env/:envId/eval OR /env/:envId/games/:variant/... OR /env/:envId
   const envEvalMatch = clean.match(/^\/env\/([^/]+)\/eval$/);
   if (envEvalMatch && isValidEnvId(envEvalMatch[1].toLowerCase())) {
     return {
@@ -97,10 +118,10 @@ export function parseRoute(pathname: string, search: string): AppRoute {
   if (envBareMatch && isValidEnvId(envBareMatch[1].toLowerCase())) {
     return {
       envId: envBareMatch[1].toLowerCase(),
-      tab: "arena",
-      variant: "tactical-fog",
+      tab: "hub",
+      variant: parseGameVariant(params.get("variant")),
       path: clean,
-      isLegacyPath: true
+      isLegacyPath: false
     };
   }
 

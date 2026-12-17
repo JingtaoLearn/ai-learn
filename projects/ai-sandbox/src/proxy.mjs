@@ -766,6 +766,21 @@ export async function startLlmProxy({
       if (mutated) {
         forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
       }
+    } else if (parsedUrl.pathname.endsWith('/responses') && parsedBody?.reasoning && typeof parsedBody.reasoning === 'object') {
+      const rawEff = parsedBody.reasoning.effort;
+      if (typeof rawEff === 'string' && rawEff.trim() && requestedModel.toLowerCase().includes('gemini-4')) {
+        const clamped = normalizeGeminiReasoningEffort(rawEff, requestedModel);
+        const patched = { ...parsedBody, reasoning: { ...parsedBody.reasoning } };
+        if (clamped && clamped !== rawEff) {
+          patched.reasoning.effort = clamped;
+          requestedEffort = clamped;
+          forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
+        } else if (!clamped) {
+          delete patched.reasoning.effort;
+          requestedEffort = null;
+          forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
+        }
+      }
     }
 
     const upstreamSearch = stripKeyQueryParam(parsedUrl.search);
@@ -934,6 +949,7 @@ export async function startLlmProxy({
     socketPath: socketPath || null,
     listenUrl,
     sessionToken,
+    pricingMap,
     getMetrics() {
       let costSource = 'no_inference';
       if (incompleteCost || pendingBills.size) costSource = 'unavailable';

@@ -1174,7 +1174,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
     const swapSeats = body.swapSeats !== false;
     const concurrency = Math.min(4, Math.max(1, Math.floor(Number(body.concurrency) || 2)));
-    const timeoutSec = Math.min(2400, Math.max(180, Math.floor(Number(body.timeoutSec) || 900)));
+    const rawTimeout = body.timeoutSec === undefined ? 0 : Number(body.timeoutSec);
+    const timeoutSec =
+      !Number.isFinite(rawTimeout) || rawTimeout <= 0
+        ? 0
+        : Math.min(7200, Math.max(180, Math.floor(rawTimeout)));
     const maxTotalCostUsd = body.maxTotalCostUsd === undefined ? 20 : body.maxTotalCostUsd;
     if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > 100) {
       return reply.code(400).send({ error: "Cost cap must be between $1 and $100." });

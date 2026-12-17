@@ -77,6 +77,20 @@ describe("Unified Strategy Validator & Sandbox", () => {
     expect(report.valid).toBe(true);
   });
 
+  it("allows heavy-thinking strategies (>25ms/tick) through validation in alignment with realistic thinking latency", async () => {
+    const heavy = `
+      function decide(state, memory) {
+        let s = 0;
+        for (let i = 0; i < 450000; i++) s += Math.sqrt(i + 1);
+        memory.s = s;
+        return { drive: 0.6, turn: 0.2, fire: true };
+      }
+    `;
+    const report = await validateStrategyCode(heavy);
+    expect(report.valid).toBe(true);
+    expect(report.stages.find((s) => s.stage === "latency_budget")?.passed).toBe(true);
+  });
+
   it("simulates realistic Option B thinking latency (inertial coasting) instead of instant 25ms DQ", () => {
     const heavyStrat = {
       id: "heavy-thinker",
