@@ -615,3 +615,36 @@ test("a cancellation received by heartbeat stops new processes but records the a
   assert.equal(result.totalCostUsd, 0.13);
   assert.equal(runs.length, 1);
 });
+
+test("retries once preserving workspace on transient upstream streaming crash and merges telemetry cost", async () => {
+  let attempts = 0;
+  const { runner, runs } = jobHost({
+    run({ name, submit, options }) {
+      attempts++;
+      if (name === "a-R1" && attempts === 1) {
+        options.onInferenceCost(0.25);
+        return {
+          exitCode: 1,
+          timedOut: false,
+          stderr: "messages_translation_error: An unexpected error occurred during streaming, retry your request.",
+          usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, reasoningTokens: 0 },
+          cost: { source: "litellm_model_info", totalUsd: 0.25 }
+        };
+      }
+      options.onInferenceCost(0.15);
+      submit(name, `recovered ${name}`);
+      return {
+        exitCode: 0,
+        timedOut: false,
+        usage: { inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, reasoningTokens: 0 },
+        cost: { source: "litellm_model_info", totalUsd: 0.15 }
+      };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.equal(runs.filter((r) => r.name === "a-R1").length, 2);
+  assert.equal(result.rounds[0].tasks[0].status, "submitted");
+  assert.equal(result.rounds[0].tasks[0].costUsd, 0.4);
+  assert.equal(result.rounds[0].tasks[0].inputTokens, 1500);
+});

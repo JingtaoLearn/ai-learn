@@ -2,25 +2,25 @@ import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import type { GameVariant, PromptKind } from "../shared/types.js";
 import { ENV_ID_PUBLIC, getGameVariantMeta } from "../shared/variants.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261217-184500";
+export const DEFAULT_PROMPT_VERSION = "20261217-220000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "Explain Classic survival, zone elimination, timeout scoring, controls and decision latency.";
+  "Align validation with realistic thinking latency and enforce blind-mode built-in/self-play sparring rules.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261217-184501";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261217-220001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "Include the Classic contract, scoped analysis, replay timing and linked submission.";
+  "Enforce replay-only rival diagnosis with built-in and baselineCode/selfPlay sparring in blind environments.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261217-184502";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261217-220002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "Provide a runnable squad example and clarify team IDs, observation limits, reloads and scoring.";
+  "Align validation with realistic thinking latency and enforce blind-mode built-in/self-play sparring rules.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261217-184503";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261217-220003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Separate live squad observations from full-map replays and explain scoped iteration.";
+  "Enforce replay-only rival diagnosis with built-in and baselineCode/selfPlay sparring in blind environments.";
 
 const CLASSIC_GAME = `## Classic Ricochet
 - Full visibility, 1v1 or free-for-all (2-4 tanks). Last survivor wins; no survivors means a draw. At timeout only survivors compete: a unique leader in kills wins, otherwise draw.
@@ -84,7 +84,7 @@ Every decision receives \`state.tick\`, \`dt\` (seconds), \`time\`, \`rules\` an
 ${JSON.stringify(rules)}
 \`\`\`
 
-Validation: average <= ${limits.avgTickMs} ms, peak <= ${limits.peakTickMs} ms per decision. In matches, normalized CPU time (first call weighted by 0.35) costs \`ceil(ms / unitCpuMs)\` ticks, clamped to 1-200. For the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}; then the queued action executes. No new decision during that delay. Boot failure disqualifies immediately; ${limits.maxStrikes} consecutive invalid actions, exceptions or hard timeouts also disqualify.`;
+Validation checks syntax, sandbox security, interface contract, and a 120-tick smoke test against the hard infinite-loop cap (no 25 ms hard rejection). In matches, normalized CPU time (first call weighted by 0.35) costs \`ceil(ms / unitCpuMs)\` ticks (target <= ${limits.avgTickMs} ms for 1-tick real-time cadence), clamped to 1-200. For the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}; then the queued action executes. No new decision during that delay. Boot failure disqualifies immediately; ${limits.maxStrikes} consecutive invalid actions, exceptions or hard timeouts also disqualify.`;
 }
 
 function iterationGuide(variant: GameVariant, headless: boolean): string {
@@ -127,8 +127,15 @@ export function buildDefaultPromptContent(variant: GameVariant, kind: PromptKind
     : "Work in your own isolated subfolder using `strategy.js`. Never inspect sibling folders or rival source code.";
   const start = iterate ? iterationGuide(variant, headless) : "Develop from the rules and built-in benchmarks only.";
   const opponents = iterate
-    ? "Use the parent ID and up to three available same-game rivals from scope in `opponentIds`. Replace the example ID with real IDs."
-    : "Omit `opponentIds` for the built-in benchmarks.";
+    ? headless
+      ? "In blind environments you CANNOT spar against other competitors (HTTP 403). Omit `opponentIds` to spar against built-in benchmarks, and pass `baselineCode: require(\"fs\").readFileSync(\"prev-strategy.js\",\"utf8\")` (or `selfPlay: true`) to verify your new code beats your previous self."
+      : "Omit `opponentIds` for built-in benchmarks, pass `baselineCode` / `selfPlay: true` to test against your previous version, or pass allowed `opponentIds` in public environments."
+    : "Omit `opponentIds` for the built-in benchmarks (or pass `selfPlay: true`).";
+  const sparArgs = iterate
+    ? headless
+      ? 'baselineCode: require("fs").readFileSync("prev-strategy.js","utf8"), '
+      : 'opponentIds: ["<PARENT_STRATEGY_ID>"], '
+    : "";
   const request = `gameVariant: "${variant}", code: require("fs").readFileSync("strategy.js","utf8")`;
   return `# Tank Arena — ${label} ${iterate ? "Iterative Guide (Round 2+)" : "Strategy Guide (Round 1)"}
 
@@ -156,7 +163,7 @@ curl -sS -X POST {{ENV_API_BASE}}/strategies/validate \\
 \`\`\`bash
 curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
   -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ ${request}, ${iterate ? 'opponentIds: ["<PARENT_STRATEGY_ID>"], ' : ""}seeds: [101, 202, 303], swapSeats: true }))')"
+  -d "$(node -e 'console.log(JSON.stringify({ ${request}, ${sparArgs}seeds: [101, 202, 303], swapSeats: true }))')"
 \`\`\`
 ${submissionGuide(kind, headless)}
 `;
@@ -255,7 +262,9 @@ export function buildIterateBootstrapInstruction(
       ? `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`
       : `1. Improve the assigned parent in ./strategy.js without waiting for confirmation.`,
     `2. Inspect ${tournament ? "the tournament standings, " : ""}the analysis and available replays (${envApi}/matches/<MATCH_ID>) in this scope. Improve the parent based on that evidence.`,
-    `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against your parent (${target.id}) and available rivals from this scope.`,
+    envId === ENV_ID_PUBLIC
+      ? `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against built-in benchmarks and your parent (${target.id}).`
+      : `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against built-in benchmarks and your own previous strategy via baselineCode (./prev-strategy.js) or selfPlay: true. Rival sparring is disabled in blind environments.`,
     `4. ${envId === ENV_ID_PUBLIC ? "Confirm name, model and agentHarness with me, then submit" : "Submit directly using assigned metadata"} to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the guide's exact promptVersion.`
   ].join("\n");
 }

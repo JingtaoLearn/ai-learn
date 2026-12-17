@@ -22,6 +22,7 @@ import type {
 import { ENV_ID_PUBLIC } from "../../src/shared/variants";
 import { hydrateMatchReplay } from "../../src/engine/hydrateReplay";
 import { parseRoute } from "./router";
+import { getRememberedConsoleToken } from "./storage";
 
 export interface ApiSpec {
   version: string;
@@ -96,6 +97,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
     headers["Content-Type"] = "application/json";
+  }
+  const consoleToken = getRememberedConsoleToken();
+  if (consoleToken && url.startsWith("/api/env/")) {
+    headers["X-Eval-Console-Token"] = consoleToken;
   }
   const res = await fetch(url, {
     ...init,

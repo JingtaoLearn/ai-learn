@@ -258,11 +258,14 @@ export function buildStrategyAnalysis(
     }))
     .sort((a, b) => a.winRate - b.winRate || b.losses - a.losses);
 
-  // Recommend sparring against the toughest opponents that actually exist in DB for this variant
-  const recommendedSparringOpponents = byOpponent
-    .filter((o) => stratMap.has(o.opponentId) && o.opponentId !== strategy.id)
-    .slice(0, 3)
-    .map((o) => o.opponentId);
+  // Recommend sparring opponents: in blindMode, strictly built-in benchmarks (never rivals!).
+  const isBlind = db.isBlindEnvironment(envId);
+  const recommendedSparringOpponents = isBlind
+    ? [...getGameVariantMeta(strategy.gameVariant).defaultSparringOpponents]
+    : byOpponent
+        .filter((o) => stratMap.has(o.opponentId) && o.opponentId !== strategy.id)
+        .slice(0, 3)
+        .map((o) => o.opponentId);
 
   if (recommendedSparringOpponents.length === 0) {
     const defaults = getGameVariantMeta(strategy.gameVariant).defaultSparringOpponents;

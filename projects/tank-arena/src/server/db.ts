@@ -46,6 +46,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261217-184503": [
+    "30ba8c2a60eac231046c27369cd1ab0ec94f5a22c83c912b3a4660f3bab5d93b",
+    "c74a2d4a209813f0c7544b5ed986f84cf2d203557d97268d0749fb57798374af"
+  ],
+  "20261217-184502": [
+    "349b3f41039b4edfdf18966af92eb7063d35807f1f2e8a8ed106cafce38c9f22",
+    "dc94ee418ebcfd48b1f7a88d6206d21b83db9e7201636445a6b50d42ed443a50"
+  ],
+  "20261217-184501": [
+    "8f5fe45e51c82457b8aaaf4198cba7082b90a0f4ca2d4bcf97c5af53d5d3e41d",
+    "3825089f1eb75d0e750a86bfdb0604e98db7c43de3187a90cf2c6c6f3e7e61a9"
+  ],
+  "20261217-184500": [
+    "1b009f9ae9969791bc802d0ce7499ab5f8a572348f4368a5fc42368eda019227",
+    "606991dce55802b94d8bc635f8fafba80bc43eebdd4f478797562c36636168c5"
+  ],
   "20261217-150001": [
     "577471445f4a6ddd9c7938419b39a7ca248b53315b661724666f9c195183b03f",
     "a30796ab02d98c1f430c121ba12c57c106b50fe6a2bcd462604fef338b91582f"

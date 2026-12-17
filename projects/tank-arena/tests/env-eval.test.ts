@@ -8,10 +8,12 @@ import { createServer } from "../src/server/index.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../src/builtins/tacticalStrategies.js";
 
 const portalToken = "a".repeat(64);
+const workerSecret = "test-worker-secret";
 const portal = `/api/console/${portalToken}`;
 
-async function createPortalServer() {
+async function createPortalServer(withWorker = false) {
   vi.stubEnv("EVAL_CONSOLE_TOKEN", portalToken);
+  if (withWorker) vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
   try {
     return await createServer(":memory:");
   } finally {
@@ -213,12 +215,12 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
   });
 
   it("resumes only unstarted work across a budget pause, lost claim and lost tournament response", async () => {
-    const arena = await createPortalServer();
+    const arena = await createPortalServer(true);
     const workspaceRoot = mkdtempSync(join(tmpdir(), "arena-rounds-"));
     const dropped = new Set<string>();
     const launches: string[] = [];
     const runner = new Runner({
-      workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost",
+      workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost", token: workerSecret,
       sleep: () => new Promise(resolve => setTimeout(resolve, 50)),
       fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
         const endpoint = new URL(url).pathname;
@@ -493,6 +495,113 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         url: `/api/env/${blindEnvId}/strategies/${firstId}`
       });
       expect(delDenied.statusCode).toBe(403);
+    } finally {
+      await gatedApp.close();
+    }
+  });
+
+  it("enforces blindMode fair sparring (built-ins + baselineCode/selfPlay only) and blocks unauth rival matches/tournaments", async () => {
+    const gatedApp = await createPortalServer();
+    try {
+      const envRes = await gatedApp.inject({
+        method: "POST",
+        url: "/api/env",
+        payload: { label: "Fair Iteration Guard", blindMode: true }
+      });
+      expect(envRes.statusCode).toBe(201);
+      const blindEnvId: string = envRes.json().environment.id;
+
+      const spec = (await gatedApp.inject({ method: "GET", url: `/api/env/${blindEnvId}/games/classic/spec` })).json();
+      const validCode = `function decide(state) { return { drive: 0.6, turn: 0.2, fire: state.tick % 5 === 0 }; }`;
+      const altCode = `function decide(state) { return { drive: 0.8, turn: -0.2, fire: state.tick % 4 === 0 }; }`;
+
+      const s1 = (
+        await gatedApp.inject({
+          method: "POST",
+          url: `/api/env/${blindEnvId}/strategies`,
+          payload: {
+            gameVariant: "classic",
+            name: "Rival-Alpha",
+            model: "test-a",
+            promptVersion: spec.activePromptVersion,
+            code: validCode
+          }
+        })
+      ).json().strategy;
+      const s2 = (
+        await gatedApp.inject({
+          method: "POST",
+          url: `/api/env/${blindEnvId}/strategies`,
+          payload: {
+            gameVariant: "classic",
+            name: "Rival-Beta",
+            model: "test-b",
+            promptVersion: spec.activePromptVersion,
+            code: altCode
+          }
+        })
+      ).json().strategy;
+
+      // 1. Sparring against a rival competitor ID in blindMode MUST be blocked (403)
+      const rivalSpar = await gatedApp.inject({
+        method: "POST",
+        url: `/api/env/${blindEnvId}/strategies/sparring`,
+        payload: { gameVariant: "classic", code: altCode, opponentIds: [s1.id], seeds: [101], swapSeats: false }
+      });
+      expect(rivalSpar.statusCode).toBe(403);
+
+      // 2. Sparring against inline baselineCode (own previous self) or selfPlay works cleanly (200)
+      const selfSpar = await gatedApp.inject({
+        method: "POST",
+        url: `/api/env/${blindEnvId}/strategies/sparring`,
+        payload: {
+          gameVariant: "classic",
+          code: altCode,
+          baselineCode: validCode,
+          selfPlay: true,
+          seeds: [101],
+          swapSeats: false,
+          maxTicks: 160
+        }
+      });
+      expect(selfSpar.statusCode).toBe(200);
+      expect(selfSpar.json().report.byOpponent.map((o: { opponentId: string }) => o.opponentId)).toEqual([
+        "sparring-baseline",
+        "sparring-self"
+      ]);
+
+      // 3. Unauthenticated POST /matches & POST /tournaments with non-builtin strategies are blocked (403)
+      const unauthMatch = await gatedApp.inject({
+        method: "POST",
+        url: `/api/env/${blindEnvId}/matches`,
+        payload: { strategyIds: [s1.id, s2.id], seed: 101, maxTicks: 120 }
+      });
+      expect(unauthMatch.statusCode).toBe(403);
+
+      const unauthTour = await gatedApp.inject({
+        method: "POST",
+        url: `/api/env/${blindEnvId}/tournaments`,
+        payload: { strategyIds: [s1.id, s2.id], seedCount: 1, swapSeats: false }
+      });
+      expect(unauthTour.statusCode).toBe(403);
+
+      // 4. Operator with Console token CAN run official match & analysis only recommends built-ins
+      const authMatch = await gatedApp.inject({
+        method: "POST",
+        url: `/api/env/${blindEnvId}/matches`,
+        headers: { "x-eval-console-token": portalToken },
+        payload: { strategyIds: [s1.id, s2.id], seed: 101, maxTicks: 120 }
+      });
+      expect(authMatch.statusCode).toBe(201);
+
+      const analysisRes = await gatedApp.inject({
+        method: "GET",
+        url: `/api/env/${blindEnvId}/strategies/${s1.id}/analysis`
+      });
+      expect(analysisRes.statusCode).toBe(200);
+      const recommended: string[] = analysisRes.json().analysis.recommendedSparringOpponents;
+      expect(recommended.every((id) => id.startsWith("builtin-"))).toBe(true);
+      expect(recommended).not.toContain(s2.id);
     } finally {
       await gatedApp.close();
     }
