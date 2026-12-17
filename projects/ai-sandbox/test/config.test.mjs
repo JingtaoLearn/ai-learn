@@ -22,6 +22,19 @@ describe('Sandbox config & Docker hardening', () => {
     const wildcard = resolveAllowedModels('gpt-6.1-sol', '*');
     assert.equal(wildcard.allowAllModels, true);
     assert.deepEqual(wildcard.allowedList, ['*']);
+
+    // Antigravity strips provider prefix on wire paths
+    const agyPrefixed = resolveAllowedModels('github-copilot/gemini-4-neon', [], 'antigravity');
+    assert.ok(agyPrefixed.allowedModels.has('github-copilot/gemini-4-neon'));
+    assert.ok(agyPrefixed.allowedModels.has('gemini-4-neon'));
+  });
+
+  it('accepts both timeoutSec and timeout alias in normalizeRunOptions', () => {
+    const env = { S_LITELLM_API_URL: 'https://litellm.example.com', S_LITELLM_API_KEY: 'sk-test-placeholder' };
+    const o1 = normalizeRunOptions({ cli: 'pi', model: 'gpt-6-luna', workspace: os.tmpdir(), timeoutSec: 300 }, env);
+    const o2 = normalizeRunOptions({ cli: 'pi', model: 'gpt-6-luna', workspace: os.tmpdir(), timeout: 180 }, env);
+    assert.equal(o1.timeoutMs, 300_000);
+    assert.equal(o2.timeoutMs, 180_000);
   });
 
   it('infers wire API per CLI and model naming convention', () => {
