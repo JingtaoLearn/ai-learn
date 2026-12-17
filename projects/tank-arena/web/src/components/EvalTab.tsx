@@ -146,7 +146,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
-  const [timeoutSec, setTimeoutSec] = useState(900);
+  const [timeoutSec, setTimeoutSec] = useState(0);
   const [costInput, setCostInput] = useState("20");
   const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(PRESET_MATRICES[0].competitors);
   const [submitting, setSubmitting] = useState(false);
@@ -284,7 +284,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
     : activeClis.length === 0 ? "The runner has no compatible models available."
     : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
     : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Start threshold must be between $1 and $100."
-    : !Number.isInteger(timeoutSec) || timeoutSec < 180 || timeoutSec > 2400 ? "Timeout must be 180–2400 seconds."
+    : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
+      ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
     : null;
 
@@ -851,14 +852,13 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Timeout / Run (s)</label>
-            <input
-              type="number"
-              min={180}
-              max={2400}
-              value={timeoutSec}
-              onChange={(e) => setTimeoutSec(Number(e.target.value))}
-            />
+            <label>Run Time Limit</label>
+            <select value={timeoutSec} onChange={(e) => setTimeoutSec(Number(e.target.value))}>
+              <option value={0}>No limit (let AI finish)</option>
+              <option value={900}>15 min</option>
+              <option value={1800}>30 min</option>
+              <option value={3600}>60 min</option>
+            </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="eval-threshold">Start threshold (USD)</label>

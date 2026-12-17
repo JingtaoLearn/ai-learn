@@ -304,7 +304,7 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
   });
 
   // Stage 2: Load in isolated worker & check unified interface
-  const created = await StrategyWorkerClient.create(code, TICK_TIMEOUT_MS);
+  const created = await StrategyWorkerClient.create(code, CLASSIC_THINKING_CONFIG.hardTimeoutMs);
   if (!created.client) {
     stages.push({
       stage: "interface_contract",
@@ -362,7 +362,7 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
       for (let t = 0; t < 60 && !sim.done; t++) {
         const state = sim.buildStateForTank(0);
         state.telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: CLASSIC_THINKING_CONFIG.unitCpuMs };
-        const res = await client.decide(state, 60);
+        const res = await client.decide(state, CLASSIC_THINKING_CONFIG.hardTimeoutMs + 100);
         lastCpuMs = res.elapsedMs;
         ticksRun++;
         totalMs += res.elapsedMs;
@@ -408,16 +408,21 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
     details: smokeErrors.length > 0 ? smokeErrors : undefined
   });
 
-  // Stage 4: Latency budget
-  const latencyPassed = smokePassed && metrics.avgTickMs <= MAX_AVG_TICK_MS && metrics.maxTickMs <= MAX_PEAK_TICK_MS;
+  // Stage 4: Thinking latency profile (aligned with GenericMatchDriver: no 25ms instant DQ; only hard cap)
+  const hardCapMs = CLASSIC_THINKING_CONFIG.hardTimeoutMs;
+  const unitMs = CLASSIC_THINKING_CONFIG.unitCpuMs;
+  const latencyPassed = smokePassed && metrics.maxTickMs <= hardCapMs;
+  const estThinkTicks = Math.max(1, Math.ceil(metrics.avgTickMs / unitMs));
   stages.push({
     stage: "latency_budget",
-    label: "Tick Latency Budget",
+    label: "Tick Latency & Thinking Profile",
     passed: latencyPassed,
     message: latencyPassed
-      ? `Avg ${metrics.avgTickMs}ms/tick (limit ${MAX_AVG_TICK_MS}ms), peak ${metrics.maxTickMs}ms (limit ${MAX_PEAK_TICK_MS}ms).`
+      ? estThinkTicks === 1
+        ? `Avg ${metrics.avgTickMs}ms/tick, peak ${metrics.maxTickMs}ms (real-time 1-tick cadence, unit=${unitMs}ms).`
+        : `Avg ${metrics.avgTickMs}ms/tick, peak ${metrics.maxTickMs}ms (~${estThinkTicks} ticks/decision inertial coasting, unit=${unitMs}ms).`
       : smokePassed
-        ? `Exceeded latency budget: avg ${metrics.avgTickMs}ms (limit ${MAX_AVG_TICK_MS}ms), peak ${metrics.maxTickMs}ms (limit ${MAX_PEAK_TICK_MS}ms).`
+        ? `Exceeded hard infinite-loop cap: peak ${metrics.maxTickMs}ms (hard cap ${hardCapMs}ms).`
         : "Skipped because smoke simulation failed."
   });
 

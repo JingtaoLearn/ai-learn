@@ -12,6 +12,7 @@ import {
 } from './config.mjs';
 import { startLlmProxy } from './proxy.mjs';
 import { listModels } from './models.mjs';
+import { lookupModelPricing } from './pricing.mjs';
 import { formatRunTelemetry } from './telemetry.mjs';
 import {
   buildDockerRunArgs,
@@ -94,6 +95,15 @@ export async function runSandbox(rawOptions = {}) {
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
     }
 
+    const modelLimits = {};
+    for (const id of new Set([opts.model, ...opts.allowedList])) {
+      const info = lookupModelPricing(proxy.pricingMap, id);
+      modelLimits[id] = {
+        contextWindow: info?.maxInputTokens && info.maxInputTokens > 0 ? info.maxInputTokens : 1_000_000,
+        maxTokens: info?.maxOutputTokens && info.maxOutputTokens > 0 ? info.maxOutputTokens : 65_536,
+      };
+    }
+
     const dockerArgs = buildDockerRunArgs({
       image: opts.image,
       containerName,
@@ -103,6 +113,7 @@ export async function runSandbox(rawOptions = {}) {
       allowAll: opts.allowAll,
       model: opts.model,
       allowedList: opts.allowedList,
+      modelLimits,
       wireApi: opts.wireApi,
       prompt: opts.prompt,
       reasoningEffort: opts.reasoningEffort,
