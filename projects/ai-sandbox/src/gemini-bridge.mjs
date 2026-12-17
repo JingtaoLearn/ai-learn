@@ -14,6 +14,27 @@
  */
 import crypto from 'node:crypto';
 
+/**
+ * Normalize Gemini thinkingLevel / reasoning_effort to values accepted by LiteLLM + copilot-api
+ * for Gemini 4 models (neon/hydrogen: low|medium|high|xhigh; carbon/argon: low|medium|high).
+ */
+export function normalizeGeminiReasoningEffort(rawEffort, model = '') {
+  if (!rawEffort || typeof rawEffort !== 'string') return null;
+  const level = rawEffort.trim().toLowerCase();
+  if (!level || level === 'none' || level === 'off') return null;
+
+  const bareModel = String(model || '').toLowerCase();
+  const capsAtHigh = bareModel.includes('gemini-4-carbon') || bareModel.includes('gemini-4-argon');
+
+  if (level === 'minimal' || level === 'low') return 'low';
+  if (level === 'medium') return 'medium';
+  if (level === 'high') return 'high';
+  if (level === 'xhigh' || level === 'max') {
+    return capsAtHigh ? 'high' : 'xhigh';
+  }
+  return level;
+}
+
 function sanitizeGeminiSchema(schema) {
   if (!schema || typeof schema !== 'object') return { type: 'object', properties: {} };
   if (Array.isArray(schema)) return schema.map(sanitizeGeminiSchema);
@@ -164,6 +185,15 @@ export function geminiRequestToOpenAIChat(geminiBody, model, { stream = false } 
   if (typeof genCfg.maxOutputTokens === 'number') out.max_tokens = genCfg.maxOutputTokens;
   if (Array.isArray(genCfg.stopSequences) && genCfg.stopSequences.length > 0) {
     out.stop = genCfg.stopSequences;
+  }
+
+  // Forward Gemini thinkingLevel as OpenAI reasoning_effort with allowed_openai_params so LiteLLM
+  // passes it through to copilot-api instead of rejecting with 400 UnsupportedParamsError.
+  const thinkCfg = genCfg.thinkingConfig || genCfg.thinking_config;
+  const mappedEffort = normalizeGeminiReasoningEffort(thinkCfg?.thinkingLevel || thinkCfg?.thinking_level, model);
+  if (mappedEffort) {
+    out.reasoning_effort = mappedEffort;
+    out.allowed_openai_params = ['reasoning_effort'];
   }
 
   return out;

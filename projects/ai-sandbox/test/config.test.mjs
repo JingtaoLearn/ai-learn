@@ -26,8 +26,10 @@ describe('Sandbox config & Docker hardening', () => {
 
   it('infers wire API per CLI and model naming convention', () => {
     assert.equal(inferWireApi('claude', 'gpt-6.1-sol'), 'messages');
+    assert.equal(inferWireApi('antigravity', 'gemini-4-neon'), 'gemini');
     assert.equal(inferWireApi('codex', 'gpt-6.1-sol'), 'responses');
     assert.equal(inferWireApi('copilot', 'gpt-6.1-sol-chat'), 'completions');
+    assert.equal(inferWireApi('copilot', 'gemini-4-neon'), 'completions');
     assert.equal(inferWireApi('pi', 'mai-code-2-flash'), 'responses');
     assert.equal(inferWireApi('pi', 'mai-code-2-flash-chat'), 'completions');
   });

@@ -118,6 +118,7 @@ export function inferWireApi(cli, model, override = 'auto') {
   }
   if (cli === 'claude') return 'messages';
   if (cli === 'antigravity') return 'gemini';
+  if (cli === 'copilot' && model.toLowerCase().includes('gemini')) return 'completions';
   if (model.endsWith('-chat')) return 'completions';
   return 'responses';
 }
