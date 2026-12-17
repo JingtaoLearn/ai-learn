@@ -1222,6 +1222,8 @@ function formatHarnessTag(cli: string): string {
       return "Copilot";
     case "pi":
       return "Pi";
+    case "antigravity":
+      return "Antigravity";
     default:
       return cli;
   }

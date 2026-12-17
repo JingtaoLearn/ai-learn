@@ -15,6 +15,40 @@ const WORKSPACE_ROOT =
 const POLL_MS = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));
 const HEARTBEAT_MS = Math.max(5000, Number(process.env.EVAL_HEARTBEAT_MS || 10000));
 
+function findWorkspaceStrategyFile(workDir) {
+  const rootFile = path.join(workDir, "strategy.js");
+  if (fs.existsSync(rootFile) && fs.statSync(rootFile).isFile()) {
+    return rootFile;
+  }
+  const candidates = [];
+  const walk = (dir, depth) => {
+    if (depth > 3) return;
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (ent.isFile() && ent.name === "strategy.js") {
+        try {
+          candidates.push({ full, mtimeMs: fs.statSync(full).mtimeMs });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  };
+  walk(workDir, 0);
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return candidates[0].full;
+}
+
 function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -220,8 +254,9 @@ async function executeExperiment(exp, sandboxMod) {
       });
 
       const t0 = Date.now();
+      let runResult = null;
       try {
-        await sandboxMod.runSandbox({
+        runResult = await sandboxMod.runSandbox({
           cli: task.cli,
           model: task.model,
           allowedModels: [task.model],
@@ -231,7 +266,7 @@ async function executeExperiment(exp, sandboxMod) {
           workspace: workDir,
           tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
           summaryOut,
-          timeout: exp.timeoutSec,
+          timeoutSec: exp.timeoutSec,
           quiet: true,
           prompt: promptText
         });
@@ -242,24 +277,32 @@ async function executeExperiment(exp, sandboxMod) {
       task.durationSec = Math.round((Date.now() - t0) / 1000);
       task.finishedAt = new Date().toISOString();
 
-      // Read telemetry summary from ai-sandbox
-      if (fs.existsSync(summaryOut)) {
+      // Read telemetry summary directly from runSandbox result (with summaryOut file fallback)
+      let sum = runResult;
+      if (!sum && fs.existsSync(summaryOut)) {
         try {
-          const sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));
-          task.costUsd = typeof sum.cost?.totalUsd === "number" ? Number(sum.cost.totalUsd.toFixed(4)) : null;
-          task.inputTokens = sum.usage?.inputTokens ?? null;
-          task.outputTokens = sum.usage?.outputTokens ?? null;
-          task.cacheHitRate = sum.usage?.cacheHitRate ?? null;
-          task.effortsObserved = Array.isArray(sum.effortsObserved) ? sum.effortsObserved : [];
-          if (typeof task.costUsd === "number") {
-            exp.totalCostUsd = Number((exp.totalCostUsd + task.costUsd).toFixed(4));
-          }
+          sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));
         } catch {
-          // ignore malformed summary
+          sum = null;
+        }
+      }
+      let cacheReadTokens = null;
+      let reasoningTokens = null;
+      if (sum) {
+        task.costUsd = typeof sum.cost?.totalUsd === "number" ? Number(sum.cost.totalUsd.toFixed(6)) : null;
+        task.inputTokens = sum.usage?.inputTokens ?? null;
+        task.outputTokens = sum.usage?.outputTokens ?? null;
+        cacheReadTokens = sum.usage?.cacheReadTokens ?? null;
+        reasoningTokens = sum.usage?.reasoningTokens ?? null;
+        task.cacheHitRate = sum.usage?.cacheHitRate ?? null;
+        task.effortsObserved = Array.isArray(sum.effortsObserved) ? sum.effortsObserved : [];
+        if (typeof task.costUsd === "number") {
+          exp.totalCostUsd = Number((exp.totalCostUsd + task.costUsd).toFixed(6));
         }
       }
 
-      // Verify if the agent submitted its strategy to this env; if it wrote ./strategy.js but forgot to POST, auto-submit as fallback!
+      // Verify if the agent submitted its strategy to this env; if it wrote strategy.js (in root or subfolder)
+      // but forgot to POST, auto-submit as fallback!
       const afterList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
       const newlySubmitted = afterList.strategies.find(
         (s) => !beforeIds.has(s.id) && s.name.toLowerCase() === task.strategyName.toLowerCase()
@@ -268,9 +311,9 @@ async function executeExperiment(exp, sandboxMod) {
       );
 
       let finalStrategyId = newlySubmitted?.id || null;
-      const localCodePath = path.join(workDir, "strategy.js");
+      const localCodePath = findWorkspaceStrategyFile(workDir);
 
-      if (!finalStrategyId && fs.existsSync(localCodePath)) {
+      if (!finalStrategyId && localCodePath && fs.existsSync(localCodePath)) {
         const localCode = fs.readFileSync(localCodePath, "utf8");
         try {
           const sub = await apiJson(`${envApi}/strategies`, {
@@ -300,7 +343,13 @@ async function executeExperiment(exp, sandboxMod) {
         task.status = "submitted";
         task.error = null;
         task.summary = `Submitted ${task.strategyName} (${finalStrategyId})`;
-        latestByComp.set(task.competitorKey, { strategyId: finalStrategyId, codePath: localCodePath });
+        // Ensure a canonical ./strategy.js exists for Round 2+ seeding even if the agent worked in a subfolder
+        const canonicalCodePath = path.join(workDir, "strategy.js");
+        if (localCodePath && localCodePath !== canonicalCodePath && fs.existsSync(localCodePath)) {
+          fs.copyFileSync(localCodePath, canonicalCodePath);
+        }
+        const savedCodePath = fs.existsSync(canonicalCodePath) ? canonicalCodePath : localCodePath;
+        latestByComp.set(task.competitorKey, { strategyId: finalStrategyId, codePath: savedCodePath });
 
         // Attach telemetry to the strategy record
         await apiJson(`/api/eval/runner/strategies/${finalStrategyId}/telemetry`, {
@@ -310,6 +359,8 @@ async function executeExperiment(exp, sandboxMod) {
               costUsd: task.costUsd,
               inputTokens: task.inputTokens,
               outputTokens: task.outputTokens,
+              cacheReadTokens,
+              reasoningTokens,
               cacheHitRate: task.cacheHitRate,
               reasoningEffort: task.reasoningEffort,
               effortsObserved: task.effortsObserved,
@@ -390,20 +441,29 @@ async function executeExperiment(exp, sandboxMod) {
 async function main() {
   const sandboxMod = await loadSandboxModule();
   let cachedModels = [];
+  let availableClis = [];
   let activeEvalId = null;
 
-  const refreshModels = async () => {
+  const refreshCapabilities = async () => {
     try {
       const list = await sandboxMod.listModels();
-      cachedModels = list.map((m) => m.id).filter(Boolean);
+      // Filter strictly to coding-compatible models (exclude TTS / transcription / embeddings)
+      cachedModels = list.filter((m) => Array.isArray(m.clis) && m.clis.length > 0).map((m) => m.id).filter(Boolean);
     } catch (err) {
       console.error("[eval-runner] listModels failed:", err.message);
     }
+    try {
+      const doc = await sandboxMod.runDoctor();
+      availableClis = sandboxMod.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
+    } catch (err) {
+      console.error("[eval-runner] runDoctor failed:", err.message);
+      if (availableClis.length === 0) availableClis = [...sandboxMod.SUPPORTED_CLIS];
+    }
   };
 
-  await refreshModels();
+  await refreshCapabilities();
   console.log(
-    `[eval-runner:${RUNNER_ID}] Online -> ${SERVER_URL} (${cachedModels.length} LiteLLM models, workspace=${WORKSPACE_ROOT})`
+    `[eval-runner:${RUNNER_ID}] Online -> ${SERVER_URL} (${cachedModels.length} coding models, clis=[${availableClis.join(",")}], workspace=${WORKSPACE_ROOT})`
   );
 
   const sendHeartbeat = async () => {
@@ -414,7 +474,7 @@ async function main() {
           runnerId: RUNNER_ID,
           hostname: os.hostname(),
           models: cachedModels,
-          clis: ["claude", "codex", "copilot", "pi", "antigravity"],
+          clis: availableClis,
           busy: Boolean(activeEvalId),
           activeEvalId
         })
@@ -426,7 +486,7 @@ async function main() {
 
   await sendHeartbeat();
   setInterval(sendHeartbeat, HEARTBEAT_MS);
-  setInterval(refreshModels, 300_000);
+  setInterval(refreshCapabilities, 300_000);
 
   while (true) {
     try {

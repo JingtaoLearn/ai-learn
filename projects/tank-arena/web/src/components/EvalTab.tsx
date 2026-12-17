@@ -108,8 +108,11 @@ function getRememberedConsoleToken(): string {
 
 function filterModelsForCli(cli: EvalCli, allModels: string[]): string[] {
   if (cli === "antigravity") {
-    const gem = allModels.filter((m) => m.toLowerCase().includes("gemini"));
-    return gem.length > 0 ? gem : ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+    // Prefer canonical unprefixed Gemini model IDs (e.g. gemini-4-neon) for Antigravity CLI
+    const gem = allModels.filter((m) => m.toLowerCase().includes("gemini") && !m.includes("/"));
+    if (gem.length > 0) return gem;
+    const anyGem = allModels.filter((m) => m.toLowerCase().includes("gemini"));
+    return anyGem.length > 0 ? anyGem : ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
   }
   return allModels;
 }

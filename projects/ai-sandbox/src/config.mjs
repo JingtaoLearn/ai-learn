@@ -60,7 +60,7 @@ export function resolveLiteLLMConfig(options = {}, env = process.env) {
  * - Includes "*" => all models visible to the LiteLLM key are allowed.
  * - Otherwise => explicit allowlist always including primary `model`.
  */
-export function resolveAllowedModels(model, allowedModels) {
+export function resolveAllowedModels(model, allowedModels, cli = '') {
   const primary = typeof model === 'string' ? model.trim() : '';
   if (!primary) {
     throw new Error('A primary --model is required.');
@@ -83,6 +83,15 @@ export function resolveAllowedModels(model, allowedModels) {
   }
 
   const set = new Set([primary, ...cleaned]);
+  if (cli === 'antigravity') {
+    // Antigravity CLI strips provider prefix (e.g. github-copilot/gemini-4-neon -> gemini-4-neon) on wire paths
+    for (const item of Array.from(set)) {
+      const slash = item.indexOf('/');
+      if (slash !== -1 && slash < item.length - 1) {
+        set.add(item.slice(slash + 1));
+      }
+    }
+  }
   return {
     allowAllModels: false,
     allowedModels: set,
@@ -157,7 +166,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
   }
 
   const wireApi = inferWireApi(cli, model, raw.wireApi || 'auto');
-  const modelPolicy = resolveAllowedModels(model, raw.allowedModels);
+  const modelPolicy = resolveAllowedModels(model, raw.allowedModels, cli);
   const litellm = resolveLiteLLMConfig(raw, env);
   const image = resolveImageName(cli, raw, env);
 
@@ -167,9 +176,10 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
       ? raw.tags.split(',').map((t) => t.trim()).filter(Boolean)
       : [];
 
-  const timeoutMs = raw.timeoutSec ? Number(raw.timeoutSec) * 1000 : 0;
+  const rawTimeoutSec = raw.timeoutSec ?? raw.timeout;
+  const timeoutMs = rawTimeoutSec ? Number(rawTimeoutSec) * 1000 : 0;
   if (Number.isNaN(timeoutMs) || timeoutMs < 0) {
-    throw new Error(`Invalid --timeout "${raw.timeoutSec}"`);
+    throw new Error(`Invalid --timeout "${rawTimeoutSec}"`);
   }
 
   const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
