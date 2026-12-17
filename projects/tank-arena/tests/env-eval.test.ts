@@ -26,7 +26,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(envId).toMatch(/^[0-9a-f]{64}$/);
     expect(envRes.json().environment.blindMode).toBe(true);
 
-    // 2. Env-scoped llms.txt points strictly to /api/env/<envId>
+    // 2. Env-scoped llms.txt points strictly to /api/env/<envId> AND uses non-interactive headless Auto Eval instructions
     const llmsRes = await app.inject({
       method: "GET",
       url: `/api/env/${envId}/games/tactical-fog/llms.txt`
@@ -34,6 +34,27 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(llmsRes.statusCode).toBe(200);
     expect(llmsRes.body).toContain(`/api/env/${envId}`);
     expect(llmsRes.body).toContain("decideSquad");
+    expect(llmsRes.body).toContain("Autonomous Headless Execution");
+    expect(llmsRes.body).toContain("Submit Directly (No User Confirmation)");
+    expect(llmsRes.body).not.toContain("**Confirm** `name`");
+
+    // Private R2+ iterate guide also strips interactive confirmation
+    const llmsIterRes = await app.inject({
+      method: "GET",
+      url: `/api/env/${envId}/games/tactical-fog/llms-iterate.txt`
+    });
+    expect(llmsIterRes.statusCode).toBe(200);
+    expect(llmsIterRes.body).toContain("Submit Linked Child Directly (No User Confirmation)");
+    expect(llmsIterRes.body).not.toContain("confirm with user");
+
+    // Public env llms.txt keeps interactive confirmation guidance
+    const pubLlmsRes = await app.inject({
+      method: "GET",
+      url: "/api/env/public/games/tactical-fog/llms.txt"
+    });
+    expect(pubLlmsRes.statusCode).toBe(200);
+    expect(pubLlmsRes.body).toContain("**Confirm** `name`");
+    expect(pubLlmsRes.body).not.toContain("Autonomous Headless Execution");
 
     // 3. Submit a custom tactical strategy inside the private env
     const specRes = await app.inject({
