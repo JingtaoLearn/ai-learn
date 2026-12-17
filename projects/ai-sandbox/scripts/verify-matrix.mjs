@@ -168,6 +168,16 @@ try {
       expectFile: 'pi_sol.txt',
       expectText: 'PI_SOL_OK',
     },
+    {
+      id: 'antigravity-neon-low',
+      cli: 'antigravity',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'low',
+      allowAll: true,
+      expectEffort: 'low',
+      expectFile: 'agy_neon.txt',
+      expectText: 'AGY_NEON_OK',
+    },
   ];
 
   for (const tc of matrixCases) {

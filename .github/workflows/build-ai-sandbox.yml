@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cli: [claude, codex, copilot, pi]
+        cli: [claude, codex, copilot, pi, antigravity]
     steps:
       - uses: actions/checkout@v4
 

@@ -1,6 +1,6 @@
 # AI Sandbox
 
-General-purpose Docker sandbox environment for running autonomous AI coding CLIs (**Claude Code**, **OpenAI Codex**, **GitHub Copilot**, and **Pi**) against a **LiteLLM** gateway with zero-key-in-container secret isolation, strict model allowlisting, and a single uniform interface.
+General-purpose Docker sandbox environment for running autonomous AI coding CLIs (**Claude Code**, **OpenAI Codex**, **GitHub Copilot**, **Pi**, and **Google Antigravity**) against a **LiteLLM** gateway with zero-key-in-container secret isolation, strict model allowlisting, and a single uniform interface.
 
 Built to be general-purpose for any autonomous coding workflow, with first-class support for AI competition platforms such as [Tank Arena](../tank-arena/).
 
@@ -12,6 +12,7 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - `ai-sandbox-codex` — `@openai/codex`
   - `ai-sandbox-copilot` — `@github/copilot` (runs in `COPILOT_OFFLINE=true` BYOK mode — no GitHub login required)
   - `ai-sandbox-pi` — `@earendil-works/pi-coding-agent`
+  - `ai-sandbox-antigravity` — Google Antigravity CLI (`agy` native Go binary, API-key mode via `GOOGLE_GEMINI_BASE_URL` + host Gemini-to-LiteLLM bridge)
 - **Uniform parameters across all 4 CLIs**: `--cli`, `--model`, `--allowed-models`, `--reasoning-effort`, `--allow-all`, `--read-only`, `--workspace`, `--state-dir`, `--prompt`, `--network`, `--timeout`, `--summary-out`, `--quiet`.
 - **Full Streaming & Non-Streaming Telemetry**:
   - Automatically queries LiteLLM `/model/info` on proxy startup and taps SSE/JSON responses across `/v1/responses`, `/v1/chat/completions` (auto-injecting `stream_options.include_usage: true`), and `/v1/messages`.
@@ -128,6 +129,7 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Claude Code** speaks Anthropic `/v1/messages` (all auxiliary haiku/sonnet/opus env vars are mapped to `--model` so background calls stay within `--allowed-models`).
 - **Codex CLI** speaks OpenAI `/v1/responses` (`web_search = "disabled"` is set in generated `config.toml` so non-OpenAI LiteLLM models also work cleanly).
 - **Copilot CLI** and **Pi CLI** auto-select `responses` vs `completions` (`*-chat` models default to `completions`; override with `--wire-api completions|responses`).
+- **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry).
 
 ## Testing
 

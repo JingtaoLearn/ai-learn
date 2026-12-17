@@ -13,11 +13,16 @@ import {
   createResponseTelemetryTap,
   extractRequestEffort,
 } from './telemetry.mjs';
+import {
+  createOpenAISseToGeminiSseTranslator,
+  geminiRequestToOpenAIChat,
+  openAIChatToGeminiResponse,
+} from './gemini-bridge.mjs';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB safety limit for inference payloads
 const MAX_TRACE_ENTRIES = 500;
 
-const ALLOWED_GET_PATHS = new Set(['/v1/models', '/models']);
+const ALLOWED_GET_PATHS = new Set(['/v1/models', '/models', '/v1beta/models']);
 const ALLOWED_POST_PATHS = new Set([
   '/v1/chat/completions',
   '/chat/completions',
@@ -28,6 +33,9 @@ const ALLOWED_POST_PATHS = new Set([
   '/v1/messages/count_tokens',
   '/messages/count_tokens',
 ]);
+
+// Google Gemini native API paths: /v1beta/models/<model>:generateContent | :streamGenerateContent | :countTokens
+const GEMINI_POST_PATH_RE = /^\/v1(?:beta)?\/models\/([^/:]+):(generateContent|streamGenerateContent|countTokens)$/;
 
 const STRIP_REQUEST_HEADERS = new Set([
   'host',
@@ -42,6 +50,7 @@ const STRIP_REQUEST_HEADERS = new Set([
   'content-length',
   'authorization',
   'x-api-key',
+  'x-goog-api-key',
   'api-key',
 ]);
 
@@ -60,11 +69,15 @@ function timingSafeEqualStr(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function extractClientToken(headers) {
+function extractClientToken(headers, parsedUrl) {
   const auth = headers['authorization'];
   if (typeof auth === 'string') {
     const match = auth.match(/^Bearer\s+(.+)$/i);
     if (match) return match[1].trim();
+  }
+  const xGoogKey = headers['x-goog-api-key'];
+  if (typeof xGoogKey === 'string' && xGoogKey.trim()) {
+    return xGoogKey.trim();
   }
   const xApiKey = headers['x-api-key'];
   if (typeof xApiKey === 'string' && xApiKey.trim()) {
@@ -73,6 +86,10 @@ function extractClientToken(headers) {
   const apiKey = headers['api-key'];
   if (typeof apiKey === 'string' && apiKey.trim()) {
     return apiKey.trim();
+  }
+  const queryKey = parsedUrl?.searchParams?.get('key');
+  if (typeof queryKey === 'string' && queryKey.trim()) {
+    return queryKey.trim();
   }
   return '';
 }
@@ -120,6 +137,27 @@ function buildUpstreamUrl(baseUrl, reqPath, search) {
 
 function isAnthropicPath(pathname) {
   return pathname.endsWith('/messages') || pathname.endsWith('/messages/count_tokens');
+}
+
+function isGeminiPath(pathname) {
+  return pathname === '/v1beta/models' || GEMINI_POST_PATH_RE.test(pathname);
+}
+
+function parseGeminiPostPath(pathname) {
+  const match = GEMINI_POST_PATH_RE.exec(pathname);
+  if (!match) return null;
+  return {
+    model: decodeURIComponent(match[1]),
+    action: match[2],
+  };
+}
+
+function stripKeyQueryParam(search) {
+  if (!search) return '';
+  const params = new URLSearchParams(search);
+  params.delete('key');
+  const s = params.toString();
+  return s ? `?${s}` : '';
 }
 
 function isChatCompletionsPath(pathname) {
@@ -298,6 +336,9 @@ export async function startLlmProxy({
         out['anthropic-version'] = '2023-06-01';
       }
     }
+    if (isGeminiPath(pathname)) {
+      out['x-goog-api-key'] = litellmApiKey;
+    }
     out['x-litellm-tags'] = litellmTags;
     out['x-litellm-spend-logs-metadata'] = spendMetadata;
     if (bodyLength !== undefined) {
@@ -367,7 +408,7 @@ export async function startLlmProxy({
     });
   }
 
-  async function handleInferencePost(req, res, parsedUrl) {
+  async function handleGeminiBridgePost(req, res, parsedUrl, geminiInfo) {
     const startMs = Date.now();
     let bodyBuf;
     try {
@@ -389,7 +430,234 @@ export async function startLlmProxy({
       return;
     }
 
-    const requestedModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : '';
+    const requestedModel = geminiInfo.model;
+    if (!allowAllModels && !allowedSet.has(requestedModel)) {
+      metrics.blockedModelRequests += 1;
+      sendJson(res, 403, {
+        error: {
+          type: 'permission_error',
+          code: 'model_not_allowed',
+          message: `Model "${requestedModel}" is not allowed in this sandbox. Allowed models: ${Array.from(allowedSet).join(', ')}`,
+        },
+      });
+      return;
+    }
+
+    // For countTokens, return a lightweight token estimate locally
+    if (geminiInfo.action === 'countTokens') {
+      metrics.allowedRequests += 1;
+      sendJson(res, 200, { totalTokens: Math.ceil(bodyBuf.length / 4) });
+      return;
+    }
+
+    const requestedEffort = extractRequestEffort(parsedBody);
+    const isStreamRequest = geminiInfo.action === 'streamGenerateContent';
+    const openaiBody = geminiRequestToOpenAIChat(parsedBody, requestedModel, { stream: isStreamRequest });
+    const forwardBuf = Buffer.from(JSON.stringify(openaiBody), 'utf8');
+
+    metrics.allowedRequests += 1;
+    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, '/v1/chat/completions', '');
+    const transport = upstreamUrl.protocol === 'https:' ? https : http;
+    const headers = buildForwardHeaders(
+      { 'content-type': 'application/json', accept: isStreamRequest ? 'text/event-stream' : 'application/json' },
+      '/v1/chat/completions',
+      forwardBuf.length
+    );
+
+    return new Promise((resolve) => {
+      const upstreamReq = transport.request(
+        upstreamUrl,
+        { method: 'POST', headers, timeout: upstreamTimeoutMs },
+        (upstreamRes) => {
+          const status = upstreamRes.statusCode || 502;
+          const contentType = String(upstreamRes.headers['content-type'] || '');
+          const headerCostRaw = Number(upstreamRes.headers['x-litellm-response-cost']);
+          const headerCostUsd = Number.isFinite(headerCostRaw) && headerCostRaw > 0 ? headerCostRaw : 0;
+
+          if (status >= 400) {
+            metrics.upstreamErrors += 1;
+            const errChunks = [];
+            upstreamRes.on('data', (c) => errChunks.push(c));
+            upstreamRes.on('end', () => {
+              const rawErr = redactSecret(Buffer.concat(errChunks).toString('utf8'), litellmApiKey);
+              sendJson(res, status, {
+                error: { code: status, message: rawErr, status: 'INTERNAL' },
+              });
+              recordInference({
+                pathname: parsedUrl.pathname,
+                stream: isStreamRequest,
+                requestedModel,
+                responseModel: null,
+                requestedEffort,
+                responseEffort: null,
+                status,
+                latencyMs: Date.now() - startMs,
+                usage: createEmptyUsage(),
+                costBreakdown: null,
+                costSource: 'unavailable',
+              });
+              resolve();
+            });
+            return;
+          }
+
+          const tap = createResponseTelemetryTap({
+            pathname: '/v1/chat/completions',
+            contentType,
+          });
+
+          if (isStreamRequest) {
+            const translator = createOpenAISseToGeminiSseTranslator();
+            res.writeHead(200, {
+              'content-type': 'text/event-stream; charset=utf-8',
+              'cache-control': 'no-cache',
+            });
+
+            upstreamRes.on('data', (chunk) => {
+              tap.push(chunk);
+              const translated = translator.push(chunk);
+              if (translated) res.write(translated);
+            });
+
+            upstreamRes.on('end', () => {
+              const tail = translator.finish();
+              if (tail) res.write(tail);
+              res.end();
+
+              const tapped = tap.finish();
+              const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
+              let costBreakdown = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0 };
+              let costSource = 'unavailable';
+              if (headerCostUsd > 0) {
+                costSource = 'header';
+                costBreakdown = { ...costBreakdown, totalUsd: headerCostUsd };
+              } else if (tapped.hasUsage && pricing) {
+                costSource = 'litellm_model_info';
+                costBreakdown = calculateTokenCost(tapped.usage, pricing);
+              }
+
+              recordInference({
+                pathname: parsedUrl.pathname,
+                stream: true,
+                requestedModel,
+                responseModel: tapped.responseModel,
+                requestedEffort,
+                responseEffort: tapped.responseEffort,
+                status,
+                latencyMs: Date.now() - startMs,
+                usage: tapped.usage,
+                costBreakdown,
+                costSource,
+              });
+              resolve();
+            });
+          } else {
+            const chunks = [];
+            upstreamRes.on('data', (chunk) => {
+              tap.push(chunk);
+              chunks.push(chunk);
+            });
+            upstreamRes.on('end', () => {
+              const tapped = tap.finish();
+              try {
+                const openaiJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                const geminiJson = openAIChatToGeminiResponse(openaiJson);
+                sendJson(res, 200, geminiJson);
+              } catch (err) {
+                sendJson(res, 502, {
+                  error: { code: 502, message: `Failed to translate upstream response: ${err.message}` },
+                });
+              }
+
+              const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
+              let costBreakdown = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0 };
+              let costSource = 'unavailable';
+              if (headerCostUsd > 0) {
+                costSource = 'header';
+                costBreakdown = { ...costBreakdown, totalUsd: headerCostUsd };
+              } else if (tapped.hasUsage && pricing) {
+                costSource = 'litellm_model_info';
+                costBreakdown = calculateTokenCost(tapped.usage, pricing);
+              }
+
+              recordInference({
+                pathname: parsedUrl.pathname,
+                stream: false,
+                requestedModel,
+                responseModel: tapped.responseModel,
+                requestedEffort,
+                responseEffort: tapped.responseEffort,
+                status,
+                latencyMs: Date.now() - startMs,
+                usage: tapped.usage,
+                costBreakdown,
+                costSource,
+              });
+              resolve();
+            });
+          }
+
+          upstreamRes.on('error', () => {
+            metrics.upstreamErrors += 1;
+            if (!res.writableEnded) res.end();
+            resolve();
+          });
+        }
+      );
+
+      req.on('close', () => {
+        if (!upstreamReq.destroyed && !res.writableEnded) {
+          upstreamReq.destroy();
+        }
+      });
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Upstream LLM request timed out'));
+      });
+      upstreamReq.on('error', (err) => {
+        metrics.upstreamErrors += 1;
+        if (!res.headersSent) {
+          sendJson(res, 502, {
+            error: {
+              code: 502,
+              message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
+            },
+          });
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        resolve();
+      });
+      upstreamReq.end(forwardBuf);
+    });
+  }
+
+  async function handleInferencePost(req, res, parsedUrl, geminiInfo = null) {
+    const startMs = Date.now();
+    let bodyBuf;
+    try {
+      bodyBuf = await readBody(req);
+    } catch (err) {
+      sendJson(res, err.statusCode || 400, {
+        error: { type: 'invalid_request_error', message: err.message },
+      });
+      return;
+    }
+
+    let parsedBody;
+    try {
+      parsedBody = JSON.parse(bodyBuf.toString('utf8'));
+    } catch {
+      sendJson(res, 400, {
+        error: { type: 'invalid_request_error', message: 'Request body must be valid JSON.' },
+      });
+      return;
+    }
+
+    const requestedModel = geminiInfo
+      ? geminiInfo.model
+      : typeof parsedBody?.model === 'string'
+        ? parsedBody.model.trim()
+        : '';
     if (!requestedModel) {
       sendJson(res, 400, {
         error: { type: 'invalid_request_error', message: 'Request JSON must include a non-empty "model" field.' },
@@ -410,7 +678,9 @@ export async function startLlmProxy({
     }
 
     const requestedEffort = extractRequestEffort(parsedBody);
-    const isStreamRequest = Boolean(parsedBody?.stream);
+    const isStreamRequest = geminiInfo
+      ? geminiInfo.action === 'streamGenerateContent'
+      : Boolean(parsedBody?.stream);
 
     // Ensure OpenAI Chat Completions streaming emits final usage chunk
     let forwardBuf = bodyBuf;
@@ -432,7 +702,8 @@ export async function startLlmProxy({
     }
 
     metrics.allowedRequests += 1;
-    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, parsedUrl.search);
+    const upstreamSearch = stripKeyQueryParam(parsedUrl.search);
+    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, upstreamSearch);
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
 
@@ -605,7 +876,7 @@ export async function startLlmProxy({
     }
 
     // Strict per-session token verification
-    const token = extractClientToken(req.headers);
+    const token = extractClientToken(req.headers, parsedUrl);
     if (!timingSafeEqualStr(token, sessionToken)) {
       metrics.blockedAuthRequests += 1;
       sendJson(res, 401, {
@@ -623,6 +894,12 @@ export async function startLlmProxy({
 
     if (req.method === 'POST' && ALLOWED_POST_PATHS.has(pathname)) {
       await handleInferencePost(req, res, parsedUrl);
+      return;
+    }
+
+    const geminiInfo = req.method === 'POST' ? parseGeminiPostPath(pathname) : null;
+    if (geminiInfo) {
+      await handleGeminiBridgePost(req, res, parsedUrl, geminiInfo);
       return;
     }
 
