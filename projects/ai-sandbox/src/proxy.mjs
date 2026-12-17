@@ -467,6 +467,19 @@ export async function startLlmProxy({
     );
 
     return new Promise((resolve) => {
+      let finalized = false;
+      let clientDisconnected = false;
+
+      const finishOnce = (fn) => {
+        if (finalized) return;
+        finalized = true;
+        try {
+          fn();
+        } finally {
+          resolve();
+        }
+      };
+
       const upstreamReq = transport.request(
         upstreamUrl,
         { method: 'POST', headers, timeout: upstreamTimeoutMs },
@@ -481,24 +494,27 @@ export async function startLlmProxy({
             const errChunks = [];
             upstreamRes.on('data', (c) => errChunks.push(c));
             upstreamRes.on('end', () => {
-              const rawErr = redactSecret(Buffer.concat(errChunks).toString('utf8'), litellmApiKey);
-              sendJson(res, status, {
-                error: { code: status, message: rawErr, status: 'INTERNAL' },
+              finishOnce(() => {
+                const rawErr = redactSecret(Buffer.concat(errChunks).toString('utf8'), litellmApiKey);
+                if (!res.headersSent) {
+                  sendJson(res, status, {
+                    error: { code: status, message: rawErr, status: 'INTERNAL' },
+                  });
+                }
+                recordInference({
+                  pathname: parsedUrl.pathname,
+                  stream: isStreamRequest,
+                  requestedModel,
+                  responseModel: null,
+                  requestedEffort: effectiveRequestedEffort,
+                  responseEffort: null,
+                  status,
+                  latencyMs: Date.now() - startMs,
+                  usage: createEmptyUsage(),
+                  costBreakdown: null,
+                  costSource: 'unavailable',
+                });
               });
-              recordInference({
-                pathname: parsedUrl.pathname,
-                stream: isStreamRequest,
-                requestedModel,
-                responseModel: null,
-                requestedEffort,
-                responseEffort: null,
-                status,
-                latencyMs: Date.now() - startMs,
-                usage: createEmptyUsage(),
-                costBreakdown: null,
-                costSource: 'unavailable',
-              });
-              resolve();
             });
             return;
           }
@@ -507,6 +523,34 @@ export async function startLlmProxy({
             pathname: '/v1/chat/completions',
             contentType,
           });
+
+          const recordTappedGemini = (streamFlag) => {
+            const tapped = tap.finish();
+            const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
+            let costBreakdown = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0 };
+            let costSource = 'unavailable';
+            if (headerCostUsd > 0) {
+              costSource = 'header';
+              costBreakdown = { ...costBreakdown, totalUsd: headerCostUsd };
+            } else if (tapped.hasUsage && pricing) {
+              costSource = 'litellm_model_info';
+              costBreakdown = calculateTokenCost(tapped.usage, pricing);
+            }
+
+            recordInference({
+              pathname: parsedUrl.pathname,
+              stream: streamFlag,
+              requestedModel,
+              responseModel: tapped.responseModel,
+              requestedEffort: effectiveRequestedEffort,
+              responseEffort: tapped.responseEffort,
+              status,
+              latencyMs: Date.now() - startMs,
+              usage: tapped.usage,
+              costBreakdown,
+              costSource,
+            });
+          };
 
           if (isStreamRequest) {
             const translator = createOpenAISseToGeminiSseTranslator();
@@ -518,40 +562,24 @@ export async function startLlmProxy({
             upstreamRes.on('data', (chunk) => {
               tap.push(chunk);
               const translated = translator.push(chunk);
-              if (translated) res.write(translated);
+              if (translated && !res.writableEnded) res.write(translated);
             });
 
             upstreamRes.on('end', () => {
-              const tail = translator.finish();
-              if (tail) res.write(tail);
-              res.end();
-
-              const tapped = tap.finish();
-              const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
-              let costBreakdown = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0 };
-              let costSource = 'unavailable';
-              if (headerCostUsd > 0) {
-                costSource = 'header';
-                costBreakdown = { ...costBreakdown, totalUsd: headerCostUsd };
-              } else if (tapped.hasUsage && pricing) {
-                costSource = 'litellm_model_info';
-                costBreakdown = calculateTokenCost(tapped.usage, pricing);
-              }
-
-              recordInference({
-                pathname: parsedUrl.pathname,
-                stream: true,
-                requestedModel,
-                responseModel: tapped.responseModel,
-                requestedEffort: effectiveRequestedEffort,
-                responseEffort: tapped.responseEffort,
-                status,
-                latencyMs: Date.now() - startMs,
-                usage: tapped.usage,
-                costBreakdown,
-                costSource,
+              finishOnce(() => {
+                if (!res.writableEnded) {
+                  const tail = translator.finish();
+                  if (tail) res.write(tail);
+                  res.end();
+                }
+                recordTappedGemini(true);
               });
-              resolve();
+            });
+
+            upstreamRes.on('close', () => {
+              finishOnce(() => {
+                recordTappedGemini(true);
+              });
             });
           } else {
             const chunks = [];
@@ -560,74 +588,63 @@ export async function startLlmProxy({
               chunks.push(chunk);
             });
             upstreamRes.on('end', () => {
-              const tapped = tap.finish();
-              try {
-                const openaiJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-                const geminiJson = openAIChatToGeminiResponse(openaiJson);
-                sendJson(res, 200, geminiJson);
-              } catch (err) {
-                sendJson(res, 502, {
-                  error: { code: 502, message: `Failed to translate upstream response: ${err.message}` },
-                });
-              }
-
-              const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
-              let costBreakdown = { totalUsd: 0, inputUsd: 0, cacheReadUsd: 0, cacheWriteUsd: 0, outputUsd: 0 };
-              let costSource = 'unavailable';
-              if (headerCostUsd > 0) {
-                costSource = 'header';
-                costBreakdown = { ...costBreakdown, totalUsd: headerCostUsd };
-              } else if (tapped.hasUsage && pricing) {
-                costSource = 'litellm_model_info';
-                costBreakdown = calculateTokenCost(tapped.usage, pricing);
-              }
-
-              recordInference({
-                pathname: parsedUrl.pathname,
-                stream: false,
-                requestedModel,
-                responseModel: tapped.responseModel,
-                requestedEffort: effectiveRequestedEffort,
-                responseEffort: tapped.responseEffort,
-                status,
-                latencyMs: Date.now() - startMs,
-                usage: tapped.usage,
-                costBreakdown,
-                costSource,
+              finishOnce(() => {
+                try {
+                  const openaiJson = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                  const geminiJson = openAIChatToGeminiResponse(openaiJson);
+                  if (!res.headersSent) sendJson(res, 200, geminiJson);
+                } catch (err) {
+                  if (!res.headersSent) {
+                    sendJson(res, 502, {
+                      error: { code: 502, message: `Failed to translate upstream response: ${err.message}` },
+                    });
+                  }
+                }
+                recordTappedGemini(false);
               });
-              resolve();
+            });
+            upstreamRes.on('close', () => {
+              finishOnce(() => {
+                recordTappedGemini(false);
+              });
             });
           }
 
           upstreamRes.on('error', () => {
-            metrics.upstreamErrors += 1;
-            if (!res.writableEnded) res.end();
-            resolve();
+            finishOnce(() => {
+              if (!clientDisconnected) metrics.upstreamErrors += 1;
+              if (!res.writableEnded) res.end();
+              recordTappedGemini(isStreamRequest);
+            });
           });
         }
       );
 
-      req.on('close', () => {
-        if (!upstreamReq.destroyed && !res.writableEnded) {
-          upstreamReq.destroy();
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          clientDisconnected = true;
+          if (!upstreamReq.destroyed) {
+            upstreamReq.destroy();
+          }
         }
       });
       upstreamReq.on('timeout', () => {
         upstreamReq.destroy(new Error('Upstream LLM request timed out'));
       });
       upstreamReq.on('error', (err) => {
-        metrics.upstreamErrors += 1;
-        if (!res.headersSent) {
-          sendJson(res, 502, {
-            error: {
-              code: 502,
-              message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
-            },
-          });
-        } else if (!res.writableEnded) {
-          res.end();
-        }
-        resolve();
+        finishOnce(() => {
+          if (!clientDisconnected) metrics.upstreamErrors += 1;
+          if (!res.headersSent) {
+            sendJson(res, 502, {
+              error: {
+                code: 502,
+                message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
+              },
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
+        });
       });
       upstreamReq.end(forwardBuf);
     });
@@ -739,6 +756,19 @@ export async function startLlmProxy({
     const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
 
     return new Promise((resolve) => {
+      let finalized = false;
+      let clientDisconnected = false;
+
+      const finishOnce = (fn) => {
+        if (finalized) return;
+        finalized = true;
+        try {
+          fn();
+        } finally {
+          resolve();
+        }
+      };
+
       const upstreamReq = transport.request(
         upstreamUrl,
         { method: 'POST', headers, timeout: upstreamTimeoutMs },
@@ -766,13 +796,7 @@ export async function startLlmProxy({
             metrics.upstreamErrors += 1;
           }
 
-          res.writeHead(status, resHeaders);
-          upstreamRes.on('data', (chunk) => {
-            tap.push(chunk);
-          });
-          upstreamRes.pipe(res);
-
-          upstreamRes.on('end', () => {
+          const recordTapped = (effectiveStatus = status) => {
             const tapped = tap.finish();
             const pricing = lookupModelPricing(livePricing, tapped.responseModel, requestedModel);
             let costBreakdown;
@@ -808,16 +832,56 @@ export async function startLlmProxy({
               responseModel: tapped.responseModel,
               requestedEffort,
               responseEffort: tapped.responseEffort,
-              status,
+              status: effectiveStatus,
               latencyMs: Date.now() - startMs,
               usage: tapped.usage,
               costBreakdown,
               costSource,
             });
-            resolve();
+          };
+
+          res.writeHead(status, resHeaders);
+          upstreamRes.on('data', (chunk) => {
+            tap.push(chunk);
+          });
+          upstreamRes.pipe(res);
+
+          upstreamRes.on('end', () => {
+            finishOnce(() => recordTapped(status));
+          });
+
+          // Handle clients (such as Codex CLI on SSE) that close the TCP connection immediately
+          // after receiving the terminal response.completed event before upstream sends HTTP EOF.
+          upstreamRes.on('close', () => {
+            finishOnce(() => recordTapped(status));
           });
 
           upstreamRes.on('error', () => {
+            finishOnce(() => {
+              if (!clientDisconnected) metrics.upstreamErrors += 1;
+              if (!res.writableEnded) res.end();
+              recordTapped(clientDisconnected ? status : 502);
+            });
+          });
+        }
+      );
+
+      res.on('close', () => {
+        if (!res.writableFinished) {
+          clientDisconnected = true;
+          if (!upstreamReq.destroyed) {
+            upstreamReq.destroy();
+          }
+        }
+      });
+
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Upstream LLM request timed out'));
+      });
+
+      upstreamReq.on('error', (err) => {
+        finishOnce(() => {
+          if (!clientDisconnected) {
             metrics.upstreamErrors += 1;
             recordInference({
               pathname: parsedUrl.pathname,
@@ -832,48 +896,18 @@ export async function startLlmProxy({
               costBreakdown: null,
               costSource: 'unavailable',
             });
-            if (!res.writableEnded) res.end();
-            resolve();
-          });
-        }
-      );
-
-      req.on('close', () => {
-        if (!upstreamReq.destroyed && !res.writableEnded) {
-          upstreamReq.destroy();
-        }
-      });
-
-      upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new Error('Upstream LLM request timed out'));
-      });
-
-      upstreamReq.on('error', (err) => {
-        metrics.upstreamErrors += 1;
-        recordInference({
-          pathname: parsedUrl.pathname,
-          stream: isStreamRequest,
-          requestedModel,
-          responseModel: null,
-          requestedEffort,
-          responseEffort: null,
-          status: 502,
-          latencyMs: Date.now() - startMs,
-          usage: createEmptyUsage(),
-          costBreakdown: null,
-          costSource: 'unavailable',
+          }
+          if (!res.headersSent) {
+            sendJson(res, 502, {
+              error: {
+                type: 'proxy_error',
+                message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
+              },
+            });
+          } else if (!res.writableEnded) {
+            res.end();
+          }
         });
-        if (!res.headersSent) {
-          sendJson(res, 502, {
-            error: {
-              type: 'proxy_error',
-              message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
-            },
-          });
-        } else if (!res.writableEnded) {
-          res.end();
-        }
-        resolve();
       });
 
       upstreamReq.end(forwardBuf);
