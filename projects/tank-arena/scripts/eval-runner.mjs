@@ -107,17 +107,18 @@ function buildHeadlessPrompt({
 }) {
   const envApi = `${serverUrl}/api/env/${envId}`;
   const isTactical = variant === "tactical-fog";
+  // An operator may switch the active guide after the Runner assigns promptVersion.
+  const guideUrl = `${envApi}/prompts/${encodeURIComponent(promptVersion)}?format=text`;
 
   if (round === 1) {
-    const guideUrl = `${envApi}/games/${variant}/llms.txt`;
     return [
       `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round 1 Cold-Start).`,
       `Do NOT ask the user questions or wait for confirmation — complete development, validation, sparring, and final HTTP submission autonomously.`,
       ``,
-      `1. Read the full game rules & contract first via curl: ${guideUrl}`,
-      `2. Write your strategy into ./strategy.js inside your current workspace.`,
+      `1. Read the assigned rules and contract first: curl -fsS '${guideUrl}'`,
+      `2. Write your ${isTactical ? "decideSquad" : "decide"} strategy into ./strategy.js inside your current workspace.`,
       `3. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against the built-in benchmarks and iterate until strong and fast.`,
+      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against built-ins only. Compare both seats and keep time for submission.`,
       `5. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
       `   - gameVariant: "${variant}"`,
       `   - name: "${task.strategyName}"`,
@@ -127,11 +128,13 @@ function buildHeadlessPrompt({
       `   - promptVersion: "${promptVersion}"`,
       `   - description: concise summary of your algorithm`,
       `   - code: full contents of ./strategy.js`,
-      `6. Print the returned strategy id in your final message.`
+      `6. Print receipt.id and the final sparring result.`
     ].join("\n");
   }
 
-  const guideUrl = `${envApi}/games/${variant}/llms-iterate.txt`;
+  const replayFields = isTactical
+    ? "replay.tacticalFrames, replay.tacticalArena and replay.tacticalRules (offline only; live observations are fog-limited)"
+    : "replay.frames, replay.arena and replay.rules";
   const rivalIdsJson = JSON.stringify([parentStrategyId, ...rivals.filter((r) => r !== parentStrategyId).slice(0, 3)].filter(Boolean));
   return [
     `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round ${round} Black-Box Iteration).`,
@@ -144,14 +147,14 @@ function buildHeadlessPrompt({
     `- Previous Tournament: "${prevTournamentName}" (${prevTournamentId})`,
     `- Tournament Standings & Match List: GET ${envApi}/tournaments/${prevTournamentId}`,
     `- Post-Mortem Analysis: GET ${envApi}/strategies/${parentStrategyId}/analysis?tournamentId=${prevTournamentId}`,
-    `- Raw Match Replays (full map walls/bushes/depots + per-tick actionTape + combat events): GET ${envApi}/matches/<MATCH_ID>`,
+    `- Match Replays: GET ${envApi}/matches/<MATCH_ID>. Inspect ${replayFields} and replay.actionTape when available.`,
     ``,
     `[Required Steps]`,
-    `1. Read ${guideUrl} first.`,
-    `2. Fetch the tournament standings, your post-mortem analysis, and raw match replays of your losses/draws to diagnose concrete failure modes.`,
+    `1. Use this assigned guide and promptVersion even if analysis links to a newer version: curl -fsS '${guideUrl}'`,
+    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays if available, otherwise use sparring to establish a baseline.`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}", opponentIds=${rivalIdsJson}, seeds=[101, 202, 303], swapSeats=true) until you decisively beat your parent and improve vs rivals.`,
+    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}", opponentIds=${rivalIdsJson}, seeds=[101, 202, 303], swapSeats=true). Compare results against your parent and rivals and keep time for submission.`,
     `6. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
     `   - gameVariant: "${variant}"`,
     `   - name: "${task.strategyName}"`,
@@ -164,7 +167,7 @@ function buildHeadlessPrompt({
     `   - iterationNotes: concise summary of diagnosed weaknesses & fixes`,
     `   - description: concise summary of updated ${isTactical ? "2v2 squad" : "ricochet"} algorithm`,
     `   - code: full contents of ./strategy.js`,
-    `7. Print the returned strategy id in your final message.`
+    `7. Print receipt.id and the final sparring result.`
   ].join("\n");
 }
 
