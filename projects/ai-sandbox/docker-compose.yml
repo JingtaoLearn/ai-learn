@@ -45,3 +45,12 @@ services:
       args:
         BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
     profiles: ["build"]
+
+  antigravity:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-antigravity:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/antigravity/Dockerfile
+      args:
+        BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    profiles: ["build"]

@@ -66,6 +66,16 @@ export function extractRequestEffort(parsedBody) {
       return parsedBody.thinking.type;
     }
   }
+  // Google Gemini native API: { generationConfig: { thinkingConfig: { thinkingLevel: "LOW" | thinkingBudget: N } } }
+  const gThink = parsedBody?.generationConfig?.thinkingConfig;
+  if (gThink && typeof gThink === 'object') {
+    if (typeof gThink.thinkingLevel === 'string' && gThink.thinkingLevel.trim()) {
+      return gThink.thinkingLevel.trim().toLowerCase();
+    }
+    if (typeof gThink.thinkingBudget === 'number') {
+      return gThink.thinkingBudget === 0 ? 'none' : `budget:${gThink.thinkingBudget}`;
+    }
+  }
   return null;
 }
 
@@ -138,10 +148,48 @@ export function normalizeAnthropicUsage(raw) {
 }
 
 /**
+ * Normalize a Google Gemini native usageMetadata object.
+ * Google reports promptTokenCount inclusive of cachedContentTokenCount;
+ * thoughtsTokenCount bills at the output token rate alongside candidatesTokenCount.
+ */
+export function normalizeGeminiUsage(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const inputTokens = toInt(raw.promptTokenCount);
+  const cacheReadTokens = toInt(raw.cachedContentTokenCount);
+  const candidatesTokens = toInt(raw.candidatesTokenCount);
+  const reasoningTokens = toInt(raw.thoughtsTokenCount);
+  const totalTokensRaw = toInt(raw.totalTokenCount);
+
+  if (inputTokens === 0 && candidatesTokens === 0 && reasoningTokens === 0 && totalTokensRaw === 0) {
+    return null;
+  }
+
+  const uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens);
+  // Google bills thoughtsTokenCount as output tokens; if totalTokenCount >= input + candidates + thoughts,
+  // candidatesTokenCount excludes thoughts, so outputTokens = candidates + thoughts.
+  const outputTokens =
+    totalTokensRaw >= inputTokens + candidatesTokens + reasoningTokens && reasoningTokens > 0
+      ? candidatesTokens + reasoningTokens
+      : Math.max(candidatesTokens, reasoningTokens);
+  const totalTokens = totalTokensRaw || inputTokens + outputTokens;
+
+  return {
+    inputTokens,
+    uncachedInputTokens,
+    cacheReadTokens,
+    cacheWriteTokens: 0,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+  };
+}
+
+/**
  * Create a lightweight observer that taps upstream response chunks without adding latency.
  */
 export function createResponseTelemetryTap({ pathname = '', contentType = '' } = {}) {
   const isAnthropic = pathname.endsWith('/messages');
+  const isGemini = /^\/v1(?:beta)?\/models\/[^/:]+:(?:streamGenerateContent|generateContent|countTokens)$/.test(pathname);
   const isSse = contentType.toLowerCase().includes('text/event-stream');
 
   let sseBuffer = '';
@@ -152,6 +200,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
   let responseModel = null;
   let responseEffort = null;
   let openAiUsage = null;
+  let geminiUsage = null;
   const anthropicAccum = {
     input_tokens: 0,
     cache_read_input_tokens: 0,
@@ -178,12 +227,23 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
     }
 
     // 2. OpenAI Chat Completions chunk or full response
-    if (!isAnthropic && typeof ev.model === 'string' && ev.model) {
+    if (!isAnthropic && !isGemini && typeof ev.model === 'string' && ev.model) {
       responseModel = ev.model;
     }
-    if (!isAnthropic && ev.usage) {
+    if (!isAnthropic && !isGemini && ev.usage) {
       const parsed = normalizeOpenAIUsage(ev.usage);
       if (parsed) openAiUsage = parsed;
+    }
+
+    // 2b. Google Gemini native response / SSE chunk
+    if (isGemini) {
+      if (typeof ev.modelVersion === 'string' && ev.modelVersion) {
+        responseModel = ev.modelVersion;
+      }
+      if (ev.usageMetadata) {
+        const parsed = normalizeGeminiUsage(ev.usageMetadata);
+        if (parsed) geminiUsage = parsed;
+      }
     }
 
     // 3. Anthropic Messages API events: message_start, message_delta, or non-stream message
@@ -291,7 +351,9 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '' } =
 
       const usage = isAnthropic
         ? (sawAnthropicUsage ? normalizeAnthropicUsage(anthropicAccum) : null)
-        : openAiUsage;
+        : isGemini
+          ? geminiUsage
+          : openAiUsage;
 
       return {
         responseModel,

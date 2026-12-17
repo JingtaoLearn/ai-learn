@@ -3,9 +3,9 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi']);
+export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi', 'antigravity']);
 export const SUPPORTED_NETWORKS = Object.freeze(['open', 'llm-only']);
-export const SUPPORTED_WIRE_APIS = Object.freeze(['auto', 'responses', 'completions', 'messages']);
+export const SUPPORTED_WIRE_APIS = Object.freeze(['auto', 'responses', 'completions', 'messages', 'gemini']);
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -117,6 +117,7 @@ export function inferWireApi(cli, model, override = 'auto') {
     return override;
   }
   if (cli === 'claude') return 'messages';
+  if (cli === 'antigravity') return 'gemini';
   if (model.endsWith('-chat')) return 'completions';
   return 'responses';
 }

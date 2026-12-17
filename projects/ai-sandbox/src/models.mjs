@@ -20,7 +20,7 @@ export function classifyModel(id) {
   if (id.includes('gemini')) {
     return {
       kind: 'universal',
-      clis: ['claude', 'codex', 'copilot', 'pi'],
+      clis: ['claude', 'codex', 'copilot', 'pi', 'antigravity'],
       wireApi: 'responses',
     };
   }

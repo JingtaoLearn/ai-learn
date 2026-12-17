@@ -54,7 +54,7 @@ for target in "${TARGETS[@]}"; do
         build_base
         BUILT_BASE=true
       fi
-      for cli in claude codex copilot pi; do
+      for cli in claude codex copilot pi antigravity; do
         build_cli "${cli}"
       done
       ;;
@@ -62,11 +62,11 @@ for target in "${TARGETS[@]}"; do
       build_base
       BUILT_BASE=true
       ;;
-    claude|codex|copilot|pi)
+    claude|codex|copilot|pi|antigravity)
       build_cli "${target}"
       ;;
     *)
-      echo "Unknown target: ${target}. Expected one of: all, base, claude, codex, copilot, pi" >&2
+      echo "Unknown target: ${target}. Expected one of: all, base, claude, codex, copilot, pi, antigravity" >&2
       exit 1
       ;;
   esac

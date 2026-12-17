@@ -15,7 +15,7 @@ function printHelp() {
 USAGE:
   ai-sandbox run [options] [-- <extra-cli-args>]
   ai-sandbox models [--json] [--all]
-  ai-sandbox build [base|claude|codex|copilot|pi|all ...]
+  ai-sandbox build [base|claude|codex|copilot|pi|antigravity|all ...]
   ai-sandbox doctor [--json]
 
 RUN OPTIONS (identical across all 4 CLIs):
@@ -28,7 +28,7 @@ RUN OPTIONS (identical across all 4 CLIs):
   --state-dir <dir>         Optional persistent host directory mounted at /home/sandbox (enables --resume)
   -p, --prompt <text>       Run single-shot headless prompt (omit for interactive TTY session)
   --network <mode>          open (default) | llm-only (no internet, LLM proxy only)
-  --wire-api <mode>         auto (default) | responses | completions | messages
+  --wire-api <mode>         auto (default) | responses | completions | messages | gemini
   --reasoning-effort <lvl>  Optional reasoning effort (none|minimal|low|medium|high|xhigh|max)
   --tag <tags>              Comma-separated LiteLLM spend tags (e.g. tank-arena,round-1)
   --memory <limit>          Container memory limit (default: 2g)
