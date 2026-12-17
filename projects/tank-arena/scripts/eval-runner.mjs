@@ -148,7 +148,7 @@ function buildHeadlessPrompt({
     ``,
     `[Required Steps]`,
     `1. Read ${guideUrl} first.`,
-    `2. Fetch the tournament standings, your post-mortem analysis, and raw match replays of your losses/draws to diagnose concrete failure modes.`,
+    `2. Fetch the tournament standings, your post-mortem analysis, and raw match replays of your losses/draws to diagnose concrete failure modes. Tip: summarize large replay JSONs with a quick node script (e.g. kill cause, ticks, stalledTicks, distance) instead of printing full replay JSON to stdout.`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
     `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}", opponentIds=${rivalIdsJson}, seeds=[101, 202, 303], swapSeats=true) until you decisively beat your parent and improve vs rivals.`,
@@ -417,7 +417,13 @@ async function executeExperiment(exp, runner) {
       );
 
       let finalStrategyId = newlySubmitted?.id || null;
-      if (!finalStrategyId) {
+      const agentCrashed = Boolean(runResult && typeof runResult.exitCode === "number" && runResult.exitCode !== 0 && !runResult.timedOut);
+      if (!finalStrategyId && agentCrashed) {
+        const stderrHint = (runResult?.stderr || "").trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
+        task.error = stderrHint
+          ? `Agent crashed (exit=${runResult.exitCode}): ${stderrHint.slice(0, 220)}`
+          : `Agent crashed with exit code ${runResult.exitCode} without submitting a strategy.`;
+      } else if (!finalStrategyId) {
         try {
           const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
           if (localCode) {

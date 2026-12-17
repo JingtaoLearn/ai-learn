@@ -27,18 +27,27 @@ const inferApi = (id) => {
   return "openai-responses";
 };
 
-// Group by wire API so each model uses the right LiteLLM endpoint
+// Group by wire API so each model uses the right LiteLLM endpoint and its full native limits
+let modelLimits = {};
+try {
+  modelLimits = JSON.parse(process.env.SANDBOX_MODEL_LIMITS || "{}");
+} catch {
+  modelLimits = {};
+}
 const byApi = new Map();
 for (const id of modelSet) {
   const api = inferApi(id);
+  const lim = modelLimits[id] || {};
+  const contextWindow = Number(lim.contextWindow) > 0 ? Number(lim.contextWindow) : 1000000;
+  const maxTokens = Number(lim.maxTokens) > 0 ? Number(lim.maxTokens) : 65536;
   if (!byApi.has(api)) byApi.set(api, []);
   byApi.get(api).push({
     id,
     name: id,
     reasoning: !id.endsWith("-chat"),
     input: ["text"],
-    contextWindow: 200000,
-    maxTokens: 16384,
+    contextWindow,
+    maxTokens,
   });
 }
 
