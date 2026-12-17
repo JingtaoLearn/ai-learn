@@ -123,9 +123,11 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   const [consoleDenied, setConsoleDenied] = useState(false);
   const [recentLinks, setRecentLinks] = useState<SavedEvalLink[]>(() => loadRecentLinks());
 
-  // New Experiment Builder state
+  // New Experiment Builder state (default to Tactical Fog 2v2 on Private Console)
   const [expName, setExpName] = useState("Tactical Fog — 5-Harness Top Models R1→R3");
-  const [expVariant, setExpVariant] = useState<GameVariant>(variant);
+  const [expVariant, setExpVariant] = useState<GameVariant>(
+    isConsoleMode ? "tactical-fog" : variant
+  );
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
@@ -146,8 +148,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
 
   useEffect(() => {
-    setExpVariant(variant);
-  }, [variant]);
+    if (!isConsoleMode) {
+      setExpVariant(variant);
+    }
+  }, [variant, isConsoleMode]);
 
   // Remember valid console token locally so user can cancel/return from /env/:envId/eval seamlessly
   useEffect(() => {
