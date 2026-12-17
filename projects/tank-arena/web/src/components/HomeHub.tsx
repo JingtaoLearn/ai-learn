@@ -12,6 +12,7 @@ import {
   saveRememberedConsoleToken,
   type SavedEvalLink
 } from "../storage";
+import { GameVariantIcon, HubMarkIcon, LockIcon, UnlockIcon } from "./Icons";
 
 interface Props {
   initialEnvId: string;
@@ -148,28 +149,33 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
     <div className="app-shell hub-shell">
       <header className="hub-hero">
         <div className="hub-hero-brand">
-          <div className="brand-mark hub-mark">TA</div>
+          <div className="brand-mark hub-mark">
+            <HubMarkIcon size={22} />
+          </div>
           <div>
             <h1>Tank Arena</h1>
-            <p>AI Strategy Competition &amp; Evaluation Platform · Pick an environment and enter a scoped game</p>
+            <p>AI Strategy Competition Platform · Select an environment scope and enter an isolated game arena</p>
           </div>
         </div>
         <div className="hub-hero-actions">
           {savedToken ? (
             <a
               href={`/console/${savedToken}`}
-              className="btn btn-sm btn-primary"
+              className="btn btn-sm btn-primary hub-eval-trigger"
+              title="Console unlocked on this browser — click to enter directly"
               onClick={(e) => {
                 if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                 e.preventDefault();
                 navigateTo(`/console/${savedToken}`);
               }}
             >
-              Auto Eval →
+              <UnlockIcon size={14} />
+              <span>Auto Eval →</span>
             </a>
           ) : (
-            <button type="button" className="btn btn-sm" onClick={handleOpenAutoEval}>
-              Auto Eval
+            <button type="button" className="btn btn-sm hub-eval-trigger" onClick={handleOpenAutoEval}>
+              <LockIcon size={14} />
+              <span>Auto Eval</span>
             </button>
           )}
         </div>
@@ -223,10 +229,22 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
                 onChange={(e) => handlePrivateInputChange(e.target.value)}
                 spellCheck={false}
               />
+              {privateInput && (
+                <button
+                  type="button"
+                  className="btn hub-row-btn"
+                  onClick={() => {
+                    setPrivateInput("");
+                    if (window.location.pathname !== "/") navigateTo("/");
+                  }}
+                >
+                  Clear
+                </button>
+              )}
               {activePrivateEnv && (
                 <a
                   href={`/env/${activePrivateEnv}/eval`}
-                  className="btn btn-sm"
+                  className="btn hub-row-btn"
                   onClick={(e) => {
                     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                     e.preventDefault();
@@ -294,10 +312,13 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
               ? `/env/${effectiveEnvId === ENV_ID_PUBLIC ? "public" : `${effectiveEnvId.slice(0, 8)}…`}/games/${gv.id}/arena`
               : `/env/<64-hex>/games/${gv.id}/arena`;
             return (
-              <article key={gv.id} className="card hub-game-card">
+              <article
+                key={gv.id}
+                className={`card hub-game-card ${gv.id === "tactical-fog" ? "hub-game-card-fog" : "hub-game-card-classic"}`}
+              >
                 <div className="hub-game-top">
                   <div className={`hub-game-mark ${gv.id === "tactical-fog" ? "hub-game-mark-fog" : ""}`}>
-                    {gv.shortMark}
+                    <GameVariantIcon variant={gv.id} size={22} />
                   </div>
                   <div className="hub-game-title-wrap">
                     <h3>{gv.label}</h3>
@@ -316,9 +337,9 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
                 </div>
 
                 <div className="hub-game-footer">
-                  <code className="hub-game-path mono" title={targetUrl}>
+                  <span className="hub-game-path mono" title={targetUrl}>
                     {displayPath}
-                  </code>
+                  </span>
                   {canEnterGame ? (
                     <a href={targetUrl} className="btn btn-primary" onClick={handleEnterGame(gv.id)}>
                       Enter {gv.shortLabel} →

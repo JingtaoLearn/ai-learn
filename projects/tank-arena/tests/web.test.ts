@@ -206,8 +206,9 @@ it("renders the Platform Hub at / and /env/:envId with scoped game links and mod
   expect(rootHub).toContain("Select Environment Scope");
   expect(rootHub).toContain('href="/env/public/games/classic/arena"');
   expect(rootHub).toContain('href="/env/public/games/tactical-fog/arena"');
-  expect(rootHub).toContain(">Auto Eval</button>");
+  expect(rootHub).toContain("<span>Auto Eval</span>");
   expect(rootHub).not.toContain('type="password"');
+  expect(rootHub).not.toContain("Scope: /env/public");
   expect(rootHub).not.toMatch(/\p{Script=Han}/u);
 
   const privateHub = page(`/env/${envId}`);

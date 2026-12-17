@@ -23,6 +23,7 @@ import {
 import { clearRememberedConsoleToken, saveRecentLink } from "./storage";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HomeHub } from "./components/HomeHub";
+import { AutoEvalIcon, GameVariantIcon } from "./components/Icons";
 import { ArenaTab } from "./components/ArenaTab";
 import { SubmitTab } from "./components/SubmitTab";
 import { TournamentTab } from "./components/TournamentTab";
@@ -224,7 +225,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
       <header className="topbar">
         <div className="topbar-identity">
           <div className="scope-crumb" aria-label="Scope Breadcrumb">
-            <a href="/" className="scope-crumb-link" onClick={handleLinkClick("/")}>
+            <a href="/" className="scope-crumb-hub" onClick={handleLinkClick("/")}>
               ← Hub
             </a>
             {!isConsoleMode && (
@@ -232,7 +233,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
                 <span className="scope-crumb-sep">/</span>
                 <a
                   href={hubPath(envId)}
-                  className="scope-crumb-link mono"
+                  className="scope-crumb-env mono"
                   title={isPrivateEnv ? `Isolated Private Environment: ${envId}` : "Public Environment"}
                   onClick={handleLinkClick(hubPath(envId))}
                 >
@@ -255,19 +256,24 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
             )}
           >
             <div className={`brand-mark ${!isConsoleMode && variant === "tactical-fog" ? "brand-mark-fog" : ""}`}>
-              {isConsoleMode ? "AE" : variantMeta.shortMark}
+              {isConsoleMode ? <AutoEvalIcon size={20} /> : <GameVariantIcon variant={variant} size={20} />}
             </div>
             <div>
               <h1>
-                {isConsoleMode ? "Auto Eval Console" : variantMeta.label}{" "}
-                {isConsoleMode ? (
-                  <span className="badge badge-blue mono">Private Console</span>
-                ) : isPrivateEnv ? (
-                  <span className="badge badge-amber mono" title={`Isolated Private Environment: ${envId}`}>
-                    ENV {envId.slice(0, 8)}
-                  </span>
-                ) : (
-                  <span className="badge badge-neutral mono">public</span>
+                {isConsoleMode ? "Auto Eval Console" : variantMeta.label}
+                {isConsoleMode && (
+                  <>
+                    {" "}
+                    <span className="badge badge-blue mono">Private Console</span>
+                  </>
+                )}
+                {!isConsoleMode && isPrivateEnv && (
+                  <>
+                    {" "}
+                    <span className="badge badge-amber mono" title={`Isolated Private Environment: ${envId}`}>
+                      ENV {envId.slice(0, 8)}
+                    </span>
+                  </>
                 )}
               </h1>
               <p>

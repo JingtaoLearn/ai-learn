@@ -1197,25 +1197,38 @@ tr:last-child td {
   color: var(--ink-subtle);
 }
 
-.scope-crumb-link {
+.scope-crumb-hub {
   color: var(--ink-muted);
   text-decoration: none;
   font-weight: 600;
-  padding: 1px 6px;
+  padding: 2px 8px;
   border-radius: 6px;
   background: var(--surface-soft);
   border: 1px solid var(--border);
   transition: color 0.15s, border-color 0.15s, background 0.15s;
 }
 
-.scope-crumb-link:hover {
+.scope-crumb-hub:hover {
   color: var(--accent);
   border-color: var(--accent);
   background: var(--accent-soft);
 }
 
+.scope-crumb-env {
+  color: var(--ink-muted);
+  text-decoration: none;
+  font-weight: 500;
+  transition: color 0.15s;
+}
+
+.scope-crumb-env:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
 .scope-crumb-sep {
   color: var(--ink-subtle);
+  opacity: 0.7;
 }
 
 .scope-crumb-current {
@@ -1352,6 +1365,27 @@ tr:last-child td {
   font-size: 13.5px;
 }
 
+.hub-env-note code {
+  font-size: 12px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+
+.hub-eval-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hub-row-btn {
+  height: 40px;
+  display: inline-flex;
+  align-items: center;
+}
+
 .hub-private-box {
   margin-top: 14px;
   display: flex;
@@ -1434,15 +1468,26 @@ tr:last-child td {
 }
 
 .hub-game-card {
+  position: relative;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  transition: border-color 0.15s, box-shadow 0.15s;
+  border-top-width: 3px;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.15s;
+}
+
+.hub-game-card-classic {
+  border-top-color: var(--accent);
+}
+
+.hub-game-card-fog {
+  border-top-color: var(--blue);
 }
 
 .hub-game-card:hover {
-  border-color: #d2c8b4;
-  box-shadow: 0 6px 20px rgba(30, 28, 25, 0.06);
+  box-shadow: 0 8px 24px rgba(30, 28, 25, 0.075);
+  transform: translateY(-1px);
 }
 
 .hub-game-top {
@@ -1504,16 +1549,20 @@ tr:last-child td {
 }
 
 .hub-game-path {
-  font-size: 11.5px;
+  font-size: 12px;
   color: var(--ink-subtle);
-  background: var(--surface-soft);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  padding: 4px 8px;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.hub-shell .btn-primary:disabled {
+  background: #ece8dd;
+  border-color: #ddd7c8;
+  color: #8c8579;
+  opacity: 1;
+  cursor: not-allowed;
 }
 
 .hub-private-input-row input,
