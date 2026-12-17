@@ -128,6 +128,22 @@ export function renderClassicFrame(
     }
   }
 
+  // 2.5 Classic shrinking safe zone overlay (after shrinkStartTick = 1500)
+  if (f0.safeZone) {
+    const z = f0.safeZone;
+    ctx.save();
+    ctx.fillStyle = "rgba(185, 28, 28, 0.22)";
+    ctx.fillRect(0, 0, width, z.minY);
+    ctx.fillRect(0, z.maxY, width, height - z.maxY);
+    ctx.fillRect(0, z.minY, z.minX, z.maxY - z.minY);
+    ctx.fillRect(z.maxX, z.minY, width - z.maxX, z.maxY - z.minY);
+    ctx.strokeStyle = "rgba(239, 68, 68, 0.85)";
+    ctx.lineWidth = 2;
+    ctx.setLineDash([8, 6]);
+    ctx.strokeRect(z.minX, z.minY, z.maxX - z.minX, z.maxY - z.minY);
+    ctx.restore();
+  }
+
   // 3. 3D-Beveled Steel Ricochet Walls (shadow + steel core + metallic highlight)
   ctx.lineCap = "round";
   ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";

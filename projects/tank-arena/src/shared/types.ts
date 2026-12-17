@@ -10,6 +10,7 @@ export interface WallSegment {
 export interface ArenaRules {
   dt: number;
   maxTicks: number;
+  shrinkStartTick?: number;
   tankRadius: number;
   tankSpeed: number;
   reverseScale: number;
@@ -114,6 +115,7 @@ export interface StrategyState {
   rules: {
     dt: number;
     maxTicks: number;
+    shrinkStartTick?: number;
     tankRadius: number;
     tankSpeed: number;
     reverseScale: number;
@@ -126,6 +128,13 @@ export interface StrategyState {
     maxActiveShells: number;
     selfDamageGrace: number;
     wallThickness: number;
+  };
+  safeZone?: { minX: number; minY: number; maxX: number; maxY: number };
+  telemetry?: {
+    lastCpuMs: number;
+    lastThinkTicks: number;
+    totalStalledTicks: number;
+    unitCpuMs: number;
   };
 }
 
@@ -163,6 +172,7 @@ export interface ReplayFrame {
     vy: number;
     bouncesLeft: number;
   }>;
+  safeZone?: { minX: number; minY: number; maxX: number; maxY: number };
   events: MatchEvent[];
 }
 
@@ -179,6 +189,7 @@ export interface MatchParticipant {
   faults: number;
   avgTickMs: number;
   maxTickMs: number;
+  stalledTicks?: number;
   disqualifiedReason?: string;
 }
 
@@ -644,6 +655,8 @@ export interface StrategyAnalysisReport {
     deathsByDirect: number;
     deathsByRicochet: number;
     faults: number;
+    stalledTicks?: number;
+    avgStalledTicks?: number;
     avgSurvivalTicks: number;
     avgTickMs: number;
     maxTickMs: number;

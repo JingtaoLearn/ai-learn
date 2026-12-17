@@ -213,8 +213,17 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
               </span>
               <span className="badge badge-blue mono">{p.model || "bot"}</span>
               <span className="badge badge-neutral mono">{p.avgTickMs}ms</span>
+              {(p.stalledTicks ?? 0) > 0 && (
+                <span className="badge badge-amber mono" title="Ticks spent coasting while AI was thinking">
+                  ⏳ {p.stalledTicks}t stall
+                </span>
+              )}
               {p.kills > 0 && <span className="badge badge-green">{p.kills} kill</span>}
-              {p.disqualifiedReason && <span className="badge badge-red">DQ</span>}
+              {p.disqualifiedReason && (
+                <span className="badge badge-red" title={p.disqualifiedReason}>
+                  DQ
+                </span>
+              )}
             </div>
           );
         })}

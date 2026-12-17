@@ -1,4 +1,4 @@
-FROM node:22-slim AS builder
+FROM node:24-slim AS builder
 
 WORKDIR /app
 ENV NODE_OPTIONS="--dns-result-order=ipv4first"
@@ -9,7 +9,7 @@ COPY src/ ./src/
 COPY web/ ./web/
 RUN npm run build
 
-FROM node:22-slim AS runtime
+FROM node:24-slim AS runtime
 
 WORKDIR /app
 ENV NODE_ENV=production

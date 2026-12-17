@@ -4,15 +4,18 @@ import type {
   MatchEvent,
   MatchParticipant,
   MatchReplay,
+  ReplayFrame,
   StrategyAction,
   StrategyRecord
 } from "../shared/types.js";
 import { DEFAULT_RULES, TankSimulation } from "../engine/index.js";
-import { TICK_TIMEOUT_MS } from "./validator.js";
-import { createIsolatedRealm, runDecideInRealm, runInitInRealm } from "./isolatedRealm.js";
+import {
+  CLASSIC_THINKING_CONFIG,
+  runGenericMatch,
+  type ActorTickTelemetry,
+  type StrategyGameAdapter
+} from "./genericDriver.js";
 
-const MAX_STRIKES = 3;
-const INIT_TIMEOUT_MS = 120;
 const MAX_SCRIPT_CACHE = 64;
 
 function getOrCompileScript(codeHash: string, code: string, cache: Map<string, vm.Script>): vm.Script {
@@ -53,8 +56,9 @@ function getOrCompileScript(codeHash: string, code: string, cache: Map<string, v
 const defaultScriptCache = new Map<string, vm.Script>();
 
 /**
- * Executes a complete deterministic Classic Ricochet match inside strictly isolated VM Realms
- * (zero host-realm object references; JSON-serialized boundary).
+ * Executes a complete deterministic Classic Ricochet match via the shared GenericMatchDriver
+ * with fair thread-CPU metering, Option B inertial coasting thinking latency, and pre-injected
+ * static arena/rules.
  */
 export function executeMatchInProcess(
   strategies: StrategyRecord[],
@@ -69,108 +73,62 @@ export function executeMatchInProcess(
     { ...DEFAULT_RULES, maxTicks }
   );
 
-  const arenaPayload = {
-    width: sim.arena.width,
-    height: sim.arena.height,
-    cols: sim.arena.cols,
-    rows: sim.arena.rows,
-    cellSize: sim.arena.cellSize,
-    walls: sim.arena.walls
-  };
-  const rulesPayload = {
-    dt: sim.rules.dt,
-    maxTicks: sim.rules.maxTicks,
-    tankRadius: sim.rules.tankRadius,
-    tankSpeed: sim.rules.tankSpeed,
-    reverseScale: sim.rules.reverseScale,
-    turnSpeed: sim.rules.turnSpeed,
-    shellRadius: sim.rules.shellRadius,
-    shellSpeed: sim.rules.shellSpeed,
-    maxBounces: sim.rules.maxBounces,
-    shellTtl: sim.rules.shellTtl,
-    fireCooldown: sim.rules.fireCooldown,
-    maxActiveShells: sim.rules.maxActiveShells,
-    selfDamageGrace: sim.rules.selfDamageGrace,
-    wallThickness: sim.rules.wallThickness
+  const staticPayload = {
+    arena: {
+      width: sim.arena.width,
+      height: sim.arena.height,
+      cols: sim.arena.cols,
+      rows: sim.arena.rows,
+      cellSize: sim.arena.cellSize,
+      walls: sim.arena.walls
+    },
+    rules: {
+      dt: sim.rules.dt,
+      maxTicks: sim.rules.maxTicks,
+      shrinkStartTick: sim.rules.shrinkStartTick,
+      tankRadius: sim.rules.tankRadius,
+      tankSpeed: sim.rules.tankSpeed,
+      reverseScale: sim.rules.reverseScale,
+      turnSpeed: sim.rules.turnSpeed,
+      shellRadius: sim.rules.shellRadius,
+      shellSpeed: sim.rules.shellSpeed,
+      maxBounces: sim.rules.maxBounces,
+      shellTtl: sim.rules.shellTtl,
+      fireCooldown: sim.rules.fireCooldown,
+      maxActiveShells: sim.rules.maxActiveShells,
+      selfDamageGrace: sim.rules.selfDamageGrace,
+      wallThickness: sim.rules.wallThickness
+    }
   };
 
-  const contexts: Array<vm.Context | null> = [];
-  const strikes = new Array<number>(strategies.length).fill(0);
-  const totalTickMs = new Array<number>(strategies.length).fill(0);
-  const tickCounts = new Array<number>(strategies.length).fill(0);
-  const maxTickMs = new Array<number>(strategies.length).fill(0);
-  const disqualifiedReason = new Array<string | undefined>(strategies.length).fill(undefined);
-
-  const bootEvents: MatchEvent[] = [];
   const tapeTicks: ClassicActionTape["ticks"] = [];
   const tapeFaults: ClassicActionTape["faults"] = [];
 
-  for (let i = 0; i < strategies.length; i++) {
-    const strat = strategies[i];
-    try {
-      const ctx = createIsolatedRealm();
-      const script = getOrCompileScript(strat.codeHash || strat.id, strat.code, scriptCache);
-      const rawLoaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS });
-      const loaded =
-        typeof rawLoaded === "string"
-          ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
-          : null;
+  const adapter: StrategyGameAdapter<Record<string, unknown>, StrategyAction, MatchEvent, ReplayFrame> = {
+    variant: "classic",
+    actorCount: strategies.length,
+    thinkingConfig: CLASSIC_THINKING_CONFIG,
+    staticPayload,
+    entryNames: ["decide(state, memory)"],
 
-      if (!loaded || !loaded.hasDecide) {
-        throw new Error("Strategy must define decide(state, memory).");
-      }
+    buildInitMeta(seat) {
+      return {
+        seed,
+        seat,
+        totalTanks: strategies.length,
+        strategyName: strategies[seat].name
+      };
+    },
 
-      if (loaded.hasInit) {
-        runInitInRealm(
-          ctx,
-          {
-            seed,
-            seat: i,
-            totalTanks: strategies.length,
-            strategyName: strat.name
-          },
-          INIT_TIMEOUT_MS
-        );
-      }
+    isActorActive(seat) {
+      return sim.tanks[seat]?.alive ?? false;
+    },
 
-      contexts.push(ctx);
-    } catch (err) {
-      contexts.push(null);
-      const reason = err instanceof Error ? err.message : String(err);
-      disqualifiedReason[i] = reason;
-      sim.tanks[i].faults++;
-      sim.disqualifyTank(i, reason, bootEvents);
-      tapeFaults.push({ tick: -1, seat: i, reason, disqualified: true });
-    }
-  }
-
-  const frames = [sim.captureFrame(bootEvents)];
-
-  while (!sim.done) {
-    const preEvents: MatchEvent[] = [];
-    const actions: Array<StrategyAction | null> = new Array(strategies.length).fill(null);
-
-    const tickTime = Number((sim.tick * sim.rules.dt).toFixed(4));
-    const sharedShells = sim.shells.map((s) => ({
-      id: s.id,
-      ownerId: s.ownerId,
-      x: s.x,
-      y: s.y,
-      vx: s.vx,
-      vy: s.vy,
-      bouncesLeft: s.bouncesLeft,
-      ttl: s.ttl
-    }));
-
-    for (let i = 0; i < sim.tanks.length; i++) {
-      const tank = sim.tanks[i];
-      if (!tank.alive) continue;
-      const ctx = contexts[i];
-      if (!ctx) continue;
-
+    buildDynamicState(seat, telemetry: ActorTickTelemetry) {
+      const tank = sim.tanks[seat];
       const enemies = [];
       for (let j = 0; j < sim.tanks.length; j++) {
-        if (j === i) continue;
+        if (j === seat) continue;
         const e = sim.tanks[j];
         enemies.push({
           id: e.id,
@@ -183,11 +141,20 @@ export function executeMatchInProcess(
           cooldown: e.cooldown
         });
       }
+      const safeZone =
+        sim.rules.shrinkStartTick !== undefined && sim.tick >= sim.rules.shrinkStartTick
+          ? {
+              minX: Number(sim.safeZone.minX.toFixed(1)),
+              minY: Number(sim.safeZone.minY.toFixed(1)),
+              maxX: Number(sim.safeZone.maxX.toFixed(1)),
+              maxY: Number(sim.safeZone.maxY.toFixed(1))
+            }
+          : { minX: 0, minY: 0, maxX: sim.arena.width, maxY: sim.arena.height };
 
-      const stateJson = JSON.stringify({
+      return {
         tick: sim.tick,
         dt: sim.rules.dt,
-        time: tickTime,
+        time: Number((sim.tick * sim.rules.dt).toFixed(4)),
         me: {
           id: tank.id,
           name: tank.name,
@@ -201,78 +168,94 @@ export function executeMatchInProcess(
           maxShells: tank.maxShells
         },
         enemies,
-        shells: sharedShells,
-        arena: arenaPayload,
-        rules: rulesPayload
-      });
+        shells: sim.shells.map((s) => ({
+          id: s.id,
+          ownerId: s.ownerId,
+          x: s.x,
+          y: s.y,
+          vx: s.vx,
+          vy: s.vy,
+          bouncesLeft: s.bouncesLeft,
+          ttl: s.ttl
+        })),
+        safeZone,
+        telemetry
+      };
+    },
 
-      const t0 = performance.now();
-      let raw: unknown;
-      let errMsg: string | null = null;
-      let timedOut = false;
-
-      try {
-        raw = runDecideInRealm(ctx, stateJson, TICK_TIMEOUT_MS);
-      } catch (err) {
-        errMsg = err instanceof Error ? err.message : String(err);
-        if (errMsg.includes("timed out")) timedOut = true;
+    parseAction(_seat, raw) {
+      if (!raw || typeof raw !== "object") {
+        return { ok: false, error: "decide(state, memory) must return an object { drive, turn, fire }." };
       }
-
-      const elapsedMs = performance.now() - t0;
-      tickCounts[i]++;
-      totalTickMs[i] += elapsedMs;
-      if (elapsedMs > maxTickMs[i]) maxTickMs[i] = elapsedMs;
-
-      if (!errMsg) {
-        if (!raw || typeof raw !== "object") {
-          errMsg = "decide(state, memory) must return an object { drive, turn, fire }.";
-        } else {
-          const obj = raw as Record<string, unknown>;
-          const drive = obj.drive;
-          const turn = obj.turn;
-          const fire = obj.fire;
-          if (typeof drive !== "number" || !Number.isFinite(drive)) {
-            errMsg = "Action field 'drive' must be a finite number in [-1, 1].";
-          } else if (typeof turn !== "number" || !Number.isFinite(turn)) {
-            errMsg = "Action field 'turn' must be a finite number in [-1, 1].";
-          } else if (typeof fire !== "boolean") {
-            errMsg = "Action field 'fire' must be a boolean.";
-          } else {
-            strikes[i] = 0;
-            actions[i] = {
-              drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
-              turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,
-              fire
-            };
-          }
+      const obj = raw as Record<string, unknown>;
+      const drive = obj.drive;
+      const turn = obj.turn;
+      const fire = obj.fire;
+      if (typeof drive !== "number" || !Number.isFinite(drive)) {
+        return { ok: false, error: "Action field 'drive' must be a finite number in [-1, 1]." };
+      }
+      if (typeof turn !== "number" || !Number.isFinite(turn)) {
+        return { ok: false, error: "Action field 'turn' must be a finite number in [-1, 1]." };
+      }
+      if (typeof fire !== "boolean") {
+        return { ok: false, error: "Action field 'fire' must be a boolean." };
+      }
+      return {
+        ok: true,
+        action: {
+          drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
+          turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,
+          fire
         }
-      }
+      };
+    },
 
-      if (errMsg) {
-        strikes[i]++;
-        tank.faults++;
-        if (timedOut || strikes[i] >= MAX_STRIKES) {
-          disqualifiedReason[i] = errMsg;
-          contexts[i] = null;
-          sim.disqualifyTank(i, errMsg, preEvents);
-          tapeFaults.push({ tick: sim.tick, seat: i, reason: errMsg, disqualified: true });
-        } else {
-          preEvents.push({
-            type: "fault",
-            tick: sim.tick,
-            tankId: i,
-            reason: errMsg,
-            disqualified: false
-          });
-          tapeFaults.push({ tick: sim.tick, seat: i, reason: errMsg, disqualified: false });
-          actions[i] = { drive: 0, turn: 0, fire: false };
-        }
-      }
+    coastAction(_seat, last) {
+      // Option B: Realistic inertial coasting while brain is thinking (keep drive & turn, disable fire)
+      return last ? { drive: last.drive, turn: last.turn, fire: false } : { drive: 0, turn: 0, fire: false };
+    },
+
+    disqualifyActor(seat, reason, events) {
+      sim.tanks[seat].faults++;
+      sim.disqualifyTank(seat, reason, events);
+    },
+
+    makeFaultEvent(tick, seat, reason, disqualified) {
+      sim.tanks[seat].faults++;
+      return { type: "fault", tick, tankId: seat, reason, disqualified };
+    },
+
+    recordTick(actions) {
+      tapeTicks.push(actions.map((a) => (a ? [a.drive, a.turn, a.fire ? 1 : 0] : null)));
+    },
+
+    recordFault(tick, seat, reason, disqualified) {
+      tapeFaults.push({ tick, seat, reason, disqualified });
+    },
+
+    step(actions, preEvents) {
+      return sim.step(actions, preEvents);
+    },
+
+    captureInitialFrame(bootEvents) {
+      return sim.captureFrame(bootEvents);
+    },
+
+    isDone() {
+      return sim.done;
+    },
+
+    getCurrentTick() {
+      return sim.tick;
     }
+  };
 
-    tapeTicks.push(actions.map((a) => (a ? [a.drive, a.turn, a.fire ? 1 : 0] : null)));
-    frames.push(sim.step(actions, preEvents));
-  }
+  const compiled = strategies.map((s) => ({
+    script: getOrCompileScript(s.codeHash || s.id, s.code, scriptCache),
+    name: s.name
+  }));
+
+  const { frames, metrics } = runGenericMatch(adapter, compiled);
 
   const participants: MatchParticipant[] = sim.tanks.map((t, i) => ({
     seat: i,
@@ -284,10 +267,11 @@ export function executeMatchInProcess(
     color: t.color,
     alive: t.alive,
     kills: t.kills,
-    faults: t.faults,
-    avgTickMs: tickCounts[i] > 0 ? Number((totalTickMs[i] / tickCounts[i]).toFixed(3)) : 0,
-    maxTickMs: Number(maxTickMs[i].toFixed(3)),
-    disqualifiedReason: disqualifiedReason[i]
+    faults: metrics[i].faults,
+    avgTickMs: metrics[i].avgTickMs,
+    maxTickMs: metrics[i].maxTickMs,
+    stalledTicks: metrics[i].stalledTicks,
+    disqualifiedReason: metrics[i].disqualifiedReason
   }));
 
   const replay: MatchReplay = {
