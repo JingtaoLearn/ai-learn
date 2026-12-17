@@ -146,11 +146,12 @@ API Base: {{ENV_API_BASE}}
 - **Directional Armor (3 HP), Ricochet Bonus & Friendly Fire**:
   - Impact arc vs victim \`hullAngle\`: **Front (\`<= 50°\`) = 1 dmg**, **Side (\`50°..130°\`) = 2 dmg**, **Rear (\`>= 130°\`) = 3 dmg**.
   - Reflected shells (\`>= 1\` bounce) add **\`+1\` bonus dmg**. **Friendly fire is ON**.
-- **Ramming Mutual Damage**: Collision at \`closingSpeed >= 75 px/s\` (\`0.8s\` cooldown) damages BOTH tanks by impact arc (**front = 1**, **side/rear = 2**).
+- **Ramming Mutual Damage**: Collision at \`closingSpeed >= 75 px/s\` (\`0.8s\` cooldown) damages BOTH tanks by impact arc (**front = 1**, **side/rear = 2**; applies to friendly collisions too).
 - **Wreck Smoke**: Destroyed tanks leave a **10.0s** smoke cloud (\`radius = 52px\`) blocking LOS completely.
+- **Timeout Tiebreak (at \`maxTicks = 2400\`)**: Winner is decided by **total surviving HP -> surviving tank count -> total squad kills** (draw if all tied).
 
 ## Unified Strategy Contract (\`decideSquad\`)
-Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Budget: **avg <= 12ms/tick**, **peak <= 30ms/tick**.
+Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Budget: **avg <= 12ms/tick**, **peak <= 30ms/tick** (3 strikes or timeout = DQ).
 
 \`\`\`js
 function init(meta, memory) { /* optional: meta = { seed, team, squadSize: 2, strategyName, variant: "tactical-fog" } */ }

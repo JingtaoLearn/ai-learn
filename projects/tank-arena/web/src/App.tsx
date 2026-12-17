@@ -140,8 +140,9 @@ export const App: React.FC = () => {
   }, [envId, variant, variantMeta.llmsIteratePath, route.promptVersion, route.round]);
 
   useEffect(() => {
+    if (route.tab === "eval") return;
     refreshAll();
-  }, [refreshAll]);
+  }, [refreshAll, route.tab]);
 
   // Bulletproof Watch Replay Loader scoped to envId
   useEffect(() => {

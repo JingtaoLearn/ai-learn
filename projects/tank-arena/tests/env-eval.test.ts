@@ -204,6 +204,55 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       });
       expect(created.statusCode).toBe(201);
       expect(created.json().experiment.competitors[1].cli).toBe("antigravity");
+
+      // Reject incompatible CLI + model pair (antigravity with non-Gemini)
+      const badCombo = await gatedApp.inject({
+        method: "POST",
+        url: `/api/console/${validToken}/experiments`,
+        payload: {
+          name: "Bad Combo",
+          gameVariant: "tactical-fog",
+          totalRounds: 1,
+          seedCount: 2,
+          competitors: [
+            { key: "pi-neon", cli: "pi", model: "gemini-4-neon" },
+            { key: "agy-gpt", cli: "antigravity", model: "gpt-6.3-astra" }
+          ]
+        }
+      });
+      expect(badCombo.statusCode).toBe(400);
+
+      // Disambiguate strategyName when same cli+model uses different reasoning efforts
+      const sameModel = await gatedApp.inject({
+        method: "POST",
+        url: `/api/console/${validToken}/experiments`,
+        payload: {
+          name: "Effort Matrix",
+          gameVariant: "classic",
+          totalRounds: 1,
+          seedCount: 2,
+          competitors: [
+            { key: "pi-neon-low", cli: "pi", model: "gemini-4-neon", reasoningEffort: "low" },
+            { key: "pi-neon-high", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" }
+          ]
+        }
+      });
+      expect(sameModel.statusCode).toBe(201);
+      const taskNames = sameModel.json().experiment.rounds[0].tasks.map((t: { strategyName: string }) => t.strategyName);
+      expect(new Set(taskNames).size).toBe(2);
+
+      // Blind env blocks unauthenticated DELETE/PATCH on strategies
+      const blindEnvId = created.json().experiment.envId;
+      const stratList = await gatedApp.inject({
+        method: "GET",
+        url: `/api/env/${blindEnvId}/games/tactical-fog/strategies`
+      });
+      const firstId = stratList.json().strategies[0].id;
+      const delDenied = await gatedApp.inject({
+        method: "DELETE",
+        url: `/api/env/${blindEnvId}/strategies/${firstId}`
+      });
+      expect(delDenied.statusCode).toBe(403);
     } finally {
       await gatedApp.close();
       if (prevToken === undefined) delete process.env.EVAL_CONSOLE_TOKEN;

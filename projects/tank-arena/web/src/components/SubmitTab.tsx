@@ -10,7 +10,7 @@ import type {
 } from "../../../src/shared/types";
 import { api, type ApiSpec } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
-import { gamePath, navigateTo } from "../router";
+import { gamePath, navigateTo, parseRoute } from "../router";
 
 interface Props {
   variant: GameVariant;
@@ -458,7 +458,7 @@ export const SubmitTab: React.FC<Props> = ({
                 </button>
                 <a
                   className="btn btn-sm"
-                  href={`/api/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
+                  href={`/api/env/${encodeURIComponent(parseRoute(window.location.pathname, window.location.search).envId)}/strategies/${encodeURIComponent(builderStrategy.id)}/analysis${builderSelectedTour ? `?tournamentId=${encodeURIComponent(builderSelectedTour.tournament.id)}` : ""}`}
                   target="_blank"
                   rel="noreferrer"
                 >

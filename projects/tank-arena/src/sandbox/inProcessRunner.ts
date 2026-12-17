@@ -5,52 +5,19 @@ import type {
   MatchParticipant,
   MatchReplay,
   StrategyAction,
-  StrategyRecord,
-  WallSegment
+  StrategyRecord
 } from "../shared/types.js";
 import { DEFAULT_RULES, TankSimulation } from "../engine/index.js";
 import { TICK_TIMEOUT_MS } from "./validator.js";
+import { createIsolatedRealm, runDecideInRealm, runInitInRealm } from "./isolatedRealm.js";
 
 const MAX_STRIKES = 3;
 const INIT_TIMEOUT_MS = 120;
 const MAX_SCRIPT_CACHE = 64;
 
-interface SeatSandbox {
-  ctx: vm.Context;
-  decideFn: (state: unknown, memory: Record<string, unknown>) => unknown;
-  memory: Record<string, unknown>;
-}
-
-function buildSafeSandbox(): vm.Context {
-  const sandbox = Object.create(null);
-  sandbox.Math = Math;
-  sandbox.Number = Number;
-  sandbox.String = String;
-  sandbox.Boolean = Boolean;
-  sandbox.Array = Array;
-  sandbox.Object = Object;
-  sandbox.Map = Map;
-  sandbox.Set = Set;
-  sandbox.JSON = JSON;
-  sandbox.isFinite = isFinite;
-  sandbox.isNaN = isNaN;
-  sandbox.parseInt = parseInt;
-  sandbox.parseFloat = parseFloat;
-  sandbox.Infinity = Infinity;
-  sandbox.NaN = NaN;
-  sandbox.undefined = undefined;
-  sandbox.Error = Error;
-  sandbox.TypeError = TypeError;
-  sandbox.RangeError = RangeError;
-  return vm.createContext(sandbox, {
-    codeGeneration: { strings: false, wasm: false }
-  });
-}
-
 function getOrCompileScript(codeHash: string, code: string, cache: Map<string, vm.Script>): vm.Script {
   const cached = cache.get(codeHash);
   if (cached) {
-    // Refresh LRU order
     cache.delete(codeHash);
     cache.set(codeHash, cached);
     return cached;
@@ -58,21 +25,20 @@ function getOrCompileScript(codeHash: string, code: string, cache: Map<string, v
 
   const wrapper = `
     "use strict";
-    let __decide = null;
-    let __init = null;
-    const exports = {};
-    const module = { exports };
-    ${code}
-    if (typeof decide === "function") __decide = decide;
-    else if (typeof module.exports === "function") __decide = module.exports;
-    else if (module.exports && typeof module.exports.decide === "function") __decide = module.exports.decide;
-    else if (typeof exports.decide === "function") __decide = exports.decide;
+    (() => {
+      const exports = {};
+      const module = { exports };
+      ${code}
+      if (typeof decide === "function") __decideFn = decide;
+      else if (typeof module.exports === "function") __decideFn = module.exports;
+      else if (module.exports && typeof module.exports.decide === "function") __decideFn = module.exports.decide;
+      else if (typeof exports.decide === "function") __decideFn = exports.decide;
 
-    if (typeof init === "function") __init = init;
-    else if (module.exports && typeof module.exports.init === "function") __init = module.exports.init;
-    else if (typeof exports.init === "function") __init = exports.init;
-
-    ({ decide: __decide, init: __init });
+      if (typeof init === "function") __initFn = init;
+      else if (module.exports && typeof module.exports.init === "function") __initFn = module.exports.init;
+      else if (typeof exports.init === "function") __initFn = exports.init;
+    })();
+    JSON.stringify({ hasDecide: typeof __decideFn === "function", hasInit: typeof __initFn === "function" });
   `;
 
   const script = new vm.Script(wrapper, { filename: `strategy-${codeHash.slice(0, 8)}.js` });
@@ -87,12 +53,8 @@ function getOrCompileScript(codeHash: string, code: string, cache: Map<string, v
 const defaultScriptCache = new Map<string, vm.Script>();
 
 /**
- * Executes a complete deterministic match inside the current thread/worker with:
- * - Zero cross-thread per-tick IPC or structured cloning
- * - Cached compiled `vm.Script` per strategy hash (warm V8 codegen)
- * - Fresh isolated `vm.Context` + `memory` per seat per match (zero cross-round leakage)
- * - Pre-allocated frozen `arena.walls` shared across ticks (eliminates N*ticks wall cloning)
- * - Strict `vm` per-tick hard timeout + 3-strike fault disqualification
+ * Executes a complete deterministic Classic Ricochet match inside strictly isolated VM Realms
+ * (zero host-realm object references; JSON-serialized boundary).
  */
 export function executeMatchInProcess(
   strategies: StrategyRecord[],
@@ -107,30 +69,32 @@ export function executeMatchInProcess(
     { ...DEFAULT_RULES, maxTicks }
   );
 
-  // Freeze immutable walls & rules once per match so we never deep-copy them every tick
-  const frozenWalls: WallSegment[] = Object.freeze(
-    sim.arena.walls.map((w) => Object.freeze({ x1: w.x1, y1: w.y1, x2: w.x2, y2: w.y2 }))
-  ) as WallSegment[];
-  const frozenArena = Object.freeze({
+  const arenaPayload = {
     width: sim.arena.width,
     height: sim.arena.height,
     cols: sim.arena.cols,
     rows: sim.arena.rows,
     cellSize: sim.arena.cellSize,
-    walls: frozenWalls
-  });
-  const frozenRules = Object.freeze({
+    walls: sim.arena.walls
+  };
+  const rulesPayload = {
+    dt: sim.rules.dt,
+    maxTicks: sim.rules.maxTicks,
+    tankRadius: sim.rules.tankRadius,
     tankSpeed: sim.rules.tankSpeed,
     reverseScale: sim.rules.reverseScale,
     turnSpeed: sim.rules.turnSpeed,
+    shellRadius: sim.rules.shellRadius,
     shellSpeed: sim.rules.shellSpeed,
     maxBounces: sim.rules.maxBounces,
     shellTtl: sim.rules.shellTtl,
     fireCooldown: sim.rules.fireCooldown,
-    selfDamageGrace: sim.rules.selfDamageGrace
-  });
+    maxActiveShells: sim.rules.maxActiveShells,
+    selfDamageGrace: sim.rules.selfDamageGrace,
+    wallThickness: sim.rules.wallThickness
+  };
 
-  const sandboxes: Array<SeatSandbox | null> = [];
+  const contexts: Array<vm.Context | null> = [];
   const strikes = new Array<number>(strategies.length).fill(0);
   const totalTickMs = new Array<number>(strategies.length).fill(0);
   const tickCounts = new Array<number>(strategies.length).fill(0);
@@ -144,39 +108,34 @@ export function executeMatchInProcess(
   for (let i = 0; i < strategies.length; i++) {
     const strat = strategies[i];
     try {
-      const ctx = buildSafeSandbox();
+      const ctx = createIsolatedRealm();
       const script = getOrCompileScript(strat.codeHash || strat.id, strat.code, scriptCache);
-      const loaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS }) as {
-        decide?: unknown;
-        init?: unknown;
-      } | null;
+      const rawLoaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS });
+      const loaded =
+        typeof rawLoaded === "string"
+          ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
+          : null;
 
-      if (!loaded || typeof loaded.decide !== "function") {
+      if (!loaded || !loaded.hasDecide) {
         throw new Error("Strategy must define decide(state, memory).");
       }
 
-      const memory: Record<string, unknown> = Object.create(null);
-      if (typeof loaded.init === "function") {
-        ctx.__initFn = loaded.init;
-        ctx.__meta = {
-          seed,
-          seat: i,
-          totalTanks: strategies.length,
-          strategyName: strat.name
-        };
-        ctx.__mem = memory;
-        vm.runInContext("__initFn(__meta, __mem)", ctx, { timeout: INIT_TIMEOUT_MS });
+      if (loaded.hasInit) {
+        runInitInRealm(
+          ctx,
+          {
+            seed,
+            seat: i,
+            totalTanks: strategies.length,
+            strategyName: strat.name
+          },
+          INIT_TIMEOUT_MS
+        );
       }
 
-      ctx.__decideFn = loaded.decide;
-      ctx.__mem = memory;
-      sandboxes.push({
-        ctx,
-        decideFn: loaded.decide as SeatSandbox["decideFn"],
-        memory
-      });
+      contexts.push(ctx);
     } catch (err) {
-      sandboxes.push(null);
+      contexts.push(null);
       const reason = err instanceof Error ? err.message : String(err);
       disqualifiedReason[i] = reason;
       sim.tanks[i].faults++;
@@ -186,13 +145,11 @@ export function executeMatchInProcess(
   }
 
   const frames = [sim.captureFrame(bootEvents)];
-  const callScript = new vm.Script("__decideFn(__state, __mem)", { filename: "tick-call.js" });
 
   while (!sim.done) {
     const preEvents: MatchEvent[] = [];
     const actions: Array<StrategyAction | null> = new Array(strategies.length).fill(null);
 
-    // Pre-snapshot shells once per tick (shared read-only shape across tanks)
     const tickTime = Number((sim.tick * sim.rules.dt).toFixed(4));
     const sharedShells = sim.shells.map((s) => ({
       id: s.id,
@@ -208,8 +165,8 @@ export function executeMatchInProcess(
     for (let i = 0; i < sim.tanks.length; i++) {
       const tank = sim.tanks[i];
       if (!tank.alive) continue;
-      const sb = sandboxes[i];
-      if (!sb) continue;
+      const ctx = contexts[i];
+      if (!ctx) continue;
 
       const enemies = [];
       for (let j = 0; j < sim.tanks.length; j++) {
@@ -227,7 +184,7 @@ export function executeMatchInProcess(
         });
       }
 
-      const state = {
+      const stateJson = JSON.stringify({
         tick: sim.tick,
         dt: sim.rules.dt,
         time: tickTime,
@@ -244,10 +201,10 @@ export function executeMatchInProcess(
           maxShells: tank.maxShells
         },
         enemies,
-        shells: sharedShells.map((s) => ({ ...s })),
-        arena: frozenArena,
-        rules: frozenRules
-      };
+        shells: sharedShells,
+        arena: arenaPayload,
+        rules: rulesPayload
+      });
 
       const t0 = performance.now();
       let raw: unknown;
@@ -255,8 +212,7 @@ export function executeMatchInProcess(
       let timedOut = false;
 
       try {
-        sb.ctx.__state = state;
-        raw = callScript.runInContext(sb.ctx, { timeout: TICK_TIMEOUT_MS });
+        raw = runDecideInRealm(ctx, stateJson, TICK_TIMEOUT_MS);
       } catch (err) {
         errMsg = err instanceof Error ? err.message : String(err);
         if (errMsg.includes("timed out")) timedOut = true;
@@ -297,7 +253,7 @@ export function executeMatchInProcess(
         tank.faults++;
         if (timedOut || strikes[i] >= MAX_STRIKES) {
           disqualifiedReason[i] = errMsg;
-          sandboxes[i] = null;
+          contexts[i] = null;
           sim.disqualifyTank(i, errMsg, preEvents);
           tapeFaults.push({ tick: sim.tick, seat: i, reason: errMsg, disqualified: true });
         } else {
@@ -314,9 +270,7 @@ export function executeMatchInProcess(
       }
     }
 
-    tapeTicks.push(
-      actions.map((a) => (a ? [a.drive, a.turn, a.fire ? 1 : 0] : null))
-    );
+    tapeTicks.push(actions.map((a) => (a ? [a.drive, a.turn, a.fire ? 1 : 0] : null)));
     frames.push(sim.step(actions, preEvents));
   }
 

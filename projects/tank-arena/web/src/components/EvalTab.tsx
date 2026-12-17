@@ -179,9 +179,16 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
             setRunnerStatus({ online: res.online, passcodeRequired: false, runner: res.runner });
             setServerExperiments(res.experiments || []);
           })
-          .catch(() => {
+          .catch((err: unknown) => {
             if (!active) return;
-            setConsoleDenied(true);
+            const status = (err as { status?: number })?.status;
+            if (status === 401 || status === 403 || status === 404) {
+              setConsoleDenied(true);
+            } else {
+              setFormError(
+                `Temporary connection error while polling runner (${err instanceof Error ? err.message : String(err)}). Retrying...`
+              );
+            }
           });
       } else {
         api

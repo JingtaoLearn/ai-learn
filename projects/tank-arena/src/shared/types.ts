@@ -112,14 +112,20 @@ export interface StrategyState {
     walls: WallSegment[];
   };
   rules: {
+    dt: number;
+    maxTicks: number;
+    tankRadius: number;
     tankSpeed: number;
     reverseScale: number;
     turnSpeed: number;
+    shellRadius: number;
     shellSpeed: number;
     maxBounces: number;
     shellTtl: number;
     fireCooldown: number;
+    maxActiveShells: number;
     selfDamageGrace: number;
+    wallThickness: number;
   };
 }
 

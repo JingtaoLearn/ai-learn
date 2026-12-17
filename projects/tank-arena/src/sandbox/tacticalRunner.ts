@@ -17,7 +17,8 @@ import {
   TacticalFogSimulation,
   generateArena
 } from "../engine/index.js";
-import { hashCode, MAX_STRATEGY_BYTES } from "./validator.js";
+import { hashCode, MAX_STRATEGY_BYTES, StrategyWorkerClient } from "./validator.js";
+import { createIsolatedRealm, runDecideInRealm, runInitInRealm } from "./isolatedRealm.js";
 
 const MAX_STRIKES = 3;
 const INIT_TIMEOUT_MS = 120;
@@ -49,30 +50,6 @@ function stripComments(source: string): string {
   return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
 }
 
-function buildSafeSandbox(): vm.Context {
-  const sandbox = Object.create(null);
-  sandbox.Math = Math;
-  sandbox.Number = Number;
-  sandbox.String = String;
-  sandbox.Boolean = Boolean;
-  sandbox.Array = Array;
-  sandbox.Object = Object;
-  sandbox.Map = Map;
-  sandbox.Set = Set;
-  sandbox.JSON = JSON;
-  sandbox.isFinite = isFinite;
-  sandbox.isNaN = isNaN;
-  sandbox.parseInt = parseInt;
-  sandbox.parseFloat = parseFloat;
-  sandbox.Infinity = Infinity;
-  sandbox.NaN = NaN;
-  sandbox.undefined = undefined;
-  sandbox.Error = Error;
-  sandbox.TypeError = TypeError;
-  sandbox.RangeError = RangeError;
-  return vm.createContext(sandbox, { codeGeneration: { strings: false, wasm: false } });
-}
-
 function getOrCompileTacticalScript(
   codeHash: string,
   code: string,
@@ -88,24 +65,23 @@ function getOrCompileTacticalScript(
 
   const wrapper = `
     "use strict";
-    let __decide = null;
-    let __init = null;
-    const exports = {};
-    const module = { exports };
-    ${code}
-    if (typeof decideSquad === "function") __decide = decideSquad;
-    else if (typeof decide === "function") __decide = decide;
-    else if (typeof module.exports === "function") __decide = module.exports;
-    else if (module.exports && typeof module.exports.decideSquad === "function") __decide = module.exports.decideSquad;
-    else if (module.exports && typeof module.exports.decide === "function") __decide = module.exports.decide;
-    else if (typeof exports.decideSquad === "function") __decide = exports.decideSquad;
-    else if (typeof exports.decide === "function") __decide = exports.decide;
+    (() => {
+      const exports = {};
+      const module = { exports };
+      ${code}
+      if (typeof decideSquad === "function") __decideFn = decideSquad;
+      else if (typeof decide === "function") __decideFn = decide;
+      else if (typeof module.exports === "function") __decideFn = module.exports;
+      else if (module.exports && typeof module.exports.decideSquad === "function") __decideFn = module.exports.decideSquad;
+      else if (module.exports && typeof module.exports.decide === "function") __decideFn = module.exports.decide;
+      else if (typeof exports.decideSquad === "function") __decideFn = exports.decideSquad;
+      else if (typeof exports.decide === "function") __decideFn = exports.decide;
 
-    if (typeof init === "function") __init = init;
-    else if (module.exports && typeof module.exports.init === "function") __init = module.exports.init;
-    else if (typeof exports.init === "function") __init = exports.init;
-
-    ({ decide: __decide, init: __init });
+      if (typeof init === "function") __initFn = init;
+      else if (module.exports && typeof module.exports.init === "function") __initFn = module.exports.init;
+      else if (typeof exports.init === "function") __initFn = exports.init;
+    })();
+    JSON.stringify({ hasDecide: typeof __decideFn === "function", hasInit: typeof __initFn === "function" });
   `;
 
   const script = new vm.Script(wrapper, { filename: `tactical-${codeHash.slice(0, 8)}.js` });
@@ -202,33 +178,32 @@ export function executeTacticalMatchInProcess(
   for (const team of [0, 1] as const) {
     const strat = strategies[team];
     try {
-      const ctx = buildSafeSandbox();
+      const ctx = createIsolatedRealm();
       const script = getOrCompileTacticalScript(strat.codeHash || strat.id, strat.code, scriptCache);
-      const loaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS }) as {
-        decide?: unknown;
-        init?: unknown;
-      } | null;
+      const rawLoaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS });
+      const loaded =
+        typeof rawLoaded === "string"
+          ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
+          : null;
 
-      if (!loaded || typeof loaded.decide !== "function") {
+      if (!loaded || !loaded.hasDecide) {
         throw new Error("Tactical strategy must define decideSquad(state, memory) or decide(state, memory).");
       }
 
-      const memory: Record<string, unknown> = Object.create(null);
-      if (typeof loaded.init === "function") {
-        ctx.__initFn = loaded.init;
-        ctx.__meta = {
-          seed,
-          team,
-          squadSize: sim.rules.squadSize,
-          strategyName: strat.name,
-          variant: "tactical-fog"
-        };
-        ctx.__mem = memory;
-        vm.runInContext("__initFn(__meta, __mem)", ctx, { timeout: INIT_TIMEOUT_MS });
+      if (loaded.hasInit) {
+        runInitInRealm(
+          ctx,
+          {
+            seed,
+            team,
+            squadSize: sim.rules.squadSize,
+            strategyName: strat.name,
+            variant: "tactical-fog"
+          },
+          INIT_TIMEOUT_MS
+        );
       }
 
-      ctx.__decideFn = loaded.decide;
-      ctx.__mem = memory;
       contexts[team] = ctx;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -239,7 +214,6 @@ export function executeTacticalMatchInProcess(
     }
   }
 
-  const callScript = new vm.Script("__decideFn(__state, __mem)", { filename: "tactical-tick.js" });
   const tacticalFrames = [sim.captureFrame(bootEvents)];
 
   while (!sim.done) {
@@ -253,14 +227,14 @@ export function executeTacticalMatchInProcess(
       if (!ctx) continue;
 
       const state = sim.buildStateForTeam(team);
+      const stateJson = JSON.stringify(state);
       const t0 = performance.now();
       let raw: unknown;
       let errMsg: string | null = null;
       let timedOut = false;
 
       try {
-        ctx.__state = state;
-        raw = callScript.runInContext(ctx, { timeout: TACTICAL_TICK_TIMEOUT_MS });
+        raw = runDecideInRealm(ctx, stateJson, TACTICAL_TICK_TIMEOUT_MS);
       } catch (err) {
         errMsg = err instanceof Error ? err.message : String(err);
         if (errMsg.includes("timed out")) timedOut = true;
@@ -428,28 +402,18 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
     message: `Syntax clean, ${byteLength} bytes, no restricted APIs detected.`
   });
 
-  // Stage 2: Load & check decideSquad / decide
-  let ctx: vm.Context;
-  let hasInit = false;
-  try {
-    ctx = buildSafeSandbox();
-    const script = getOrCompileTacticalScript(codeHash, code, new Map());
-    const loaded = script.runInContext(ctx, { timeout: INIT_TIMEOUT_MS }) as {
-      decide?: unknown;
-      init?: unknown;
-    } | null;
-    if (!loaded || typeof loaded.decide !== "function") {
-      throw new Error("Tactical strategy must define decideSquad(state, memory) or decide(state, memory).");
-    }
-    hasInit = typeof loaded.init === "function";
-    ctx.__decideFn = loaded.decide;
-    ctx.__initFn = loaded.init;
-  } catch (err) {
+  // Stage 2: Load & check decideSquad / decide inside an isolated Worker thread (memory-capped!)
+  const { client, error: initErr, hasInit } = await StrategyWorkerClient.create(
+    code,
+    TACTICAL_TICK_TIMEOUT_MS,
+    "tactical-fog"
+  );
+  if (!client) {
     stages.push({
       stage: "interface_contract",
       label: "Tactical Squad Contract",
       passed: false,
-      message: err instanceof Error ? err.message : String(err)
+      message: initErr || "Failed to load tactical strategy in isolated worker."
     });
     stages.push({
       stage: "smoke_simulation",
@@ -475,8 +439,7 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
       : "Found required decideSquad(state, memory) function."
   });
 
-  // Stage 3: 120-tick real Tactical Fog smoke simulation across 2 seeds
-  const callScript = new vm.Script("__decideFn(__state, __mem)", { filename: "tactical-smoke.js" });
+  // Stage 3: 120-tick real Tactical Fog smoke simulation across 2 seeds inside isolated Worker
   const smokeErrors: string[] = [];
   let totalMs = 0;
   let maxMs = 0;
@@ -484,61 +447,61 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
   let fireCount = 0;
   let moveCount = 0;
 
-  for (const seed of [101, 202]) {
-    const sim = new TacticalFogSimulation(seed);
-    const memory: Record<string, unknown> = Object.create(null);
-    ctx.__mem = memory;
-    if (hasInit) {
-      try {
-        ctx.__meta = { seed, team: 0, squadSize: 2, variant: "tactical-fog" };
-        vm.runInContext("__initFn(__meta, __mem)", ctx, { timeout: INIT_TIMEOUT_MS });
-      } catch (err) {
-        smokeErrors.push(`init() failed on seed ${seed}: ${err instanceof Error ? err.message : String(err)}`);
-        break;
-      }
-    }
-
-    for (let t = 0; t < 60 && !sim.done; t++) {
-      const state = sim.buildStateForTeam(0);
-      const t0 = performance.now();
-      let raw: unknown;
-      try {
-        ctx.__state = state;
-        raw = callScript.runInContext(ctx, { timeout: TACTICAL_TICK_TIMEOUT_MS });
-      } catch (err) {
-        smokeErrors.push(`Tick ${t} (seed ${seed}): ${err instanceof Error ? err.message : String(err)}`);
-        break;
-      }
-      const elapsed = performance.now() - t0;
-      ticksRun++;
-      totalMs += elapsed;
-      if (elapsed > maxMs) maxMs = elapsed;
-
-      const parsed = parseSquadAction(
-        raw,
-        state.allies.map((a) => a.id)
-      );
-      if (!parsed.ok) {
-        smokeErrors.push(`Tick ${t} (seed ${seed}): ${parsed.error}`);
+  try {
+    for (const seed of [101, 202]) {
+      const sim = new TacticalFogSimulation(seed);
+      const resetRes = await client.reset({
+        seed,
+        team: 0,
+        squadSize: 2,
+        strategyName: "ValidationCandidate",
+        variant: "tactical-fog"
+      });
+      if (!resetRes.ok) {
+        smokeErrors.push(`init() failed on seed ${seed}: ${resetRes.error || "Unknown error"}`);
         break;
       }
 
-      const vals = Object.values(parsed.action) as TacticalTankAction[];
-      for (const a of vals) {
-        if (a.fire) fireCount++;
-        if (Math.abs(a.drive) > 0.05 || Math.abs(a.turn) > 0.05 || Math.abs(a.turretTurn) > 0.05) moveCount++;
-        if (metrics.sampleActions.length < 3) {
-          metrics.sampleActions.push({ drive: a.drive, turn: a.turn, fire: a.fire });
+      for (let t = 0; t < 60 && !sim.done; t++) {
+        const state = sim.buildStateForTeam(0);
+        const tickRes = await client.tickRaw(state, 120);
+        ticksRun++;
+        totalMs += tickRes.elapsedMs;
+        if (tickRes.elapsedMs > maxMs) maxMs = tickRes.elapsedMs;
+
+        if (!tickRes.ok) {
+          smokeErrors.push(`Tick ${t} (seed ${seed}): ${tickRes.error || "Execution failed"}`);
+          break;
         }
-      }
 
-      const dummyOpp: TacticalSquadAction = {
-        "2": { drive: 0.4, turn: 0.2, turretTurn: -0.2, fire: t % 20 === 0 },
-        "3": { drive: 0.4, turn: -0.2, turretTurn: 0.2, fire: false }
-      };
-      sim.step([parsed.action, dummyOpp]);
+        const parsed = parseSquadAction(
+          tickRes.raw,
+          state.allies.map((a) => a.id)
+        );
+        if (!parsed.ok) {
+          smokeErrors.push(`Tick ${t} (seed ${seed}): ${parsed.error}`);
+          break;
+        }
+
+        const vals = Object.values(parsed.action) as TacticalTankAction[];
+        for (const a of vals) {
+          if (a.fire) fireCount++;
+          if (Math.abs(a.drive) > 0.05 || Math.abs(a.turn) > 0.05 || Math.abs(a.turretTurn) > 0.05) moveCount++;
+          if (metrics.sampleActions.length < 3) {
+            metrics.sampleActions.push({ drive: a.drive, turn: a.turn, fire: a.fire });
+          }
+        }
+
+        const dummyOpp: TacticalSquadAction = {
+          "2": { drive: 0.4, turn: 0.2, turretTurn: -0.2, fire: t % 20 === 0 },
+          "3": { drive: 0.4, turn: -0.2, turretTurn: 0.2, fire: false }
+        };
+        sim.step([parsed.action, dummyOpp]);
+      }
+      if (smokeErrors.length > 0) break;
     }
-    if (smokeErrors.length > 0) break;
+  } finally {
+    client.dispose();
   }
 
   metrics.ticksSimulated = ticksRun;

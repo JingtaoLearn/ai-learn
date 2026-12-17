@@ -987,6 +987,15 @@ export class ArenaDatabase {
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
+  listAllInterruptedTournaments(limit = 100): TournamentSummary[] {
+    const rows = this.db
+      .prepare(
+        "SELECT summary_json FROM tournaments WHERE status IN ('queued', 'running') ORDER BY created_at DESC LIMIT ?"
+      )
+      .all(limit) as Array<{ summary_json: string }>;
+    return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
+  }
+
   getTournament(id: string, envId?: string): TournamentSummary | null {
     const row = this.db
       .prepare("SELECT env_id, summary_json FROM tournaments WHERE id = ?")
@@ -1016,8 +1025,16 @@ export class ArenaDatabase {
     const id = `eval-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
 
+    // Disambiguate strategyName when multiple competitors share (cli, model) by including effort / suffix
+    const baseTagCounts = new Map<string, number>();
+    for (const c of input.competitors) {
+      const base = `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}`;
+      baseTagCounts.set(base, (baseTagCounts.get(base) || 0) + 1);
+    }
+
     const rounds: EvalRoundSummary[] = [];
     for (let r = 1; r <= input.totalRounds; r++) {
+      const usedNames = new Set<string>();
       rounds.push({
         round: r,
         status: "pending",
@@ -1025,27 +1042,41 @@ export class ArenaDatabase {
         tournamentName: null,
         startedAt: null,
         finishedAt: null,
-        tasks: input.competitors.map((c) => ({
-          round: r,
-          competitorKey: c.key,
-          cli: c.cli,
-          model: c.model,
-          reasoningEffort: c.reasoningEffort || "high",
-          strategyName: `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}-R${r}`.slice(0, 48),
-          status: "queued",
-          strategyId: null,
-          parentStrategyId: null,
-          startedAt: null,
-          finishedAt: null,
-          durationSec: null,
-          costUsd: null,
-          inputTokens: null,
-          outputTokens: null,
-          cacheHitRate: null,
-          effortsObserved: [],
-          summary: "",
-          error: null
-        }))
+        tasks: input.competitors.map((c) => {
+          const effort = (c.reasoningEffort || "high").trim();
+          const base = `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}`;
+          const needsEffort = (baseTagCounts.get(base) || 0) > 1;
+          const effortSuffix = needsEffort
+            ? `-${effort.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6)}`
+            : "";
+          let candidateName = `${base}${effortSuffix}-R${r}`.slice(0, 48);
+          let dupIdx = 2;
+          while (usedNames.has(candidateName.toLowerCase())) {
+            candidateName = `${base}${effortSuffix}-${dupIdx++}-R${r}`.slice(0, 48);
+          }
+          usedNames.add(candidateName.toLowerCase());
+          return {
+            round: r,
+            competitorKey: c.key,
+            cli: c.cli,
+            model: c.model,
+            reasoningEffort: effort,
+            strategyName: candidateName,
+            status: "queued",
+            strategyId: null,
+            parentStrategyId: null,
+            startedAt: null,
+            finishedAt: null,
+            durationSec: null,
+            costUsd: null,
+            inputTokens: null,
+            outputTokens: null,
+            cacheHitRate: null,
+            effortsObserved: [],
+            summary: "",
+            error: null
+          };
+        })
       });
     }
 
@@ -1118,6 +1149,33 @@ export class ArenaDatabase {
       .prepare("SELECT state_json FROM eval_experiments WHERE env_id = ? ORDER BY created_at DESC LIMIT 1")
       .get(normalizeEnvId(envId)) as { state_json: string } | undefined;
     return row ? (JSON.parse(row.state_json) as EvalExperimentRecord) : null;
+  }
+
+  recoverInterruptedEvalExperiments(staleMs = 0): number {
+    const cutoff = Date.now() - staleMs;
+    const rows = this.db
+      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'running'")
+      .all() as Array<{ state_json: string }>;
+    let recovered = 0;
+    for (const r of rows) {
+      const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
+      const updatedMs = Date.parse(exp.updatedAt || exp.createdAt) || 0;
+      if (staleMs > 0 && updatedMs > cutoff) continue;
+      exp.status = "failed";
+      exp.errorMessage = "Interrupted by eval-runner or server restart before completion.";
+      for (const rd of exp.rounds) {
+        if (rd.status === "coding" || rd.status === "tournament") rd.status = "failed";
+        for (const t of rd.tasks) {
+          if (t.status === "coding") {
+            t.status = "failed";
+            t.error = "Interrupted by runner restart.";
+          }
+        }
+      }
+      this.saveEvalExperiment(exp);
+      recovered++;
+    }
+    return recovered;
   }
 
   claimNextQueuedEvalExperiment(runnerId: string): EvalExperimentRecord | null {

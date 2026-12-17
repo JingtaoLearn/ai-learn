@@ -56,7 +56,11 @@ export class StrategyWorkerClient {
     this.worker = worker;
   }
 
-  static async create(code: string, tickTimeoutMs = TICK_TIMEOUT_MS): Promise<{
+  static async create(
+    code: string,
+    tickTimeoutMs = TICK_TIMEOUT_MS,
+    mode: "classic" | "tactical-fog" = "classic"
+  ): Promise<{
     client: StrategyWorkerClient | null;
     error?: string;
     hasInit?: boolean;
@@ -64,7 +68,7 @@ export class StrategyWorkerClient {
     return new Promise((resolve) => {
       const worker = new Worker(STRATEGY_WORKER_SOURCE, {
         eval: true,
-        workerData: { code, tickTimeoutMs, initTimeoutMs: 120 },
+        workerData: { code, mode, tickTimeoutMs, initTimeoutMs: 120 },
         resourceLimits: {
           maxOldGenerationSizeMb: 48,
           maxYoungGenerationSizeMb: 16
@@ -160,6 +164,54 @@ export class StrategyWorkerClient {
       };
       this.worker.on("message", onMsg);
       this.worker.postMessage({ type: "tick", id, state });
+    });
+  }
+
+  async tickRaw(
+    state: unknown,
+    hardTimeoutMs = 100
+  ): Promise<{
+    ok: boolean;
+    raw?: unknown;
+    elapsedMs: number;
+    timedOut?: boolean;
+    error?: string;
+  }> {
+    if (this.disposed) return { ok: false, elapsedMs: 0, error: "Worker disposed" };
+    const id = this.nextId++;
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.dispose();
+        resolve({
+          ok: false,
+          elapsedMs: hardTimeoutMs,
+          timedOut: true,
+          error: `Strategy hard-timed out (> ${hardTimeoutMs}ms).`
+        });
+      }, hardTimeoutMs);
+
+      const onMsg = (msg: {
+        id?: number;
+        ok?: boolean;
+        raw?: unknown;
+        elapsedMs?: number;
+        timedOut?: boolean;
+        error?: string;
+      }) => {
+        if (msg.id !== id) return;
+        clearTimeout(timer);
+        this.worker.off("message", onMsg);
+        resolve({
+          ok: Boolean(msg.ok),
+          raw: msg.raw,
+          elapsedMs: Number(msg.elapsedMs || 0),
+          timedOut: msg.timedOut,
+          error: msg.error
+        });
+      };
+
+      this.worker.on("message", onMsg);
+      this.worker.postMessage({ id, type: "tick", state });
     });
   }
 

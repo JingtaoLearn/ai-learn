@@ -83,13 +83,16 @@ export function buildStrategyAnalysis(
 
     if (replay.variant === "tactical-fog" && replay.tacticalFrames) {
       const myTankIds = new Set(mySeat === 0 ? [0, 1] : [2, 3]);
+      let myDeathsInMatch = 0;
+      let lastDeathTick = replay.totalTicks;
       for (const f of replay.tacticalFrames) {
         for (const ev of f.events) {
           if (ev.type === "fire" && myTankIds.has(ev.tankId)) shotsFired++;
           if (ev.type === "bounce" && myTankIds.has(ev.ownerId)) bouncesTriggered++;
           if (ev.type === "kill") {
             if (myTankIds.has(ev.victimId)) {
-              deathTick = ev.tick;
+              myDeathsInMatch++;
+              lastDeathTick = ev.tick;
               if (ev.selfKill || ev.friendlyFire) {
                 matchSelfKilled = true;
                 selfKills++;
@@ -115,6 +118,8 @@ export function buildStrategyAnalysis(
           }
         }
       }
+      // Squad survives until BOTH tanks are destroyed
+      deathTick = myDeathsInMatch >= 2 ? lastDeathTick : replay.totalTicks;
     } else {
       for (const f of replay.frames) {
         for (const ev of f.events) {
