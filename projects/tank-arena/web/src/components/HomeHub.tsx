@@ -1,10 +1,9 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { GameVariant } from "../../../src/shared/types";
 import { ENV_ID_PUBLIC, GAME_VARIANT_LIST, isValidEnvId } from "../../../src/shared/variants";
 import { api } from "../api";
 import { envGamePath, hubPath, navigateTo } from "../router";
 import {
-  clearRememberedConsoleToken,
   extractConsoleToken,
   extractEnvId,
   getRememberedConsoleToken,
@@ -25,9 +24,21 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
   const [recentEnvs, setRecentEnvs] = useState<SavedEvalLink[]>(() => loadRecentLinks());
 
   const [savedToken, setSavedToken] = useState<string>(() => getRememberedConsoleToken());
+  const [modalOpen, setModalOpen] = useState<boolean>(false);
   const [tokenInput, setTokenInput] = useState<string>("");
   const [unlocking, setUnlocking] = useState<boolean>(false);
   const [unlockError, setUnlockError] = useState<string | null>(null);
+  const tokenInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    tokenInputRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !unlocking) setModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [modalOpen, unlocking]);
 
   const parsedPrivateEnv = extractEnvId(privateInput);
   const activePrivateEnv =
@@ -100,12 +111,22 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
     navigateTo(envGamePath(effectiveEnvId, variant, "arena"));
   };
 
+  const handleOpenAutoEval = () => {
+    if (savedToken) {
+      navigateTo(`/console/${savedToken}`);
+      return;
+    }
+    setUnlockError(null);
+    setTokenInput("");
+    setModalOpen(true);
+  };
+
   const handleUnlockConsole = async (e: React.FormEvent) => {
     e.preventDefault();
     setUnlockError(null);
     const token = extractConsoleToken(tokenInput);
     if (!token) {
-      setUnlockError("Enter a 64-character hex console token or paste a /console/<token> URL.");
+      setUnlockError("Enter a 64-character hex token or paste a /console/<token> URL.");
       return;
     }
     setUnlocking(true);
@@ -114,18 +135,13 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
       saveRememberedConsoleToken(token);
       setSavedToken(token);
       setTokenInput("");
+      setModalOpen(false);
       navigateTo(`/console/${token}`);
     } catch {
-      setUnlockError("Invalid console token or the Private Console portal is disabled on this server.");
+      setUnlockError("Invalid console token or the Auto Eval portal is disabled on this server.");
     } finally {
       setUnlocking(false);
     }
-  };
-
-  const handleForgetToken = () => {
-    clearRememberedConsoleToken();
-    setSavedToken("");
-    setUnlockError(null);
   };
 
   return (
@@ -156,12 +172,12 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
                 navigateTo(`/console/${savedToken}`);
               }}
             >
-              Auto Eval Console →
+              Auto Eval →
             </a>
           ) : (
-            <a href="#auto-eval-entry" className="btn btn-sm">
-              Auto Eval Console
-            </a>
+            <button type="button" className="btn btn-sm" onClick={handleOpenAutoEval}>
+              Auto Eval
+            </button>
           )}
         </div>
       </header>
@@ -326,66 +342,80 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
         </div>
       </section>
 
-      <section id="auto-eval-entry" className="card hub-eval-card" aria-labelledby="hub-eval-heading">
-        <div className="hub-eval-layout">
-          <div className="hub-eval-copy">
-            <div className="hub-step">OPERATOR PORTAL · AUTO EVAL</div>
-            <h2 id="hub-eval-heading">Automated Multi-Round AI Benchmark Console</h2>
-            <p className="muted" style={{ margin: "6px 0 0" }}>
-              Launch isolated 64-hex blind environments, run coding CLIs across multiple rounds, compare models fairly,
-              and control spend from the private Auto Eval console.
-            </p>
-          </div>
+      {modalOpen && (
+        <div
+          className="hub-modal-backdrop"
+          role="presentation"
+          onClick={(e) => {
+            if (e.target === e.currentTarget && !unlocking) setModalOpen(false);
+          }}
+        >
+          <div
+            className="hub-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="hub-unlock-title"
+          >
+            <div className="hub-modal-head">
+              <div>
+                <div className="hub-step">AUTO EVAL</div>
+                <h2 id="hub-unlock-title">Unlock Auto Eval Console</h2>
+              </div>
+              <button
+                type="button"
+                className="hub-modal-close"
+                aria-label="Close"
+                disabled={unlocking}
+                onClick={() => setModalOpen(false)}
+              >
+                ×
+              </button>
+            </div>
 
-          <div className="hub-eval-controls">
-            {savedToken ? (
-              <div className="hub-eval-unlocked">
-                <span className="badge badge-green">Console token remembered in this browser</span>
-                <div className="row" style={{ gap: 8 }}>
-                  <a
-                    href={`/console/${savedToken}`}
-                    className="btn btn-primary"
-                    onClick={(e) => {
-                      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-                      e.preventDefault();
-                      navigateTo(`/console/${savedToken}`);
-                    }}
-                  >
-                    Open Auto Eval Console →
-                  </a>
-                  <button type="button" className="btn btn-sm" onClick={handleForgetToken}>
-                    Forget Token
-                  </button>
+            <p className="muted" style={{ margin: "6px 0 14px" }}>
+              Paste your 64-character hex console token (or <code>/console/…</code> link). Once verified, this browser
+              will open Auto Eval directly without prompting again.
+            </p>
+
+            <form className="hub-modal-form" onSubmit={handleUnlockConsole}>
+              <input
+                ref={tokenInputRef}
+                type="password"
+                className="mono"
+                aria-label="64-hex Auto Eval Console Token"
+                placeholder="64-hex console token or /console/<token> URL"
+                value={tokenInput}
+                onChange={(e) => {
+                  setTokenInput(e.target.value);
+                  if (unlockError) setUnlockError(null);
+                }}
+                autoComplete="off"
+                spellCheck={false}
+              />
+
+              {unlockError && (
+                <div className="alert alert-err" role="alert" style={{ margin: 0 }}>
+                  {unlockError}
                 </div>
-              </div>
-            ) : (
-              <form className="hub-eval-form" onSubmit={handleUnlockConsole}>
-                <input
-                  type="password"
-                  className="mono"
-                  aria-label="64-hex Auto Eval Console Token"
-                  placeholder="Paste 64-hex Console Token or /console/... URL"
-                  value={tokenInput}
-                  onChange={(e) => {
-                    setTokenInput(e.target.value);
-                    if (unlockError) setUnlockError(null);
-                  }}
-                  autoComplete="off"
-                  spellCheck={false}
-                />
-                <button type="submit" className="btn btn-primary" disabled={unlocking || !tokenInput.trim()}>
-                  {unlocking ? "Verifying…" : "Unlock Console →"}
+              )}
+
+              <div className="hub-modal-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={unlocking}
+                  onClick={() => setModalOpen(false)}
+                >
+                  Cancel
                 </button>
-              </form>
-            )}
-            {unlockError && (
-              <div className="alert alert-err" role="alert" style={{ marginTop: 10, marginBottom: 0 }}>
-                {unlockError}
+                <button type="submit" className="btn btn-primary" disabled={unlocking || !tokenInput.trim()}>
+                  {unlocking ? "Verifying…" : "Unlock & Enter →"}
+                </button>
               </div>
-            )}
+            </form>
           </div>
         </div>
-      </section>
+      )}
     </div>
   );
 };

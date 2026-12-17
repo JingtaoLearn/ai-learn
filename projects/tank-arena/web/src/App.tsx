@@ -20,7 +20,7 @@ import {
   tabToSegment,
   type AppRoute
 } from "./router";
-import { saveRecentLink } from "./storage";
+import { clearRememberedConsoleToken, saveRecentLink } from "./storage";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HomeHub } from "./components/HomeHub";
 import { ArenaTab } from "./components/ArenaTab";
@@ -292,6 +292,17 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
               <a href="/" className="nav-btn" onClick={handleLinkClick("/")}>
                 Platform Hub →
               </a>
+              <button
+                type="button"
+                className="nav-btn"
+                title="Forget saved console token on this browser and return to Hub"
+                onClick={() => {
+                  clearRememberedConsoleToken();
+                  navigateTo("/");
+                }}
+              >
+                Lock
+              </button>
             </>
           ) : (
             <>
