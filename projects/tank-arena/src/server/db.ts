@@ -1101,6 +1101,13 @@ export class ArenaDatabase {
     return row ? (JSON.parse(row.state_json) as EvalExperimentRecord) : null;
   }
 
+  listEvalExperiments(limit = 30): EvalExperimentRecord[] {
+    const rows = this.db
+      .prepare("SELECT state_json FROM eval_experiments ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as Array<{ state_json: string }>;
+    return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
+  }
+
   getEvalExperimentByEnv(envId: string): EvalExperimentRecord | null {
     const row = this.db
       .prepare("SELECT state_json FROM eval_experiments WHERE env_id = ? ORDER BY created_at DESC LIMIT 1")

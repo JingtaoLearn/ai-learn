@@ -309,6 +309,38 @@ export const api = {
   // ---- Automated Evaluation Experiments ----
   getEvalRunnerStatus: (signal?: AbortSignal) =>
     request<EvalRunnerStatus>("/api/eval/runner/status", { signal }),
+  getConsoleStatus: (consoleToken: string, signal?: AbortSignal) =>
+    request<{
+      online: boolean;
+      runner: EvalRunnerStatus["runner"];
+      experiments: EvalExperimentRecord[];
+    }>(`/api/console/${encodeURIComponent(consoleToken)}/status`, { signal }),
+  createConsoleExperiment: (
+    consoleToken: string,
+    input: {
+      name?: string;
+      gameVariant: GameVariant;
+      totalRounds: number;
+      seedCount: number;
+      swapSeats: boolean;
+      concurrency: number;
+      timeoutSec: number;
+      maxTotalCostUsd: number;
+      competitors: EvalCompetitorSpec[];
+    }
+  ) =>
+    request<{
+      experiment: EvalExperimentRecord;
+      urls: { evalDashboard: string; arena: string; leaderboard: string };
+    }>(`/api/console/${encodeURIComponent(consoleToken)}/experiments`, {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  cancelConsoleExperiment: (consoleToken: string, envId: string) =>
+    request<{ ok: boolean; experiment: EvalExperimentRecord }>(
+      `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(envId)}/cancel`,
+      { method: "POST" }
+    ),
   createEvalExperiment: (
     input: {
       name?: string;

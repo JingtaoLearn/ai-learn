@@ -14,9 +14,10 @@ import { envGamePath, navigateTo } from "../router";
 interface Props {
   envId: string;
   variant: GameVariant;
+  consoleToken?: string;
 }
 
-const PASSCODE_STORAGE_KEY = "tank_arena_eval_passcode";
+const CONSOLE_TOKEN_STORAGE_KEY = "tank_arena_console_token";
 const RECENT_ENVS_KEY = "tank_arena_recent_eval_envs";
 
 interface SavedEvalLink {
@@ -26,6 +27,14 @@ interface SavedEvalLink {
   createdAt: string;
 }
 
+const CLI_OPTIONS: Array<{ id: EvalCli; label: string; hint: string }> = [
+  { id: "pi", label: "pi", hint: "All models" },
+  { id: "codex", label: "codex", hint: "Responses API" },
+  { id: "copilot", label: "copilot", hint: "All models" },
+  { id: "claude", label: "claude", hint: "All models" },
+  { id: "antigravity", label: "antigravity (agy)", hint: "Gemini models" }
+];
+
 const DEFAULT_MODELS = [
   "gemini-4-neon",
   "gpt-6.3-astra",
@@ -34,11 +43,39 @@ const DEFAULT_MODELS = [
   "grok-4.7"
 ];
 
-const DEFAULT_COMPETITORS: EvalCompetitorSpec[] = [
-  { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
-  { key: "pi-gpt-6.3-astra", cli: "pi", model: "gpt-6.3-astra", reasoningEffort: "high" },
-  { key: "codex-gpt-6.3-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
-  { key: "copilot-gemini-4-neon", cli: "copilot", model: "gemini-4-neon", reasoningEffort: "high" }
+const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompetitorSpec[] }> = [
+  {
+    id: "top-5-harness",
+    label: "5-Harness × Top Models (含 Antigravity)",
+    competitors: [
+      { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "pi-gpt-6.3-astra", cli: "pi", model: "gpt-6.3-astra", reasoningEffort: "high" },
+      { key: "codex-gpt-6.3-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
+      { key: "copilot-gemini-4-neon", cli: "copilot", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "antigravity-gemini-4-neon", cli: "antigravity", model: "gemini-4-neon", reasoningEffort: "high" }
+    ]
+  },
+  {
+    id: "pi-models",
+    label: "同 Harness (Pi) 比模型",
+    competitors: [
+      { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "pi-gpt-6.3-astra", cli: "pi", model: "gpt-6.3-astra", reasoningEffort: "high" },
+      { key: "pi-gpt-6.2-sol", cli: "pi", model: "gpt-6.2-sol", reasoningEffort: "high" },
+      { key: "pi-grok-4.7", cli: "pi", model: "grok-4.7", reasoningEffort: "high" }
+    ]
+  },
+  {
+    id: "neon-harnesses",
+    label: "同模型 (Gemini-4-Neon) 比 5 大 Harness",
+    competitors: [
+      { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "codex-gemini-4-neon", cli: "codex", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "copilot-gemini-4-neon", cli: "copilot", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "claude-gemini-4-neon", cli: "claude", model: "gemini-4-neon", reasoningEffort: "high" },
+      { key: "antigravity-gemini-4-neon", cli: "antigravity", model: "gemini-4-neon", reasoningEffort: "high" }
+    ]
+  }
 ];
 
 function loadRecentLinks(): SavedEvalLink[] {
@@ -52,7 +89,7 @@ function loadRecentLinks(): SavedEvalLink[] {
 
 function saveRecentLink(item: SavedEvalLink): SavedEvalLink[] {
   const prev = loadRecentLinks().filter((x) => x.envId !== item.envId);
-  const next = [item, ...prev].slice(0, 12);
+  const next = [item, ...prev].slice(0, 16);
   try {
     localStorage.setItem(RECENT_ENVS_KEY, JSON.stringify(next));
   } catch {
@@ -61,28 +98,40 @@ function saveRecentLink(item: SavedEvalLink): SavedEvalLink[] {
   return next;
 }
 
-export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
+function getRememberedConsoleToken(): string {
+  try {
+    return localStorage.getItem(CONSOLE_TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function filterModelsForCli(cli: EvalCli, allModels: string[]): string[] {
+  if (cli === "antigravity") {
+    const gem = allModels.filter((m) => m.toLowerCase().includes("gemini"));
+    return gem.length > 0 ? gem : ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"];
+  }
+  return allModels;
+}
+
+export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken }) => {
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
+  const isConsoleMode = Boolean(consoleToken);
 
   const [runnerStatus, setRunnerStatus] = useState<EvalRunnerStatus | null>(null);
-  const [passcode, setPasscode] = useState<string>(() => {
-    try {
-      return localStorage.getItem(PASSCODE_STORAGE_KEY) || "";
-    } catch {
-      return "";
-    }
-  });
+  const [serverExperiments, setServerExperiments] = useState<EvalExperimentRecord[]>([]);
+  const [consoleDenied, setConsoleDenied] = useState(false);
   const [recentLinks, setRecentLinks] = useState<SavedEvalLink[]>(() => loadRecentLinks());
 
   // New Experiment Builder state
-  const [expName, setExpName] = useState("Tactical Fog — Top Models R1→R3");
+  const [expName, setExpName] = useState("Tactical Fog — 5-Harness Top Models R1→R3");
   const [expVariant, setExpVariant] = useState<GameVariant>(variant);
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
   const [timeoutSec, setTimeoutSec] = useState(900);
   const [maxCostUsd, setMaxCostUsd] = useState(20);
-  const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(DEFAULT_COMPETITORS);
+  const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(PRESET_MATRICES[0].competitors);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -94,28 +143,55 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
   const [expError, setExpError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
+  const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
+
   useEffect(() => {
     setExpVariant(variant);
   }, [variant]);
 
-  // Poll host eval runner status
+  // Remember valid console token locally so user can cancel/return from /env/:envId/eval seamlessly
+  useEffect(() => {
+    if (!consoleToken) return;
+    try {
+      localStorage.setItem(CONSOLE_TOKEN_STORAGE_KEY, consoleToken);
+    } catch {
+      // ignore
+    }
+  }, [consoleToken]);
+
+  // Poll runner status & server-side experiment list when inside Private Console (`/console/:token`)
   useEffect(() => {
     let active = true;
     const load = () => {
-      api
-        .getEvalRunnerStatus()
-        .then((res) => {
-          if (active) setRunnerStatus(res);
-        })
-        .catch(() => {});
+      if (consoleToken) {
+        api
+          .getConsoleStatus(consoleToken)
+          .then((res) => {
+            if (!active) return;
+            setConsoleDenied(false);
+            setRunnerStatus({ online: res.online, passcodeRequired: false, runner: res.runner });
+            setServerExperiments(res.experiments || []);
+          })
+          .catch(() => {
+            if (!active) return;
+            setConsoleDenied(true);
+          });
+      } else {
+        api
+          .getEvalRunnerStatus()
+          .then((res) => {
+            if (active) setRunnerStatus(res);
+          })
+          .catch(() => {});
+      }
     };
     load();
-    const timer = window.setInterval(load, 8000);
+    const timer = window.setInterval(load, 6000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, []);
+  }, [consoleToken]);
 
   // Poll active private experiment progress every 3s
   useEffect(() => {
@@ -168,15 +244,6 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
       ? runnerStatus.runner.models
       : DEFAULT_MODELS;
 
-  const handleSavePasscode = (val: string) => {
-    setPasscode(val);
-    try {
-      localStorage.setItem(PASSCODE_STORAGE_KEY, val);
-    } catch {
-      // ignore
-    }
-  };
-
   const addCompetitor = () => {
     const model = availableModels[0] || "gemini-4-neon";
     setCompetitors((prev) => [
@@ -186,7 +253,18 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
   };
 
   const updateCompetitor = (idx: number, patch: Partial<EvalCompetitorSpec>) => {
-    setCompetitors((prev) => prev.map((c, i) => (i === idx ? { ...c, ...patch } : c)));
+    setCompetitors((prev) =>
+      prev.map((c, i) => {
+        if (i !== idx) return c;
+        const next = { ...c, ...patch };
+        // Auto-snap to Gemini model when switching CLI to antigravity
+        if (patch.cli === "antigravity" && !next.model.toLowerCase().includes("gemini")) {
+          const gemModels = filterModelsForCli("antigravity", availableModels);
+          next.model = gemModels[0] || "gemini-4-neon";
+        }
+        return next;
+      })
+    );
   };
 
   const removeCompetitor = (idx: number) => {
@@ -194,6 +272,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
   };
 
   const handleCreate = async () => {
+    if (!consoleToken) return;
     setFormError(null);
     if (competitors.length < 2) {
       setFormError("Please add at least 2 Harness × Model competitors.");
@@ -201,20 +280,17 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
     }
     setSubmitting(true);
     try {
-      const res = await api.createEvalExperiment(
-        {
-          name: expName.trim() || `${expVariant} Auto Eval`,
-          gameVariant: expVariant,
-          totalRounds,
-          seedCount,
-          swapSeats: true,
-          concurrency,
-          timeoutSec,
-          maxTotalCostUsd: maxCostUsd,
-          competitors
-        },
-        passcode.trim() || undefined
-      );
+      const res = await api.createConsoleExperiment(consoleToken, {
+        name: expName.trim() || `${expVariant} Auto Eval`,
+        gameVariant: expVariant,
+        totalRounds,
+        seedCount,
+        swapSeats: true,
+        concurrency,
+        timeoutSec,
+        maxTotalCostUsd: maxCostUsd,
+        competitors
+      });
       setRecentLinks(
         saveRecentLink({
           envId: res.experiment.envId,
@@ -232,9 +308,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
   };
 
   const handleCancel = async () => {
-    if (!experiment) return;
+    if (!experiment || !rememberedConsoleToken) return;
     try {
-      const res = await api.cancelEvalExperiment(experiment.envId, passcode.trim() || undefined);
+      const res = await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId);
       setExperiment(res.experiment);
     } catch (err) {
       setExpError(err instanceof Error ? err.message : String(err));
@@ -252,7 +328,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
     }
   };
 
-  // ---- Render Active Private Experiment Dashboard (`/env/<64-hex>/eval`) ----
+  // ---- 1. Active Private Experiment Progress View (`/env/<64-hex>/eval`) ----
   if (isPrivateEnv) {
     if (loadingExp && !experiment) {
       return <div className="card">Loading isolated experiment {envId.slice(0, 12)}…</div>;
@@ -261,8 +337,17 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
       return (
         <div className="card">
           <div className="alert alert-err">{expError}</div>
-          <button className="btn" onClick={() => navigateTo(`/env/${ENV_ID_PUBLIC}/eval`)}>
-            Back to Auto Eval Launcher
+          <button
+            className="btn"
+            onClick={() =>
+              navigateTo(
+                rememberedConsoleToken
+                  ? `/console/${rememberedConsoleToken}`
+                  : envGamePath(ENV_ID_PUBLIC, variant, "arena")
+              )
+            }
+          >
+            {rememberedConsoleToken ? "Back to Private Eval Console" : "Back to Public Arena"}
           </button>
         </div>
       );
@@ -276,23 +361,34 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
           ? "badge-red"
           : "badge-amber";
 
+    const matchesPerRound =
+      (experiment.competitors.length * (experiment.competitors.length - 1)) /
+      2 *
+      experiment.seedCount *
+      (experiment.swapSeats ? 2 : 1);
+
     return (
-      <div>
-        <div className="card">
-          <div className="card-title">
-            <div className="row" style={{ gap: 8 }}>
-              <span>{experiment.name}</span>
+      <div className="eval-shell">
+        <div className="card eval-hero-card">
+          <div className="card-title" style={{ marginBottom: 10 }}>
+            <div className="row" style={{ gap: 8, minWidth: 0 }}>
+              <span className="name-wrap" style={{ fontSize: 17 }}>{experiment.name}</span>
               <span className={`badge ${statusBadge} mono`}>{experiment.status.toUpperCase()}</span>
               <span className="badge badge-blue mono">
                 Round {experiment.currentRound}/{experiment.totalRounds}
               </span>
-              <span className="badge badge-neutral mono">
-                Total Cost: ${experiment.totalCostUsd.toFixed(3)} / ${experiment.maxTotalCostUsd}
-              </span>
             </div>
-            <div className="row" style={{ gap: 6 }}>
+            <div className="eval-action-bar">
+              {rememberedConsoleToken && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => navigateTo(`/console/${rememberedConsoleToken}`)}
+                >
+                  ← Console
+                </button>
+              )}
               <button className="btn btn-sm" onClick={handleCopyEnvLink}>
-                {copiedUrl ? "64-Hex Link Copied!" : "Copy Private 64-Hex Link"}
+                {copiedUrl ? "Link Copied!" : "Copy 64-Hex Link"}
               </button>
               <a
                 className="btn btn-sm btn-secondary"
@@ -302,7 +398,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                   navigateTo(envGamePath(experiment.envId, experiment.gameVariant, "leaderboard"));
                 }}
               >
-                Env Leaderboard
+                Leaderboard
               </a>
               <a
                 className="btn btn-sm btn-primary"
@@ -314,29 +410,53 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
               >
                 Watch Replays
               </a>
-              {(experiment.status === "queued" || experiment.status === "running") && (
-                <button className="btn btn-sm btn-danger" onClick={handleCancel}>
-                  Cancel
-                </button>
-              )}
+              {rememberedConsoleToken &&
+                (experiment.status === "queued" || experiment.status === "running") && (
+                  <button className="btn btn-sm btn-danger" onClick={handleCancel}>
+                    Cancel
+                  </button>
+                )}
             </div>
           </div>
 
-          <div className="alert alert-info" style={{ marginBottom: 10 }}>
-            <strong>Isolated Blind Environment</strong> · <code className="mono">{experiment.envId.slice(0, 16)}…{experiment.envId.slice(-8)}</code> ·
-            Variant: <strong>{experiment.gameVariant}</strong> · 1v1 Round-Robin ({experiment.seedCount} seeds × swap seats) ·
-            Competitor source code is hidden by API; R2+ iterations use raw map + per-tick <code>actionTape</code> + black-box sparring.
+          <div className="eval-kpi-grid">
+            <div className="metric-box">
+              <div className="metric-val">{experiment.gameVariant === "tactical-fog" ? "Tactical Fog" : "Classic"}</div>
+              <div className="metric-lbl">Game Variant</div>
+            </div>
+            <div className="metric-box">
+              <div className="metric-val">${experiment.totalCostUsd.toFixed(3)}</div>
+              <div className="metric-lbl">Cost / ${experiment.maxTotalCostUsd} Cap</div>
+            </div>
+            <div className="metric-box">
+              <div className="metric-val">{experiment.competitors.length}</div>
+              <div className="metric-lbl">Competitors</div>
+            </div>
+            <div className="metric-box">
+              <div className="metric-val">{matchesPerRound}</div>
+              <div className="metric-lbl">1v1 Matches / Round</div>
+            </div>
           </div>
 
-          {experiment.errorMessage && <div className="alert alert-err">{experiment.errorMessage}</div>}
+          <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
+            <strong>Isolated Blind Environment</strong> ·{" "}
+            <code className="mono">{experiment.envId.slice(0, 12)}…{experiment.envId.slice(-6)}</code> ·
+            Competitor source code hidden by API; R2+ uses raw map + <code>actionTape</code> + black-box sparring.
+          </div>
+
+          {experiment.errorMessage && (
+            <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
+              {experiment.errorMessage}
+            </div>
+          )}
           {!runnerStatus?.online && (experiment.status === "queued" || experiment.status === "running") && (
-            <div className="alert alert-err">
-              Host Eval Runner is currently offline — waiting for <code>ailearn</code> runner heartbeat to pick up this job.
+            <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
+              Host Eval Runner offline — waiting for <code>ailearn</code> runner heartbeat.
             </div>
           )}
         </div>
 
-        {/* Per-Round Progress & Tournament Standings */}
+        {/* Per-Round Progress: Desktop table + Mobile card stack */}
         {experiment.rounds.map((r) => {
           const tour = r.tournamentId ? tournaments.find((t) => t.id === r.tournamentId) : null;
           return (
@@ -367,12 +487,13 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                       navigateTo(envGamePath(experiment.envId, experiment.gameVariant, `tournaments/${tour.id}`));
                     }}
                   >
-                    Tournament: {tour.completedMatches}/{tour.totalMatches} matches →
+                    Tournament: {tour.completedMatches}/{tour.totalMatches} →
                   </a>
                 )}
               </div>
 
-              <div className="table-wrap">
+              {/* Desktop table */}
+              <div className="table-wrap eval-desktop-only">
                 <table>
                   <thead>
                     <tr>
@@ -389,7 +510,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                   <tbody>
                     {r.tasks.map((t) => (
                       <tr key={`${r.round}-${t.competitorKey}`}>
-                        <td>
+                        <td className="name-wrap" style={{ minWidth: 165 }}>
                           <strong>{t.strategyName}</strong>
                           {t.strategyId && (
                             <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
@@ -422,7 +543,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
                             ? `${Math.round(t.inputTokens / 1000)}k in / ${Math.round((t.outputTokens || 0) / 1000)}k out${
-                                t.cacheHitRate !== null ? ` (${Math.round(t.cacheHitRate * 100)}% cache)` : ""
+                                t.cacheHitRate !== null ? ` (${Math.round(t.cacheHitRate * 100)}%)` : ""
                               }`
                             : "—"}
                         </td>
@@ -442,10 +563,54 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                 </table>
               </div>
 
+              {/* Mobile card stack */}
+              <div className="eval-mobile-only">
+                {r.tasks.map((t) => (
+                  <div key={`m-${r.round}-${t.competitorKey}`} className="eval-mobile-task-card">
+                    <div className="eval-mobile-task-head">
+                      <strong className="name-wrap">{t.strategyName}</strong>
+                      <span
+                        className={`badge ${
+                          t.status === "submitted"
+                            ? "badge-green"
+                            : t.status === "coding"
+                              ? "badge-amber"
+                              : t.status === "failed" || t.status === "cancelled"
+                                ? "badge-red"
+                                : "badge-neutral"
+                        } mono`}
+                      >
+                        {t.status}
+                      </span>
+                    </div>
+                    <div className="eval-mobile-task-meta mono">
+                      <span className="badge badge-blue">{t.cli}</span>
+                      <span>{t.model}</span>
+                      <span>· effort: {t.effortsObserved.length > 0 ? t.effortsObserved.join(",") : t.reasoningEffort}</span>
+                    </div>
+                    <div className="eval-mobile-task-stats mono">
+                      <span>⏱ {t.durationSec !== null ? `${t.durationSec}s` : "—"}</span>
+                      <span>💰 {t.costUsd !== null ? `$${t.costUsd.toFixed(4)}` : "—"}</span>
+                      <span>
+                        📊{" "}
+                        {t.inputTokens !== null
+                          ? `${Math.round(t.inputTokens / 1000)}k/${Math.round((t.outputTokens || 0) / 1000)}k`
+                          : "—"}
+                      </span>
+                    </div>
+                    {(t.error || t.summary) && (
+                      <div style={{ fontSize: 12, color: t.error ? "var(--red)" : "var(--green)" }}>
+                        {t.error || t.summary}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+
               {tour && tour.standings.length > 0 && (
-                <div style={{ marginTop: 12 }}>
+                <div style={{ marginTop: 14 }}>
                   <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
-                    Round {r.round} Tournament Standings ({tour.completedMatches}/{tour.totalMatches} matches · {tour.status})
+                    Round {r.round} Tournament Standings ({tour.completedMatches}/{tour.totalMatches} · {tour.status})
                   </div>
                   <div className="table-wrap">
                     <table>
@@ -454,9 +619,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                           <th>#</th>
                           <th>Strategy</th>
                           <th>BT Rating</th>
-                          <th>Δ vs Parent</th>
+                          <th>Δ Parent</th>
                           <th>W-D-L</th>
-                          <th>Score %</th>
+                          <th>Score</th>
                           <th>Cost</th>
                         </tr>
                       </thead>
@@ -468,7 +633,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
                               <td className="mono">
                                 <strong>#{idx + 1}</strong>
                               </td>
-                              <td>
+                              <td className="name-wrap" style={{ minWidth: 150 }}>
                                 <strong>{s.name}</strong>{" "}
                                 <span className="badge badge-neutral mono">R{s.iterationRound}</span>
                               </td>
@@ -508,25 +673,69 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
     );
   }
 
-  // ---- Render Experiment Launcher (`/env/public/eval`) ----
+  // ---- 2. Public `/env/public/eval` without private console token -> Private Gate Notice ----
+  if (!isConsoleMode || consoleDenied) {
+    return (
+      <div className="card" style={{ maxWidth: 680, margin: "0 auto" }}>
+        <div className="card-title">
+          <span>Private Auto Eval Console</span>
+          <span className="badge badge-neutral">Capability URL Protected</span>
+        </div>
+        <p style={{ marginTop: 0, color: "var(--ink-muted)", fontSize: 13.5 }}>
+          {consoleDenied
+            ? "This private console token is invalid or revoked."
+            : "The Automated Multi-Round Benchmark Console is hosted under a private 64-hex capability URL (/console/<64-hex>) so public visitors cannot trigger paid AI sandbox runs."}
+        </p>
+        <p style={{ fontSize: 13, color: "var(--ink-subtle)" }}>
+          Open your bookmarked private console URL to configure and launch experiments without any password, or open a
+          shared 64-hex experiment link (<code>/env/&lt;64-hex&gt;/eval</code>) to watch progress &amp; replays.
+        </p>
+        <button className="btn btn-primary" onClick={() => navigateTo(envGamePath(ENV_ID_PUBLIC, variant, "arena"))}>
+          Return to Public Arena
+        </button>
+      </div>
+    );
+  }
+
+  // ---- 3. Private 64-Hex Management Console (`/console/<64-hex>`) ----
+  const activeClis = runnerStatus?.runner?.clis?.length
+    ? runnerStatus.runner.clis
+    : ["claude", "codex", "copilot", "pi", "antigravity"];
+  const estMatchesPerRound = ((competitors.length * (competitors.length - 1)) / 2) * seedCount * 2;
+
   return (
-    <div className="grid-main">
+    <div className="grid-main eval-console-grid">
       <div className="card">
         <div className="card-title">
-          <span>Launch Automated Multi-Round AI Benchmark (ai-sandbox × Tank Arena)</span>
+          <div>
+            <span>Auto Eval Private Console</span>
+            <div style={{ fontSize: 12, fontWeight: 500, color: "var(--ink-muted)", marginTop: 2 }}>
+              Zero-passcode 64-hex capability console · Bookmark this page for desktop &amp; mobile
+            </div>
+          </div>
           <span className={`badge ${runnerStatus?.online ? "badge-green" : "badge-red"} mono`}>
             {runnerStatus?.online
-              ? `Runner Online (${runnerStatus.runner?.hostname}${runnerStatus.runner?.busy ? " · BUSY" : " · IDLE"})`
+              ? `Runner Online · ${runnerStatus.runner?.hostname}${runnerStatus.runner?.busy ? " (BUSY)" : " (IDLE)"}`
               : "Host Eval Runner Offline"}
           </span>
         </div>
 
-        <p style={{ marginTop: 0, fontSize: 13, color: "var(--ink-muted)" }}>
-          Creates a fresh <strong>64-hex isolated blind environment</strong> (<code>/env/&lt;64-hex&gt;/...</code>), runs each
-          selected <strong>Harness × Model</strong> inside an isolated Docker sandbox from Round 1 cold-start through
-          Round {totalRounds} black-box iteration, executes symmetric 1v1 swap-seat tournaments, and tracks BT Rating vs
-          Token/USD Cost.
-        </p>
+        <div className="eval-preset-bar">
+          <span className="eval-preset-label">Quick Presets:</span>
+          {PRESET_MATRICES.map((p) => (
+            <button
+              key={p.id}
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setCompetitors(p.competitors.map((c) => ({ ...c })));
+                setExpName(`${expVariant === "tactical-fog" ? "Tactical Fog" : "Classic"} — ${p.label}`);
+              }}
+            >
+              {p.label}
+            </button>
+          ))}
+        </div>
 
         {formError && <div className="alert alert-err">{formError}</div>}
 
@@ -538,14 +747,14 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
           <div className="field">
             <label>Game Variant</label>
             <select value={expVariant} onChange={(e) => setExpVariant(e.target.value as GameVariant)}>
-              <option value="tactical-fog">Tactical Fog 2v2 (Fog of War, Armor, Bushes, Depots, Smoke)</option>
+              <option value="tactical-fog">Tactical Fog 2v2 (Fog, Armor, Bushes, Depots, Smoke)</option>
               <option value="classic">Classic Ricochet (1v1 Ricochet Maze)</option>
             </select>
           </div>
         </div>
 
-        <div className="row" style={{ gap: 10, marginBottom: 12 }}>
-          <div className="field" style={{ width: 130, marginBottom: 0 }}>
+        <div className="eval-params-grid">
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Rounds (R1→RN)</label>
             <select value={totalRounds} onChange={(e) => setTotalRounds(Number(e.target.value))}>
               {[1, 2, 3, 4, 5].map((n) => (
@@ -555,17 +764,17 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
               ))}
             </select>
           </div>
-          <div className="field" style={{ width: 145, marginBottom: 0 }}>
-            <label>Seeds / Round (1v1×2)</label>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label>Seeds / Round</label>
             <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>
               {[2, 3, 5, 8].map((n) => (
                 <option key={n} value={n}>
-                  {n} Seeds
+                  {n} Seeds ({((competitors.length * (competitors.length - 1)) / 2) * n * 2} games)
                 </option>
               ))}
             </select>
           </div>
-          <div className="field" style={{ width: 130, marginBottom: 0 }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Parallel Sandboxes</label>
             <select value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))}>
               {[1, 2, 3, 4].map((n) => (
@@ -575,7 +784,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
               ))}
             </select>
           </div>
-          <div className="field" style={{ width: 135, marginBottom: 0 }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Timeout / Run (s)</label>
             <input
               type="number"
@@ -585,7 +794,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
               onChange={(e) => setTimeoutSec(Number(e.target.value))}
             />
           </div>
-          <div className="field" style={{ width: 135, marginBottom: 0 }}>
+          <div className="field" style={{ marginBottom: 0 }}>
             <label>Cost Cap (USD)</label>
             <input
               type="number"
@@ -597,110 +806,138 @@ export const EvalTab: React.FC<Props> = ({ envId, variant }) => {
           </div>
         </div>
 
-        <div className="field">
-          <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
-            <label style={{ margin: 0 }}>Harness × Model Competitor Matrix ({competitors.length})</label>
-            <button type="button" className="btn btn-sm" onClick={addCompetitor}>
+        <div className="field" style={{ marginTop: 14 }}>
+          <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+            <label style={{ margin: 0 }}>
+              Harness × Model Competitor Matrix ({competitors.length} squads · {estMatchesPerRound} 1v1 games/round)
+            </label>
+            <button type="button" className="btn btn-sm btn-secondary" onClick={addCompetitor}>
               + Add Competitor
             </button>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {competitors.map((c, idx) => (
-              <div key={c.key + idx} className="row" style={{ gap: 8 }}>
-                <select
-                  style={{ width: 130 }}
-                  value={c.cli}
-                  onChange={(e) => updateCompetitor(idx, { cli: e.target.value as EvalCli })}
-                >
-                  <option value="pi">pi</option>
-                  <option value="codex">codex</option>
-                  <option value="copilot">copilot</option>
-                  <option value="claude">claude</option>
-                </select>
-                <select
-                  style={{ flex: 1, minWidth: 200 }}
-                  value={c.model}
-                  onChange={(e) => updateCompetitor(idx, { model: e.target.value })}
-                >
-                  {!availableModels.includes(c.model) && <option value={c.model}>{c.model}</option>}
-                  {availableModels.map((m) => (
-                    <option key={m} value={m}>
-                      {m}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  style={{ width: 120 }}
-                  value={c.reasoningEffort || "high"}
-                  onChange={(e) => updateCompetitor(idx, { reasoningEffort: e.target.value })}
-                >
-                  <option value="low">low</option>
-                  <option value="medium">medium</option>
-                  <option value="high">high</option>
-                  <option value="xhigh">xhigh</option>
-                  <option value="max">max</option>
-                </select>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-danger"
-                  disabled={competitors.length <= 2}
-                  onClick={() => removeCompetitor(idx)}
-                >
-                  Remove
-                </button>
-              </div>
-            ))}
+
+          <div className="eval-comp-list">
+            {competitors.map((c, idx) => {
+              const cliModels = filterModelsForCli(c.cli, availableModels);
+              return (
+                <div key={`${c.key}-${idx}`} className="eval-comp-card">
+                  <div className="eval-comp-field">
+                    <span className="eval-comp-sub">Harness CLI</span>
+                    <select
+                      value={c.cli}
+                      onChange={(e) => updateCompetitor(idx, { cli: e.target.value as EvalCli })}
+                    >
+                      {CLI_OPTIONS.map((opt) => (
+                        <option key={opt.id} value={opt.id}>
+                          {opt.label}
+                          {!activeClis.includes(opt.id) ? " (offline)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="eval-comp-field eval-comp-model">
+                    <span className="eval-comp-sub">
+                      Model {c.cli === "antigravity" ? "(Gemini native bridge)" : ""}
+                    </span>
+                    <select
+                      value={c.model}
+                      onChange={(e) => updateCompetitor(idx, { model: e.target.value })}
+                    >
+                      {!cliModels.includes(c.model) && <option value={c.model}>{c.model}</option>}
+                      {cliModels.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="eval-comp-field eval-comp-effort">
+                    <span className="eval-comp-sub">Effort</span>
+                    <select
+                      value={c.reasoningEffort || "high"}
+                      onChange={(e) => updateCompetitor(idx, { reasoningEffort: e.target.value })}
+                    >
+                      <option value="low">low</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high</option>
+                      <option value="xhigh">xhigh</option>
+                      <option value="max">max</option>
+                    </select>
+                  </div>
+
+                  <div className="eval-comp-remove">
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-danger"
+                      disabled={competitors.length <= 2}
+                      onClick={() => removeCompetitor(idx)}
+                      aria-label="Remove competitor"
+                    >
+                      Remove
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
 
-        {runnerStatus?.passcodeRequired && (
-          <div className="field" style={{ maxWidth: 340 }}>
-            <label>Eval Trigger Passcode (saved locally in browser)</label>
-            <input
-              type="password"
-              placeholder="Enter trigger passcode"
-              value={passcode}
-              onChange={(e) => handleSavePasscode(e.target.value)}
-            />
-          </div>
-        )}
-
-        <button className="btn btn-primary" disabled={submitting} onClick={handleCreate}>
-          {submitting ? "Creating Isolated 64-Hex Environment..." : "Launch Automated Multi-Round Experiment"}
+        <button
+          className="btn btn-primary eval-launch-btn"
+          disabled={submitting || !runnerStatus?.online}
+          onClick={handleCreate}
+        >
+          {submitting
+            ? "Creating Isolated 64-Hex Environment..."
+            : !runnerStatus?.online
+              ? "Waiting for Host Eval Runner..."
+              : `Launch ${totalRounds}-Round Experiment (${competitors.length} Competitors)`}
         </button>
       </div>
 
       <div className="card">
         <div className="card-title">
-          <span>Your Recent Private Environments (Browser Local)</span>
-          <span className="badge badge-neutral">{recentLinks.length}</span>
+          <span>All Private Experiments</span>
+          <span className="badge badge-neutral">{serverExperiments.length || recentLinks.length}</span>
         </div>
         <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
-          Private 64-hex environments are never enumerated publicly by the server. Only links opened or created in this
-          browser are bookmarked here.
+          Synced across desktop &amp; phone via this private 64-hex console URL. Public visitors cannot see this list.
         </p>
-        {recentLinks.length === 0 ? (
+
+        {serverExperiments.length === 0 ? (
           <p style={{ fontSize: 13, color: "var(--ink-subtle)" }}>
-            No private experiments launched from this browser yet.
+            No automated experiments launched yet. Pick a preset on the left and tap Launch.
           </p>
         ) : (
-          <div className="event-feed" style={{ maxHeight: 360 }}>
-            {recentLinks.map((item) => (
-              <div
-                key={item.envId}
-                className="event-row row"
-                style={{ justifyContent: "space-between", cursor: "pointer" }}
-                onClick={() => navigateTo(`/env/${item.envId}/eval`)}
-              >
-                <div>
-                  <strong>{item.name}</strong>
-                  <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
-                    {item.gameVariant} · {item.envId.slice(0, 12)}…
+          <div className="event-feed" style={{ maxHeight: 540 }}>
+            {serverExperiments.map((exp) => {
+              const badge =
+                exp.status === "completed"
+                  ? "badge-green"
+                  : exp.status === "failed" || exp.status === "cancelled"
+                    ? "badge-red"
+                    : "badge-amber";
+              return (
+                <div
+                  key={exp.id}
+                  className="event-row eval-exp-item"
+                  onClick={() => navigateTo(`/env/${exp.envId}/eval`)}
+                >
+                  <div className="matchup-stack" style={{ flex: 1 }}>
+                    <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
+                      <strong className="name-wrap">{exp.name}</strong>
+                      <span className={`badge ${badge} mono`}>{exp.status}</span>
+                    </div>
+                    <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
+                      {exp.gameVariant} · R{exp.currentRound}/{exp.totalRounds} · {exp.competitors.length} bots · $
+                      {exp.totalCostUsd.toFixed(3)}
+                    </div>
                   </div>
                 </div>
-                <span className="btn btn-sm">Open →</span>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

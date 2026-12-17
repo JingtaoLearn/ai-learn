@@ -5,6 +5,7 @@ export type TabKey = "arena" | "submit" | "tournament" | "leaderboard" | "prompt
 
 export interface AppRoute {
   envId: string;
+  consoleToken?: string;
   tab: TabKey;
   variant: GameVariant;
   path: string;
@@ -56,6 +57,19 @@ export function tabToSegment(tab: TabKey): string {
 export function parseRoute(pathname: string, search: string): AppRoute {
   const clean = pathname.replace(/\/+$/, "") || "/";
   const params = new URLSearchParams(search);
+
+  // 0. Private 64-hex Auto Eval Management Console: /console/:token (optional /env/:envId)
+  const consoleMatch = clean.match(/^\/console\/([0-9a-f]{64})$/i);
+  if (consoleMatch) {
+    return {
+      envId: ENV_ID_PUBLIC,
+      consoleToken: consoleMatch[1].toLowerCase(),
+      tab: "eval",
+      variant: parseGameVariant(params.get("variant")),
+      path: clean,
+      isLegacyPath: false
+    };
+  }
 
   // 1. Canonical env-first URL: /env/:envId/eval OR /env/:envId/games/:variant/...
   const envEvalMatch = clean.match(/^\/env\/([^/]+)\/eval$/);

@@ -299,13 +299,19 @@ export const App: React.FC = () => {
             >
               Prompts &amp; API
             </a>
-            <a
-              href={envGamePath(envId, variant, "eval")}
-              className={`nav-btn ${route.tab === "eval" ? "active" : ""}`}
-              onClick={handleNavClick("eval")}
-            >
-              Auto Eval
-            </a>
+            {(isPrivateEnv || Boolean(route.consoleToken)) && (
+              <a
+                href={route.consoleToken ? `/console/${route.consoleToken}` : envGamePath(envId, variant, "eval")}
+                className={`nav-btn ${route.tab === "eval" ? "active" : ""}`}
+                onClick={(e) => {
+                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                  e.preventDefault();
+                  navigateTo(route.consoleToken ? `/console/${route.consoleToken}` : envGamePath(envId, variant, "eval"));
+                }}
+              >
+                Auto Eval
+              </a>
+            )}
           </nav>
         </div>
       </header>
@@ -330,7 +336,9 @@ export const App: React.FC = () => {
       {loadError && <div className="alert alert-err">API Error: {loadError}</div>}
 
       <ErrorBoundary key={`${envId}:${variant}`}>
-        {route.tab === "eval" && <EvalTab envId={envId} variant={variant} />}
+        {route.tab === "eval" && (
+          <EvalTab envId={envId} variant={variant} consoleToken={route.consoleToken} />
+        )}
 
         {route.tab === "arena" && (
           <ArenaTab

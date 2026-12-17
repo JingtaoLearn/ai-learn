@@ -414,7 +414,7 @@ async function main() {
           runnerId: RUNNER_ID,
           hostname: os.hostname(),
           models: cachedModels,
-          clis: ["claude", "codex", "copilot", "pi"],
+          clis: ["claude", "codex", "copilot", "pi", "antigravity"],
           busy: Boolean(activeEvalId),
           activeEvalId
         })
