@@ -299,4 +299,25 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     assert.equal(lastTrace.costSource, 'litellm_model_info');
     assert.ok(Math.abs(lastTrace.costUsd - 0.00148) < 1e-9);
   });
+
+  it('auto-injects allowed_openai_params and clamps Gemini 4 effort on /v1/chat/completions', async () => {
+    upstream.received.length = 0;
+    const res = await fetch(`${proxy.listenUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${proxy.sessionToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'gemini-4-neon',
+        reasoning_effort: 'max',
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    await res.text();
+    const sent = JSON.parse(upstream.received[0].body);
+    assert.equal(sent.reasoning_effort, 'xhigh');
+    assert.deepEqual(sent.allowed_openai_params, ['reasoning_effort']);
+  });
 });

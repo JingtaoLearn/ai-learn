@@ -16,6 +16,7 @@ import {
 import {
   createOpenAISseToGeminiSseTranslator,
   geminiRequestToOpenAIChat,
+  normalizeGeminiReasoningEffort,
   openAIChatToGeminiResponse,
 } from './gemini-bridge.mjs';
 
@@ -453,6 +454,7 @@ export async function startLlmProxy({
     const requestedEffort = extractRequestEffort(parsedBody);
     const isStreamRequest = geminiInfo.action === 'streamGenerateContent';
     const openaiBody = geminiRequestToOpenAIChat(parsedBody, requestedModel, { stream: isStreamRequest });
+    const effectiveRequestedEffort = openaiBody.reasoning_effort || requestedEffort;
     const forwardBuf = Buffer.from(JSON.stringify(openaiBody), 'utf8');
 
     metrics.allowedRequests += 1;
@@ -541,7 +543,7 @@ export async function startLlmProxy({
                 stream: true,
                 requestedModel,
                 responseModel: tapped.responseModel,
-                requestedEffort,
+                requestedEffort: effectiveRequestedEffort,
                 responseEffort: tapped.responseEffort,
                 status,
                 latencyMs: Date.now() - startMs,
@@ -585,7 +587,7 @@ export async function startLlmProxy({
                 stream: false,
                 requestedModel,
                 responseModel: tapped.responseModel,
-                requestedEffort,
+                requestedEffort: effectiveRequestedEffort,
                 responseEffort: tapped.responseEffort,
                 status,
                 latencyMs: Date.now() - startMs,
@@ -677,28 +679,57 @@ export async function startLlmProxy({
       return;
     }
 
-    const requestedEffort = extractRequestEffort(parsedBody);
+    let requestedEffort = extractRequestEffort(parsedBody);
     const isStreamRequest = geminiInfo
       ? geminiInfo.action === 'streamGenerateContent'
       : Boolean(parsedBody?.stream);
 
-    // Ensure OpenAI Chat Completions streaming emits final usage chunk
+    // Patch /v1/chat/completions requests when needed:
+    // 1) Auto-enable stream_options.include_usage for streaming token/cost accounting.
+    // 2) Auto-pass allowed_openai_params: ["reasoning_effort"] when reasoning_effort is set
+    //    (required by LiteLLM for openai/gemini-4-* routes) and clamp unsupported Gemini 4 levels.
     let forwardBuf = bodyBuf;
-    if (
-      isChatCompletionsPath(parsedUrl.pathname) &&
-      isStreamRequest &&
-      !parsedBody?.stream_options?.include_usage
-    ) {
-      const patched = {
-        ...parsedBody,
-        stream_options: {
-          ...(parsedBody.stream_options && typeof parsedBody.stream_options === 'object'
-            ? parsedBody.stream_options
+    if (isChatCompletionsPath(parsedUrl.pathname)) {
+      let mutated = false;
+      const patched = { ...parsedBody };
+
+      if (isStreamRequest && !patched?.stream_options?.include_usage) {
+        patched.stream_options = {
+          ...(patched.stream_options && typeof patched.stream_options === 'object'
+            ? patched.stream_options
             : {}),
           include_usage: true,
-        },
-      };
-      forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
+        };
+        mutated = true;
+      }
+
+      if (typeof patched.reasoning_effort === 'string' && patched.reasoning_effort.trim()) {
+        if (requestedModel.toLowerCase().includes('gemini-4')) {
+          const clamped = normalizeGeminiReasoningEffort(patched.reasoning_effort, requestedModel);
+          if (clamped && clamped !== patched.reasoning_effort) {
+            patched.reasoning_effort = clamped;
+            requestedEffort = clamped;
+            mutated = true;
+          } else if (!clamped) {
+            delete patched.reasoning_effort;
+            requestedEffort = null;
+            mutated = true;
+          }
+        }
+        if (patched.reasoning_effort) {
+          const existing = Array.isArray(patched.allowed_openai_params)
+            ? patched.allowed_openai_params
+            : [];
+          if (!existing.includes('reasoning_effort')) {
+            patched.allowed_openai_params = [...existing, 'reasoning_effort'];
+            mutated = true;
+          }
+        }
+      }
+
+      if (mutated) {
+        forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
+      }
     }
 
     metrics.allowedRequests += 1;

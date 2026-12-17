@@ -19,7 +19,7 @@ if [[ "${SANDBOX_WIRE_API}" == "completions" ]]; then
   export COPILOT_PROVIDER_WIRE_API="completions"
 elif [[ "${SANDBOX_WIRE_API}" == "responses" ]]; then
   export COPILOT_PROVIDER_WIRE_API="responses"
-elif [[ "${SANDBOX_MODEL}" == *-chat ]]; then
+elif [[ "${SANDBOX_MODEL}" == *-chat || "${SANDBOX_MODEL,,}" == *gemini* ]]; then
   export COPILOT_PROVIDER_WIRE_API="completions"
 else
   export COPILOT_PROVIDER_WIRE_API="responses"

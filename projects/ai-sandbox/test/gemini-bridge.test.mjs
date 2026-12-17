@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   createOpenAISseToGeminiSseTranslator,
   geminiRequestToOpenAIChat,
+  normalizeGeminiReasoningEffort,
   openAIChatToGeminiResponse,
 } from '../src/gemini-bridge.mjs';
 import { extractRequestEffort, normalizeGeminiUsage } from '../src/telemetry.mjs';
@@ -58,6 +59,18 @@ describe('Gemini native <-> OpenAI Chat Completions bridge (Antigravity CLI)', (
     assert.equal(out.tools[0].function.parameters.type, 'object');
     assert.equal(out.tools[0].function.parameters.properties.Path.type, 'string');
     assert.equal(out.tools[0].function.parameters.properties.Path.nullable, undefined);
+    assert.equal(out.reasoning_effort, 'low');
+    assert.deepEqual(out.allowed_openai_params, ['reasoning_effort']);
+  });
+
+  it('normalizes Gemini 4 reasoning_effort per model capability (neon/hydrogen vs carbon/argon)', () => {
+    assert.equal(normalizeGeminiReasoningEffort('XHIGH', 'gemini-4-neon'), 'xhigh');
+    assert.equal(normalizeGeminiReasoningEffort('max', 'gemini-4-neon'), 'xhigh');
+    assert.equal(normalizeGeminiReasoningEffort('xhigh', 'gemini-4-hydrogen'), 'xhigh');
+    assert.equal(normalizeGeminiReasoningEffort('xhigh', 'gemini-4-carbon'), 'high');
+    assert.equal(normalizeGeminiReasoningEffort('max', 'gemini-4-carbon'), 'high');
+    assert.equal(normalizeGeminiReasoningEffort('minimal', 'gemini-4-neon'), 'low');
+    assert.equal(normalizeGeminiReasoningEffort('none', 'gemini-4-neon'), null);
   });
 
   it('translates streaming OpenAI SSE (text + tool_calls + usage) into Gemini SSE frames', () => {
