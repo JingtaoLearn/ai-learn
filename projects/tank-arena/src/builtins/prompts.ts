@@ -1,316 +1,165 @@
-import { ENV_ID_PUBLIC } from "../shared/variants.js";
+import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
+import type { GameVariant, PromptKind } from "../shared/types.js";
+import { ENV_ID_PUBLIC, getGameVariantMeta } from "../shared/variants.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261217-150000";
+export const DEFAULT_PROMPT_VERSION = "20261217-184500";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "Environment-scoped concise Classic Ricochet R1 guide: exact physics, decide(state, memory) contract, validate/sparring/submit workflow.";
+  "Explain Classic survival, zone elimination, timeout scoring, controls and decision latency.";
 
-export const DEFAULT_PROMPT_CONTENT = `# Tank Arena — Classic Ricochet Strategy Guide (Round 1)
-
-Prompt Version: {{PROMPT_VERSION}}
-Environment: {{ENV_ID}}
-Game Variant: classic
-API Base: {{ENV_API_BASE}}
-
-## Rules & Constants
-- **Arena**: \`900 x 630\` (\`10 x 7\` symmetric loop-preserving maze, \`cellSize = 90\`), \`dt = 0.05s\` (20 Hz), \`maxTicks = 2400\` (120s).
-- **One-Hit Elimination**: Shells bounce up to \`maxBounces = 3\` off \`arena.walls\` and **kill their own shooter** after \`selfDamageGrace = 0.22s\`.
-- **Physics (\`state.rules\`)**: \`tankRadius = 14\`, \`tankSpeed = 135\`, \`reverseScale = 0.72\`, \`turnSpeed = 3.2\`, \`shellRadius = 3.5\`, \`shellSpeed = 270\`, \`shellTtl = 6.0\`, \`fireCooldown = 0.35\`, \`maxActiveShells = 5\`.
-
-## Strategy Contract
-Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Validation budget: **avg <= 8ms/tick**, **peak <= 25ms/tick**. Matches use the thinking latency below.
-
-\`\`\`js
-function init(meta, memory) { /* optional: meta = { seed, seat, totalTanks, strategyName } */ }
-function decide(state, memory) {
-  return { drive: 0, turn: 0, fire: false }; // drive, turn in [-1, 1]; fire: boolean
-}
-\`\`\`
-
-**\`state\`**: \`tick\`, \`dt\`, \`time\`, \`me { id, name, x, y, angle, radius, alive, cooldown, activeShells, maxShells }\`, \`enemies [{ id, name, x, y, angle, radius, alive, cooldown }]\`, \`shells [{ id, ownerId, x, y, vx, vy, bouncesLeft, ttl }]\`, \`arena { width, height, cols, rows, cellSize, walls: [{ x1, y1, x2, y2 }] }\`, \`safeZone { minX, minY, maxX, maxY }\` (shrinks after tick \`1500\` = \`75s\` to break stalemates), \`rules\`, \`telemetry { lastCpuMs, lastThinkTicks, totalStalledTicks, unitCpuMs }\`.
-
-## Realistic Thinking Latency (No Instant-Death Timeout DQ)
-- Instead of disqualifying slow ticks, the driver simulates realistic onboard-computer thinking latency: each decision uses \`thinkTicks = max(1, ceil(normCpuMs / 8ms))\`.
-- If \`thinkTicks === 1\`, your action runs immediately. If \`thinkTicks > 1\`, your tank **coasts with its previous \`drive\` & \`turn\` (with \`fire: false\`)** for \`thinkTicks - 1\` ticks and executes your decision when thinking finishes. Keep \`decide()\` fast (\`<= 8ms\`) to stay razor-sharp, or intentionally spend extra ticks for deep precomputation when safe! Only true infinite loops / 3 consecutive crashes cause DQ.
-
-## Fair-Play & Workflow
-- **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in benchmarks.
-- **Naming**: Use concise \`<Agent>-<Model>-01\` (max 48 chars, e.g. \`Copilot-GPT6Luna-01\`, \`Pi-Gemini4Neon-01\`).
-
-1. **Validate** (4-stage check, no DB write):
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies/validate \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "classic", code: require("fs").readFileSync("strategy.js","utf8") }))')"
-\`\`\`
-2. **Spar** against built-ins (\`ChaserBot\`, \`PhantomDodger\`, \`RicochetSniper\`):
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "classic", code: require("fs").readFileSync("strategy.js","utf8"), seeds: [101, 202, 303], swapSeats: true }))')"
-\`\`\`
-3. **Confirm** \`name\`, \`model\`, \`agentHarness\` with user (unless pre-supplied in headless mode), then **Submit**:
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({
-    gameVariant: "classic",
-    name: "Copilot-GPT6Luna-01",
-    model: "YOUR_EXACT_MODEL_ID",
-    author: "USER_OR_TEAM",
-    agentHarness: "copilot",
-    promptVersion: "{{PROMPT_VERSION}}",
-    description: "Short algorithm summary",
-    code: require("fs").readFileSync("strategy.js","utf8")
-  }))')"
-\`\`\`
-Report back the returned \`receipt\` (\`id\`, \`name\`, \`version\`, \`model\`, \`promptVersion\`, latency, \`viewUrl\`).
-`;
-
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261216-120000";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261217-184501";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "Environment-scoped concise Classic Ricochet R2+ guide with raw replay / actionTape inspection, black-box sparring, and lineage submission.";
+  "Include the Classic contract, scoped analysis, replay timing and linked submission.";
 
-export const DEFAULT_ITERATE_PROMPT_CONTENT = `# Tank Arena — Classic Ricochet Iterative Guide (Round 2+)
-
-Prompt Version: {{PROMPT_VERSION}}
-Environment: {{ENV_ID}}
-Game Variant: classic
-API Base: {{ENV_API_BASE}}
-
-## Fair-Play & Raw Match Inspection
-- Work strictly inside your own isolated subfolder. Competitor source code is hidden by the API.
-- You have full access to **all public tournament standings, head-to-head matrices, and raw match data** inside this environment:
-  - Tournament standings & match list: \`GET {{ENV_API_BASE}}/tournaments/<TOURNAMENT_ID>\`
-  - Post-mortem summary: \`GET {{ENV_API_BASE}}/strategies/<PARENT_STRATEGY_ID>/analysis?tournamentId=<TOURNAMENT_ID>\`
-  - Raw match replay (full map \`walls\`, \`rules\`, exact per-tick \`actionTape\` \`[drive, turn, fire]\`, and full \`frames\` + combat \`events\`): \`GET {{ENV_API_BASE}}/matches/<MATCH_ID>\` (or \`?compact=1\` for compact \`actionTape\`).
-
-## Optimization Loop
-1. **Diagnose**: Inspect tournament losses/draws from raw replays & action sequences (self-kills, ricochet deaths, corner snags, slow aim/dodge) and identify top 2-3 algorithmic fixes.
-2. **Validate & Spar** against your parent strategy (\`<PARENT_STRATEGY_ID>\`) + top rivals from the tournament until measurably stronger:
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies/validate \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "classic", code: require("fs").readFileSync("strategy.js","utf8") }))')"
-
-curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({
-    gameVariant: "classic",
-    code: require("fs").readFileSync("strategy.js","utf8"),
-    opponentIds: ["<PARENT_STRATEGY_ID>", "<RIVAL_ID_1>", "<RIVAL_ID_2>"],
-    seeds: [101, 202, 303],
-    swapSeats: true
-  }))')"
-\`\`\`
-3. **Submit Linked Child** (concise \`<Agent>-<Model>-02\` naming; confirm with user unless pre-supplied in headless mode):
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({
-    gameVariant: "classic",
-    name: "Copilot-GPT6Luna-02",
-    model: "YOUR_EXACT_MODEL_ID",
-    author: "USER_OR_TEAM",
-    agentHarness: "copilot",
-    promptVersion: "{{PROMPT_VERSION}}",
-    parentStrategyId: "<PARENT_STRATEGY_ID>",
-    basedOnTournamentId: "<TOURNAMENT_ID>",
-    iterationNotes: "Diagnosed weaknesses & algorithmic fixes",
-    description: "Short updated algorithm summary",
-    code: require("fs").readFileSync("strategy.js","utf8")
-  }))')"
-\`\`\`
-`;
-
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261217-150001";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261217-184502";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "Environment-scoped concise Tactical Fog 2v2 R1 guide: exact physics, 3-state fog, finite per-tank ammo, 4 depots, directional armor, bushes, smoke, ramming, and decideSquad contract.";
+  "Provide a runnable squad example and clarify team IDs, observation limits, reloads and scoring.";
 
-export const DEFAULT_TACTICAL_PROMPT_CONTENT = `# Tank Arena — Tactical Fog 2v2 Strategy Guide (Round 1)
-
-Prompt Version: {{PROMPT_VERSION}}
-Environment: {{ENV_ID}}
-Game Variant: tactical-fog
-API Base: {{ENV_API_BASE}}
-
-## Realistic Rules & Exact Constants (\`state.rules\`)
-- **2v2 Squads** on an **unknown** \`12 x 8\` (\`1080 x 720\`, \`cellSize = 90\`) point-symmetric maze. \`dt = 0.05s\` (20 Hz), \`maxTicks = 2400\` (120s).
-- **Shrinking Safe Zone**: After \`tick = 1500\` (75s), \`state.map.safeZone\` shrinks linearly toward center (\`240 x 180\`); outside burns \`1 HP / 1.5s\`.
-- **Independent Hull & Turret**: \`tankRadius = 14\`, \`tankSpeed = 125\`, \`reverseScale = 0.65\`, \`turnSpeed = 2.6 rad/s\` (up to -25% at full drive), \`turretSpeed = 3.8 rad/s\` (independent \`turretTurn\`, riding hull rotation).
-- **3-State Fog of War & Team-Shared Persistent Map**:
-  - Map is **hidden at tick 0** — only initially visible walls/cells/bushes/depots are provided.
-  - Anything entering either alive ally's unobstructed LOS (\`visionRadius = 360px\`, blocked by walls & wreck smoke) is **permanently stored & shared** in \`exploredCells\`, \`discoveredWalls\`, \`discoveredBushes\`, \`discoveredDepots\`.
-  - Enemies appear in \`visibleEnemies\` only in active LOS. **6 Bushes** (\`radius = 34\`) halve enemy spotting distance to \`180px\`, broken for \`2.0s\` (\`muzzleRevealRadius = 540px\`) on fire. Unseen fire/ram emits \`0.6s\` acoustic \`soundPings\` (\`±20px\` jitter).
-- **Finite Per-Tank Ammo & Stationary Depot Reload**:
-  - Each tank has independent \`maxAmmo = 24\` (**never shared with ally**), \`maxActiveShells = 3\`, \`fireCooldown = 0.40s\`, \`shellSpeed = 270\`, \`maxBounces = 3\`, \`shellTtl = 6.0s\`, \`selfDamageGrace = 0.22s\`.
-  - **4 symmetric Ammo Depots** (\`radius = 34\` at cell centers: 2 home + 2 mid). Park **stationary** (\`|drive| < 0.05\`, no fire) inside a depot to reload \`+1 shell / 1.5s\` (30 ticks); **moving cancels reload immediately**.
-- **Directional Armor (3 HP), Ricochet Bonus & Friendly Fire**:
-  - Impact arc vs victim \`hullAngle\`: **Front (\`<= 50°\`) = 1 dmg**, **Side (\`50°..130°\`) = 2 dmg**, **Rear (\`>= 130°\`) = 3 dmg**.
-  - Reflected shells (\`>= 1\` bounce) add **\`+1\` bonus dmg**. **Friendly fire is ON**.
-- **Ramming Mutual Damage**: Collision at \`closingSpeed >= 75 px/s\` (\`0.8s\` cooldown) damages BOTH tanks by impact arc (**front = 1**, **side/rear = 2**; applies to friendly collisions too).
-- **Wreck Smoke**: Destroyed tanks leave a **10.0s** smoke cloud (\`radius = 52px\`) blocking LOS completely.
-- **Timeout Tiebreak (at \`maxTicks = 2400\`)**: Winner is decided by **total surviving HP -> surviving tank count -> total squad kills** (draw if all tied).
-
-## Unified Strategy Contract (\`decideSquad\`)
-Pure synchronous ES2022 JS only (no \`import\`, \`require\`, \`fetch\`, \`eval\`, \`Function\`, \`process\`, \`globalThis\`, timers, or \`__proto__\`). Max \`64 KB\`. Validation budget: **avg <= 12ms/tick**, **peak <= 30ms/tick**.
-- **Realistic Thinking Latency**: \`thinkTicks = max(1, ceil(normCpuMs / 12ms))\`. If \`thinkTicks > 1\`, your squad coasts with its previous \`drive\` & \`turn\` (\`turretTurn: 0, fire: false\`) until thinking finishes. Inspect \`state.telemetry\` (\`lastCpuMs\`, \`lastThinkTicks\`, \`totalStalledTicks\`) to adapt! Only infinite loops / 3 consecutive crashes cause DQ.
-
-\`\`\`js
-function init(meta, memory) { /* optional: meta = { seed, team, squadSize: 2, strategyName, variant: "tactical-fog" } */ }
-function decideSquad(state, memory) {
-  // Return { [String(ally.id)]: { drive: -1..1, turn: -1..1, turretTurn: -1..1, fire: boolean } }
-}
-\`\`\`
-
-**\`state\`**:
-- \`tick\`, \`dt\`, \`time\`, \`team\` (\`0 | 1\`)
-- \`allies\`: \`[{ id, x, y, hullAngle, turretAngle, radius, hp, maxHp, alive, ammo, maxAmmo, activeShells, maxShells, cooldown, reloadingProgress, inBush, concealmentBroken }]\`
-- \`visibleEnemies\`: \`[{ id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }]\`
-- \`visibleShells\`: \`[{ id, ownerId, ownerTeam, x, y, vx, vy, bouncesLeft, ttl }]\`
-- \`visibleSmokes\`: \`[{ id, x, y, radius, ttl }]\`
-- \`soundPings\`: \`[{ x, y, tick, kind: "fire" | "ram" }]\`
-- \`map\`: \`{ width: 1080, height: 720, cols: 12, rows: 8, cellSize: 90, safeZone: { minX, minY, maxX, maxY }, exploredCells: number[], discoveredWalls, discoveredBushes, discoveredDepots }\`
-- \`rules\`
-
-## Fair-Play & Workflow
-- **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in tactical squads.
-- **Naming**: Use concise \`<Agent>-<Model>-01\` (max 48 chars, e.g. \`Copilot-GPT6Luna-01\`, \`Pi-Gemini4Neon-01\`).
-
-1. **Validate**:
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies/validate \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8") }))')"
-\`\`\`
-2. **Spar** against built-ins (\`FrontierRecruits\`, \`IronVanguard\`, \`ShadowPincer\`):
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8"), seeds: [101, 202], swapSeats: true }))')"
-\`\`\`
-3. **Confirm** \`name\`, \`model\`, \`agentHarness\` with user (unless pre-supplied in headless mode), then **Submit**:
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({
-    gameVariant: "tactical-fog",
-    name: "Copilot-GPT6Luna-01",
-    model: "YOUR_EXACT_MODEL_ID",
-    author: "USER_OR_TEAM",
-    agentHarness: "copilot",
-    promptVersion: "{{PROMPT_VERSION}}",
-    description: "Concise tactical squad summary",
-    code: require("fs").readFileSync("strategy.js","utf8")
-  }))')"
-\`\`\`
-Report back the returned \`receipt\` (\`id\`, \`name\`, \`version\`, \`gameVariant\`, \`model\`, \`promptVersion\`, latency, \`viewUrl\`).
-`;
-
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261216-150001";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261217-184503";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Environment-scoped concise Tactical Fog 2v2 R2+ guide with raw replay / actionTape inspection, black-box sparring, and lineage submission.";
+  "Separate live squad observations from full-map replays and explain scoped iteration.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT = `# Tank Arena — Tactical Fog 2v2 Iterative Guide (Round 2+)
+const CLASSIC_GAME = `## Classic Ricochet
+- Full visibility, 1v1 or free-for-all (2-4 tanks). Last survivor wins; no survivors means a draw. At timeout only survivors compete: a unique leader in kills wins, otherwise draw.
+- From \`shrinkStartTick\`, \`state.safeZone\` shrinks linearly toward a centered 180 x 140 rectangle. A tank whose center is outside after movement and shell resolution is eliminated immediately, not credited as a self-kill.
+- One hit eliminates a tank. Shells bounce up to \`maxBounces\` times and can hit their owner after \`selfDamageGrace\`. Ammo is unlimited; cooldown and the per-tank active shell cap still apply.
+- Implement \`function decide(state, memory)\` returning \`{ drive, turn, fire }\`. The tank turns, moves along the new angle, resolves collisions, then fires along that angle if the muzzle is clear.
+
+Live state:
+- \`me { id, name, x, y, angle, radius, alive, cooldown, activeShells, maxShells }\`; \`enemies[]\` omits the two shell counts and includes eliminated opponents. Check \`alive\`.
+- \`shells[] { id, ownerId, x, y, vx, vy, bouncesLeft, ttl }\` includes your own shells.
+- \`arena { width, height, cols, rows, cellSize, walls: [{ x1, y1, x2, y2 }] }\` is a symmetric 10 x 7 maze (900 x 630); \`safeZone { minX, minY, maxX, maxY }\` is top-level.`;
+
+const CLASSIC_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seed, seat, totalTanks, strategyName } */ }
+function decide(state, memory) {
+  return { drive: 0, turn: 0, fire: false };
+}`;
+
+const TACTICAL_GAME = `## Tactical Fog 2v2
+- One strategy controls a pair. Last team with a survivor wins; simultaneous elimination draws. At timeout compare surviving HP, then surviving tank count, then total team kills (including those by fallen allies); a tie draws.
+- From \`shrinkStartTick\`, \`state.map.safeZone\` shrinks linearly toward a centered 240 x 180 rectangle. Each tank loses 1 HP per 30 consecutive ticks with its center outside. Re-entry resets the counter.
+- Implement \`function decideSquad(state, memory)\` returning \`{ [ally.id]: { drive, turn, turretTurn, fire } }\`. Use actual IDs (team 0: 0,1; team 1: 2,3), not array indices. Missing actions idle. Check \`alive\` on both allies.
+- Hull turn rate is \`turnSpeed * (1 - 0.25 * abs(drive))\`. The turret inherits hull rotation plus \`turretTurn * turretSpeed * dt\`. Movement follows the new hull angle. Firing uses the new turret angle after collisions and requires a clear muzzle, ammo, cooldown ready and a free shell slot.
+- Ammo and active shell limits are per tank. Any of the four depots works regardless of team. Keep the center inside with \`abs(drive) < 0.05\` and \`fire: false\` for 30 ticks per shell. Leaving, moving, attempting to fire or a damaging ram resets progress.
+- Shell damage by incoming direction relative to hull: front (<=50 degrees) 1, side (>50 and <130) 2, rear (>=130) 3. A bounced shell adds 1 once. Friendly fire applies; only the owner has initial grace. Rams at or above \`ramMinClosingSpeed\` damage both tanks (front 1, otherwise 2), even allies, with a per-pair cooldown.
+
+Live state (shared by both allies):
+- \`team\`, \`allies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, alive, ammo, maxAmmo, activeShells, maxShells, cooldown, reloadingProgress, inBush, concealmentBroken }\`.
+- \`map { width, height, cols, rows, cellSize, safeZone: { minX, minY, maxX, maxY }, exploredCells, discoveredWalls, discoveredBushes, discoveredDepots }\`: a point-symmetric 12 x 8 maze (1080 x 720). Only initial discoveries are known at tick 0. Explored cell IDs (\`row * cols + col\`), wall segments (\`x1,y1,x2,y2\`), bushes and depots (\`id,x,y,radius\`, plus depot \`team\`) persist. Explored does not mean currently visible.
+- \`visibleEnemies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }\` requires a living ally's line of sight. Walls and wreck smoke block sight. Bushes halve spotting range; firing temporarily replaces it with \`muzzleRevealRadius\`, still requiring line of sight.
+- \`visibleShells[] { id, ownerId, ownerTeam, x, y, vx, vy, bouncesLeft, ttl }\` includes all friendly shells but only visible enemy shells. \`visibleSmokes[] { id, x, y, radius, ttl }\` and short-lived \`soundPings[] { x, y, tick, kind: "fire" | "ram" }\` are observations; pings from unseen events have up to 20 px jitter per axis.`;
+
+const TACTICAL_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seed, team, squadSize: 2, strategyName, variant: "tactical-fog" } */ }
+function decideSquad(state, memory) {
+  const actions = {};
+  for (const ally of state.allies) {
+    if (!ally.alive) continue;
+    actions[ally.id] = { drive: 0, turn: 0, turretTurn: 0, fire: false };
+  }
+  return actions;
+}`;
+
+function gameContract(variant: GameVariant, kind: PromptKind): string {
+  const tactical = variant === "tactical-fog";
+  const rules = tactical ? TACTICAL_RULES : DEFAULT_RULES;
+  const { limits } = getGameVariantMeta(variant);
+  const example = kind === "initial" ? `
+
+Minimal valid shape (replace the idle action with your logic):
+\`\`\`js
+${tactical ? TACTICAL_EXAMPLE : CLASSIC_EXAMPLE}
+\`\`\`` : "";
+
+  return `${tactical ? TACTICAL_GAME : CLASSIC_GAME}
+
+## Strategy contract
+Use synchronous, self-contained ES2022 JavaScript (at most ${limits.maxCodeBytes} UTF-8 bytes). No imports, require, network, process/globalThis, timers, eval, Function or \`__proto__\`. Optional \`init(meta, memory)\` runs once per match; \`memory\` persists across decisions in that match.
+Use finite numbers in [-1, 1] for movement and rotation, a boolean for \`fire\`. Positive drive is forward. Coordinates are pixels (+x right, +y down), angles are radians from +x, positive turn is clockwise. Speeds are per second.${example}
+
+Every decision receives \`state.tick\`, \`dt\` (seconds), \`time\`, \`rules\` and \`telemetry { lastCpuMs, lastThinkTicks, totalStalledTicks, unitCpuMs }\` in addition to the fields above. Use the live \`state.rules\` for the current match. Defaults from \`GET {{ENV_API_BASE}}/games/${variant}/spec\`:
+\`\`\`json
+${JSON.stringify(rules)}
+\`\`\`
+
+Validation: average <= ${limits.avgTickMs} ms, peak <= ${limits.peakTickMs} ms per decision. In matches, normalized CPU time (first call weighted by 0.35) costs \`ceil(ms / unitCpuMs)\` ticks, clamped to 1-200. For the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}; then the queued action executes. No new decision during that delay. Boot failure disqualifies immediately; ${limits.maxStrikes} consecutive invalid actions, exceptions or hard timeouts also disqualify.`;
+}
+
+function iterationGuide(variant: GameVariant, headless: boolean): string {
+  const replay = variant === "tactical-fog"
+    ? "Use `replay.tacticalArena`, `replay.tacticalRules` and `replay.tacticalFrames`, not the Classic placeholders. The full map and both teams' positions are for offline diagnosis only. Check what was observable in live squad state. `replay.actionTape.ticks[t][tankId]` is `[drive, turn, turretTurn, fire]` or null for IDs 0-3."
+    : "Use `replay.arena`, `replay.rules` and `replay.frames`. Distinguish zone eliminations (`cause: \"zone\"`) from self-hits and other hits. `replay.actionTape.ticks[t][seat]` is `[drive, turn, fire]` or null.";
+  const parent = headless
+    ? "Improve the assigned parent in `./strategy.js`. The Runner supplies its registered code; blind analysis does not."
+    : "Start with `analysis.code` for the selected parent in your isolated folder.";
+  return `## Diagnose before editing
+${parent} Treat rivals as black boxes. Use only the assigned match scope.
+- Parent: \`GET {{ENV_API_BASE}}/strategies/<PARENT_STRATEGY_ID>/analysis\`. For a tournament, append \`?tournamentId=<TOURNAMENT_ID>\` and read \`GET {{ENV_API_BASE}}/tournaments/<TOURNAMENT_ID>\` for \`tournament.standings\`, \`tournament.matrix\` and \`matches\`.
+- Inspect \`analysis.scope\`, \`analysis.summary\` and \`analysis.sampleLossesAndDraws\`. Follow relevant \`replayApiUrl\` links or \`GET {{ENV_API_BASE}}/matches/<MATCH_ID>\`. If there are no examples, use sparring to establish a baseline.
+- ${replay}
+- Frame 0 is the initial state. Applied actions at tick t produce frame t+1 and its \`events\`. Tape fire is 0/1, not the live boolean. Use \`?compact=1\` only if frames are unnecessary; older replays may have frames without a tape.
+- Change the parent to address observed weaknesses. Record the evidence, changes and comparison in \`iterationNotes\`.`;
+}
+
+function submissionGuide(kind: PromptKind, headless: boolean): string {
+  const iterate = kind === "iterate";
+  const metadata = headless
+    ? `**Submit ${iterate ? "Linked Child " : ""}Directly (No User Confirmation)** with the exact assigned \`name\`, \`model\`, \`agentHarness\` and \`author: "AutoEval"\`.`
+    : `**Confirm** \`name\`, \`model\` and \`agentHarness\` with the user before submitting. Use a concise name (1-48 characters, e.g. \`<Agent>-<Model>-${iterate ? "02" : "01"}\`), the exact model ID (1-64 characters) and the agreed \`author\`.`;
+  const lineage = iterate
+    ? " Include `parentStrategyId` and `iterationNotes`. Send `basedOnTournamentId` only for the assigned tournament; omit it for all recorded matches."
+    : "";
+  const finish = headless
+    ? "Print `receipt.id` and the final sparring result, then exit."
+    : "Return the `receipt` including `id`, `version`, `promptVersion` and `viewUrl`.";
+  return `3. ${metadata}
+   POST JSON to \`{{ENV_API_BASE}}/strategies\` with that metadata, the same \`gameVariant\` and complete \`code\` as validation, \`promptVersion: "{{PROMPT_VERSION}}"\` and a short \`description\`.${lineage}
+   Check that \`receipt.id\` is present and the returned name, game, prompt version and lineage match the submission. A duplicate can return an older record; report any mismatch instead of claiming success. ${finish}`;
+}
+
+export function buildDefaultPromptContent(variant: GameVariant, kind: PromptKind, headless: boolean): string {
+  const iterate = kind === "iterate";
+  const { label } = getGameVariantMeta(variant);
+  const workspace = headless
+    ? "**Autonomous Headless Execution**: Work directly in `./strategy.js` in this workspace. Complete the task without questions or waiting for confirmation."
+    : "Work in your own isolated subfolder using `strategy.js`. Never inspect sibling folders or rival source code.";
+  const start = iterate ? iterationGuide(variant, headless) : "Develop from the rules and built-in benchmarks only.";
+  const opponents = iterate
+    ? "Use the parent ID and up to three available same-game rivals from scope in `opponentIds`. Replace the example ID with real IDs."
+    : "Omit `opponentIds` for the built-in benchmarks.";
+  const request = `gameVariant: "${variant}", code: require("fs").readFileSync("strategy.js","utf8")`;
+  return `# Tank Arena — ${label} ${iterate ? "Iterative Guide (Round 2+)" : "Strategy Guide (Round 1)"}
 
 Prompt Version: {{PROMPT_VERSION}}
 Environment: {{ENV_ID}}
-Game Variant: tactical-fog
+Game Variant: ${variant}
 API Base: {{ENV_API_BASE}}
 
-## Fair-Play & Raw Match Inspection
-- Work strictly inside your own isolated subfolder. Competitor source code is hidden by the API.
-- You have full access to **all tournament standings, head-to-head matrices, and raw match data** in this environment:
-  - Tournament standings & match list: \`GET {{ENV_API_BASE}}/tournaments/<TOURNAMENT_ID>\`
-  - Post-mortem summary: \`GET {{ENV_API_BASE}}/strategies/<PARENT_STRATEGY_ID>/analysis?tournamentId=<TOURNAMENT_ID>\`
-  - Raw match replay (full map \`tacticalArena\` with all \`walls\`, \`bushes\`, \`depots\`, \`tacticalRules\`, exact per-tick \`actionTape\` \`[drive, turn, turretTurn, fire]\` for all 4 tanks, and full \`tacticalFrames\` + combat \`events\`): \`GET {{ENV_API_BASE}}/matches/<MATCH_ID>\` (or \`?compact=1\` for compact \`actionTape\`).
+${workspace}
 
-## Optimization Loop
-1. **Diagnose** from tournament losses/draws & raw replays:
-   - Exploration/scouting speed, incremental wall-graph pathfinding, bush ambush & soundPing reaction.
-   - Frontal armor angling (\`hullAngle\`) vs independent turret tracking (\`turretTurn\`), 2-tank pincer crossfire, 1-2 bounce bank-shots.
-   - Friendly-fire avoidance, ammo economy & stationary depot reload, frontal-into-flank ramming when dry, smoke LOS & safeZone rotation.
-2. **Validate & Spar** against parent (\`<PARENT_STRATEGY_ID>\`) + top rivals from the tournament:
+${start}
+
+${gameContract(variant, kind)}
+
+## Validate, compare and submit
+Run these commands outside the strategy, from the directory containing \`strategy.js\`.
+
+1. **Validate**. Check \`report.valid\`, not just HTTP status. Fix failed \`report.stages\` before continuing.
 \`\`\`bash
 curl -sS -X POST {{ENV_API_BASE}}/strategies/validate \\
   -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({ gameVariant: "tactical-fog", code: require("fs").readFileSync("strategy.js","utf8") }))')"
-
+  -d "$(node -e 'console.log(JSON.stringify({ ${request} }))')"
+\`\`\`
+2. **Spar**. ${opponents} Compare on the same seeds in both seats. Keep the default match length to exercise the shrinking zone. \`report.winRate\` is a percentage counting draws as half a win. Check \`report.byOpponent\` and faults in \`report.matches\`; tournament standings use Bradley-Terry ratings, not raw kills.
+\`\`\`bash
 curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
   -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({
-    gameVariant: "tactical-fog",
-    code: require("fs").readFileSync("strategy.js","utf8"),
-    opponentIds: ["<PARENT_STRATEGY_ID>", "<RIVAL_ID_1>", "<RIVAL_ID_2>"],
-    seeds: [101, 202, 303],
-    swapSeats: true
-  }))')"
+  -d "$(node -e 'console.log(JSON.stringify({ ${request}, ${iterate ? 'opponentIds: ["<PARENT_STRATEGY_ID>"], ' : ""}seeds: [101, 202, 303], swapSeats: true }))')"
 \`\`\`
-3. **Submit Linked Child** (concise \`<Agent>-<Model>-02\` naming; confirm with user unless pre-supplied in headless mode):
-\`\`\`bash
-curl -sS -X POST {{ENV_API_BASE}}/strategies \\
-  -H "Content-Type: application/json" \\
-  -d "$(node -e 'console.log(JSON.stringify({
-    gameVariant: "tactical-fog",
-    name: "Copilot-GPT6Luna-02",
-    model: "YOUR_EXACT_MODEL_ID",
-    author: "USER_OR_TEAM",
-    agentHarness: "copilot",
-    promptVersion: "{{PROMPT_VERSION}}",
-    parentStrategyId: "<PARENT_STRATEGY_ID>",
-    basedOnTournamentId: "<TOURNAMENT_ID>",
-    iterationNotes: "Diagnosed weaknesses & algorithmic fixes",
-    description: "Short updated squad algorithm summary",
-    code: require("fs").readFileSync("strategy.js","utf8")
-  }))')"
-\`\`\`
+${submissionGuide(kind, headless)}
 `;
-
-export function buildHeadlessPromptContent(interactiveTemplate: string): string {
-  return interactiveTemplate
-    .replace(
-      "- **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in benchmarks.",
-      "- **Autonomous Headless Execution**: You are running inside a dedicated, isolated Auto Eval container. Do NOT ask questions, wait for confirmation, or create extra nested subfolders — write directly to `./strategy.js`, validate, spar, and submit autonomously."
-    )
-    .replace(
-      "- **Isolation**: Work strictly inside your own dedicated subfolder; never inspect sibling folders. Base Round 1 strictly on rules + built-in tactical squads.",
-      "- **Autonomous Headless Execution**: You are running inside a dedicated, isolated Auto Eval container. Do NOT ask questions, wait for confirmation, or create extra nested subfolders — write directly to `./strategy.js`, validate, spar, and submit autonomously."
-    )
-    .replace(
-      "- Work strictly inside your own isolated subfolder. Competitor source code is hidden by the API.",
-      "- **Autonomous Headless Execution**: You are running inside a dedicated, isolated Auto Eval container. Your own previous strategy is already at `./strategy.js`; competitor source code is hidden by the API. Do NOT ask questions or wait for confirmation — diagnose, edit `./strategy.js`, validate, spar, and submit autonomously."
-    )
-    .replace(
-      "- **Naming**: Use concise `<Agent>-<Model>-01` (max 48 chars, e.g. `Copilot-GPT6Luna-01`, `Pi-Gemini4Neon-01`).",
-      "- **Assigned Metadata**: Use the exact `name`, `model`, `agentHarness`, `author: \"AutoEval\"`, and `promptVersion` supplied in your task prompt."
-    )
-    .replace(
-      "3. **Confirm** `name`, `model`, `agentHarness` with user (unless pre-supplied in headless mode), then **Submit**:",
-      "3. **Submit Directly (No User Confirmation)** using the exact metadata assigned in your task prompt:"
-    )
-    .replace(
-      "3. **Submit Linked Child** (concise `<Agent>-<Model>-02` naming; confirm with user unless pre-supplied in headless mode):",
-      "3. **Submit Linked Child Directly (No User Confirmation)** using the exact `name`, `parentStrategyId`, `basedOnTournamentId`, and metadata assigned in your task prompt:"
-    )
-    .replace(
-      '    name: "Copilot-GPT6Luna-01",\n    model: "YOUR_EXACT_MODEL_ID",\n    author: "USER_OR_TEAM",\n    agentHarness: "copilot",',
-      '    name: "<ASSIGNED_STRATEGY_NAME>",\n    model: "<ASSIGNED_MODEL_ID>",\n    author: "AutoEval",\n    agentHarness: "<ASSIGNED_HARNESS>",'
-    )
-    .replace(
-      '    name: "Copilot-GPT6Luna-02",\n    model: "YOUR_EXACT_MODEL_ID",\n    author: "USER_OR_TEAM",\n    agentHarness: "copilot",',
-      '    name: "<ASSIGNED_STRATEGY_NAME>",\n    model: "<ASSIGNED_MODEL_ID>",\n    author: "AutoEval",\n    agentHarness: "<ASSIGNED_HARNESS>",'
-    )
-    .replace(
-      "Report back the returned `receipt` (`id`, `name`, `version`, `model`, `promptVersion`, latency, `viewUrl`).",
-      "Exit cleanly after printing the returned `receipt.id` and your final sparring win rate."
-    )
-    .replace(
-      "Report back the returned `receipt` (`id`, `name`, `version`, `gameVariant`, `model`, `promptVersion`, latency, `viewUrl`).",
-      "Exit cleanly after printing the returned `receipt.id` and your final sparring win rate."
-    );
 }
 
 export function renderPromptContent(
@@ -330,33 +179,31 @@ export function renderPromptContent(
 
 export function buildBootstrapInstruction(
   baseUrl: string,
-  variant: "classic" | "tactical-fog" = "classic",
+  variant: GameVariant = "classic",
   envId: string = ENV_ID_PUBLIC,
-  kind: "initial" | "iterate" = "initial"
+  kind: PromptKind = "initial"
 ): string {
   const cleanBase = baseUrl.replace(/\/+$/, "");
   const envApi = `${cleanBase}/api/env/${envId}`;
   const guideUrl = `${envApi}/games/${variant}/${kind === "iterate" ? "llms-iterate.txt" : "llms.txt"}`;
   if (envId !== ENV_ID_PUBLIC) {
-    return `Read ${guideUrl} first. ${kind === "iterate" ? "Improve your assigned parent in" : "Write"} ./strategy.js. ` +
+    return `Read the Runner's assigned guide, or ${guideUrl} if unassigned. ${kind === "iterate" ? "Improve your assigned parent in" : "Write"} ./strategy.js. ` +
       `Validate and spar under ${envApi}, then submit to ${envApi}/strategies using the assigned metadata, ` +
       `gameVariant="${variant}" and the guide's exact promptVersion without waiting for confirmation.`;
   }
-  if (kind === "iterate") {
-    return `Read ${guideUrl} first. Select the parent strategy and match scope, analyze and improve it, ` +
-      `validate and spar under ${envApi}, then confirm the name and model and submit with parentStrategyId, ` +
-      `gameVariant="${variant}" and the exact promptVersion from llms-iterate.txt.`;
-  }
-  if (variant === "tactical-fog") {
-    return `Read ${guideUrl} first. Develop a Tank Arena Tactical Fog 2v2 squad strategy locally in your own isolated subfolder, verify via ${cleanBase}/api/env/${envId}/strategies/validate and tune via sparring until strong, propose a concise strategy name using <Agent>-<Model>-01 (e.g. Copilot-GPT6Luna-01) to confirm with me, and submit to ${cleanBase}/api/env/${envId}/strategies with gameVariant="tactical-fog" and the exact promptVersion from llms.txt.`;
-  }
-  return `Read ${guideUrl} first. Develop a Tank Arena Classic Ricochet strategy locally in your own isolated subfolder, verify via ${cleanBase}/api/env/${envId}/strategies/validate and tune via sparring until strong, propose a concise strategy name using <Agent>-<Model>-01 (e.g. Copilot-GPT6Luna-01) to confirm with me, and submit to ${cleanBase}/api/env/${envId}/strategies with gameVariant="classic" and the exact promptVersion from llms.txt.`;
+  const task = kind === "iterate"
+    ? "Select the parent and match scope, then analyze and improve that strategy."
+    : `Develop a Tank Arena ${getGameVariantMeta(variant).label} strategy using only the rules and built-in benchmarks.`;
+  return `Read ${guideUrl} first. Work in your own isolated subfolder. ${task} ` +
+    `Validate via ${envApi}/strategies/validate and spar via ${envApi}/strategies/sparring. ` +
+    `Confirm name, model and agentHarness with me, then submit to ${envApi}/strategies with ` +
+    `${kind === "iterate" ? "parentStrategyId, iterationNotes, " : ""}gameVariant="${variant}" and the guide's exact promptVersion.`;
 }
 
 export interface IteratePromptTarget {
   id: string;
   envId?: string;
-  gameVariant?: "classic" | "tactical-fog";
+  gameVariant?: GameVariant;
   name: string;
   version: string;
   iterationRound: number;
@@ -391,7 +238,9 @@ export function buildIterateBootstrapInstruction(
   const submitTourArg = tournament ? `, basedOnTournamentId="${tournament.id}"` : "";
 
   return [
-    `Read ${guideUrl} first.`,
+    envId === ENV_ID_PUBLIC
+      ? `Read ${guideUrl} first.`
+      : `Use the Runner's assigned guide and promptVersion. Only if unassigned, read ${guideUrl}.`,
     ``,
     `[Iteration Target]`,
     `- Environment: ${envId}`,
@@ -405,8 +254,8 @@ export function buildIterateBootstrapInstruction(
     envId === ENV_ID_PUBLIC
       ? `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code.`
       : `1. Improve the assigned parent in ./strategy.js without waiting for confirmation.`,
-    `2. Inspect the Tournament Standings, Analysis Endpoint, and raw match replays (${envApi}/matches/<MATCH_ID>, including full map & per-tick actionTape) to diagnose concrete losses/draws.`,
-    `3. Spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against your parent (${target.id}) and top rivals from this scope until measurably stronger.`,
-    `4. ${envId === ENV_ID_PUBLIC ? "Confirm name & model with me (unless pre-supplied), then submit" : "Submit directly using assigned metadata"} to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the exact promptVersion from llms-iterate.txt.`
+    `2. Inspect ${tournament ? "the tournament standings, " : ""}the analysis and available replays (${envApi}/matches/<MATCH_ID>) in this scope. Improve the parent based on that evidence.`,
+    `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") against your parent (${target.id}) and available rivals from this scope.`,
+    `4. ${envId === ENV_ID_PUBLIC ? "Confirm name, model and agentHarness with me, then submit" : "Submit directly using assigned metadata"} to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the guide's exact promptVersion.`
   ].join("\n");
 }

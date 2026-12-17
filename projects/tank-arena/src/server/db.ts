@@ -22,21 +22,17 @@ import { ENV_ID_PUBLIC, normalizeEnvId } from "../shared/variants.js";
 import { BUILTIN_STRATEGIES } from "../builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../builtins/tacticalStrategies.js";
 import {
-  buildHeadlessPromptContent,
+  buildDefaultPromptContent,
   DEFAULT_ITERATE_PROMPT_CHANGELOG,
-  DEFAULT_ITERATE_PROMPT_CONTENT,
   DEFAULT_ITERATE_PROMPT_TITLE,
   DEFAULT_ITERATE_PROMPT_VERSION,
   DEFAULT_PROMPT_CHANGELOG,
-  DEFAULT_PROMPT_CONTENT,
   DEFAULT_PROMPT_TITLE,
   DEFAULT_PROMPT_VERSION,
   DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG,
-  DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT,
   DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE,
   DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION,
   DEFAULT_TACTICAL_PROMPT_CHANGELOG,
-  DEFAULT_TACTICAL_PROMPT_CONTENT,
   DEFAULT_TACTICAL_PROMPT_TITLE,
   DEFAULT_TACTICAL_PROMPT_VERSION
 } from "../builtins/prompts.js";
@@ -46,6 +42,51 @@ import { compactReplayForStorage } from "../engine/hydrateReplay.js";
 import { nextUniqueVersion } from "./version.js";
 
 const BUILTIN_VERSION = "20261216-000000";
+
+// Older releases reused timestamps for different public and headless templates.
+// Match the stored SHA-256 of the shipped content too: operators use the same version clock.
+const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261217-150001": [
+    "577471445f4a6ddd9c7938419b39a7ca248b53315b661724666f9c195183b03f",
+    "a30796ab02d98c1f430c121ba12c57c106b50fe6a2bcd462604fef338b91582f"
+  ],
+  "20261217-150000": [
+    "0d9a237c9e8113e60424bce61f18834a9adc0bfd6c86423f4a940a41fa6af90a",
+    "715cddb81ddae30ee83e9abf2ab400d3c7e770e21674ebb2ab2091d0abe0970f"
+  ],
+  "20261216-150001": [
+    "10699fbc11364e879e4b60a0330afe5c9608631236a0f64f411492f47da671f0",
+    "db3b026bf82e0e65349cc300db76810192b988f028c59f8025e2abaee8c7659b",
+    "fc897aeff46b3b28903c6dfaf0d9684b46ecabdcbb2d8c6b454d4b50c7e8a7e4"
+  ],
+  "20261216-150000": [
+    "eab1acae4d7e708da1bb4c11db89be30ee1352921aaf4d4efb02c7b20453e5ca",
+    "af7a42ef90539d5ba6e558d70eb24ac02e25057e43a4d9d1f038d6057d13ebb1",
+    "9d6232a017f1ae20ec3be1c5263daf357a7ec54d6f6e5fcb907f72c98a97ce73",
+    "df6d151fdf5da668b5f6f8d05c1a26fd3fd006b2619e390d5cea3b1dd78996ee",
+    "22342470b8f9b83033e15128eba698a9dbb16cfe65d1a0cad8a96721dc527df2",
+    "1ac69b76f9aa0624ded430d4f9a23de88a50dee0d709d1494fadb4f9d0149646",
+    "1be6205aaadc17d13e92b1c3dedd09397df925848f5a09701ec8cc7fa0821575"
+  ],
+  "20261216-120000": [
+    "31a5fb56e0f774f57eff6ffb130d963fd35a1941773de56322d62fd00555bdce",
+    "f873e8a6fd0c0b4d39168d5898d906a5300abdcf80593c024e9d12425f4b3075",
+    "a949f9a2bf6ee9ed3c6b7c6a7e1bf2f126e11714ba1767116dc79a37edd85098",
+    "f78fc9382328b1389265fe676fb1a4e7fe05479d37a76dc3497334bcd10c2958",
+    "d1dac03b576d5e18cf8c35a32bc759a21b5dbee386cebe6824cb1810aa32999e"
+  ],
+  "20261216-101551": [
+    "02c84e77cdb01705c0edf50c02f3a056cfbd831f12a1a96a76b47a4c18f5e57a",
+    "b56da757a099f9d8a66d2530658bb9276f54f38f68e33e87f5e95519895dd4e4",
+    "232037137acd9ba30a64261eb32d2af9a4c10732e42fa4f017a355b832bb8a53",
+    "8395c2676d2721d9251988c4b273fc6827499cb2d91cc7d0eeb551c0996f63a2",
+    "f00eb02f62c78704f0d6e96bf354a1a27b3a407b245f8d036c3514f2667b34f0",
+    "809ebd2e548d97ec1135c61cbd9ce353a488bd98a49ced4e996b18f36bed65d8",
+    "79d53f0cdd7b2225eb3551b535a3f43f941e3d43d3333a5336be8f5aa9114a90",
+    "9c73466f3df6ca2777af3d29278bfecd5020fd03a9643938afb8d82f00091ad2"
+  ],
+  "20261216-083000": ["26947ffe6ff35709f7e2b7586192e57196efa95652cee9d4f5d49e17c937f969"]
+};
 
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
@@ -340,24 +381,25 @@ export class ArenaDatabase {
 
   seedPrompts(envId: string = ENV_ID_PUBLIC): void {
     const cleanEnv = normalizeEnvId(envId);
+    const isHeadlessEnv = cleanEnv !== ENV_ID_PUBLIC;
     const seedOne = (
       variant: GameVariant,
       kind: PromptKind,
       defaultVer: string,
       title: string,
-      changelog: string,
-      content: string,
-      previousDefault?: string
+      changelog: string
     ) => {
+      const content = buildDefaultPromptContent(variant, kind, isHeadlessEnv);
       const hash = hashCode(content);
       const rows = this.db.prepare(
-        "SELECT version, game_variant, kind, content_hash, is_active FROM prompts WHERE env_id = ?"
+        "SELECT version, game_variant, kind, content_hash, is_active FROM prompts WHERE env_id = ? ORDER BY version DESC"
       ).all(cleanEnv);
       const scoped = rows.filter(row => row.game_variant === variant && row.kind === kind);
       if (scoped.some(row => row.content_hash === hash)) return;
-      // Insert each new shipped revision once. Never reset a user's chosen version on restart.
+      // Newest first: support skipped releases without overriding a deliberate rollback.
+      const previousDefault = scoped.find(row => PRIOR_GUIDES[String(row.version)]?.includes(String(row.content_hash)));
       const active = scoped.find(row => row.is_active);
-      const activate = !active || active.version === previousDefault;
+      const activate = !active || active === previousDefault;
       const existingVersions = new Set(rows.map(row => String(row.version)));
       const ver = existingVersions.has(defaultVer) ? nextUniqueVersion(existingVersions) : defaultVer;
       this.db
@@ -372,8 +414,6 @@ export class ArenaDatabase {
       }
     };
 
-    const isHeadlessEnv = cleanEnv !== ENV_ID_PUBLIC;
-    const adaptContent = (raw: string) => (isHeadlessEnv ? buildHeadlessPromptContent(raw) : raw);
     const adaptTitle = (raw: string) => (isHeadlessEnv ? `${raw} [Headless Auto Eval]` : raw);
 
     seedOne(
@@ -381,34 +421,28 @@ export class ArenaDatabase {
       "initial",
       DEFAULT_PROMPT_VERSION,
       adaptTitle(DEFAULT_PROMPT_TITLE),
-      DEFAULT_PROMPT_CHANGELOG,
-      adaptContent(DEFAULT_PROMPT_CONTENT),
-      "20261216-101551"
+      DEFAULT_PROMPT_CHANGELOG
     );
     seedOne(
       "classic",
       "iterate",
       DEFAULT_ITERATE_PROMPT_VERSION,
       adaptTitle(DEFAULT_ITERATE_PROMPT_TITLE),
-      DEFAULT_ITERATE_PROMPT_CHANGELOG,
-      adaptContent(DEFAULT_ITERATE_PROMPT_CONTENT)
+      DEFAULT_ITERATE_PROMPT_CHANGELOG
     );
     seedOne(
       "tactical-fog",
       "initial",
       DEFAULT_TACTICAL_PROMPT_VERSION,
       adaptTitle(DEFAULT_TACTICAL_PROMPT_TITLE),
-      DEFAULT_TACTICAL_PROMPT_CHANGELOG,
-      adaptContent(DEFAULT_TACTICAL_PROMPT_CONTENT),
-      "20261216-150000"
+      DEFAULT_TACTICAL_PROMPT_CHANGELOG
     );
     seedOne(
       "tactical-fog",
       "iterate",
       DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION,
       adaptTitle(DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE),
-      DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG,
-      adaptContent(DEFAULT_TACTICAL_ITERATE_PROMPT_CONTENT)
+      DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG
     );
   }
 

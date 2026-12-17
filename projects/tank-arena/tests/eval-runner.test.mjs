@@ -143,9 +143,12 @@ test("a replayed claim that is already terminal cannot be restarted or overwritt
   assert.equal(requests.some((r) => r.path.endsWith("/state")), false);
 });
 
-function jobHost({ rounds = 1, concurrency = 1, intercept, run } = {}) {
+const jobEnv = "ab".repeat(32);
+const jobApi = `/api/env/${jobEnv}`;
+
+function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", intercept, run } = {}) {
   const experiment = {
-    id: "eval-1", envId: "env", name: "Eval", gameVariant: "classic", status: "running",
+    id: "eval-1", envId: jobEnv, name: "Eval", gameVariant, status: "running",
     concurrency, totalRounds: rounds, maxTotalCostUsd: 5, totalCostUsd: 0, timeoutSec: 300,
     seedCount: 2, swapSeats: true, runnerId: "local-runner",
     rounds: Array.from({ length: rounds }, (_, i) => ({
@@ -202,28 +205,33 @@ function jobHost({ rounds = 1, concurrency = 1, intercept, run } = {}) {
       const { path: url, body, method } = request;
       const response = await intercept?.(request, current);
       if (response !== undefined) return response;
-      if (url === "/api/eval/runner/claim" || url === "/api/env/env/eval") return { experiment: current };
+      if (url === "/api/eval/runner/claim" || url === `${jobApi}/eval`) return { experiment: current };
       if (url === "/api/eval/runner/heartbeat" || url.endsWith("/telemetry")) return { ok: true };
       if (url === "/api/eval/runner/eval-1/state") {
         current = body.experiment;
         return { experiment: current };
       }
-      if (url.endsWith("/spec")) return { activePromptVersion: "v1", activeIteratePromptVersion: "v2" };
+      if (url === `${jobApi}/games/classic/spec`) {
+        return { activePromptVersion: "20261201-090000", activeIteratePromptVersion: "20261201-090001" };
+      }
+      if (url === `${jobApi}/games/tactical-fog/spec`) {
+        return { activePromptVersion: "20261201-100000", activeIteratePromptVersion: "20261201-100001" };
+      }
       if (url.endsWith("/strategies") && method === "GET") {
         return { strategies: strategies.map(({ id, name }) => ({ id, name, code: "" })) };
       }
       if (url.endsWith("/code")) return strategies.find((s) => url.endsWith(`/${s.id}/code`));
-      if (url === "/api/env/env/strategies" && method === "POST") {
+      if (url === `${jobApi}/strategies` && method === "POST") {
         return { strategy: submit(body.name, body.code) };
       }
-      if (url === "/api/env/env/tournaments" && method === "POST") {
+      if (url === `${jobApi}/tournaments` && method === "POST") {
         tournament = {
           ...body, id: `tour-${current.currentRound}`, status: "queued",
           standings: body.strategyIds.map((strategyId) => ({ strategyId }))
         };
         return { tournament };
       }
-      if (tournament && url === `/api/env/env/tournaments/${tournament.id}`) {
+      if (tournament && url === `${jobApi}/tournaments/${tournament.id}`) {
         return { tournament: { ...tournament, status: "completed" } };
       }
       throw new Error(`Unexpected ${method} ${url}`);
@@ -232,6 +240,29 @@ function jobHost({ rounds = 1, concurrency = 1, intercept, run } = {}) {
   const states = () => host.requests.filter((r) => r.path.endsWith("/state")).map((r) => r.body.experiment);
   return { ...host, runs, states };
 }
+
+test("each sandbox receives its assigned guide revision and the right replay for its game", async () => {
+  for (const [gameVariant, initial, iterate, frames] of [
+    ["classic", "20261201-090000", "20261201-090001", "replay.frames"],
+    ["tactical-fog", "20261201-100000", "20261201-100001", "replay.tacticalFrames"]
+  ]) {
+    const prompts = new Map();
+    const { runner } = jobHost({
+      rounds: 2, gameVariant,
+      run({ options, name, submit }) {
+        prompts.set(name, options.prompt);
+        submit(name, `registered ${name}`);
+        return { cost: { totalUsd: 0.1, source: "header" } };
+      }
+    });
+    assert.equal((await runner.pollOnce()).status, "completed");
+    assert.ok(prompts.get("a-R1").includes(`${jobApi}/prompts/${initial}?format=text`));
+    const child = prompts.get("a-R2");
+    assert.ok(child.includes(`${jobApi}/prompts/${iterate}?format=text`));
+    assert.ok(child.includes(`${jobApi}/strategies/s-a-R1/analysis?tournamentId=tour-1`));
+    assert.ok(child.includes(frames));
+  }
+});
 
 test("cancellation acknowledged while competitors start serializes state and prevents any sandbox launch", async () => {
   let inFlight = 0;
@@ -282,7 +313,7 @@ test("a tournament result racing user cancellation never turns the experiment in
     const { runner, states, errors } = jobHost({
       intercept({ path }, current) {
         if (path.endsWith("/tour-1")) return { tournament: { id: "tour-1", status } };
-        if (path === "/api/env/env/eval") {
+        if (path === `${jobApi}/eval`) {
           return { experiment: { ...current, status: "cancelled", errorMessage: "Cancelled by user." } };
         }
       }
@@ -395,13 +426,13 @@ test("an unchanged root allows a changed subfolder fallback with parent linkage,
       return { cost: { source: "header", totalUsd: 0.1 } };
     },
     intercept({ path, body }) {
-      if (path === "/api/env/env/strategies" && body.name === "b-R2") {
+      if (path === `${jobApi}/strategies` && body.name === "b-R2") {
         return Response.json({ error: "Unknown outcome" }, { status: 503 });
       }
     }
   });
   const result = await runner.pollOnce();
-  const fallbacks = requests.filter((r) => r.path === "/api/env/env/strategies");
+  const fallbacks = requests.filter((r) => r.path === `${jobApi}/strategies`);
   assert.deepEqual(fallbacks.map((r) => r.body.code), ["child a-R2", "child b-R2"]);
   assert.equal(fallbacks[0].body.parentStrategyId, "s-a-R1");
   assert.equal(fallbacks[0].body.basedOnTournamentId, "tour-1");

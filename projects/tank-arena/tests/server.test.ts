@@ -90,7 +90,40 @@ describe("Tank Arena REST API", () => {
     expect(latest.json().prompt.version).toBe(activePromptVersion);
   });
 
+  it("serves runnable Round 1 examples to Public and Auto Eval players", async () => {
+    const { environment } = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json();
+    for (const envId of ["public", environment.id]) {
+      const api = `/api/env/${envId}`;
+      for (const gameVariant of ["classic", "tactical-fog"]) {
+        const guide = await app.inject(`${api}/games/${gameVariant}/llms.txt`);
+        const code = guide.body.match(/```(?:js|javascript)\s+([\s\S]*?)```/)?.[1];
+        expect(code).toBeTruthy();
+        const result = await app.inject({
+          method: "POST", url: `${api}/strategies/validate`, payload: { gameVariant, code }
+        });
+        const { report } = result.json();
+        expect(report.valid, `${gameVariant}: ${JSON.stringify(report.stages)}`).toBe(true);
+      }
+    }
+  });
+
+  it("gives first-time and returning players the same rules as their game spec", async () => {
+    const { environment } = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json();
+    for (const envId of ["public", environment.id]) {
+      for (const variant of ["classic", "tactical-fog"]) {
+        const game = `/api/env/${envId}/games/${variant}`;
+        const spec = (await app.inject(`${game}/spec`)).json();
+        for (const file of ["llms.txt", "llms-iterate.txt"]) {
+          const guide = (await app.inject(`${game}/${file}`)).body;
+          const rules = guide.match(/```json\s+([\s\S]*?)```/)?.[1];
+          expect(JSON.parse(rules ?? "null"), `${variant}/${file}`).toEqual(spec.rules);
+        }
+      }
+    }
+  });
+
   it("publishes immutable YYYYMMDD-HHMMSS prompt versions and supports activation", async () => {
+    const assigned = (await app.inject("/api/env/public/games/classic/llms.txt")).body;
     const created = await app.inject({
       method: "POST",
       url: "/api/prompts",
@@ -103,6 +136,8 @@ describe("Tank Arena REST API", () => {
     });
     expect(created.statusCode).toBe(201);
     const newVer = created.json().prompt.version;
+    const pinned = await app.inject(`/api/env/public/prompts/${activePromptVersion}?format=text`);
+    expect(pinned.body).toBe(assigned);
     expect(newVer).toMatch(VERSION_REGEX);
     expect(newVer).not.toBe(activePromptVersion);
 
@@ -287,6 +322,10 @@ describe("Tank Arena REST API", () => {
     }
     expect(completed).toBe(true);
     expect(matchesCount).toBe(2);
+    const analysisPath = `/api/env/public/strategies/builtin-chaser-bot/analysis?tournamentId=${tourId}`;
+    const scoped = (await app.inject(analysisPath)).json().iterateBootstrapPrompt;
+    expect(scoped).toContain(analysisPath);
+    expect(scoped).toContain(`basedOnTournamentId="${tourId}"`);
 
     const lb = await app.inject({
       method: "GET",
@@ -349,7 +388,11 @@ describe("Tank Arena REST API", () => {
     expect(analysisBody.analysis.code).toContain("function decide");
     expect(analysisBody.analysis.scope.matchesAnalyzed).toBe(1);
     expect(analysisBody.analysis.byOpponent.length).toBe(1);
-    expect(analysisBody.iterateBootstrapPrompt).toContain(r1Id);
+    const links = analysisBody.iterateBootstrapPrompt.match(/https?:\/\/\S+/g).map((url: string) => new URL(url));
+    const analysisLink = links.find((url: URL) => url.pathname === `/api/env/public/strategies/${r1Id}/analysis`);
+    expect(analysisLink?.search).toBe("");
+    expect(analysisBody.iterateBootstrapPrompt).toContain(`parentStrategyId="${r1Id}"`);
+    expect(analysisBody.iterateBootstrapPrompt).not.toContain("basedOnTournamentId=");
 
     // Submit R2 child strategy linked to R1
     const r2 = await app.inject({
