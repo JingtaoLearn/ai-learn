@@ -155,13 +155,6 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
           </div>
         </div>
         <div className="hub-hero-actions">
-          <span className={`badge mono ${effectiveEnvId && effectiveEnvId !== ENV_ID_PUBLIC ? "badge-amber" : "badge-neutral"}`}>
-            {effectiveEnvId
-              ? effectiveEnvId === ENV_ID_PUBLIC
-                ? "Scope: /env/public"
-                : `Scope: /env/${effectiveEnvId.slice(0, 8)}…`
-              : "Scope: awaiting 64-hex ID"}
-          </span>
           {savedToken ? (
             <a
               href={`/console/${savedToken}`}
