@@ -199,3 +199,43 @@ it("shows English replay controls and attributes a zone elimination to the zone,
   expect(tactical).toContain("Explored 25%");
   expect(classic + tactical).not.toMatch(/\p{Script=Han}/u);
 });
+
+it("renders the Platform Hub at / and /env/:envId with scoped game links and modal/direct Auto Eval entry", () => {
+  const rootHub = page("/");
+  expect(parseRoute("/", "")).toMatchObject({ tab: "hub", envId: "public", isLegacyPath: false });
+  expect(rootHub).toContain("Select Environment Scope");
+  expect(rootHub).toContain('href="/env/public/games/classic/arena"');
+  expect(rootHub).toContain('href="/env/public/games/tactical-fog/arena"');
+  expect(rootHub).toContain("<span>Auto Eval</span>");
+  expect(rootHub).not.toContain('type="password"');
+  expect(rootHub).not.toContain("Scope: /env/public");
+  expect(rootHub).not.toMatch(/\p{Script=Han}/u);
+
+  const privateHub = page(`/env/${envId}`);
+  expect(parseRoute(`/env/${envId}`, "")).toMatchObject({ tab: "hub", envId, isLegacyPath: false });
+  expect(privateHub).toContain(`href="/env/${envId}/games/classic/arena"`);
+  expect(privateHub).toContain(`href="/env/${envId}/games/tactical-fog/arena"`);
+  expect(privateHub).toContain(`href="/env/${envId}/eval"`);
+
+  // Remembered console token bypasses the unlock modal and links directly into /console/:token
+  const savedToken = "c".repeat(64);
+  vi.stubGlobal("localStorage", { getItem: (k: string) => (k === "tank_arena_console_token" ? savedToken : null) });
+  vi.stubGlobal("window", { location: new URL("/", "https://arena.test") });
+  const unlockedHub = renderToStaticMarkup(createElement(App));
+  expect(unlockedHub).toContain(`href="/console/${savedToken}"`);
+  expect(unlockedHub).toContain("Auto Eval →");
+});
+
+it("keeps scoped game pages strictly single-game without an inline variant switcher", () => {
+  const classicArena = page(`/env/${envId}/games/classic/arena`);
+  expect(classicArena).not.toContain("Game Variant Switcher");
+  expect(classicArena).not.toContain("Tactical Fog 2v2");
+  expect(classicArena).toContain("Classic Ricochet");
+  expect(classicArena).toContain('href="/"');
+  expect(classicArena).toContain(`href="/env/${envId}"`);
+
+  const fogArena = page("/env/public/games/tactical-fog/arena");
+  expect(fogArena).not.toContain("Game Variant Switcher");
+  expect(fogArena).not.toContain("Classic Ricochet");
+  expect(fogArena).toContain("Tactical Fog 2v2");
+});
