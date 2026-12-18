@@ -764,6 +764,27 @@ test("S-01: a peer charge during sandbox setup declines the launch and leaves th
   assert.deepEqual(done.rounds[0].tasks.map((t) => t.status), ["submitted", "submitted"]);
 });
 
+test("S-01: a cancellation during sandbox setup declines the launch and records a known $0", async () => {
+  let coding = false;
+  const { runner } = jobHost({
+    intercept({ path, body }) {
+      if (coding && path.endsWith("/heartbeat") && body.activeEvalId) {
+        return { ok: true, activeExperiment: { id: body.activeEvalId, status: "cancelled" } };
+      }
+    },
+    async run({ options }) {
+      coding = true;
+      await runner.sendHeartbeat();
+      if (!options.shouldLaunch()) throw Object.assign(new Error("declined"), { code: "SANDBOX_LAUNCH_DECLINED" });
+      throw new Error("launched after cancellation");
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "cancelled");
+  assert.equal(result.rounds[0].tasks[0].costUsd, 0);
+  assert.ok(!result.costIncomplete);
+});
+
 test("S-02: a peer exhausting the budget during the retry backoff keeps the retry pending, not failed", async () => {
   let billB;
   const bStarted = Promise.withResolvers();
@@ -819,7 +840,7 @@ test("S-04: an uncharged provider error followed by a priced retry is a complete
           exitCode: 1,
           stderr: "upstream_stream_read_error (server_error)",
           cost: { source: "no_charge", totalUsd: 0 },
-          proxy: { requests: [{ status: 503, costSource: "no_charge", costUsd: 0 }] }
+          proxy: { lastStatus: 503, requests: [{ status: 503, costSource: "no_charge", costUsd: 0 }] }
         };
       }
       options.onInferenceCost(0.1);
@@ -871,7 +892,7 @@ test("E-01: a mislabeled record is ignored and the workspace is registered with 
   assert.deepEqual(requests.find((r) => r.path.endsWith("/tournaments")).body.strategyIds, ["s-a-R1-2", "s-b-R1"]);
 });
 
-test("E-01: two verified submissions for one task are rejected as ambiguous without a fallback", async () => {
+test("E-01: a verified resubmission after a fix supersedes the earlier one without a fallback", async () => {
   const { runner, requests } = jobHost({
     run({ name, submit }) {
       submit(name, `v1 ${name}`);
@@ -880,10 +901,10 @@ test("E-01: two verified submissions for one task are rejected as ambiguous with
     }
   });
   const result = await runner.pollOnce();
-  assert.equal(result.rounds[0].tasks[0].status, "failed");
-  assert.match(result.rounds[0].tasks[0].error, /Ambiguous submissions for a-R1: s-a-R1-2, s-a-R1/);
+  assert.deepEqual([result.rounds[0].tasks[0].status, result.rounds[0].tasks[0].strategyId], ["submitted", "s-a-R1-2"]);
   assert.equal(requests.some((r) => r.method === "POST" && r.path === `${jobApi}/strategies`), false);
-  assert.equal(requests.some((r) => /\/s-a-R1(-2)?\/telemetry$/.test(r.path)), false);
+  assert.equal(requests.some((r) => r.path.endsWith("/s-a-R1/telemetry")), false);
+  assert.ok(requests.some((r) => r.path.endsWith("/s-a-R1-2/telemetry")));
 });
 
 test("E-02: a verified submission survives a disconnect and is never run again", async () => {
@@ -970,7 +991,11 @@ test("E-06: only explicit transport failures qualify, and only for one retry", a
     [{ stderr: "Error: 429 strategies validated" }, 1],
     [{ stderr: "API error: status 503 Service Unavailable" }, 2],
     [{ stderr: "HTTP 502 Bad Gateway" }, 2],
-    [{ stderr: "TypeError: terminated", proxy: { requests: [{ status: 502 }] } }, 2],
+    [{ stderr: "TypeError: terminated", proxy: { lastStatus: 502, requests: [{ status: 200 }] } }, 2],
+    // The trace is capped, so a stale 503 at its end must not count.
+    [{ stderr: "TypeError: terminated", proxy: { lastStatus: 400, requests: [{ status: 503 }] } }, 1],
+    // Tool output echoed on stdout is not the agent's own transport.
+    [{ stdout: "HTTP/1.1 503 Service Unavailable\nsparring returned HTTP 500", stderr: "exit" }, 1],
     [{ stderr: "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)", always: true }, 2]
   ]) {
     let aRuns = 0;

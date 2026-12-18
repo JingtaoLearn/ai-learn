@@ -10,16 +10,18 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
 const AI_SANDBOX_INDEX = path.resolve(REPO_ROOT, "projects/ai-sandbox/src/index.mjs");
 
 const TRANSIENT_UPSTREAM_STATUS = new Set([429, 500, 502, 503, 504]);
-// A bare number such as "line 500" must not count; a status needs explicit transport context.
-const TRANSIENT_SANDBOX_CRASH_RE =
-  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|UND_ERR_BODY_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|Body Timeout Error|Headers Timeout Error|ECONNRESET|ETIMEDOUT|socket hang up|\b(?:status(?:[ _]?code)?|HTTP(?:\/[\d.]+)?)["']?\s*[:=]?\s*(?:429|500|502|503|504)\b/i;
+const TRANSIENT_TRANSPORT_ERROR_RE =
+  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|UND_ERR_BODY_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|Body Timeout Error|Headers Timeout Error|ECONNRESET|ETIMEDOUT|socket hang up/i;
+// A bare number such as "line 500" must not count, and stdout may echo tool output such as an arena HTTP 500.
+const TRANSIENT_STATUS_RE = /\b(?:status(?:[ _]?code)?|HTTP(?:\/[\d.]+)?)["']?\s*[:=]?\s*(?:429|500|502|503|504)\b/i;
 
 function isTransientSandboxCrash(runResult) {
   if (!runResult || typeof runResult.exitCode !== "number" || runResult.exitCode === 0 || runResult.timedOut) {
     return false;
   }
-  if (TRANSIENT_UPSTREAM_STATUS.has(runResult.proxy?.requests?.at(-1)?.status)) return true;
-  return TRANSIENT_SANDBOX_CRASH_RE.test(`${runResult.stderr || ""}\n${runResult.stdout || ""}`);
+  if (TRANSIENT_UPSTREAM_STATUS.has(runResult.proxy?.lastStatus)) return true;
+  const stderr = runResult.stderr || "";
+  return TRANSIENT_TRANSPORT_ERROR_RE.test(`${stderr}\n${runResult.stdout || ""}`) || TRANSIENT_STATUS_RE.test(stderr);
 }
 
 const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "reasoningTokens"];
@@ -179,7 +181,7 @@ function buildHeadlessPrompt({
       `   - promptVersion: "${promptVersion}"`,
       `   - description: concise summary of your algorithm`,
       `   - code: full contents of ./strategy.js`,
-      `6. Print receipt.id and the final sparring result.`
+      `6. Print receipt.id and the final sparring result. If you fix and resubmit, only your latest submission with this exact metadata counts.`
     ].join("\n");
   }
 
@@ -217,7 +219,7 @@ function buildHeadlessPrompt({
     `   - iterationNotes: concise summary of diagnosed weaknesses & fixes`,
     `   - description: concise summary of updated ${isTactical ? "2v2 squad" : "ricochet"} algorithm`,
     `   - code: full contents of ./strategy.js`,
-    `7. Print receipt.id and the final sparring result.`
+    `7. Print receipt.id and the final sparring result. If you fix and resubmit, only your latest submission with this exact metadata counts.`
   ].join("\n");
 }
 
@@ -399,10 +401,8 @@ async function executeExperiment(exp, runner) {
         const named = strategies.filter((s) =>
           !beforeIds.has(s.id) && !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()
         );
+        // The list is newest first: a verified resubmission after a fix supersedes the earlier one.
         const verified = named.filter((s) => !receiptMismatch(s, expected));
-        if (verified.length > 1) {
-          return { ambiguous: `Ambiguous submissions for ${task.strategyName}: ${verified.map((s) => s.id).join(", ")}.` };
-        }
         if (verified.length) return { receipt: verified[0] };
         // Ignore a mislabeled record; the workspace fallback can still register correct metadata.
         const rejected = named.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
@@ -482,7 +482,9 @@ async function executeExperiment(exp, runner) {
           });
         } catch (err) {
           if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
-            billing.finish(null);
+            // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
+            costs.push(billing.finish(null));
+            task.costUsd = sumCosts(costs);
             if (attempt === 1) delete task.startedAt;
             if (attempt > 1) task.attempts = attempt - 1;
             else delete task.attempts;
@@ -523,7 +525,7 @@ async function executeExperiment(exp, runner) {
         if (terminal) return;
         found = await reconcile();
         if (terminal) return;
-        if (found.receipt || found.ambiguous || attempt > 1 || thrown || !isTransientSandboxCrash(runResult)) break;
+        if (found.receipt || attempt > 1 || thrown || !isTransientSandboxCrash(runResult)) break;
         logger.error(
           `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
         );
@@ -533,9 +535,7 @@ async function executeExperiment(exp, runner) {
       task.finishedAt = timestamp();
       const { runResult, thrown } = last;
       let receipt = found.receipt ?? null;
-      if (found.ambiguous) {
-        task.error = found.ambiguous;
-      } else if (!receipt && thrown) {
+      if (!receipt && thrown) {
         // Never publish a draft left behind by a failed process.
         task.error = `Sandbox error: ${thrown}`;
       } else if (!receipt && runResult && typeof runResult.exitCode === "number" && runResult.exitCode !== 0 && !runResult.timedOut) {

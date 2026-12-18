@@ -425,6 +425,8 @@ export async function startLlmProxy({
     estimatedCostUsd: 0,
     byModel: {},
     requests: [],
+    // Status of the most recently completed inference; the trace above is capped.
+    lastStatus: null,
   };
 
   let incompleteCost = false;
@@ -580,6 +582,7 @@ export async function startLlmProxy({
       metrics.estimatedCostUsd += totalUsd;
     }
 
+    metrics.lastStatus = status;
     traceSeq += 1;
     if (metrics.requests.length < MAX_TRACE_ENTRIES) {
       metrics.requests.push({
