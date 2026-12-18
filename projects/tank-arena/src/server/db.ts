@@ -46,6 +46,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261217-220003": [
+    "bfaaf4bdd2504eebdcba1149d215c3c26fccd938bf7ac61584a79448a4c4b0fd",
+    "1933d222745fd9d5d401faed6fd9fd553fbad3ca7a733ff01c473dc6f7807e55"
+  ],
+  "20261217-220002": [
+    "ab793f0638043475ae72194adf14c7042ec3268822c8db5a948c529ed2484a49",
+    "f21deca545eecf86326c6e5ad53dcbb26de1364a154a4afc6bdbd7477657566f"
+  ],
+  "20261217-220001": [
+    "b41625ff27b9ab51e59c4caedbc14fbaff16946f12afd13f738c7df383933476",
+    "736e6fc5baca0345b618dc9afd492b3f51eded410f9e0245a36184df774c3550"
+  ],
+  "20261217-220000": [
+    "913965f93431b253674abee089c51bf7dd1c46c808fa4383f78ad6def67f476e",
+    "96843a65fcd044a7dbe5edf3a7836e970fc555ec2c9411a8cb440fecbbc705e9"
+  ],
   "20261217-184503": [
     "30ba8c2a60eac231046c27369cd1ab0ec94f5a22c83c912b3a4660f3bab5d93b",
     "c74a2d4a209813f0c7544b5ed986f84cf2d203557d97268d0749fb57798374af"
@@ -102,6 +118,13 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
     "9c73466f3df6ca2777af3d29278bfecd5020fd03a9643938afb8d82f00091ad2"
   ],
   "20261216-083000": ["26947ffe6ff35709f7e2b7586192e57196efa95652cee9d4f5d49e17c937f969"]
+};
+
+// Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
+// A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
+const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
+  "20261218-120000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261218-120001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 const STRATEGY_SELECT = `
@@ -415,7 +438,8 @@ export class ArenaDatabase {
       // Newest first: support skipped releases without overriding a deliberate rollback.
       const previousDefault = scoped.find(row => PRIOR_GUIDES[String(row.version)]?.includes(String(row.content_hash)));
       const active = scoped.find(row => row.is_active);
-      const activate = !active || active === previousDefault;
+      const approved = active && SUPERSEDED_SELECTIONS[defaultVer]?.[String(active.version)] === String(active.content_hash);
+      const activate = !active || active === previousDefault || approved;
       const existingVersions = new Set(rows.map(row => String(row.version)));
       const ver = existingVersions.has(defaultVer) ? nextUniqueVersion(existingVersions) : defaultVer;
       this.db

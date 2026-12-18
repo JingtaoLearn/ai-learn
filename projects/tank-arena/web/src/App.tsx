@@ -13,6 +13,7 @@ import { ENV_ID_PUBLIC, getGameVariantMeta } from "../../src/shared/variants";
 import { api, envPrefix, type ApiSpec } from "./api";
 import {
   envGamePath,
+  experimentEvalPath,
   hubPath,
   navigateTo,
   parseRoute,
@@ -84,9 +85,8 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
   }, [isCurrent]);
   const matchCacheRef = useRef<Map<string, { summary: MatchSummary; replay: MatchReplay }>>(new Map());
 
-  const [inferred, setInferred] = useState<GameVariant>();
   const envId = route.envId;
-  const variant = route.inferVariant && inferred ? inferred : route.variant;
+  const variant = route.variant;
   const variantMeta = getGameVariantMeta(variant);
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
   const guidePath = `${envPrefix(envId)}/games/${variant}`;
@@ -200,10 +200,17 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
     saveRecentLink({
       envId,
       name: `ENV ${envId.slice(0, 8)}`,
-      gameVariant: route.tab === "eval" && route.inferVariant ? undefined : variant,
+      // On the dashboard the experiment record, saved by EvalTab, owns the game.
+      gameVariant: route.tab === "eval" ? undefined : variant,
       createdAt: new Date().toISOString()
     });
-  }, [envId, isPrivateEnv, variant, route.tab, route.inferVariant]);
+  }, [envId, isPrivateEnv, variant, route.tab]);
+
+  // Header, breadcrumb and nav follow the loaded experiment's game, whatever the entry URL said.
+  const followExperiment = useCallback((experimentVariant: GameVariant) => {
+    const target = experimentEvalPath(route, experimentVariant);
+    if (target && isCurrent()) replaceTo(target);
+  }, [route, isCurrent]);
 
   const handleNavClick = (subPath: string) => (e: React.MouseEvent<HTMLAnchorElement>) => {
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
@@ -387,7 +394,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
             variant={variant}
             consoleToken={route.consoleToken}
             isCurrent={isCurrent}
-            onVariantInferred={route.inferVariant ? setInferred : undefined}
+            onExperimentVariant={followExperiment}
           />
         )}
 
