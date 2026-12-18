@@ -39,6 +39,16 @@ export function envGamePath(envId: string, variant: GameVariant, subPath = "aren
 }
 
 /**
+ * The Eval dashboard URL that makes the route follow the experiment's own game, or null if it already does.
+ * An explicit `?variant=` can come from another game's workspace link, so the experiment wins.
+ */
+export function experimentEvalPath(route: AppRoute, experimentVariant: GameVariant): string | null {
+  if (route.tab !== "eval" || route.consoleToken) return null;
+  if (route.variant === experimentVariant && !route.inferVariant) return null;
+  return envGamePath(route.envId, experimentVariant, "eval");
+}
+
+/**
  * Backward-compatible helper that reads current envId from URL pathname.
  */
 export function gamePath(variant: GameVariant, subPath = "arena", envId?: string): string {

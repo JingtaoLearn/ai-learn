@@ -13,11 +13,10 @@ export interface GameVariantMeta {
   llmsIteratePath: string;
   supportsFfa: boolean;
   defaultMode: "1v1" | "2v2-fog";
-  limits: {
-    maxCodeBytes: number;
-    avgTickMs: number;
+  /** Live limits are derived from the sandbox driver in /spec; this only keeps retired values for old clients. */
+  legacyLimits: {
+    /** @deprecated Retired per-decision peak; never enforced by the match driver. */
     peakTickMs: number;
-    maxStrikes: number;
   };
   defaultSparringOpponents: string[];
 }
@@ -37,12 +36,7 @@ export const GAME_VARIANTS: Record<GameVariant, GameVariantMeta> = {
     llmsIteratePath: "/llms-iterate.txt",
     supportsFfa: true,
     defaultMode: "1v1",
-    limits: {
-      maxCodeBytes: 65536,
-      avgTickMs: 8,
-      peakTickMs: 25,
-      maxStrikes: 3
-    },
+    legacyLimits: { peakTickMs: 25 },
     defaultSparringOpponents: [
       "builtin-chaser-bot",
       "builtin-phantom-dodger",
@@ -63,12 +57,7 @@ export const GAME_VARIANTS: Record<GameVariant, GameVariantMeta> = {
     llmsIteratePath: "/llms-tactical-iterate.txt",
     supportsFfa: false,
     defaultMode: "2v2-fog",
-    limits: {
-      maxCodeBytes: 65536,
-      avgTickMs: 12,
-      peakTickMs: 30,
-      maxStrikes: 3
-    },
+    legacyLimits: { peakTickMs: 30 },
     defaultSparringOpponents: [
       "builtin-tac-frontier-recruits",
       "builtin-tac-iron-vanguard",

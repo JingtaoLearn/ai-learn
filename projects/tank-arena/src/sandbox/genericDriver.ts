@@ -71,6 +71,9 @@ export const TACTICAL_THINKING_CONFIG: ThinkingLatencyConfig = {
   maxConsecutiveFaults: 3
 };
 
+/** Wall-clock cap (ms) for loading a strategy and running its optional init() in a match. */
+export const INIT_TIMEOUT_MS = 150;
+
 export interface CompiledActorRuntime {
   ctx: vm.Context;
   hasInit: boolean;
@@ -219,7 +222,7 @@ function measureDecideCall(
 export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   adapter: StrategyGameAdapter<TState, TAction, TEvent, TFrame>,
   compiledScripts: Array<{ script: vm.Script; name: string }>,
-  initTimeoutMs = 150
+  initTimeoutMs = INIT_TIMEOUT_MS
 ): { frames: TFrame[]; metrics: ActorRunMetrics[] } {
   const n = adapter.actorCount;
   const cfg = adapter.thinkingConfig;

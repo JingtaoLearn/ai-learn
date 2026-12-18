@@ -27,11 +27,8 @@ import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_TOURNAMENT_ST
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
-import {
-  buildBootstrapInstruction,
-  buildIterateBootstrapInstruction,
-  renderPromptContent
-} from "../builtins/prompts.js";
+import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
+import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
 import { validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
@@ -248,11 +245,26 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.type("text/plain; charset=utf-8").send(rendered);
     });
 
+    const specLimits = (variant: GameVariant) => {
+      const limits = strategyLimits(variant);
+      return {
+        ...limits,
+        // Pre-20261218 field names, kept for old clients.
+        avgTickMs: limits.thinkingUnitMs,
+        peakTickMs: getGameVariantMeta(variant).legacyLimits.peakTickMs,
+        maxStrikes: limits.maxConsecutiveFaults,
+        deprecated: {
+          avgTickMs: "Alias of thinkingUnitMs: a one-tick target, not a limit.",
+          peakTickMs: "Retired and not enforced; decisions are only interrupted at decisionHardCapMs.",
+          maxStrikes: "Alias of maxConsecutiveFaults."
+        }
+      };
+    };
+
     // Spec (both /games/:variant/spec and legacy /spec?variant=)
     const handleSpec = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const meta = getGameVariantMeta(variant);
       const active = db.getActivePrompt("initial", variant, envId);
       const activeIterate = db.getActivePrompt("iterate", variant, envId);
       const baseUrl = resolveBaseUrl(req);
@@ -272,7 +284,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
           : "function decide(state, memory) -> { drive, turn, fire }",
         optionalFunction: "function init(meta, memory) -> void",
-        limits: meta.limits,
+        limits: specLimits(variant),
         rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
         starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
         aiPrompt: renderPromptContent(active.content, baseUrl, active.version, envId)
@@ -593,7 +605,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           id: "sparring-self",
           envId,
           gameVariant: variant,
-          name: "Self (Mirror)",
+          name: "Self (Mirror) — symmetry check",
           model: "self",
           author: "local",
           agentHarness: "sparring",
@@ -603,7 +615,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           iterationRound: 1,
           basedOnTournamentId: null,
           iterationNotes: "",
-          description: "Self-play mirror copy of candidate strategy",
+          description: "Mirror copy of the candidate: a symmetry check, not a comparison with a previous version",
           code,
           codeHash: selfVal.codeHash,
           isBuiltin: false,

@@ -4,7 +4,12 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expect, it, vi } from "vitest";
 import { ArenaDatabase } from "../src/server/db.js";
-import { DEFAULT_PROMPT_VERSION } from "../src/builtins/prompts.js";
+import {
+  DEFAULT_ITERATE_PROMPT_VERSION,
+  DEFAULT_PROMPT_VERSION,
+  DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION,
+  DEFAULT_TACTICAL_PROMPT_VERSION
+} from "../src/builtins/prompts.js";
 
 it("preserves a custom guide created in the same second as a shipped revision", () => {
   const db = new ArenaDatabase(":memory:");
@@ -107,6 +112,84 @@ it("upgrades shipped guides once while preserving historical links and operator 
       db.activatePrompt("20261216-101551");
       await db.seedBuiltins();
       expect(db.getActivePrompt().version).toBe("20261216-101551");
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+it("replaces the approved Public Classic pair and the 20261217-22000x guides, but not other choices", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "arena-supersede-"));
+  const file = join(dir, "arena.db");
+  // Public and headless content hashes of the 20261217-22000x release.
+  const shipped = [
+    ["classic", "initial", "20261217-220000", DEFAULT_PROMPT_VERSION,
+      "913965f93431b253674abee089c51bf7dd1c46c808fa4383f78ad6def67f476e",
+      "96843a65fcd044a7dbe5edf3a7836e970fc555ec2c9411a8cb440fecbbc705e9"],
+    ["classic", "iterate", "20261217-220001", DEFAULT_ITERATE_PROMPT_VERSION,
+      "b41625ff27b9ab51e59c4caedbc14fbaff16946f12afd13f738c7df383933476",
+      "736e6fc5baca0345b618dc9afd492b3f51eded410f9e0245a36184df774c3550"],
+    ["tactical-fog", "initial", "20261217-220002", DEFAULT_TACTICAL_PROMPT_VERSION,
+      "ab793f0638043475ae72194adf14c7042ec3268822c8db5a948c529ed2484a49",
+      "f21deca545eecf86326c6e5ad53dcbb26de1364a154a4afc6bdbd7477657566f"],
+    ["tactical-fog", "iterate", "20261217-220003", DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION,
+      "bfaaf4bdd2504eebdcba1149d215c3c26fccd938bf7ac61584a79448a4c4b0fd",
+      "1933d222745fd9d5d401faed6fd9fd553fbad3ca7a733ff01c473dc6f7807e55"]
+  ] as const;
+  // Production Public Classic selections (hand-published, never built-in).
+  const customPair = [
+    ["initial", "20261216-200658", "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f"],
+    ["iterate", "20261216-200659", "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106"]
+  ] as const;
+  try {
+    const initial = new ArenaDatabase(file);
+    initial.seedPrompts();
+    const headless = initial.createEnvironment();
+    const custom = initial.createEnvironment();
+    const rollback = initial.createEnvironment();
+    initial.close();
+
+    const legacy = new DatabaseSync(file);
+    const replace = legacy.prepare(`UPDATE prompts SET version = ?, content = 'shipped',
+      content_hash = CASE WHEN env_id = 'public' THEN ? ELSE ? END WHERE game_variant = ? AND kind = ?`);
+    for (const [variant, kind, version, , publicHash, headlessHash] of shipped) {
+      replace.run(version, publicHash, headlessHash, variant, kind);
+    }
+    const select = legacy.prepare(`INSERT INTO prompts (env_id,version,game_variant,kind,title,changelog,content,content_hash,is_active,created_at)
+      VALUES (?, ?, ?, ?, 'Custom', 'Local', 'custom', ?, 1, '2026-12-16T12:00:00Z')`);
+    const deactivate = legacy.prepare("UPDATE prompts SET is_active = 0 WHERE env_id = ? AND game_variant = ? AND kind = ? AND version = ?");
+    for (const [kind, version, hash] of customPair) {
+      deactivate.run("public", "classic", kind, shipped.find((s) => s[0] === "classic" && s[1] === kind)![2]);
+      select.run("public", version, "classic", kind, hash);
+    }
+    deactivate.run(custom.id, "classic", "initial", "20261217-220000");
+    select.run(custom.id, "20261216-200657", "classic", "initial", "f".repeat(64));
+    // A deliberate rollback to an older built-in.
+    deactivate.run(rollback.id, "tactical-fog", "initial", "20261217-220002");
+    select.run(rollback.id, "20261217-150001", "tactical-fog", "initial",
+      "a30796ab02d98c1f430c121ba12c57c106b50fe6a2bcd462604fef338b91582f");
+    legacy.close();
+
+    const db = new ArenaDatabase(file);
+    try {
+      await db.seedBuiltins();
+      for (const envId of ["public", headless.id]) {
+        for (const [variant, kind, previous, next] of shipped) {
+          expect(db.getActivePrompt(kind, variant, envId).version, `${envId} ${variant} ${kind}`).toBe(next);
+          expect(db.getPrompt(previous, envId)?.content).toBe("shipped");
+        }
+      }
+      for (const [, version] of customPair) expect(db.getPrompt(version)).toMatchObject({ content: "custom", isActive: false });
+      expect(db.getActivePrompt("initial", "classic", custom.id).version).toBe("20261216-200657");
+      expect(db.getPrompt(DEFAULT_PROMPT_VERSION, custom.id)?.isActive).toBe(false);
+      expect(db.getActivePrompt("initial", "tactical-fog", rollback.id).version).toBe("20261217-150001");
+
+      // Re-selecting the custom guide after the upgrade is an operator choice the next restart keeps.
+      db.activatePrompt("20261216-200658");
+      await db.seedBuiltins();
+      expect(db.getActivePrompt().version).toBe("20261216-200658");
     } finally {
       db.close();
     }
