@@ -427,6 +427,15 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
               <span className="badge badge-blue mono">
                 Round {experiment.currentRound}/{experiment.totalRounds}
               </span>
+              {experiment.promptVersions ? (
+                <span className="badge badge-neutral mono" title="Guide revisions pinned for every round">
+                  Guides {experiment.promptVersions.initial} / {experiment.promptVersions.iterate}
+                </span>
+              ) : (
+                <span className="badge badge-amber mono" title="Created before guide pinning; each task records its own guide">
+                  Guides not pinned
+                </span>
+              )}
             </div>
             <div className="eval-action-bar">
               {rememberedConsoleToken && (

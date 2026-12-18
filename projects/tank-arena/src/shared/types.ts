@@ -534,10 +534,18 @@ export interface EvalCompetitorRoundState {
   costPending?: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
+  cacheReadTokens?: number | null;
+  reasoningTokens?: number | null;
   cacheHitRate: number | null;
   effortsObserved: string[];
   summary: string;
   error: string | null;
+  /** Guide revision assigned at the first launch; absent on tasks that never launched. */
+  promptVersion?: string;
+  /** Sandbox launches so far, including a transient-failure retry. */
+  attempts?: number;
+  /** A queued task whose one transient-failure retry waits for budget; its workspace is kept. */
+  retryPending?: boolean;
 }
 
 export interface EvalRoundSummary {
@@ -564,6 +572,8 @@ export interface EvalExperimentRecord {
   timeoutSec: number;
   maxTotalCostUsd: number;
   competitors: EvalCompetitorSpec[];
+  /** Guides pinned at creation for every round; absent on experiments created before pinning. */
+  promptVersions?: { initial: string; iterate: string };
   rounds: EvalRoundSummary[];
   totalCostUsd: number;
   /** totalCostUsd is only the known subtotal when a provider did not report pricing. */

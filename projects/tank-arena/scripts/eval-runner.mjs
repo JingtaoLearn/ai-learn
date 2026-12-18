@@ -9,53 +9,49 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
 const AI_SANDBOX_INDEX = path.resolve(REPO_ROOT, "projects/ai-sandbox/src/index.mjs");
 
+const TRANSIENT_UPSTREAM_STATUS = new Set([429, 500, 502, 503, 504]);
+// A bare number such as "line 500" must not count; a status needs explicit transport context.
 const TRANSIENT_SANDBOX_CRASH_RE =
-  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|UND_ERR_BODY_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|Body Timeout Error|Headers Timeout Error|connection.?closed|ECONNRESET|ETIMEDOUT|socket hang up|\b(?:429|500|502|503|504)\b/i;
+  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|UND_ERR_BODY_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|Body Timeout Error|Headers Timeout Error|ECONNRESET|ETIMEDOUT|socket hang up|\b(?:status(?:[ _]?code)?|HTTP(?:\/[\d.]+)?)["']?\s*[:=]?\s*(?:429|500|502|503|504)\b/i;
 
 function isTransientSandboxCrash(runResult) {
   if (!runResult || typeof runResult.exitCode !== "number" || runResult.exitCode === 0 || runResult.timedOut) {
     return false;
   }
+  if (TRANSIENT_UPSTREAM_STATUS.has(runResult.proxy?.requests?.at(-1)?.status)) return true;
   return TRANSIENT_SANDBOX_CRASH_RE.test(`${runResult.stderr || ""}\n${runResult.stdout || ""}`);
 }
 
-function mergeSandboxSummaries(first, second) {
+const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "reasoningTokens"];
+
+// Cost is settled per attempt by the budget; only usage is summed here.
+function mergeUsage(first, second) {
   if (!first) return second;
   if (!second) return first;
-  const u1 = first.usage || {};
-  const u2 = second.usage || {};
-  const inputTokens = (u1.inputTokens || 0) + (u2.inputTokens || 0);
-  const cacheReadTokens = (u1.cacheReadTokens || 0) + (u2.cacheReadTokens || 0);
-  const c1 = first.cost || {};
-  const c2 = second.cost || {};
-  const knownSource = (s) => s === "header" || s === "litellm_model_info" || s === "mixed";
-  const costSource =
-    knownSource(c1.source) && knownSource(c2.source)
-      ? c1.source === c2.source ? c1.source : "mixed"
-      : knownSource(c2.source) && (c1.source === "no_inference" || !c1.source)
-        ? c2.source
-        : knownSource(c1.source) && (c2.source === "no_inference" || !c2.source)
-          ? c1.source
-          : "unavailable";
+  const usage = Object.fromEntries(
+    USAGE_FIELDS.map((k) => [k, (first.usage?.[k] || 0) + (second.usage?.[k] || 0)])
+  );
+  usage.cacheHitRate = usage.inputTokens > 0
+    ? Number(((usage.cacheReadTokens / usage.inputTokens) * 100).toFixed(2))
+    : 0;
   return {
-    ...second,
-    usage: {
-      inputTokens,
-      outputTokens: (u1.outputTokens || 0) + (u2.outputTokens || 0),
-      cacheReadTokens,
-      reasoningTokens: (u1.reasoningTokens || 0) + (u2.reasoningTokens || 0),
-      cacheHitRate: inputTokens > 0 ? Number(((cacheReadTokens / inputTokens) * 100).toFixed(2)) : 0
-    },
-    cost: {
-      ...c2,
-      source: costSource,
-      totalUsd:
-        Number.isFinite(c1.totalUsd) && Number.isFinite(c2.totalUsd)
-          ? Number((c1.totalUsd + c2.totalUsd).toFixed(8))
-          : null
-    },
+    usage,
     effortsObserved: Array.from(new Set([...(first.effortsObserved || []), ...(second.effortsObserved || [])]))
   };
+}
+
+function sumCosts(costs) {
+  return costs.some((c) => c == null) ? null : Number(costs.reduce((a, b) => a + b, 0).toFixed(8));
+}
+
+// Registry fields the assigned task fixes; anything else is not this task's submission.
+function receiptMismatch(record, expected) {
+  for (const [field, want] of Object.entries(expected)) {
+    const got = record[field] ?? null;
+    const same = field === "name" ? String(got).toLowerCase() === want.toLowerCase() : got === want;
+    if (!same) return `${field} is ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`;
+  }
+  return null;
 }
 
 function readChangedStrategy(fs, workDir, parentCode, logger) {
@@ -98,6 +94,12 @@ function readChangedStrategy(fs, workDir, parentCode, logger) {
     }
   }
   return null;
+}
+
+function writeReadOnly(fs, file, text) {
+  if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
+  fs.writeFileSync(file, text, "utf8");
+  fs.chmodSync(file, 0o444);
 }
 
 function delay(ms) {
@@ -189,7 +191,7 @@ function buildHeadlessPrompt({
     `Do NOT ask the user questions or wait for confirmation — diagnose, improve, validate, spar, and submit autonomously.`,
     ``,
     `[Iteration Context]`,
-    `- Environment: ${envId} (blindMode: competitor source code is hidden and sparring against rivals is disabled by the server; your own previous strategy is placed at ./strategy.js and a read-only copy at ./prev-strategy.js)`,
+    `- Environment: ${envId} (blindMode: competitor source code is hidden and sparring against rivals is disabled by the server; your registered parent strategy is placed at ./strategy.js and a read-only copy at ./prev-strategy.js)`,
     `- Game Variant: ${variant}`,
     `- Parent Strategy ID: ${parentStrategyId}`,
     `- Previous Tournament: "${prevTournamentName}" (${prevTournamentId})`,
@@ -202,7 +204,7 @@ function buildHeadlessPrompt({
     `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays from the official tournament to diagnose rival tactics and your own weaknesses (tip: summarize large replay JSONs with a quick node script instead of printing raw JSON to stdout).`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against built-in benchmarks (omit opponentIds) and against your own previous version by passing baselineCode: fs.readFileSync("prev-strategy.js","utf8") (or selfPlay: true). Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
+    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") in two SEPARATE runs with identical seeds, swapSeats and maxTicks: (a) the built-in benchmark run (omit opponentIds, baselineCode and selfPlay); (b) the parent comparison run with only baselineCode: fs.readFileSync("prev-strategy.js","utf8"). Check report.byOpponent in both before claiming an improvement over your parent. selfPlay: true (a mirror match) is only a symmetry check, never a comparison with your parent. Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
     `6. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
     `   - gameVariant: "${variant}"`,
     `   - name: "${task.strategyName}"`,
@@ -294,10 +296,13 @@ async function executeExperiment(exp, runner) {
   const expRoot = path.join(workspaceRoot, exp.id);
   fs.mkdirSync(expRoot, { recursive: true });
 
-  // Fetch active prompt versions for this isolated env
-  const spec = await apiJson(`${envApi}/games/${exp.gameVariant}/spec`);
-  const initialPromptVersion = spec.activePromptVersion;
-  const iteratePromptVersion = spec.activeIteratePromptVersion;
+  // The server pins guides at creation; experiments created before pinning fall back to the active guide.
+  let guides = exp.promptVersions;
+  if (!guides) {
+    const spec = await apiJson(`${envApi}/games/${exp.gameVariant}/spec`);
+    guides = { initial: spec.activePromptVersion, iterate: spec.activeIteratePromptVersion };
+    logger.error(`[eval-runner] ${exp.id} has no pinned guide revisions; using the active guides for unstarted tasks.`);
+  }
 
   let prevTournament = null;
 
@@ -320,7 +325,6 @@ async function executeExperiment(exp, runner) {
     await pushState();
     if (terminal) break;
 
-    const promptVersion = round === 1 ? initialPromptVersion : iteratePromptVersion;
     const rivalsFromPrev = prevTournament
       ? prevTournament.standings.map((s) => s.strategyId)
       : [];
@@ -345,9 +349,13 @@ async function executeExperiment(exp, runner) {
 
       if (budget.exhausted()) return;
       task.parentStrategyId = parent?.strategyId ?? null;
+      // Competitors, retries and resumes keep the revision assigned before the first launch.
+      const promptVersion = task.promptVersion ??= round === 1 ? guides.initial : guides.iterate;
+      const retrying = Boolean(task.retryPending);
 
       const workDir = path.join(expRoot, `round-${round}`, task.competitorKey);
       fs.mkdirSync(workDir, { recursive: true });
+      const rootPath = path.join(workDir, "strategy.js");
       let parentCode = null;
       if (task.parentStrategyId) {
         try {
@@ -356,24 +364,51 @@ async function executeExperiment(exp, runner) {
           if (id !== task.parentStrategyId || typeof code !== "string" || !code.trim()) {
             throw new Error("Missing or mismatched registered strategy code.");
           }
-          fs.writeFileSync(path.join(workDir, "strategy.js"), code, "utf8");
-          fs.writeFileSync(path.join(workDir, "prev-strategy.js"), code, "utf8");
+          // A pending retry continues from its kept workspace draft.
+          if (!retrying || !fs.existsSync(rootPath)) fs.writeFileSync(rootPath, code, "utf8");
+          writeReadOnly(fs, path.join(workDir, "prev-strategy.js"), code);
           parentCode = code;
         } catch (err) {
           task.status = "failed";
-          task.costUsd = 0;
+          task.costUsd ??= 0;
           task.error = `Cannot seed parent ${task.parentStrategyId}: ${err.message}`;
           task.finishedAt = timestamp();
           await pushState();
           return;
         }
       }
-      const summaryOut = path.join(workDir, "sandbox-summary.json");
       const logOutPath = path.join(workDir, "agent.log");
+      const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
 
-      const beforeList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
+      const beforeList = await apiJson(listPath);
       if (terminal || budget.exhausted()) return;
       const beforeIds = new Set(beforeList.strategies.map((s) => s.id));
+      const expected = {
+        envId: exp.envId,
+        gameVariant: exp.gameVariant,
+        name: task.strategyName,
+        model: task.model,
+        agentHarness: task.cli,
+        promptVersion,
+        parentStrategyId: task.parentStrategyId,
+        iterationRound: round,
+        basedOnTournamentId: prevTournament?.id ?? null
+      };
+      const reconcile = async () => {
+        const { strategies } = await apiJson(listPath);
+        const named = strategies.filter((s) =>
+          !beforeIds.has(s.id) && !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()
+        );
+        const verified = named.filter((s) => !receiptMismatch(s, expected));
+        if (verified.length > 1) {
+          return { ambiguous: `Ambiguous submissions for ${task.strategyName}: ${verified.map((s) => s.id).join(", ")}.` };
+        }
+        if (verified.length) return { receipt: verified[0] };
+        // Ignore a mislabeled record; the workspace fallback can still register correct metadata.
+        const rejected = named.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
+        if (rejected.length) logger.error(`[eval-runner] Ignoring mismatched submissions: ${rejected.join("; ")}`);
+        return { rejected };
+      };
 
       const promptText = buildHeadlessPrompt({
         serverUrl,
@@ -387,30 +422,46 @@ async function executeExperiment(exp, runner) {
         prevTournamentName: prevTournament?.name || "",
         rivals: rivalsFromPrev
       });
+      const retryPrompt = `Your previous attempt was interrupted by a transient upstream API/streaming error before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, complete remaining validation/sparring, and submit your final strategy now.\n\n${promptText}`;
 
       task.status = "coding";
       await pushState();
       if (terminal) {
-        task.costUsd = 0;
+        task.costUsd ??= 0;
         return;
       }
-      // A peer may have settled a bill while the state acknowledgement was in flight.
-      if (budget.exhausted()) {
-        task.status = "queued";
-        await pushState();
-        return;
-      }
-      task.startedAt = timestamp();
-      const t0 = now();
-      const billing = budget.startTask();
-      let runResult = null;
-      let mergedSummary = null;
-      try {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          const attemptPrompt =
-            attempt === 0
-              ? promptText
-              : `Your previous attempt was interrupted by a transient upstream API/streaming error. Inspect any existing ./strategy.js in this workspace, complete remaining validation/sparring, and submit your final strategy now.\n\n${promptText}`;
+
+      const costs = retrying ? [task.costUsd] : [];
+      let usage = retrying
+        ? { usage: Object.fromEntries(USAGE_FIELDS.map((k) => [k, task[k] ?? 0])), effortsObserved: task.effortsObserved }
+        : null;
+      const priorSec = retrying ? task.durationSec ?? 0 : 0;
+      let t0 = null;
+      let last = null;
+      let found = {};
+      while (true) {
+        if (terminal) return;
+        // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
+        if (budget.exhausted()) {
+          task.status = "queued";
+          if (task.attempts) {
+            task.retryPending = true;
+            task.summary = `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
+          }
+          await pushState();
+          return;
+        }
+        const attempt = (task.attempts ?? 0) + 1;
+        task.attempts = attempt;
+        if (task.retryPending) task.summary = "";
+        delete task.retryPending;
+        task.startedAt ??= timestamp();
+        t0 ??= now();
+        const billing = budget.startTask();
+        const summaryOut = path.join(workDir, `sandbox-summary-${attempt}.json`);
+        let runResult = null;
+        let thrown = null;
+        try {
           runResult = await sandboxMod.runSandbox({
             onInferenceCost: billing.onInferenceCost,
             cli: task.cli,
@@ -425,71 +476,64 @@ async function executeExperiment(exp, runner) {
             timeoutSec: exp.timeoutSec,
             captureOutput: true,
             quiet: true,
-            prompt: attemptPrompt
+            prompt: attempt === 1 ? promptText : retryPrompt
           });
-          if (runResult && (runResult.stdout || runResult.stderr)) {
-            const entry = `=== attempt=${attempt + 1} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
-            if (attempt === 0) fs.writeFileSync(logOutPath, entry, "utf8");
-            else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
-          }
-          mergedSummary = mergeSandboxSummaries(mergedSummary, runResult);
-          if (attempt === 0 && !terminal && !budget.exhausted() && isTransientSandboxCrash(runResult)) {
-            logger.error(
-              `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
-            );
-            await sleep(5000);
-            if (!terminal && !budget.exhausted()) continue;
-          }
-          break;
-        }
-      } catch (err) {
-        task.error = err instanceof Error ? err.message : String(err);
-        logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, task.error);
-      }
-
-      task.durationSec = Math.round((now() - t0) / 1000);
-      task.finishedAt = timestamp();
-
-      // Read telemetry summary directly from runSandbox result (with summaryOut file fallback)
-      let sum = mergedSummary;
-      if (!sum && fs.existsSync(summaryOut)) {
-        try {
-          sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));
         } catch (err) {
-          logger.error(`[eval-runner] Cannot read summary for ${task.strategyName}:`, err.message);
+          thrown = err instanceof Error ? err.message : String(err);
+          logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
         }
+        if (runResult && (runResult.stdout || runResult.stderr)) {
+          const entry = `=== attempt=${attempt} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
+          if (attempt === 1) fs.writeFileSync(logOutPath, entry, "utf8");
+          else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
+        }
+
+        let sum = runResult;
+        if (!sum && fs.existsSync(summaryOut)) {
+          try {
+            sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));
+          } catch (err) {
+            logger.error(`[eval-runner] Cannot read summary for ${task.strategyName}:`, err.message);
+          }
+        }
+        // Settle this attempt exactly once before any retry admission decision.
+        costs.push(billing.finish(sum));
+        task.costUsd = sumCosts(costs);
+        usage = mergeUsage(usage, sum);
+        if (usage) {
+          for (const k of USAGE_FIELDS) task[k] = usage.usage?.[k] ?? null;
+          task.cacheHitRate = usage.usage?.cacheHitRate ?? null;
+          task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
+        }
+        task.durationSec = priorSec + Math.round((now() - t0) / 1000);
+        last = { runResult, thrown };
+
+        // Report metering even if the user cancelled while the sandbox was running.
+        await pushState();
+        if (terminal) return;
+        found = await reconcile();
+        if (terminal) return;
+        if (found.receipt || found.ambiguous || attempt > 1 || thrown || !isTransientSandboxCrash(runResult)) break;
+        logger.error(
+          `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
+        );
+        if (!budget.exhausted()) await sleep(5000);
       }
-      task.costUsd = billing.finish(sum);
-      let cacheReadTokens = null;
-      let reasoningTokens = null;
-      if (sum) {
-        task.inputTokens = sum.usage?.inputTokens ?? null;
-        task.outputTokens = sum.usage?.outputTokens ?? null;
-        cacheReadTokens = sum.usage?.cacheReadTokens ?? null;
-        reasoningTokens = sum.usage?.reasoningTokens ?? null;
-        task.cacheHitRate = sum.usage?.cacheHitRate ?? null;
-        task.effortsObserved = Array.isArray(sum.effortsObserved) ? sum.effortsObserved : [];
-      }
 
-      // Report metering even if the user cancelled while the sandbox was running.
-      await pushState();
-      if (terminal) return;
-
-      // Strictly match newly submitted strategy by exact assigned strategyName to avoid cross-competitor races!
-      const afterList = await apiJson(`${envApi}/games/${exp.gameVariant}/strategies`);
-      if (terminal) return;
-      const newlySubmitted = afterList.strategies.find(
-        (s) => !beforeIds.has(s.id) && s.name.toLowerCase() === task.strategyName.toLowerCase()
-      );
-
-      let finalStrategyId = newlySubmitted?.id || null;
-      const agentCrashed = Boolean(runResult && typeof runResult.exitCode === "number" && runResult.exitCode !== 0 && !runResult.timedOut);
-      if (!finalStrategyId && agentCrashed) {
-        const stderrHint = (runResult?.stderr || "").trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
+      task.finishedAt = timestamp();
+      const { runResult, thrown } = last;
+      let receipt = found.receipt ?? null;
+      if (found.ambiguous) {
+        task.error = found.ambiguous;
+      } else if (!receipt && thrown) {
+        // Never publish a draft left behind by a failed process.
+        task.error = `Sandbox error: ${thrown}`;
+      } else if (!receipt && runResult && typeof runResult.exitCode === "number" && runResult.exitCode !== 0 && !runResult.timedOut) {
+        const stderrHint = (runResult.stderr || "").trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
         task.error = stderrHint
           ? `Agent crashed (exit=${runResult.exitCode}): ${stderrHint.slice(0, 220)}`
           : `Agent crashed with exit code ${runResult.exitCode} without submitting a strategy.`;
-      } else if (!finalStrategyId) {
+      } else if (!receipt) {
         try {
           const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
           if (localCode) {
@@ -510,8 +554,11 @@ async function executeExperiment(exp, runner) {
                 code: localCode
               })
             });
-            finalStrategyId = sub.strategy?.id || null;
-          } else if (parentCode && !task.error) {
+            // A duplicate of the same code can resolve to the mislabeled record.
+            const mismatch = sub.strategy ? receiptMismatch(sub.strategy, expected) : "no receipt";
+            if (mismatch) task.error = `Fallback receipt ${sub.strategy?.id ?? ""} rejected: ${mismatch}.`;
+            else receipt = sub.strategy;
+          } else if (parentCode) {
             task.error = runResult?.timedOut
               ? `Timed out after ${exp.timeoutSec}s without modifying strategy.js.`
               : "Agent exited without modifying parent strategy.js.";
@@ -522,13 +569,13 @@ async function executeExperiment(exp, runner) {
       }
 
       if (terminal) return;
-      if (finalStrategyId) {
-        task.strategyId = finalStrategyId;
+      if (receipt) {
+        task.strategyId = receipt.id;
         task.status = "submitted";
         task.error = null;
-        task.summary = `Submitted ${task.strategyName} (${finalStrategyId})${runResult?.timedOut ? " [after timeout fallback]" : ""}`;
+        task.summary = `Submitted ${task.strategyName} (${receipt.id})${runResult?.timedOut ? " [after timeout fallback]" : ""}`;
         // Attach telemetry to the strategy record
-        await apiJson(`/api/eval/runner/strategies/${finalStrategyId}/telemetry`, {
+        await apiJson(`/api/eval/runner/strategies/${receipt.id}/telemetry`, {
           method: "POST",
           replayable: true,
           body: JSON.stringify({
@@ -536,18 +583,20 @@ async function executeExperiment(exp, runner) {
               costUsd: task.costUsd,
               inputTokens: task.inputTokens,
               outputTokens: task.outputTokens,
-              cacheReadTokens,
-              reasoningTokens,
+              cacheReadTokens: task.cacheReadTokens ?? null,
+              reasoningTokens: task.reasoningTokens ?? null,
               cacheHitRate: task.cacheHitRate,
               reasoningEffort: task.reasoningEffort,
               effortsObserved: task.effortsObserved,
               buildDurationSec: task.durationSec
             }
           })
-        }).catch((err) => logger.error(`[eval-runner] Telemetry failed for ${finalStrategyId}:`, err.message));
+        }).catch((err) => logger.error(`[eval-runner] Telemetry failed for ${receipt.id}:`, err.message));
       } else {
         task.status = "failed";
-        if (!task.error) task.error = "Agent exited without submitting a valid strategy.";
+        task.error ||= found.rejected?.length
+          ? `Rejected mismatched submissions: ${found.rejected.join("; ")}`
+          : "Agent exited without submitting a valid strategy.";
       }
 
       await pushState();
@@ -595,10 +644,12 @@ async function executeExperiment(exp, runner) {
     await pushState();
     if (terminal) break;
 
-    const tourRes = await apiJson(`${envApi}/tournaments`, {
+    // The claim-scoped route admits only this experiment's submissions, so agents cannot use it.
+    const tourRes = await apiJson(`/api/eval/runner/${exp.id}/tournaments`, {
       method: "POST",
       keyed: true,
       body: JSON.stringify({
+        runnerId: runner.runnerId,
         name: roundObj.tournamentName,
         strategyIds: roundStrategyIds,
         mode: "1v1",
