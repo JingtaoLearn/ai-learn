@@ -79,6 +79,35 @@ export function lookupModelPricing(pricingMap, ...candidates) {
   return null;
 }
 
+export const FALLBACK_CONTEXT_WINDOW = 1_000_000;
+export const FALLBACK_MAX_TOKENS = 65_536;
+
+/**
+ * Per-model context and output limits for the sandbox CLI, from the advertised /model/info values.
+ * `fallback` lists the limits that were not advertised and use a default instead.
+ */
+export function resolveModelLimits(pricingMap, modelIds) {
+  const limits = {};
+  for (const id of new Set(modelIds)) {
+    if (!id || id === '*') continue;
+    const info = lookupModelPricing(pricingMap, id);
+    const fallback = [];
+    let contextWindow = info?.maxInputTokens;
+    if (!(contextWindow > 0)) {
+      contextWindow = FALLBACK_CONTEXT_WINDOW;
+      fallback.push('contextWindow');
+    }
+    let maxTokens = info?.maxOutputTokens;
+    if (!(maxTokens > 0)) {
+      // A guessed output budget must never exceed the advertised context.
+      maxTokens = Math.min(FALLBACK_MAX_TOKENS, contextWindow);
+      fallback.push('maxTokens');
+    }
+    limits[id] = { contextWindow, maxTokens, fallback };
+  }
+  return limits;
+}
+
 /**
  * Compute USD breakdown for a normalized token usage record.
  */
