@@ -797,20 +797,18 @@ export async function startLlmProxy({
               'content-type': 'text/event-stream; charset=utf-8',
               'cache-control': 'no-cache',
             });
-            const keepalive = createSseKeepalive(res, sseKeepaliveMs);
-            res.once('close', keepalive.stop);
-
+            // Do NOT emit `: keepalive` SSE comment lines on the Gemini native bridge:
+            // Antigravity's Go `iterateResponseStream` parser rejects non-`data:` lines with
+            // `invalid stream chunk: : keepalive`, and Go's net/http has no 300s undici bodyTimeout.
             upstreamRes.on('data', (chunk) => {
               if (res.destroyed) return;
               const translated = translator.push(chunk);
               if (translated && !res.writableEnded) {
                 res.write(translated);
-                keepalive.touch(translated);
               }
             });
 
             upstreamRes.on('end', () => {
-              keepalive.stop();
               if (!res.destroyed) {
                 const tail = translator.finish();
                 if (tail) res.write(tail);
@@ -818,8 +816,6 @@ export async function startLlmProxy({
               }
               resolve();
             });
-            upstreamRes.once('error', keepalive.stop);
-            upstreamRes.once('close', keepalive.stop);
           } else {
             const chunks = [];
             upstreamRes.on('data', (chunk) => chunks.push(chunk));

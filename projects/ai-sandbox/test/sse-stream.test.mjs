@@ -202,3 +202,35 @@ test('rewritten SSE error responses strip upstream content-length instead of tru
   assert.ok(text.includes('upstream_stream_read_error (server_error): messages_translation_error: retry'));
   assert.ok(text.endsWith('\n\n'), `expected complete SSE event ending with blank line, got: ${JSON.stringify(text)}`);
 });
+
+test('Gemini native bridge streams never emit : keepalive comments (Antigravity iterateResponseStream compatibility)', async (t) => {
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+    res.flushHeaders?.();
+    setTimeout(() => {
+      res.write('data: {"choices":[{"delta":{"content":"OK"},"finish_reason":"stop"}]}\n\n');
+      res.write('data: [DONE]\n\n');
+      res.end();
+    }, 90);
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => upstream.close(r)));
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: `http://127.0.0.1:${upstream.address().port}`,
+    litellmApiKey: 'fake',
+    allowedModels: ['gemini-4-neon'],
+    cli: 'antigravity',
+    sseKeepaliveMs: 20,
+    pricingMap: new Map(),
+  });
+  t.after(() => proxy.close());
+  const res = await fetch(`${proxy.listenUrl}/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse`, {
+    method: 'POST',
+    headers: { 'x-goog-api-key': proxy.sessionToken, 'content-type': 'application/json' },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hi' }] }] }),
+  });
+  assert.equal(res.status, 200);
+  const text = await res.text();
+  assert.ok(!text.includes(': keepalive'), `unexpected keepalive comment in Gemini SSE stream: ${text}`);
+  assert.ok(text.includes('"text":"OK"'));
+});
