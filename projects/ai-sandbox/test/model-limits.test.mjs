@@ -75,3 +75,25 @@ test('Pi receives advertised model limits and a fallback is surfaced only for mi
     { small: [131_072, 8_192], 'ctx-only': [32_768, 32_768], missing: [1_000_000, 65_536] }
   );
 });
+
+test('advertised limits are preserved even when LiteLLM omits per-token pricing or uses max_tokens', async (t) => {
+  const upstream = http.createServer((req, res) => {
+    assert.equal(req.url, '/model/info');
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      data: [
+        { model_name: 'unpriced-preview', model_info: { max_input_tokens: 512_000, max_tokens: 32_768 } },
+      ],
+    }));
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => upstream.close(r)));
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: `http://127.0.0.1:${upstream.address().port}`,
+    litellmApiKey: 'fake',
+    allowedModels: ['unpriced-preview'],
+  });
+  t.after(() => proxy.close());
+  const limits = resolveModelLimits(proxy.pricingMap, ['unpriced-preview']);
+  assert.deepEqual(limits['unpriced-preview'], { contextWindow: 512_000, maxTokens: 32_768, fallback: [] });
+});

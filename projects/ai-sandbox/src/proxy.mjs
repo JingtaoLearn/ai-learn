@@ -1010,9 +1010,16 @@ export async function startLlmProxy({
           }
 
           // Unpiping a closed response pauses the readable, even with the usage tap attached.
+          const isSseResponse =
+            isStreamRequest &&
+            String(upstreamRes.headers['content-type'] || '')
+              .toLowerCase()
+              .includes('text/event-stream');
           if (res.destroyed) {
             upstreamRes.resume();
-          } else if (isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream')) {
+          } else if (isSseResponse) {
+            // Rewritten error events and SSE keepalive comments change byte length; force chunked transfer.
+            delete resHeaders['content-length'];
             res.writeHead(status, resHeaders);
             const keepalive = createSseKeepalive(res, sseKeepaliveMs);
             const normalizer = createSseEventNormalizer();
@@ -1029,7 +1036,15 @@ export async function startLlmProxy({
               if (!res.destroyed && !res.writableEnded) res.end(normalizer.flush());
               resolve();
             });
-            upstreamRes.once('error', keepalive.stop);
+            upstreamRes.once('error', () => {
+              keepalive.stop();
+              metrics.upstreamErrors += 1;
+              if (!res.destroyed && !res.writableEnded) {
+                const tail = normalizer.flush();
+                res.end(tail.length > 0 ? tail : undefined);
+              }
+              resolve();
+            });
             upstreamRes.once('close', keepalive.stop);
             res.once('close', () => {
               keepalive.stop();
@@ -1043,15 +1058,14 @@ export async function startLlmProxy({
             });
           }
 
-          if (!(isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream'))) {
+          if (!isSseResponse) {
             upstreamRes.on('end', resolve);
+            upstreamRes.on('error', () => {
+              metrics.upstreamErrors += 1;
+              if (!res.writableEnded) res.end();
+              resolve();
+            });
           }
-
-          upstreamRes.on('error', () => {
-            metrics.upstreamErrors += 1;
-            if (!res.writableEnded) res.end();
-            resolve();
-          });
         }
       );
 

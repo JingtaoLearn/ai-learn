@@ -714,7 +714,7 @@ export const SubmitTab: React.FC<Props> = ({
                 </button>
               </div>
               <p className="muted" style={{ marginTop: 0 }}>
-                {analysis.scope.eligibleMatches} rated matches
+                {analysis.scope.eligibleMatches ?? analysis.scope.matchesAnalyzed} rated matches
                 {analysis.scope.truncated
                   ? `; replay diagnostics cover the newest ${analysis.scope.matchesAnalyzed}`
                   : ""}

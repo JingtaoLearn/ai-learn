@@ -98,10 +98,20 @@ function readChangedStrategy(fs, workDir, parentCode, logger) {
   return null;
 }
 
-function writeReadOnly(fs, file, text) {
-  if (fs.existsSync(file)) fs.chmodSync(file, 0o644);
+function writeSafeFile(fs, file, text, mode) {
+  // Never follow a symlink planted by a container agent in a reused workspace.
+  try {
+    fs.lstatSync(file);
+    fs.rmSync(file, { recursive: true, force: true });
+  } catch {
+    // does not exist yet
+  }
   fs.writeFileSync(file, text, "utf8");
-  fs.chmodSync(file, 0o444);
+  if (mode !== undefined) fs.chmodSync(file, mode);
+}
+
+function writeReadOnly(fs, file, text) {
+  writeSafeFile(fs, file, text, 0o444);
 }
 
 function delay(ms) {
@@ -367,10 +377,11 @@ async function executeExperiment(exp, runner) {
             throw new Error("Missing or mismatched registered strategy code.");
           }
           // A pending retry continues from its kept workspace draft.
-          if (!retrying || !fs.existsSync(rootPath)) fs.writeFileSync(rootPath, code, "utf8");
+          if (!retrying || !fs.existsSync(rootPath)) writeSafeFile(fs, rootPath, code);
           writeReadOnly(fs, path.join(workDir, "prev-strategy.js"), code);
           parentCode = code;
         } catch (err) {
+          delete task.retryPending;
           task.status = "failed";
           task.costUsd ??= 0;
           task.error = `Cannot seed parent ${task.parentStrategyId}: ${err.message}`;
@@ -433,14 +444,23 @@ async function executeExperiment(exp, runner) {
 
       const costs = retrying ? [task.costUsd] : [];
       let usage = retrying
-        ? { usage: Object.fromEntries(USAGE_FIELDS.map((k) => [k, task[k] ?? 0])), effortsObserved: task.effortsObserved }
+        ? {
+            usage: {
+              ...Object.fromEntries(USAGE_FIELDS.map((k) => [k, task[k] ?? 0])),
+              cacheHitRate: task.cacheHitRate ?? null
+            },
+            effortsObserved: task.effortsObserved
+          }
         : null;
       const priorSec = retrying ? task.durationSec ?? 0 : 0;
       let t0 = null;
       let last = null;
       let found = {};
       while (true) {
-        if (terminal) return;
+        if (terminal) {
+          if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
+          return;
+        }
         const pauseForBudget = async () => {
           task.status = "queued";
           if (task.attempts) {
@@ -448,6 +468,7 @@ async function executeExperiment(exp, runner) {
             task.summary = `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
           }
           await pushState();
+          if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
         };
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
         if (budget.exhausted()) return pauseForBudget();
@@ -699,7 +720,11 @@ async function executeExperiment(exp, runner) {
         round.finishedAt = timestamp();
       }
       for (const task of round.tasks) {
-        if (task.status === "queued" || task.status === "coding") task.status = "cancelled";
+        if (task.status === "queued" || task.status === "coding") {
+          task.status = "cancelled";
+          delete task.retryPending;
+          if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
+        }
       }
     }
     await postState();

@@ -27,6 +27,10 @@ function readThreadCpuUs(): number | null {
  * Returns `cpuScale` such that `normalizedMs = rawThreadCpuMs * cpuScale`.
  * Faster CPUs get `cpuScale > 1` (not rewarded with extra ticks); slower CPUs get `cpuScale < 1`.
  */
+export function setCpuNormalizationScaleForTest(scale: number | null): void {
+  cachedCpuScale = scale;
+}
+
 export function getCpuNormalizationScale(): number {
   if (cachedCpuScale !== null) return cachedCpuScale;
   const t0Us = readThreadCpuUs();

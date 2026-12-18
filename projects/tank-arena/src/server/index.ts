@@ -1204,6 +1204,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     evalRunnerState = {
       runnerId: (req.body?.runnerId || "ailearn-eval-runner").trim(),
       hostname: (req.body?.hostname || "ailearn").trim(),
@@ -1223,6 +1224,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS);
     return { ok: true, recovered };
   });
@@ -1248,6 +1250,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { experiment?: EvalExperimentRecord };
   }>("/api/eval/runner/:id/state", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const existing = db.getEvalExperiment(req.params.id);
     if (!existing) return reply.code(404).send({ error: "Experiment not found." });
     if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
@@ -1292,6 +1295,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { telemetry?: StrategyTelemetry };
   }>("/api/eval/runner/strategies/:id/telemetry", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     if (!req.body?.telemetry) return reply.code(400).send({ error: "Missing telemetry payload." });
     const updated = db.updateStrategyTelemetry(req.params.id, req.body.telemetry);
     if (!updated) return reply.code(404).send({ error: "Strategy not found." });
@@ -1444,6 +1448,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const worker = coordinator.recordHeartbeat({
       workerId: req.body?.workerId || "feng-learn",
       hostname: req.body?.hostname || "feng-learn",
@@ -1459,6 +1464,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{ Body: { workerId?: string } }>("/api/compute/claim", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const workerId = (req.body?.workerId || "feng-learn").trim();
     return coordinator.claimRemoteJob(workerId);
   });
@@ -1474,6 +1480,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/compute/jobs/:id/match", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     if (typeof req.body?.planIndex !== "number" || !req.body?.replay) {
       return reply.code(400).send({ error: "Fields planIndex and replay are required." });
     }
@@ -1493,6 +1500,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { workerId?: string; errorMessage?: string };
   }>("/api/compute/jobs/:id/complete", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.trim() : "";
     if (!workerId) return reply.code(400).send({ error: "workerId is required to complete a job." });
     const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage, workerId);

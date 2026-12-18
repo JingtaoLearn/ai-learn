@@ -42,9 +42,9 @@ function buildIsolatedRealm() {
 
 const initScript = new vm.Script("__invokeInit(__argJson)", { filename: "worker-init.js" });
 const decideScript = new vm.Script("__invokeDecide(__argJson)", { filename: "worker-tick.js" });
-const resetScript = new vm.Script("__resetMem()", { filename: "worker-reset.js" });
 
 let ctx;
+let strategyScript;
 let hasInit = false;
 
 try {
@@ -87,8 +87,8 @@ try {
       })();
       JSON.stringify({ hasDecide: typeof __decideFn === "function", hasInit: typeof __initFn === "function" });
     \`;
-  const script = new vm.Script(wrapper, { filename: "strategy.js" });
-  const rawLoaded = script.runInContext(ctx, { timeout: initTimeoutMs });
+  strategyScript = new vm.Script(wrapper, { filename: "strategy.js" });
+  const rawLoaded = strategyScript.runInContext(ctx, { timeout: initTimeoutMs });
   const loaded = typeof rawLoaded === "string" ? JSON.parse(rawLoaded) : null;
   if (!loaded || !loaded.hasDecide) {
     parentPort.postMessage({
@@ -116,7 +116,9 @@ parentPort.on("message", (msg) => {
 
   if (msg.type === "reset") {
     try {
-      resetScript.runInContext(ctx, { timeout: 25 });
+      // Rebuild a fresh vm.Context per match/seat just like GenericMatchDriver so module-level state never leaks across seats.
+      ctx = buildIsolatedRealm();
+      strategyScript.runInContext(ctx, { timeout: initTimeoutMs });
       if (hasInit) {
         ctx.__argJson = JSON.stringify(msg.meta || {});
         initScript.runInContext(ctx, { timeout: initTimeoutMs });

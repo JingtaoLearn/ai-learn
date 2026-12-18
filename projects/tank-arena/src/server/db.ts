@@ -991,12 +991,21 @@ export class ArenaDatabase {
   }
 
   /** Summaries only (no replay JSON), newest first, so analysis can total every match cheaply. */
-  listMatchSummariesForStrategy(strategyId: string, tournamentId?: string, envId?: string): MatchSummary[] {
+  listMatchSummariesForStrategy(
+    strategyId: string,
+    tournamentId?: string,
+    envId?: string,
+    gameVariant?: GameVariant
+  ): MatchSummary[] {
     const where: string[] = ["participants_json LIKE ?"];
     const params: string[] = [`%"strategyId":"${strategyId}"%`];
     if (envId) {
       where.push("env_id = ?");
       params.push(normalizeEnvId(envId));
+    }
+    if (gameVariant) {
+      where.push("game_variant = ?");
+      params.push(gameVariant);
     }
     if (tournamentId) {
       where.push("tournament_id = ?");

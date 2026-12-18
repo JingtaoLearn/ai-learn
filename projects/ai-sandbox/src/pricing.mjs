@@ -22,20 +22,26 @@ export function parseLiteLLMModelInfo(payload) {
 
     const inputCostPerToken = toFiniteNumber(info.input_cost_per_token);
     const outputCostPerToken = toFiniteNumber(info.output_cost_per_token);
-    if (inputCostPerToken === null || outputCostPerToken === null) continue;
+    const hasPrice = inputCostPerToken !== null && outputCostPerToken !== null;
+    const maxInputTokens = toFiniteNumber(info.max_input_tokens);
+    const maxOutputTokens = toFiniteNumber(info.max_output_tokens) ?? toFiniteNumber(info.max_tokens);
+    if (!hasPrice && !(maxInputTokens > 0) && !(maxOutputTokens > 0)) continue;
 
-    const cacheReadCostPerToken =
-      toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken;
-    const cacheWriteCostPerToken =
-      toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken;
+    const prev = table.get(name);
+    const cacheReadCostPerToken = hasPrice
+      ? toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken
+      : prev?.cacheReadCostPerToken ?? null;
+    const cacheWriteCostPerToken = hasPrice
+      ? toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken
+      : prev?.cacheWriteCostPerToken ?? null;
 
     table.set(name, {
-      inputCostPerToken,
-      outputCostPerToken,
+      inputCostPerToken: hasPrice ? inputCostPerToken : prev?.inputCostPerToken ?? null,
+      outputCostPerToken: hasPrice ? outputCostPerToken : prev?.outputCostPerToken ?? null,
       cacheReadCostPerToken,
       cacheWriteCostPerToken,
-      maxInputTokens: toFiniteNumber(info.max_input_tokens),
-      maxOutputTokens: toFiniteNumber(info.max_output_tokens),
+      maxInputTokens: maxInputTokens > 0 ? maxInputTokens : prev?.maxInputTokens ?? null,
+      maxOutputTokens: maxOutputTokens > 0 ? maxOutputTokens : prev?.maxOutputTokens ?? null,
     });
   }
 
@@ -112,7 +118,7 @@ export function resolveModelLimits(pricingMap, modelIds) {
  * Compute USD breakdown for a normalized token usage record.
  */
 export function calculateTokenCost(usage, pricing) {
-  if (!usage || !pricing) {
+  if (!usage || !pricing || pricing.inputCostPerToken === null || pricing.outputCostPerToken === null) {
     return {
       inputUsd: 0,
       cacheReadUsd: 0,

@@ -2,7 +2,7 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildDefaultPromptContent } from "../src/builtins/prompts.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../src/engine/index.js";
-import { CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG } from "../src/sandbox/genericDriver.js";
+import { CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG, setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
 import { MAX_STRATEGY_BYTES, validateStrategyCode } from "../src/sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
@@ -37,6 +37,7 @@ it("does not silently convert a Classic action into a stationary squad", async (
 
 it("counts only coasting ticks, not the ticks where delayed decisions execute", () => {
   let cpu = 0;
+  setCpuNormalizationScaleForTest(1);
   const clock = vi.spyOn(process, "threadCpuUsage").mockImplementation(() => ({ user: cpu += 12_000, system: 0 }));
   try {
     const bots = ["a", "b"].map(id => ({
@@ -47,7 +48,23 @@ it("counts only coasting ticks, not the ticks where delayed decisions execute", 
     expect(replay.participants[0].stalledTicks).toBe(2);
   } finally {
     clock.mockRestore();
+    setCpuNormalizationScaleForTest(null);
   }
+});
+
+it("isolates module-level state across seats and teams during multi-seat validation", async () => {
+  // Legitimate strategy caching team tank IDs at module top-level (works in matches where each game gets a fresh Realm)
+  const moduleScopedSquad = `
+    let cachedIds = null;
+    function decideSquad(state) {
+      if (!cachedIds) cachedIds = state.allies.map(a => a.id);
+      const out = {};
+      for (const id of cachedIds) out[id] = { drive: 0.4, turn: 0.1, turretTurn: 0, fire: false };
+      return out;
+    }
+  `;
+  const report = await validateTacticalStrategyCode(moduleScopedSquad);
+  expect(report.valid, JSON.stringify(report.stages)).toBe(true);
 });
 
 it("plays the late phase in a default benchmark and distinguishes zone exits from self kills", async () => {

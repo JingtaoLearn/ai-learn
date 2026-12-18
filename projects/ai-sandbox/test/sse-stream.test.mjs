@@ -171,3 +171,34 @@ for (const [name, parts] of [
     assert.equal(text.split(': keepalive\n\n').join(''), parts.join('') + USAGE);
   });
 }
+
+test('rewritten SSE error responses strip upstream content-length instead of truncating JSON', async (t) => {
+  const payload = Buffer.from(
+    'event: error\ndata: {"error":{"message":"messages_translation_error: retry"}}\n\n',
+    'utf8'
+  );
+  const upstream = http.createServer((_req, res) => {
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'content-length': String(payload.length),
+    });
+    res.end(payload);
+  });
+  await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => upstream.close(r)));
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: `http://127.0.0.1:${upstream.address().port}`,
+    litellmApiKey: 'fake',
+    allowedModels: ['m'],
+    pricingMap: new Map(),
+  });
+  t.after(() => proxy.close());
+  const res = await fetch(`${proxy.listenUrl}/v1/responses`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${proxy.sessionToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', stream: true }),
+  });
+  const text = await res.text();
+  assert.ok(text.includes('upstream_stream_read_error (server_error): messages_translation_error: retry'));
+  assert.ok(text.endsWith('\n\n'), `expected complete SSE event ending with blank line, got: ${JSON.stringify(text)}`);
+});

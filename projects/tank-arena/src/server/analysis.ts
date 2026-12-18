@@ -56,7 +56,7 @@ export function buildStrategyAnalysis(
   tournamentId?: string
 ): StrategyAnalysisReport {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const inScope = db.listMatchSummariesForStrategy(strategy.id, tournamentId, envId);
+  const inScope = db.listMatchSummariesForStrategy(strategy.id, tournamentId, envId, strategy.gameVariant);
   const eligible = inScope.filter(isRatedMatch);
   const allStrategies = db.listStrategies({ envId, gameVariant: strategy.gameVariant });
   const stratMap = new Map<string, StrategyRecord>();

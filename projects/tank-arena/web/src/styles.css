@@ -400,9 +400,9 @@ textarea.code-editor {
 
 .metrics-strip {
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 8px;
-  margin-top: 12px;
+  margin-top: 10px;
 }
 
 .metric-box {
@@ -1591,6 +1591,7 @@ tr:last-child td {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+.muted,
 .hub-shell .muted {
   color: var(--ink-muted);
   font-size: 13.5px;
