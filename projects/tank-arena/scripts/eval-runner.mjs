@@ -176,7 +176,7 @@ function buildHeadlessPrompt({
       `1. Read the assigned rules and contract first: curl -fsS '${guideUrl}'`,
       `2. Write your ${isTactical ? "decideSquad" : "decide"} strategy into ./strategy.js inside your current workspace.`,
       `3. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against built-ins only. Compare both seats and keep time for submission.`,
+      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against the built-ins and against differently styled rivals you write yourself, passed as baselineCode (never rival strategy IDs). The built-ins are only a floor: you are ranked against the other agents' strategies. Compare both seats and keep time for submission.`,
       `5. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
       `   - gameVariant: "${variant}"`,
       `   - name: "${task.strategyName}"`,

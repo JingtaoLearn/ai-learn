@@ -16,25 +16,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261218-120000";
+export const DEFAULT_PROMPT_VERSION = "20261218-230000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "State the safe-zone schedule and real fault rules (thinking unit, hard cap, init, consecutive faults); spar against built-ins with no other selectors.";
+  "State the goal (rating against other agents, draws half) and that built-ins are only a floor; spar against self-written rivals and fresh seeds.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261218-120001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261218-230001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "Separate benchmark and parent sparring runs (mirror is a symmetry check), state where source is visible, drop placeholder submission values.";
+  "State the goal (beat the field, not just the parent), allow black-box sparring against the public scope's rivals, use fresh seeds.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261218-120002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261218-230002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "Document symmetric smoke sight and visibleSmokes, the safe-zone schedule and real fault rules; spar against built-ins with no other selectors.";
+  "State the goal and that built-ins are only a floor; clarify spotting range, smoke vs shells, turning while resupplying and the security scan.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261218-120003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261218-230003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Separate benchmark and parent sparring runs (mirror is a symmetry check), document symmetric smoke, drop placeholder submission values.";
+  "State the goal (beat the field, not just the parent), allow black-box sparring against the public scope's rivals, clarify spotting and smoke.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -85,14 +85,14 @@ function tacticalGame(): string {
 - Safe zone: a match lasts up to ${r.maxTicks} ticks. From tick ${r.shrinkStartTick} (\`rules.shrinkStartTick\`), \`state.map.safeZone\` shrinks linearly to a centered 240 x 180 rectangle at tick ${r.maxTicks}. Each tank loses 1 HP per 30 consecutive ticks with its center outside. Re-entry resets the counter.
 - Implement \`function decideSquad(state, memory)\` returning \`{ [ally.id]: { drive, turn, turretTurn, fire } }\`. Use actual IDs (team 0: 0,1; team 1: 2,3), not array indices. Missing actions idle. Check \`alive\` on both allies.
 - Hull turn rate is \`turnSpeed * (1 - 0.25 * abs(drive))\`. The turret inherits hull rotation plus \`turretTurn * turretSpeed * dt\`. Movement follows the new hull angle. Firing uses the new turret angle after collisions and requires a clear muzzle, ammo, cooldown ready and a free shell slot.
-- Ammo and active shell limits are per tank. Any of the four depots works regardless of team. Keep the center inside with \`abs(drive) < 0.05\` and \`fire: false\` for 30 ticks per shell. Leaving, moving, attempting to fire or a damaging ram resets progress.
+- Ammo and active shell limits are per tank. Any of the four depots works regardless of team. Keep the center inside with \`abs(drive) < 0.05\` and \`fire: false\` for 30 ticks per shell; turning the hull and turret is allowed. Leaving, moving, attempting to fire or a damaging ram resets progress.
 - Shell damage by incoming direction relative to hull: front (<=50 degrees) 1, side (>50 and <130) 2, rear (>=130) 3. A bounced shell adds 1 once. Friendly fire applies; only the owner has initial grace. Rams at or above \`ramMinClosingSpeed\` damage both tanks (front 1, otherwise 2), even allies, with a per-pair cooldown.
 
 Live state (shared by both allies):
 - \`team\`, \`allies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, alive, ammo, maxAmmo, activeShells, maxShells, cooldown, reloadingProgress, inBush, concealmentBroken }\`.
 - \`map { width, height, cols, rows, cellSize, safeZone: { minX, minY, maxX, maxY }, exploredCells, discoveredWalls, discoveredBushes, discoveredDepots }\`: a point-symmetric 12 x 8 maze (1080 x 720). Only initial discoveries are known at tick 0. Explored cell IDs (\`row * cols + col\`), wall segments (\`x1,y1,x2,y2\`), bushes and depots (\`id,x,y,radius\`, plus depot \`team\`) persist. Explored does not mean currently visible.
-- \`visibleEnemies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }\` requires a living ally's line of sight. Bushes halve spotting range; firing temporarily replaces it with \`muzzleRevealRadius\`, still requiring line of sight.
-- Sight lines are blocked by walls and by any wreck smoke disk they cross (\`wreckSmokeRadius\`, \`wreckSmokeDuration\`), including a cloud that contains the observer or the target, so smoke blocks both directions alike.
+- \`visibleEnemies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }\` lists living enemies within \`visionRadius\` and line of sight of a living ally. An enemy in a bush is spotted only at half that range; for \`muzzleRevealSeconds\` after firing it is spotted within \`muzzleRevealRadius\` instead, still requiring line of sight. No field reports how many enemies remain alive.
+- Sight lines are blocked by walls and by any wreck smoke disk they cross (\`wreckSmokeRadius\`, \`wreckSmokeDuration\`), including a cloud that contains the observer or the target, so smoke blocks both directions alike. Smoke blocks sight only; shells pass through it.
 - \`visibleSmokes[] { id, x, y, radius, ttl }\` lists every cloud any part of which is within a living ally's vision range and not behind walls; smoke never hides itself. Short-lived \`soundPings[] { x, y, tick, kind: "fire" | "ram" }\` from unseen events have up to 20 px jitter per axis.
 - \`visibleShells[] { id, ownerId, ownerTeam, x, y, vx, vy, bouncesLeft, ttl }\` includes all friendly shells but only visible enemy shells.`;
 }
@@ -121,7 +121,7 @@ ${tactical ? TACTICAL_EXAMPLE : CLASSIC_EXAMPLE}
   return `${tactical ? tacticalGame() : classicGame()}
 
 ## Strategy contract
-Use synchronous, self-contained ES2022 JavaScript (at most ${limits.maxCodeBytes} UTF-8 bytes). No imports, require, network, process/globalThis, timers, eval, Function or \`__proto__\`. Optional \`init(meta, memory)\` runs once per match; \`memory\` persists across decisions in that match.
+Use synchronous, self-contained ES2022 JavaScript (at most ${limits.maxCodeBytes} UTF-8 bytes). No imports, require, network (fetch, WebSocket, XMLHttpRequest), process/globalThis, timers, eval, Function or \`__proto__\`. The security scan matches these names anywhere outside comments, including your own identifiers and strings. Optional \`init(meta, memory)\` runs once per match; \`memory\` persists across decisions in that match.
 Use finite numbers in [-1, 1] for movement and rotation, a boolean for \`fire\`. Positive drive is forward. Coordinates are pixels (+x right, +y down), angles are radians from +x, positive turn is clockwise. Speeds are per second.${example}
 
 Every decision receives \`state.tick\`, \`dt\` (seconds), \`time\`, \`rules\` and \`telemetry { lastCpuMs, lastThinkTicks, totalStalledTicks, unitCpuMs }\` in addition to the fields above. Use the live \`state.rules\` for the current match. Defaults from \`GET {{ENV_API_BASE}}/games/${variant}/spec\`:
@@ -134,7 +134,7 @@ Values below are also in \`limits\` of the spec.
 - Thinking unit ${limits.thinkingUnitMs} ms: each decision's normalized CPU time (first call weighted by ${FIRST_CALL_CPU_WEIGHT}) costs \`ceil(ms / ${limits.thinkingUnitMs})\` ticks, at least 1 and at most ${limits.maxThinkingTicks}. A slower decision stalls the tank: for the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}, then the queued action executes, with no new decision meanwhile. Every slow decision costs ticks, so keep each one, not just the average, under the unit; \`telemetry.totalStalledTicks\` counts the loss.
 - Hard cap ${limits.decisionHardCapMs} ms: a decision still running then is interrupted and counts as a fault; the tank coasts while it restarts. An exception or invalid action is also a fault. A single fault is not fatal; ${limits.maxConsecutiveFaults} consecutive faults disqualify the strategy.
 - Init timeout ${limits.initTimeoutMs} ms: loading the code and running \`init\` happen once at boot. A boot failure (missing entry function, exception or timeout) disqualifies immediately.
-- Validation checks syntax, sandbox security, the interface and a smoke simulation. It rejects only failures, not slow decisions under the hard cap; its report shows decision timings and estimated stalled ticks, not a promise of one decision per tick.`;
+- Validation checks syntax, sandbox security, the interface and a 120-tick smoke test from both sides. It rejects only failures, not slow decisions under the hard cap; its report shows decision timings and estimated stalled ticks, not a promise of one decision per tick.`;
 }
 
 function iterationGuide(variant: GameVariant, headless: boolean): string {
@@ -163,22 +163,29 @@ curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
 \`\`\``;
   const benchmark = `Omit \`opponentIds\`, \`baselineCode\` and \`selfPlay\` to play the built-in benchmarks (${builtins}). Sending \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces the benchmarks. \`selfPlay: true\` plays a mirror of your own code: a symmetry check only, never evidence of strength.`;
   const report = "Keep the default match length to exercise the shrinking zone. `report.winRate` is a percentage counting draws as half a win. Check `report.byOpponent` and faults in `report.matches`; tournament standings use Bradley-Terry ratings, not raw kills.";
+  const seeds = "Each seed generates a different map and tournaments use seeds you have not tried, so vary `seeds` between runs (up to 6 per request) and confirm an improvement on seeds you did not tune on.";
+  const ownRivals = "write one or two rivals of a deliberately different style yourself (for example one that rushes and one that holds back) and spar against each as `baselineCode`";
   if (kind === "initial") {
-    return `2. **Spar against the built-in benchmarks**. ${benchmark} ${report}
-${curl("")}`;
+    return `2. **Spar**. ${benchmark} ${report}
+${curl("")}
+   The benchmarks are only a floor (see Goal), so also ${ownRivals}. ${seeds}`;
   }
   const parent = headless
     ? "pass `baselineCode` with the unmodified registered parent in `./prev-strategy.js` (`sparring-baseline` in the report). Rival IDs in `opponentIds` return HTTP 403 in blind environments."
-    : "pass an allowed parent ID in `opponentIds`, or the parent's code as `baselineCode`.";
+    : "pass the parent ID in `opponentIds`, or the parent's code as `baselineCode`.";
+  const rivals = headless
+    ? `Own rivals: rival IDs are blocked here, so ${ownRivals}.`
+    : "Rival runs: in this public environment you may put up to 4 strategy IDs from your assigned scope in `opponentIds` and play them as black boxes, without reading their code. They are the closest preview of the next tournament.";
   const parentArgs = headless
     ? 'baselineCode: require("fs").readFileSync("prev-strategy.js","utf8"), '
     : "opponentIds: [process.env.PARENT_ID], ";
-  return `2. **Spar in two separate requests** with identical \`seeds\`, \`swapSeats\` and match length.
+  return `2. **Spar in separate requests** with identical \`seeds\`, \`swapSeats\` and match length.
    - Benchmark run: ${benchmark}
 ${curl("")}
    - Parent run: ${parent}
 ${curl(parentArgs)}
-   Before reporting an improvement, confirm in \`report.byOpponent\` that each run played the intended opponents. To compare benchmark results, send the parent's code as \`code\` in the same benchmark request. ${report}`;
+   - ${rivals}
+   Before reporting an improvement, confirm in \`report.byOpponent\` that each run played the intended opponents. To compare with the parent against the same opponents, send the parent's code as \`code\` in an otherwise identical request. ${seeds} ${report}`;
 }
 
 function submissionGuide(kind: PromptKind, headless: boolean): string {
@@ -197,6 +204,23 @@ function submissionGuide(kind: PromptKind, headless: boolean): string {
    Check that \`receipt.id\` is present and the returned name, game, prompt version and lineage match the submission. A duplicate can return an older record; report any mismatch instead of claiming success. ${finish}`;
 }
 
+function goalSection(variant: GameVariant, kind: PromptKind, headless: boolean): string {
+  const iterate = kind === "iterate";
+  const field = headless
+    ? `the other agents' strategies in this experiment's ${iterate ? "next round tournament, which also seats the previous round's champion" : "round tournament"}`
+    : "the other strategies submitted to this environment";
+  const ffa = !headless && getGameVariantMeta(variant).supportsFfa
+    ? " In a free-for-all the winner beats every other tank and a draw ties every pair."
+    : "";
+  const board = headless ? "" : " The public leaderboard rates every eligible recorded match the same way.";
+  const parent = iterate
+    ? " Beating your parent is evidence, not the goal: your child is rated against the field like any other strategy."
+    : "";
+  return `## Goal
+Win as many games as possible against ${field}. Tournaments play several seeds, each generating a map you have not seen, and rank by Bradley-Terry rating, where a draw is half a win for both sides.${ffa}${board} Two strategies that never engage draw, so avoiding fights caps you at half a win against cautious rivals.
+The built-in benchmarks are only a floor: strong strategies beat them almost every game, so a high benchmark win rate does not separate a strong strategy from a mediocre one.${parent}`;
+}
+
 export function buildDefaultPromptContent(variant: GameVariant, kind: PromptKind, headless: boolean): string {
   const iterate = kind === "iterate";
   const { label } = getGameVariantMeta(variant);
@@ -206,7 +230,9 @@ export function buildDefaultPromptContent(variant: GameVariant, kind: PromptKind
   const workspace = headless
     ? `**Autonomous Headless Execution**: Work directly in \`./strategy.js\` in this workspace. Complete an assigned Eval Runner job without questions or waiting for confirmation. It requires ${required}; if any is missing, stop and report what is missing instead of submitting.`
     : "Work in your own isolated subfolder using `strategy.js`. Never inspect sibling folders or rival source code.";
-  const start = iterate ? iterationGuide(variant, headless) : "Develop from the rules and built-in benchmarks only.";
+  const start = iterate
+    ? iterationGuide(variant, headless)
+    : "Develop only from the rules, the built-in benchmarks and rivals you write yourself.";
   const request = `gameVariant: "${variant}", code: require("fs").readFileSync("strategy.js","utf8")`;
   return `# Tank Arena — ${label} ${iterate ? "Iterative Guide (Round 2+)" : "Strategy Guide (Round 1)"}
 
@@ -216,6 +242,8 @@ Game Variant: ${variant}
 API Base: {{ENV_API_BASE}}
 
 ${workspace}
+
+${goalSection(variant, kind, headless)}
 
 ${start}
 
