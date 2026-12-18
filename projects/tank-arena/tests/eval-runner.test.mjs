@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import path from "node:path";
 import { test } from "node:test";
-import { Runner } from "../scripts/eval-runner.mjs";
+import fsReal from "node:fs";
+import os from "node:os";
+import { Runner, writeSafeFile } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
 test("only actual spend affects launch decisions; known zero and unknown cost are distinct", () => {
@@ -182,7 +184,11 @@ function jobHost({
     realpathSync: (file) => file,
     existsSync: (file) => files.has(file),
     readFileSync: (file) => files.get(file),
-    writeFileSync: (file, value) => files.set(file, value),
+    writeFileSync(file, value, options) {
+      if (options?.flag === "wx" && files.has(file)) throw Object.assign(new Error(`EEXIST: ${file}`), { code: "EEXIST" });
+      files.set(file, value);
+    },
+    rmSync: (file) => { files.delete(file); },
     appendFileSync: (file, value) => files.set(file, (files.get(file) ?? "") + value),
     lstatSync: (file) => ({
       isFile: () => files.has(file), isDirectory: () => !files.has(file), isSymbolicLink: () => false, mtimeMs: 1
@@ -1033,4 +1039,23 @@ test("P-02/P-03: the parent copy is read-only and the parent comparison is separ
   host.runner.fs.chmodSync = (file, mode) => modes.set(file, mode);
   assert.equal((await host.runner.pollOnce()).status, "completed");
   assert.deepEqual(checked, [["final a-R1", 0o444], ["final b-R1", 0o444]]);
+});
+
+test("workspace seeding replaces a planted symlink instead of writing through it", (t) => {
+  const dir = fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-runner-"));
+  t.after(() => fsReal.rmSync(dir, { recursive: true, force: true }));
+  const outside = path.join(dir, "outside.txt");
+  const planted = path.join(dir, "prev-strategy.js");
+  fsReal.writeFileSync(outside, "host file");
+  try {
+    fsReal.symlinkSync(outside, planted);
+  } catch (err) {
+    t.skip(`symlinks unavailable: ${err.code}`);
+    return;
+  }
+  writeSafeFile(fsReal, planted, "parent code", 0o444);
+  assert.equal(fsReal.readFileSync(outside, "utf8"), "host file");
+  assert.equal(fsReal.lstatSync(planted).isSymbolicLink(), false);
+  assert.equal(fsReal.readFileSync(planted, "utf8"), "parent code");
+  fsReal.chmodSync(planted, 0o644);
 });

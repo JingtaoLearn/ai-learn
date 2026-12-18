@@ -233,3 +233,15 @@ test('lastStatus reports the most recent inference even after the request trace 
   assert.equal(metrics.requests.at(-1).status, 200);
   assert.equal(metrics.lastStatus, 503);
 });
+
+test('a model listed only for its limits never turns unknown usage into a known $0', async (t) => {
+  const bills = [];
+  const { post, proxy } = await localProxy(t, {
+    pricing: { max_input_tokens: 512_000, max_tokens: 32_768 },
+    onInferenceCost: (usd) => bills.push(usd),
+    replies: [{ json: { usage: { prompt_tokens: 40, completion_tokens: 9 } } }],
+  });
+  assert.equal(await post('/chat/completions', { model: 'text' }), 200);
+  assert.deepEqual(bills, [null]);
+  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+});

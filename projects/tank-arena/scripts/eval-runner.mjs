@@ -98,15 +98,10 @@ function readChangedStrategy(fs, workDir, parentCode, logger) {
   return null;
 }
 
-function writeSafeFile(fs, file, text, mode) {
-  // Never follow a symlink planted by a container agent in a reused workspace.
-  try {
-    fs.lstatSync(file);
-    fs.rmSync(file, { recursive: true, force: true });
-  } catch {
-    // does not exist yet
-  }
-  fs.writeFileSync(file, text, "utf8");
+export function writeSafeFile(fs, file, text, mode) {
+  // Never follow a symlink planted by a container agent: rm removes the link itself, and O_EXCL refuses any survivor.
+  fs.rmSync(file, { recursive: true, force: true });
+  fs.writeFileSync(file, text, { encoding: "utf8", flag: "wx" });
   if (mode !== undefined) fs.chmodSync(file, mode);
 }
 

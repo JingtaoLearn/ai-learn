@@ -473,7 +473,7 @@ export async function startLlmProxy({
         // Only an actual provider error is uncharged, not a local transport failure.
         costSource = 'no_charge';
         costBreakdown = { totalUsd: 0 };
-      } else if (calculated && Number.isFinite(calculated.totalUsd) && calculated.totalUsd >= 0) {
+      } else if (calculated?.available && Number.isFinite(calculated.totalUsd) && calculated.totalUsd >= 0) {
         costSource = 'litellm_model_info';
         costBreakdown = calculated;
       } else {
