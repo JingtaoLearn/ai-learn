@@ -13,6 +13,7 @@ import { SubmitTab } from "../web/src/components/SubmitTab";
 import { TournamentTab } from "../web/src/components/TournamentTab";
 import { experimentEvalPath, navigateTo, parseRoute, replaceTo } from "../web/src/router";
 import { applyMatchFilters, EMPTY_MATCH_FILTER, extractFilterFacets, getMatchTraitBadges } from "../web/src/matchFilters";
+import { LiveRefreshBadge } from "../web/src/components/LiveRefreshBadge";
 import { MatchFilterBar } from "../web/src/components/MatchFilterBar";
 
 const envId = "a".repeat(64);
@@ -365,4 +366,20 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
   expect(html).toContain("Ricochet Kill");
   expect(html).toContain("Thinking Stall");
   expect(html).not.toMatch(/\p{Script=Han}/u);
+
+  // LiveRefreshBadge renders animated green state when active and static gray state when idle
+  const liveHtml = renderToStaticMarkup(
+    createElement(LiveRefreshBadge, { active: true, intervalSec: 3, lastSyncedAt: Date.UTC(2026, 11, 18, 12, 0, 0) })
+  );
+  expect(liveHtml).toContain("is-live");
+  expect(liveHtml).toContain("live-refresh-ring");
+  expect(liveHtml).toContain("Live · 3s");
+
+  const idleHtml = renderToStaticMarkup(
+    createElement(LiveRefreshBadge, { active: false, intervalSec: 3, inactiveLabel: "Finished · idle" })
+  );
+  expect(idleHtml).toContain("is-idle");
+  expect(idleHtml).not.toContain("live-refresh-ring");
+  expect(idleHtml).toContain("Finished · idle");
+  expect(liveHtml + idleHtml).not.toMatch(/\p{Script=Han}/u);
 });

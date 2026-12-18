@@ -10,7 +10,8 @@ import type {
 import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
-import { envGamePath, navigateTo } from "../router";
+import { envGamePath, experimentEvalPath, navigateTo } from "../router";
+import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
   getRememberedConsoleToken,
   loadRecentLinks,
@@ -152,6 +153,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [runnerError, setRunnerError] = useState<string | null>(null);
+  const [runnerSyncedAt, setRunnerSyncedAt] = useState<number | null>(null);
 
   // Active Private Experiment Progress state
   const [experiment, setExperiment] = useState<EvalExperimentRecord | null>(null);
@@ -159,6 +161,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const [strategies, setStrategies] = useState<StrategyRecord[]>([]);
   const [loadingExp, setLoadingExp] = useState(false);
   const [expError, setExpError] = useState<string | null>(null);
+  const [expSyncedAt, setExpSyncedAt] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionPending, setActionPending] = useState(false);
   const [additionalBudget, setAdditionalBudget] = useState("");
@@ -191,12 +194,14 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           if (ac.signal.aborted || !isCurrent()) return;
           setConsoleDenied(false);
           setRunnerError(null);
+          setRunnerSyncedAt(Date.now());
           setRunnerStatus({ online: res.online, passcodeRequired: false, runner: res.runner });
           setServerExperiments(res.experiments || []);
         } else {
           const res = await api.getEvalRunnerStatus(ac.signal);
           if (ac.signal.aborted || !isCurrent()) return;
           setRunnerError(null);
+          setRunnerSyncedAt(Date.now());
           setRunnerStatus(res);
         }
       } catch (err) {
@@ -233,8 +238,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     setLoadingExp(true);
     setExpError(null);
 
+    let stopped = false;
+    let timer: number | undefined;
     const fetchProgress = () => {
-      if (pending || !isCurrent()) return;
+      if (pending || stopped || !isCurrent()) return;
       pending = true;
       api
         .getEvalExperimentByEnv(envId, ac.signal)
@@ -247,6 +254,15 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           setStrategies(res.strategies);
           setLoadingExp(false);
           setExpError(null);
+          setExpSyncedAt(Date.now());
+          if (
+            res.experiment.status === "completed" ||
+            res.experiment.status === "failed" ||
+            res.experiment.status === "cancelled"
+          ) {
+            stopped = true;
+            if (timer !== undefined) window.clearInterval(timer);
+          }
           setRecentLinks(
             saveRecentLink({
               envId: res.experiment.envId,
@@ -265,10 +281,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     };
 
     fetchProgress();
-    const timer = window.setInterval(fetchProgress, 3000);
+    timer = window.setInterval(fetchProgress, 3000);
     return () => {
       ac.abort();
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearInterval(timer);
     };
   }, [envId, isPrivateEnv, onExperimentVariant, isCurrent, actionPending]);
 
@@ -417,12 +433,22 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     const roundEstimate = (n: number) =>
       evalRoundMatches(experiment.competitors.length, experiment.seedCount, experiment.swapSeats, n);
 
+    const isExpTerminal =
+      experiment.status === "completed" || experiment.status === "failed" || experiment.status === "cancelled";
+    const expLiveActive = !isExpTerminal && !expError && !actionPending;
+
     return (
       <div className="eval-shell">
         <div className="card eval-hero-card">
           <div className="card-title" style={{ marginBottom: 10 }}>
             <div className="row" style={{ gap: 8, minWidth: 0 }}>
               <span className="name-wrap" style={{ fontSize: 17 }}>{experiment.name}</span>
+              <LiveRefreshBadge
+                active={expLiveActive}
+                intervalSec={3}
+                lastSyncedAt={expSyncedAt}
+                inactiveLabel={expError ? "Refresh stalled" : isExpTerminal ? "Finished · idle" : "Paused"}
+              />
               <span className={`badge ${statusBadge} mono`}>{statusLabel(experiment.status).toUpperCase()}</span>
               <span className="badge badge-blue mono">
                 Round {experiment.currentRound}/{experiment.totalRounds}
@@ -786,13 +812,21 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               Zero-passcode 64-hex capability console · Bookmark this page for desktop &amp; mobile
             </div>
           </div>
-          <span className={`badge ${runnerError ? "badge-amber" : runnerStatus?.online ? "badge-green" : "badge-red"} mono`}>
-            {runnerError
-              ? `Runner status stale${runnerStatus?.runner ? ` · ${runnerStatus.runner.hostname}` : ""}`
-              : runnerStatus?.online
-              ? `Runner Online · ${runnerStatus.runner?.hostname}${runnerStatus.runner?.busy ? " (BUSY)" : " (IDLE)"}`
-              : "Host Eval Runner Offline"}
-          </span>
+          <div className="row" style={{ gap: 8 }}>
+            <LiveRefreshBadge
+              active={!runnerError && !consoleDenied && runnerSyncedAt !== null}
+              intervalSec={6}
+              lastSyncedAt={runnerSyncedAt}
+              inactiveLabel={runnerError ? "Refresh stalled" : "Auto-refresh off"}
+            />
+            <span className={`badge ${runnerError ? "badge-amber" : runnerStatus?.online ? "badge-green" : "badge-red"} mono`}>
+              {runnerError
+                ? `Runner status stale${runnerStatus?.runner ? ` · ${runnerStatus.runner.hostname}` : ""}`
+                : runnerStatus?.online
+                ? `Runner Online · ${runnerStatus.runner?.hostname}${runnerStatus.runner?.busy ? " (BUSY)" : " (IDLE)"}`
+                : "Host Eval Runner Offline"}
+            </span>
+          </div>
         </div>
 
         <div className="eval-preset-bar">

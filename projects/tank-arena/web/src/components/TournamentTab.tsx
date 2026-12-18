@@ -12,6 +12,7 @@ import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
 import { shortStrategyName, stripVersionSuffix } from "../format";
 import { applyMatchFilters, EMPTY_MATCH_FILTER, hasActiveMatchFilters, type MatchFilterState } from "../matchFilters";
+import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 
 interface Props {
@@ -50,6 +51,8 @@ export const TournamentTab: React.FC<Props> = ({
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
   const [showBaselines, setShowBuiltins] = useState<boolean | null>(null);
   const [matchFilter, setMatchFilter] = useState<MatchFilterState>(EMPTY_MATCH_FILTER);
+  const [pollError, setPollError] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
 
   useEffect(() => {
     setMatchFilter(EMPTY_MATCH_FILTER);
@@ -121,13 +124,17 @@ export const TournamentTab: React.FC<Props> = ({
         .getTournament(id)
         .then((res) => {
           if (cancelled || !isCurrent()) return;
+          setPollError(false);
+          setLastSyncedAt(Date.now());
           setActiveTour(res.tournament);
           setActiveMatches(res.matches);
           if (res.tournament.status === "completed" || res.tournament.status === "failed") {
             onTournamentCreated();
           }
         })
-        .catch(() => {})
+        .catch(() => {
+          if (!cancelled && isCurrent()) setPollError(true);
+        })
         .finally(() => { pending = false; });
     }, 1500);
 
@@ -415,6 +422,18 @@ export const TournamentTab: React.FC<Props> = ({
             <div className="card-title">
               <span>{activeTour.name} — Bradley-Terry Standings</span>
               <div className="row" style={{ gap: 6 }}>
+                <LiveRefreshBadge
+                  active={(activeTour.status === "queued" || activeTour.status === "running") && !pollError}
+                  intervalSec={1.5}
+                  lastSyncedAt={lastSyncedAt}
+                  inactiveLabel={
+                    pollError
+                      ? "Refresh stalled"
+                      : activeTour.status === "completed" || activeTour.status === "failed"
+                        ? "Finished · idle"
+                        : "Auto-refresh off"
+                  }
+                />
                 {distinctCustomPrompts.length > 1 && (
                   <span className="badge badge-amber">Mixed Prompt Versions</span>
                 )}
