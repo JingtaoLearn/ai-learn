@@ -66,6 +66,25 @@ for (const [api, models] of byApi.entries()) {
 
 const config = { providers };
 fs.writeFileSync(path.join(process.env.HOME, ".pi", "agent", "models.json"), JSON.stringify(config, null, 2));
+
+// Disable undici 300s default HTTP idle timeout (pi#3715) so long-thinking models never drop mid-stream,
+// and give built-in transient retry generous headroom.
+const settingsPath = path.join(process.env.HOME, ".pi", "agent", "settings.json");
+let settings = {};
+try {
+  settings = JSON.parse(fs.readFileSync(settingsPath, "utf8"));
+} catch {
+  settings = {};
+}
+settings.httpIdleTimeoutMs = 0;
+settings.retry = {
+  ...(settings.retry && typeof settings.retry === "object" ? settings.retry : {}),
+  enabled: true,
+  maxRetries: 5,
+  baseDelayMs: 3000,
+  maxAgentDelayMs: 60000,
+};
+fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2));
 '
 
 ARGS=(--provider litellm --model "${SANDBOX_MODEL}")

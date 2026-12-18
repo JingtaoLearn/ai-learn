@@ -76,6 +76,24 @@ function createFakeLiteLLM() {
 
     if (req.method === 'POST' && req.url === '/v1/responses') {
       const parsed = JSON.parse(body);
+      if (parsed.stream && parsed.input === 'slow-thinking-stream') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.flushHeaders?.();
+        setTimeout(() => {
+          res.write(
+            `data: ${JSON.stringify({
+              type: 'response.completed',
+              response: {
+                id: 'resp-slow',
+                model: parsed.model,
+                usage: { input_tokens: 100, output_tokens: 20 },
+              },
+            })}\n\n`
+          );
+          res.end();
+        }, 120);
+        return;
+      }
       if (parsed.stream && parsed.input === 'trigger-translation-error') {
         res.writeHead(200, { 'content-type': 'text/event-stream' });
         res.write(
@@ -412,5 +430,38 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     assert.equal(res.status, 200);
     const body = await res.text();
     assert.ok(body.includes('upstream_stream_read_error (server_error): messages_translation_error'));
+  });
+
+  it('emits RFC-compliant SSE : keepalive comments while upstream is silently thinking without breaking telemetry', async () => {
+    const keepProxy = await startLlmProxy({
+      litellmBaseUrl: upstreamUrl,
+      litellmApiKey: FAKE_UPSTREAM_KEY,
+      allowedModels: ['gpt-6.1-sol'],
+      cli: 'pi',
+      sseKeepaliveMs: 30,
+    });
+    try {
+      const res = await fetch(`${keepProxy.listenUrl}/v1/responses`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${keepProxy.sessionToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model: 'gpt-6.1-sol',
+          stream: true,
+          input: 'slow-thinking-stream',
+        }),
+      });
+      assert.equal(res.status, 200);
+      const body = await res.text();
+      assert.ok(body.includes(': keepalive\n\n'), 'expected SSE keepalive comment during silent pause');
+      assert.ok(body.includes('"type":"response.completed"'), 'expected real SSE event intact');
+      const m = keepProxy.getMetrics();
+      assert.equal(m.usage.inputTokens, 100);
+      assert.equal(m.usage.outputTokens, 20);
+    } finally {
+      await keepProxy.close();
+    }
   });
 });

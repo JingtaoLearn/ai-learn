@@ -140,6 +140,46 @@ function normalizeRetryableSseChunk(chunk) {
   return Buffer.from(rewritten, 'utf8');
 }
 
+function createSseKeepalive(res, intervalMs) {
+  if (!intervalMs || intervalMs <= 0) {
+    return { touch() {}, stop() {} };
+  }
+  let lastActivityMs = Date.now();
+  let safeToPing = true;
+  let stopped = false;
+
+  const timer = setInterval(() => {
+    if (stopped || res.destroyed || res.writableEnded) {
+      stop();
+      return;
+    }
+    if (!safeToPing || Date.now() - lastActivityMs < intervalMs) return;
+    try {
+      res.write(': keepalive\n\n');
+      lastActivityMs = Date.now();
+    } catch {
+      stop();
+    }
+  }, Math.max(10, Math.floor(intervalMs / 2)));
+  timer.unref?.();
+
+  function touch(chunk) {
+    lastActivityMs = Date.now();
+    if (!chunk || chunk.length === 0) return;
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    // Only inject SSE comments on clean frame boundaries (\n\n) so we never split a JSON data line.
+    safeToPing = text.endsWith('\n\n') || text.endsWith('\r\n\r\n');
+  }
+
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+  }
+
+  return { touch, stop };
+}
+
 function redactSecret(text, secret) {
   if (!secret || typeof text !== 'string') return String(text || '');
   return text.split(secret).join('[REDACTED]');
@@ -209,7 +249,8 @@ export async function startLlmProxy({
   bindHost = '127.0.0.1',
   port = 0,
   socketPath = '',
-  upstreamTimeoutMs = 600_000,
+  upstreamTimeoutMs = 1_200_000,
+  sseKeepaliveMs = 25_000,
   pricingMap = null,
   onInferenceCost,
 }) {
@@ -627,14 +668,20 @@ export async function startLlmProxy({
               'content-type': 'text/event-stream; charset=utf-8',
               'cache-control': 'no-cache',
             });
+            const keepalive = createSseKeepalive(res, sseKeepaliveMs);
+            res.once('close', keepalive.stop);
 
             upstreamRes.on('data', (chunk) => {
               if (res.destroyed) return;
               const translated = translator.push(chunk);
-              if (translated && !res.writableEnded) res.write(translated);
+              if (translated && !res.writableEnded) {
+                res.write(translated);
+                keepalive.touch(translated);
+              }
             });
 
             upstreamRes.on('end', () => {
+              keepalive.stop();
               if (!res.destroyed) {
                 const tail = translator.finish();
                 if (tail) res.write(tail);
@@ -642,6 +689,8 @@ export async function startLlmProxy({
               }
               resolve();
             });
+            upstreamRes.once('error', keepalive.stop);
+            upstreamRes.once('close', keepalive.stop);
           } else {
             const chunks = [];
             upstreamRes.on('data', (chunk) => chunks.push(chunk));
@@ -836,16 +885,23 @@ export async function startLlmProxy({
             upstreamRes.resume();
           } else if (isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream')) {
             res.writeHead(status, resHeaders);
+            const keepalive = createSseKeepalive(res, sseKeepaliveMs);
             upstreamRes.on('data', (chunk) => {
               if (!res.destroyed && !res.writableEnded) {
-                res.write(normalizeRetryableSseChunk(chunk));
+                const out = normalizeRetryableSseChunk(chunk);
+                res.write(out);
+                keepalive.touch(out);
               }
             });
             upstreamRes.on('end', () => {
+              keepalive.stop();
               if (!res.destroyed && !res.writableEnded) res.end();
               resolve();
             });
+            upstreamRes.once('error', keepalive.stop);
+            upstreamRes.once('close', keepalive.stop);
             res.once('close', () => {
+              keepalive.stop();
               if (!upstreamRes.readableEnded) upstreamRes.resume();
             });
           } else {
