@@ -10,7 +10,7 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
 const AI_SANDBOX_INDEX = path.resolve(REPO_ROOT, "projects/ai-sandbox/src/index.mjs");
 
 const TRANSIENT_SANDBOX_CRASH_RE =
-  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|connection.?closed|ECONNRESET|ETIMEDOUT|socket hang up|\b(?:429|500|502|503|504)\b/i;
+  /messages_translation_error|unexpected error occurred during streaming|upstream_stream_read_error|stream was interrupted|UND_ERR_BODY_TIMEOUT|UND_ERR_HEADERS_TIMEOUT|Body Timeout Error|Headers Timeout Error|connection.?closed|ECONNRESET|ETIMEDOUT|socket hang up|\b(?:429|500|502|503|504)\b/i;
 
 function isTransientSandboxCrash(runResult) {
   if (!runResult || typeof runResult.exitCode !== "number" || runResult.exitCode === 0 || runResult.timedOut) {

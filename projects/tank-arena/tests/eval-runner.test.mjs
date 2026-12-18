@@ -626,7 +626,7 @@ test("retries once preserving workspace on transient upstream streaming crash an
         return {
           exitCode: 1,
           timedOut: false,
-          stderr: "messages_translation_error: An unexpected error occurred during streaming, retry your request.",
+          stderr: "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)",
           usage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 0, reasoningTokens: 0 },
           cost: { source: "litellm_model_info", totalUsd: 0.25 }
         };
