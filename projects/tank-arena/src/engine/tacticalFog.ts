@@ -54,6 +54,9 @@ export const TACTICAL_RULES: TacticalRules = {
   ramCooldownSeconds: 0.8
 };
 
+/** Replays without `tacticalRulesRevision` predate rev 2 (symmetric wreck smoke) and hydrate with rev 1 sight. */
+export const TACTICAL_RULES_REVISION = 2;
+
 const EPS = 1e-6;
 
 interface InternalEdge {
@@ -380,7 +383,11 @@ export class TacticalFogSimulation {
   outcome: "win" | "draw" = "draw";
   teamFaults: [number, number] = [0, 0];
 
-  constructor(seed: number, rules: TacticalRules = TACTICAL_RULES) {
+  constructor(
+    seed: number,
+    rules: TacticalRules = TACTICAL_RULES,
+    readonly rulesRevision: number = TACTICAL_RULES_REVISION
+  ) {
     this.arena = generateTacticalArena(seed);
     this.rules = { ...rules };
     this.rand = createPrng(seed ^ 0x2f6e2b1);
@@ -426,24 +433,51 @@ export class TacticalFogSimulation {
   }
 
   private hasLineOfSight(x1: number, y1: number, x2: number, y2: number, ignoreWallIdx = -1): boolean {
+    return this.wallsClear(x1, y1, x2, y2, ignoreWallIdx) && this.smokeClear(x1, y1, x2, y2);
+  }
+
+  private wallsClear(x1: number, y1: number, x2: number, y2: number, ignoreWallIdx = -1): boolean {
     const dx = x2 - x1;
     const dy = y2 - y1;
-    const distSq = dx * dx + dy * dy;
-    if (distSq < EPS) return true;
-
+    if (dx * dx + dy * dy < EPS) return true;
     for (let i = 0; i < this.arena.walls.length; i++) {
       if (i === ignoreWallIdx) continue;
       const hit = intersectRaySegment(x1, y1, dx, dy, this.arena.walls[i]);
       if (hit && hit.t > 0.001 && hit.t < 0.999) return false;
     }
-
-    // Burning wreck smoke blocks LOS completely
-    for (const sm of this.smokes) {
-      const hitT = intersectSegmentCircle(x1, y1, dx, dy, sm.x, sm.y, sm.radius);
-      if (hitT !== null && hitT > 0.001 && hitT < 0.999) return false;
-    }
-
     return true;
+  }
+
+  // Rev 2: any sight segment touching a smoke disk is blocked, even with an endpoint inside it (symmetric).
+  private smokeClear(x1: number, y1: number, x2: number, y2: number): boolean {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    if (dx * dx + dy * dy < EPS) return true;
+    for (const sm of this.smokes) {
+      if (this.rulesRevision >= 2) {
+        if (closestPointOnSegment(sm.x, sm.y, x1, y1, x2, y2).distSq <= sm.radius * sm.radius) return false;
+      } else {
+        const hitT = intersectSegmentCircle(x1, y1, dx, dy, sm.x, sm.y, sm.radius);
+        if (hitT !== null && hitT > 0.001 && hitT < 0.999) return false;
+      }
+    }
+    return true;
+  }
+
+  // Rev 2: a cloud is seen when part of its disk is in vision range and walls don't hide its nearest point or center.
+  private canTeamSeeSmoke(team: number, sm: TacticalSmoke): boolean {
+    if (this.rulesRevision < 2) return this.canTeamSeePoint(team, sm.x, sm.y, this.rules.visionRadius + sm.radius);
+    for (const a of this.tanks) {
+      if (a.team !== team || !a.alive) continue;
+      const d = Math.hypot(sm.x - a.x, sm.y - a.y);
+      if (d - sm.radius > this.rules.visionRadius) continue;
+      if (d <= sm.radius) return true;
+      const k = (d - sm.radius) / d;
+      const nx = a.x + (sm.x - a.x) * k;
+      const ny = a.y + (sm.y - a.y) * k;
+      if (this.wallsClear(a.x, a.y, nx, ny) || this.wallsClear(a.x, a.y, sm.x, sm.y)) return true;
+    }
+    return false;
   }
 
   private refreshBushStatus(): void {
@@ -607,7 +641,7 @@ export class TacticalFogSimulation {
       }));
 
     const visibleSmokes = this.smokes
-      .filter((sm) => this.canTeamSeePoint(team, sm.x, sm.y, this.rules.visionRadius + sm.radius))
+      .filter((sm) => this.canTeamSeeSmoke(team, sm))
       .map((sm) => ({ ...sm }));
 
     const soundPings = this.pings
@@ -753,7 +787,7 @@ export class TacticalFogSimulation {
       x: Number(victim.x.toFixed(1)),
       y: Number(victim.y.toFixed(1))
     });
-    // Spawn 10s burning wreck smoke cloud that blocks LOS
+    // Spawn 10s burning wreck smoke cloud that blocks sight lines
     this.smokes.push({
       id: this.nextSmokeId++,
       x: victim.x,

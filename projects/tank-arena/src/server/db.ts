@@ -960,15 +960,10 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  *listMatchesForStrategy(
-    strategyId: string,
-    tournamentId?: string,
-    limit = 200,
-    envId?: string
-  ): Iterable<{ summary: MatchSummary; replay: MatchReplay }> {
-    const likePattern = `%"strategyId":"${strategyId}"%`;
+  /** Summaries only (no replay JSON), newest first, so analysis can total every match cheaply. */
+  listMatchSummariesForStrategy(strategyId: string, tournamentId?: string, envId?: string): MatchSummary[] {
     const where: string[] = ["participants_json LIKE ?"];
-    const params: Array<string | number> = [likePattern];
+    const params: string[] = [`%"strategyId":"${strategyId}"%`];
     if (envId) {
       where.push("env_id = ?");
       params.push(normalizeEnvId(envId));
@@ -977,22 +972,15 @@ export class ArenaDatabase {
       where.push("tournament_id = ?");
       params.push(tournamentId);
     }
-    params.push(limit);
-
     const rows = this.db
       .prepare(
-        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
          FROM matches
          WHERE ${where.join(" AND ")}
-         ORDER BY created_at DESC LIMIT ?`
+         ORDER BY created_at DESC`
       )
-      .iterate(...params);
-    for (const row of rows) {
-      yield {
-        summary: this.mapMatchSummary(row),
-        replay: JSON.parse(String(row.replay_json)) as MatchReplay
-      };
-    }
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMatchSummary(r));
   }
 
   *listAllMatchesForRatings(variant: GameVariant, envId: string): Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">> {

@@ -1,5 +1,33 @@
 import type { HeadToHeadCell, MatchSummary, RatingEntry, StrategyRecord } from "../shared/types.js";
 
+type RatedMatchInput = Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">;
+
+/** Legacy self-play (a strategy ID in two seats) stays watchable but never counts toward ratings or analysis. */
+export function isRatedMatch(m: Pick<MatchSummary, "participants">): boolean {
+  return new Set(m.participants.map((p) => p.strategyId)).size === m.participants.length;
+}
+
+/**
+ * Head-to-head results: a winner beats each other participant and every pair draws in a draw.
+ * Non-winners of a decided free-for-all are not compared with each other.
+ */
+export function pairwiseResults(m: RatedMatchInput): Array<{ a: string; b: string; scoreA: 0 | 0.5 | 1 }> {
+  const out: Array<{ a: string; b: string; scoreA: 0 | 0.5 | 1 }> = [];
+  const winner = m.outcome === "win" ? m.winnerStrategyId : null;
+  for (let i = 0; i < m.participants.length; i++) {
+    for (let j = i + 1; j < m.participants.length; j++) {
+      const a = m.participants[i].strategyId;
+      const b = m.participants[j].strategyId;
+      if (!winner) {
+        out.push({ a, b, scoreA: 0.5 }, { a: b, b: a, scoreA: 0.5 });
+      } else if (a === winner || b === winner) {
+        out.push({ a, b, scoreA: a === winner ? 1 : 0 }, { a: b, b: a, scoreA: b === winner ? 1 : 0 });
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Computes Bradley-Terry ratings (Elo-scaled, centered at 1000) and a head-to-head matrix
  * from completed matches. Uses mild Laplace smoothing (prior = 0.25) so undefeated or
@@ -7,7 +35,7 @@ import type { HeadToHeadCell, MatchSummary, RatingEntry, StrategyRecord } from "
  */
 export function computeRatings(
   strategies: StrategyRecord[],
-  matches: Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">>
+  matches: Iterable<RatedMatchInput>
 ): {
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
@@ -51,8 +79,7 @@ export function computeRatings(
 
   let totalMatches = 0;
   for (const m of matches) {
-    // Legacy self-play stays watchable but must not generate two scores for one player.
-    if (new Set(m.participants.map(p => p.strategyId)).size !== m.participants.length) continue;
+    if (!isRatedMatch(m)) continue;
     totalMatches++;
     for (const p of m.participants) {
       const st = stats.get(p.strategyId);
@@ -69,24 +96,7 @@ export function computeRatings(
       }
     }
 
-    if (m.outcome === "win" && m.winnerStrategyId) {
-      const winner = m.winnerStrategyId;
-      for (const p of m.participants) {
-        if (p.strategyId !== winner) {
-          addPair(winner, p.strategyId, 1);
-          addPair(p.strategyId, winner, 0);
-        }
-      }
-    } else {
-      for (let i = 0; i < m.participants.length; i++) {
-        for (let j = i + 1; j < m.participants.length; j++) {
-          const a = m.participants[i].strategyId;
-          const b = m.participants[j].strategyId;
-          addPair(a, b, 0.5);
-          addPair(b, a, 0.5);
-        }
-      }
-    }
+    for (const { a, b, scoreA } of pairwiseResults(m)) addPair(a, b, scoreA);
   }
 
   const ids = Array.from(stats.keys());
