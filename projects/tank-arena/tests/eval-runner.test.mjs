@@ -29,7 +29,7 @@ test("rounding individual calls never leaves room for an extra process at the th
   assert.equal(exp.totalCostUsd, 1);
 });
 
-function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }) } = {}) {
+function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }), sleep } = {}) {
   const requests = [];
   const errors = [];
   const waits = [];
@@ -51,7 +51,7 @@ function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }) } = {}) {
       const reply = await respond(request);
       return reply instanceof Response ? reply : Response.json(reply);
     },
-    sleep: async (ms) => { waits.push(ms); },
+    sleep: async (ms) => { waits.push(ms); await sleep?.(ms); },
     logger: { log() {}, error: (...args) => errors.push(args.join(" ")) }
   });
   return { runner, requests, errors, waits };
@@ -146,11 +146,24 @@ test("a replayed claim that is already terminal cannot be restarted or overwritt
 const jobEnv = "ab".repeat(32);
 const jobApi = `/api/env/${jobEnv}`;
 
-function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", intercept, run } = {}) {
+const GUIDES = {
+  classic: { initial: "20261201-090000", iterate: "20261201-090001" },
+  "tactical-fog": { initial: "20261201-100000", iterate: "20261201-100001" }
+};
+
+// The EXACT metadata block a faithful agent copies from its prompt.
+function promptMetadata(prompt) {
+  return Object.fromEntries([...prompt.matchAll(/^ {3}- (\w+): "([^"]*)"$/gm)].map((m) => [m[1], m[2]]));
+}
+
+function jobHost({
+  rounds = 1, concurrency = 1, gameVariant = "classic", budget = 5, pinned = true, intercept, run, sleep
+} = {}) {
   const experiment = {
     id: "eval-1", envId: jobEnv, name: "Eval", gameVariant, status: "running",
-    concurrency, totalRounds: rounds, maxTotalCostUsd: 5, totalCostUsd: 0, timeoutSec: 300,
+    concurrency, totalRounds: rounds, maxTotalCostUsd: budget, totalCostUsd: 0, timeoutSec: 300,
     seedCount: 2, swapSeats: true, runnerId: "local-runner",
+    ...(pinned ? { promptVersions: GUIDES[gameVariant] } : {}),
     rounds: Array.from({ length: rounds }, (_, i) => ({
       round: i + 1, status: "pending", tournamentId: null,
       tasks: ["a", "b"].map((model) => ({
@@ -159,15 +172,18 @@ function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", interce
       }))
     }))
   };
+  const active = { ...GUIDES[gameVariant] };
   const runs = [];
   const strategies = [];
   const files = new Map();
   const fs = {
     mkdirSync() {},
+    chmodSync() {},
     realpathSync: (file) => file,
     existsSync: (file) => files.has(file),
     readFileSync: (file) => files.get(file),
     writeFileSync: (file, value) => files.set(file, value),
+    appendFileSync: (file, value) => files.set(file, (files.get(file) ?? "") + value),
     lstatSync: (file) => ({
       isFile: () => files.has(file), isDirectory: () => !files.has(file), isSymbolicLink: () => false, mtimeMs: 1
     }),
@@ -181,8 +197,20 @@ function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", interce
       return [...entries.values()];
     }
   };
-  function submit(name, code) {
-    const strategy = { id: `s-${name}`, name, code };
+  // Mirrors the server: same name and code is a duplicate; lineage comes from the parent record.
+  function register(body) {
+    const name = body.name.trim();
+    const dup = strategies.find((s) => s.name.toLowerCase() === name.toLowerCase() && s.code === body.code);
+    if (dup) return dup;
+    const parent = strategies.find((s) => s.id === body.parentStrategyId) ?? null;
+    let id = `s-${name}`;
+    for (let n = 2; strategies.some((s) => s.id === id); n++) id = `s-${name}-${n}`;
+    const strategy = {
+      id, envId: jobEnv, gameVariant: body.gameVariant || gameVariant, name, code: body.code, isBuiltin: false,
+      model: body.model, agentHarness: body.agentHarness, promptVersion: body.promptVersion,
+      parentStrategyId: parent?.id ?? null, iterationRound: parent ? parent.iterationRound + 1 : 1,
+      basedOnTournamentId: body.basedOnTournamentId || null
+    };
     strategies.unshift(strategy);
     return strategy;
   }
@@ -191,11 +219,14 @@ function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", interce
   let tournament;
   const host = runnerHost({
     fs,
+    sleep,
     sandbox: {
       async runSandbox(options) {
         const name = options.prompt.match(/- name: "([^"]+)"/)[1];
         const root = path.join(options.workspace, "strategy.js");
         runs.push({ name, parent: files.get(root) });
+        const submit = (submitted, code, overrides = {}) =>
+          register({ ...promptMetadata(options.prompt), name: submitted, code, ...overrides });
         if (run) return run({ options, name, files, root, submit });
         submit(name, `registered ${name}`);
         return { cost: { totalUsd: 0.25, source: "header" } };
@@ -211,20 +242,17 @@ function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", interce
         current = body.experiment;
         return { experiment: current };
       }
-      if (url === `${jobApi}/games/classic/spec`) {
-        return { activePromptVersion: "20261201-090000", activeIteratePromptVersion: "20261201-090001" };
-      }
-      if (url === `${jobApi}/games/tactical-fog/spec`) {
-        return { activePromptVersion: "20261201-100000", activeIteratePromptVersion: "20261201-100001" };
+      if (url === `${jobApi}/games/${gameVariant}/spec`) {
+        return { activePromptVersion: active.initial, activeIteratePromptVersion: active.iterate };
       }
       if (url.endsWith("/strategies") && method === "GET") {
-        return { strategies: strategies.map(({ id, name }) => ({ id, name, code: "" })) };
+        return { strategies: strategies.map((s) => ({ ...s, code: "" })) };
       }
       if (url.endsWith("/code")) return strategies.find((s) => url.endsWith(`/${s.id}/code`));
       if (url === `${jobApi}/strategies` && method === "POST") {
-        return { strategy: submit(body.name, body.code) };
+        return { strategy: { ...register(body), code: "" } };
       }
-      if (url === `${jobApi}/tournaments` && method === "POST") {
+      if (url === "/api/eval/runner/eval-1/tournaments" && method === "POST") {
         tournament = {
           ...body, id: `tour-${current.currentRound}`, status: "queued",
           standings: body.strategyIds.map((strategyId) => ({ strategyId }))
@@ -238,7 +266,14 @@ function jobHost({ rounds = 1, concurrency = 1, gameVariant = "classic", interce
     }
   });
   const states = () => host.requests.filter((r) => r.path.endsWith("/state")).map((r) => r.body.experiment);
-  return { ...host, runs, states };
+  // Emulates an operator top-up: only the paused round returns to pending.
+  const topUp = (maxTotalCostUsd) => {
+    current = {
+      ...current, status: "running", maxTotalCostUsd,
+      rounds: current.rounds.map((r) => (r.status === "awaiting_budget" ? { ...r, status: "pending" } : r))
+    };
+  };
+  return { ...host, runs, states, strategies, active, topUp };
 }
 
 test("each sandbox receives its assigned guide revision and the right replay for its game", async () => {
@@ -647,4 +682,292 @@ test("retries once preserving workspace on transient upstream streaming crash an
   assert.equal(result.rounds[0].tasks[0].status, "submitted");
   assert.equal(result.rounds[0].tasks[0].costUsd, 0.4);
   assert.equal(result.rounds[0].tasks[0].inputTokens, 1500);
+});
+
+test("S-01: a retry is admitted only after the failed attempt's bill settles and resumes alone in its kept workspace", async () => {
+  const prompts = [];
+  let aRuns = 0;
+  const host = jobHost({
+    rounds: 2,
+    budget: 1,
+    run({ name, options, submit, files, root }) {
+      prompts.push(options.prompt);
+      if (name === "a-R2" && ++aRuns === 1) {
+        files.set(root, "draft a-R2");
+        // Only the final summary carries the bill; no live callback arrived.
+        return { exitCode: 1, stderr: "upstream_stream_read_error", cost: { source: "header", totalUsd: 0.8 } };
+      }
+      options.onInferenceCost(0.1);
+      submit(name, `final ${name}`);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_budget");
+  assert.equal(paused.totalCostUsd, 1);
+  assert.deepEqual(host.runs.map((r) => r.name), ["a-R1", "b-R1", "a-R2"]);
+  const [parked, unstarted] = paused.rounds[1].tasks;
+  assert.deepEqual(
+    [parked.status, parked.retryPending, parked.attempts, parked.costUsd, parked.promptVersion],
+    ["queued", true, 1, 0.8, "20261201-090001"]
+  );
+  assert.equal(unstarted.status, "queued");
+
+  host.topUp(2);
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  assert.deepEqual(host.runs.slice(3), [{ name: "a-R2", parent: "draft a-R2" }, { name: "b-R2", parent: "final b-R1" }]);
+  assert.match(prompts[3], /previous attempt was interrupted/);
+  assert.deepEqual(
+    [done.rounds[1].tasks[0].status, done.rounds[1].tasks[0].attempts, done.rounds[1].tasks[0].costUsd],
+    ["submitted", 2, 0.9]
+  );
+  assert.equal(done.totalCostUsd, 1.2);
+});
+
+test("S-02: a peer exhausting the budget during the retry backoff keeps the retry pending, not failed", async () => {
+  let billB;
+  const bStarted = Promise.withResolvers();
+  const backoff = Promise.withResolvers();
+  let aRuns = 0;
+  const host = jobHost({
+    budget: 1,
+    concurrency: 2,
+    async sleep(ms) {
+      if (ms !== 5000) return;
+      await bStarted.promise;
+      billB(1);
+      backoff.resolve();
+    },
+    async run({ name, options, submit }) {
+      if (name === "b-R1") {
+        billB = options.onInferenceCost;
+        bStarted.resolve();
+        await backoff.promise;
+        submit(name, "final b");
+        return { exitCode: 0, cost: { source: "header", totalUsd: 1 } };
+      }
+      if (++aRuns === 1) {
+        options.onInferenceCost(0.25);
+        return { exitCode: 1, stderr: "HTTP 503 Service Unavailable", cost: { source: "header", totalUsd: 0.25 } };
+      }
+      options.onInferenceCost(0.1);
+      submit(name, "final a");
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_budget");
+  assert.deepEqual(paused.rounds[0].tasks.map((t) => [t.status, t.retryPending ?? false, t.error ?? null]), [
+    ["queued", true, null], ["submitted", false, null]
+  ]);
+  assert.equal(host.runs.length, 2);
+
+  host.topUp(3);
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  assert.deepEqual(host.runs.map((r) => r.name), ["a-R1", "b-R1", "a-R1"]);
+  assert.deepEqual(done.rounds[0].tasks.map((t) => t.strategyId), ["s-a-R1", "s-b-R1"]);
+  assert.equal(done.totalCostUsd, 1.35);
+});
+
+test("S-04: an uncharged provider error followed by a priced retry is a complete known cost", async () => {
+  let aRuns = 0;
+  const { runner } = jobHost({
+    run({ name, options, submit }) {
+      if (name === "a-R1" && ++aRuns === 1) {
+        return {
+          exitCode: 1,
+          stderr: "upstream_stream_read_error (server_error)",
+          cost: { source: "no_charge", totalUsd: 0 },
+          proxy: { requests: [{ status: 503, costSource: "no_charge", costUsd: 0 }] }
+        };
+      }
+      options.onInferenceCost(0.1);
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.rounds[0].tasks[0].costUsd, 0.1);
+  assert.equal(result.totalCostUsd, 0.2);
+  assert.ok(!result.costIncomplete);
+});
+
+test("E-01: a mislabeled submission is never attached or entered, even through a fallback duplicate", async () => {
+  for (const override of [
+    { model: "Other" }, { agentHarness: "codex" }, { promptVersion: "20261201-090000" }, { promptVersion: "manual" },
+    { parentStrategyId: "s-b-R1" }, { basedOnTournamentId: "" }
+  ]) {
+    const { runner, requests } = jobHost({
+      rounds: 2,
+      run({ name, submit, files, root }) {
+        files.set(root, `final ${name}`);
+        submit(name, `final ${name}`, name === "a-R2" ? override : {});
+        return { cost: { source: "header", totalUsd: 0.1 } };
+      }
+    });
+    const result = await runner.pollOnce();
+    const task = result.rounds[1].tasks[0];
+    const label = JSON.stringify(override);
+    assert.deepEqual([task.status, task.strategyId], ["failed", null], label);
+    assert.match(task.error, /Fallback receipt s-a-R2 rejected/, label);
+    assert.equal(requests.some((r) => r.path.endsWith("/s-a-R2/telemetry")), false, label);
+    assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-b-R2", "s-a-R1"]);
+  }
+});
+
+test("E-01: a mislabeled record is ignored and the workspace is registered with the assigned metadata", async () => {
+  const { runner, requests } = jobHost({
+    run({ name, submit, files, root }) {
+      submit(name, `early ${name}`, name === "a-R1" ? { model: "Other" } : {});
+      files.set(root, `final ${name}`);
+      return { cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds[0].tasks[0].strategyId, "s-a-R1-2");
+  const fallback = requests.find((r) => r.method === "POST" && r.path === `${jobApi}/strategies`);
+  assert.deepEqual([fallback.body.model, fallback.body.code], ["a", "final a-R1"]);
+  assert.deepEqual(requests.find((r) => r.path.endsWith("/tournaments")).body.strategyIds, ["s-a-R1-2", "s-b-R1"]);
+});
+
+test("E-01: two verified submissions for one task are rejected as ambiguous without a fallback", async () => {
+  const { runner, requests } = jobHost({
+    run({ name, submit }) {
+      submit(name, `v1 ${name}`);
+      if (name === "a-R1") submit(name, `v2 ${name}`);
+      return { cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.rounds[0].tasks[0].status, "failed");
+  assert.match(result.rounds[0].tasks[0].error, /Ambiguous submissions for a-R1: s-a-R1-2, s-a-R1/);
+  assert.equal(requests.some((r) => r.method === "POST" && r.path === `${jobApi}/strategies`), false);
+  assert.equal(requests.some((r) => /\/s-a-R1(-2)?\/telemetry$/.test(r.path)), false);
+});
+
+test("E-02: a verified submission survives a disconnect and is never run again", async () => {
+  const { runner, runs } = jobHost({
+    run({ name, submit, options }) {
+      submit(name, `final ${name}`);
+      options.onInferenceCost(0.2);
+      return name === "a-R1"
+        ? { exitCode: 1, stderr: "stream was interrupted: ECONNRESET", cost: { source: "header", totalUsd: 0.2 } }
+        : { exitCode: 0, cost: { source: "header", totalUsd: 0.2 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.deepEqual(runs.map((r) => r.name), ["a-R1", "b-R1"]);
+  assert.deepEqual([result.rounds[0].tasks[0].strategyId, result.rounds[0].tasks[0].attempts], ["s-a-R1", 1]);
+  assert.equal(result.totalCostUsd, 0.4);
+});
+
+test("E-03: pinned guides survive an activation during a budget pause; unpinned experiments say so", async () => {
+  const prompts = new Map();
+  const host = jobHost({
+    budget: 1,
+    run({ name, options, submit }) {
+      prompts.set(name, options.prompt);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 1 } };
+    }
+  });
+  assert.equal((await host.runner.pollOnce()).status, "awaiting_budget");
+  host.active.initial = "20261231-000000";
+  host.topUp(3);
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  for (const name of ["a-R1", "b-R1"]) {
+    assert.ok(prompts.get(name).includes("/prompts/20261201-090000?format=text"), name);
+  }
+  assert.deepEqual(done.rounds[0].tasks.map((t) => t.promptVersion), ["20261201-090000", "20261201-090000"]);
+  assert.equal(host.requests.some((r) => r.path.endsWith("/spec")), false);
+
+  const legacy = jobHost({ pinned: false });
+  legacy.active.initial = "20261231-000000";
+  await legacy.runner.pollOnce();
+  assert.match(legacy.errors.join("\n"), /no pinned guide revisions/);
+  assert.equal(legacy.states().at(-1).promptVersions, undefined);
+});
+
+test("E-05: a thrown sandbox never publishes its draft, but a verified submission is kept", async () => {
+  const { runner, requests } = jobHost({
+    run({ name, submit, files, root }) {
+      files.set(root, `draft ${name}`);
+      if (name === "b-R1") submit(name, `final ${name}`);
+      throw new Error(`docker died for ${name}`);
+    }
+  });
+  const result = await runner.pollOnce();
+  const [a, b] = result.rounds[0].tasks;
+  assert.deepEqual([a.status, a.error], ["failed", "Sandbox error: docker died for a-R1"]);
+  assert.deepEqual([b.status, b.strategyId], ["submitted", "s-b-R1"]);
+  assert.equal(requests.some((r) => r.method === "POST" && r.path === `${jobApi}/strategies`), false);
+});
+
+test("E-05: an exception on the retry is reported instead of the first attempt's crash", async () => {
+  let aRuns = 0;
+  const { runner, runs } = jobHost({
+    run({ name, submit }) {
+      if (name === "a-R1") {
+        if (++aRuns === 1) return { exitCode: 1, stderr: "terminated: Body Timeout Error", cost: { source: "header", totalUsd: 0 } };
+        throw new Error("container OOM");
+      }
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(runs.filter((r) => r.name === "a-R1").length, 2);
+  assert.equal(result.rounds[0].tasks[0].error, "Sandbox error: container OOM");
+});
+
+test("E-06: only explicit transport failures qualify, and only for one retry", async () => {
+  for (const [crash, launches] of [
+    [{ stderr: "SyntaxError: Unexpected token on line 500" }, 1],
+    [{ stdout: "sparring took 503 ms", stderr: "exit" }, 1],
+    [{ stderr: "Error: 429 strategies validated" }, 1],
+    [{ stderr: "API error: status 503 Service Unavailable" }, 2],
+    [{ stderr: "HTTP 502 Bad Gateway" }, 2],
+    [{ stderr: "TypeError: terminated", proxy: { requests: [{ status: 502 }] } }, 2],
+    [{ stderr: "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)", always: true }, 2]
+  ]) {
+    let aRuns = 0;
+    const { runner, runs } = jobHost({
+      run({ name, submit }) {
+        if (name === "a-R1" && (++aRuns === 1 || crash.always)) {
+          return { exitCode: 1, ...crash, cost: { source: "header", totalUsd: 0 } };
+        }
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+    });
+    await runner.pollOnce();
+    assert.equal(runs.filter((r) => r.name === "a-R1").length, launches, JSON.stringify(crash));
+  }
+});
+
+test("P-02/P-03: the parent copy is read-only and the parent comparison is separate from mirror play", async () => {
+  const modes = new Map();
+  const checked = [];
+  const host = jobHost({
+    rounds: 2,
+    run({ name, options, submit, files }) {
+      if (name.endsWith("R2")) {
+        const prev = path.join(options.workspace, "prev-strategy.js");
+        checked.push([files.get(prev), modes.get(prev)]);
+        assert.match(options.prompt, /two SEPARATE runs with identical seeds, swapSeats and maxTicks/);
+        assert.match(options.prompt, /only a symmetry check/);
+        assert.doesNotMatch(options.prompt, /or selfPlay: true/);
+      }
+      submit(name, `final ${name}`);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  host.runner.fs.chmodSync = (file, mode) => modes.set(file, mode);
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.deepEqual(checked, [["final a-R1", 0o444], ["final b-R1", 0o444]]);
 });

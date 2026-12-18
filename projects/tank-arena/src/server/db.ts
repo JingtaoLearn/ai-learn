@@ -1198,6 +1198,10 @@ export class ArenaDatabase {
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
       competitors: input.competitors,
+      promptVersions: {
+        initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
+        iterate: this.getActivePrompt("iterate", input.gameVariant, env.id).version
+      },
       rounds,
       totalCostUsd: 0,
       runnerId: null,
