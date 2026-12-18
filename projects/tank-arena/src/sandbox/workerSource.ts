@@ -9,7 +9,11 @@ export const STRATEGY_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const vm = require("node:vm");
 
-const { code, mode = "classic", tickTimeoutMs = 25, initTimeoutMs = 120 } = workerData;
+const { code, mode = "classic", tickTimeoutMs = 25, initTimeoutMs, threadCpu = false, cpuScale = 1 } = workerData;
+
+const readCpuUs = threadCpu && typeof process.threadCpuUsage === "function"
+  ? () => { const u = process.threadCpuUsage(); return u.user + u.system; }
+  : null;
 
 function buildIsolatedRealm() {
   const ctx = vm.createContext(Object.create(null), {
@@ -132,12 +136,15 @@ parentPort.on("message", (msg) => {
   }
 
   if (msg.type === "tick") {
+    // Like the match driver: serialize outside the measured window, then time parse + decide.
+    ctx.__argJson = JSON.stringify(msg.state);
     const t0 = performance.now();
+    const c0 = readCpuUs ? readCpuUs() : 0;
     try {
-      ctx.__argJson = JSON.stringify(msg.state);
       const rawJson = decideScript.runInContext(ctx, { timeout: tickTimeoutMs });
       ctx.__argJson = "";
       const elapsedMs = performance.now() - t0;
+      const cpuMs = (readCpuUs ? (readCpuUs() - c0) / 1000 : elapsedMs) * cpuScale;
 
       if (typeof rawJson !== "string") {
         parentPort.postMessage({
@@ -145,6 +152,7 @@ parentPort.on("message", (msg) => {
           id: msg.id,
           ok: false,
           elapsedMs,
+          cpuMs,
           error: mode === "tactical-fog"
             ? "decideSquad(state, memory) must return a JSON-serializable squad action map."
             : "decide(state, memory) must return an object { drive, turn, fire }."
@@ -155,7 +163,7 @@ parentPort.on("message", (msg) => {
       const raw = JSON.parse(rawJson);
 
       if (mode === "tactical-fog") {
-        parentPort.postMessage({ type: "action", id: msg.id, ok: true, elapsedMs, raw });
+        parentPort.postMessage({ type: "action", id: msg.id, ok: true, elapsedMs, cpuMs, raw });
         return;
       }
 
@@ -165,6 +173,7 @@ parentPort.on("message", (msg) => {
           id: msg.id,
           ok: false,
           elapsedMs,
+          cpuMs,
           error: "decide(state, memory) must return an object { drive, turn, fire }."
         });
         return;
@@ -175,15 +184,15 @@ parentPort.on("message", (msg) => {
       const fire = raw.fire;
 
       if (typeof drive !== "number" || !Number.isFinite(drive)) {
-        parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, error: "Action field 'drive' must be a finite number in [-1, 1]." });
+        parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, cpuMs, error: "Action field 'drive' must be a finite number in [-1, 1]." });
         return;
       }
       if (typeof turn !== "number" || !Number.isFinite(turn)) {
-        parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, error: "Action field 'turn' must be a finite number in [-1, 1]." });
+        parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, cpuMs, error: "Action field 'turn' must be a finite number in [-1, 1]." });
         return;
       }
       if (typeof fire !== "boolean") {
-        parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, error: "Action field 'fire' must be a boolean." });
+        parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, cpuMs, error: "Action field 'fire' must be a boolean." });
         return;
       }
 
@@ -192,6 +201,7 @@ parentPort.on("message", (msg) => {
         id: msg.id,
         ok: true,
         elapsedMs,
+        cpuMs,
         action: {
           drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
           turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,

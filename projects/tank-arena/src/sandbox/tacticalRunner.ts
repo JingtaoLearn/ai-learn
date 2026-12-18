@@ -17,7 +17,15 @@ import {
   TacticalFogSimulation,
   generateArena
 } from "../engine/index.js";
-import { hashCode, MAX_STRATEGY_BYTES, StrategyWorkerClient } from "./validator.js";
+import {
+  hashCode,
+  MAX_STRATEGY_BYTES,
+  StrategyWorkerClient,
+  VALIDATION_RUNS,
+  VALIDATION_TICKS_PER_RUN,
+  VALIDATION_TIMING_MEASURE
+} from "./validator.js";
+import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import {
   runGenericMatch,
   TACTICAL_THINKING_CONFIG,
@@ -26,7 +34,6 @@ import {
 } from "./genericDriver.js";
 
 const MAX_STRIKES = 3;
-const INIT_TIMEOUT_MS = 120;
 const TACTICAL_TICK_TIMEOUT_MS = 30;
 const TACTICAL_MAX_AVG_MS = 12;
 const TACTICAL_MAX_PEAK_MS = 30;
@@ -307,6 +314,7 @@ export function executeTacticalMatchInProcess(
     frames: [],
     tacticalArena: sim.arena,
     tacticalRules: sim.rules,
+    tacticalRulesRevision: sim.rulesRevision,
     tacticalFrames,
     actionTape: {
       variant: "tactical-fog",
@@ -329,13 +337,13 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
   const byteLength = Buffer.byteLength(code || "", "utf8");
   const codeHash = hashCode(code || "");
   const stages: ValidationStage[] = [];
-  const metrics = {
+  const metrics: ValidationReport["metrics"] = {
     ticksSimulated: 0,
     avgTickMs: 0,
     maxTickMs: 0,
     fireCount: 0,
     moveCount: 0,
-    sampleActions: [] as Array<{ drive: number; turn: number; fire: boolean }>
+    sampleActions: []
   };
 
   const staticErrors: string[] = [];
@@ -431,41 +439,49 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
       : "Found required decideSquad(state, memory) function."
   });
 
-  // Stage 3: 120-tick real Tactical Fog smoke simulation across 2 seeds inside isolated Worker
+  // Stage 3: 120-tick Tactical Fog smoke simulation, 2 seeds x both teams, inside the isolated Worker
   const smokeErrors: string[] = [];
+  const runTimings: number[][] = [];
   let totalMs = 0;
   let maxMs = 0;
+  let peakWallMs = 0;
   let ticksRun = 0;
   let fireCount = 0;
   let moveCount = 0;
 
   try {
-    for (const seed of [101, 202]) {
+    for (const { seed, seat: team } of VALIDATION_RUNS) {
       const sim = new TacticalFogSimulation(seed);
+      const where = `seed ${seed}, team ${team}`;
       const resetRes = await client.reset({
         seed,
-        team: 0,
-        squadSize: 2,
+        team,
+        squadSize: sim.rules.squadSize,
         strategyName: "ValidationCandidate",
         variant: "tactical-fog"
       });
       if (!resetRes.ok) {
-        smokeErrors.push(`init() failed on seed ${seed}: ${resetRes.error || "Unknown error"}`);
+        smokeErrors.push(`init() failed (${where}): ${resetRes.error || "Unknown error"}`);
         break;
       }
 
+      const timings: number[] = [];
+      runTimings.push(timings);
+      const opponentIds = sim.tanks.filter((tk) => tk.team !== team).map((tk) => String(tk.id));
       let lastCpuMs = 0;
-      for (let t = 0; t < 60 && !sim.done; t++) {
-        const state = sim.buildStateForTeam(0);
+      for (let t = 0; t < VALIDATION_TICKS_PER_RUN && !sim.done; t++) {
+        const state = sim.buildStateForTeam(team);
         const telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: TACTICAL_THINKING_CONFIG.unitCpuMs };
         const tickRes = await client.tickRaw({ ...state, telemetry }, TACTICAL_THINKING_CONFIG.hardTimeoutMs + 100);
-        lastCpuMs = tickRes.elapsedMs;
+        lastCpuMs = tickRes.cpuMs;
         ticksRun++;
-        totalMs += tickRes.elapsedMs;
-        if (tickRes.elapsedMs > maxMs) maxMs = tickRes.elapsedMs;
+        timings.push(tickRes.cpuMs);
+        totalMs += tickRes.cpuMs;
+        maxMs = Math.max(maxMs, tickRes.cpuMs);
+        peakWallMs = Math.max(peakWallMs, tickRes.elapsedMs);
 
         if (!tickRes.ok) {
-          smokeErrors.push(`Tick ${t} (seed ${seed}): ${tickRes.error || "Execution failed"}`);
+          smokeErrors.push(`Tick ${t} (${where}): ${tickRes.error || "Execution failed"}`);
           break;
         }
 
@@ -474,7 +490,7 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
           state.allies.map((a) => a.id)
         );
         if (!parsed.ok) {
-          smokeErrors.push(`Tick ${t} (seed ${seed}): ${parsed.error}`);
+          smokeErrors.push(`Tick ${t} (${where}): ${parsed.error}`);
           break;
         }
 
@@ -488,10 +504,10 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
         }
 
         const dummyOpp: TacticalSquadAction = {
-          "2": { drive: 0.4, turn: 0.2, turretTurn: -0.2, fire: t % 20 === 0 },
-          "3": { drive: 0.4, turn: -0.2, turretTurn: 0.2, fire: false }
+          [opponentIds[0]]: { drive: 0.4, turn: 0.2, turretTurn: -0.2, fire: t % 20 === 0 },
+          [opponentIds[1]]: { drive: 0.4, turn: -0.2, turretTurn: 0.2, fire: false }
         };
-        sim.step([parsed.action, dummyOpp]);
+        sim.step(team === 0 ? [parsed.action, dummyOpp] : [dummyOpp, parsed.action]);
       }
       if (smokeErrors.length > 0) break;
     }
@@ -504,6 +520,8 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
   metrics.maxTickMs = Number(maxMs.toFixed(3));
   metrics.fireCount = fireCount;
   metrics.moveCount = moveCount;
+  const latency = profileValidationLatency(runTimings, TACTICAL_THINKING_CONFIG, VALIDATION_TIMING_MEASURE);
+  metrics.latency = latency;
 
   const smokePassed = smokeErrors.length === 0 && ticksRun >= 10;
   stages.push({
@@ -511,27 +529,21 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
     label: "120-Tick Tactical Fog Smoke Test",
     passed: smokePassed,
     message: smokePassed
-      ? `Completed ${ticksRun} ticks across 2 fog-of-war arenas (moves=${moveCount}, fires=${fireCount}).`
+      ? `Completed ${ticksRun} ticks across 2 fog-of-war arenas as both teams (moves=${moveCount}, fires=${fireCount}).`
       : smokeErrors[0] || "Smoke simulation failed.",
     details: smokeErrors.length > 0 ? smokeErrors : undefined
   });
 
-  const hardCapMs = TACTICAL_THINKING_CONFIG.hardTimeoutMs;
-  const unitMs = TACTICAL_THINKING_CONFIG.unitCpuMs;
-  const latencyPassed = smokePassed && metrics.maxTickMs <= hardCapMs;
-  const estThinkTicks = Math.max(1, Math.ceil(metrics.avgTickMs / unitMs));
-  stages.push({
-    stage: "latency_budget",
-    label: "Squad Latency & Thinking Profile",
-    passed: latencyPassed,
-    message: latencyPassed
-      ? estThinkTicks === 1
-        ? `Avg ${metrics.avgTickMs}ms/tick, peak ${metrics.maxTickMs}ms (real-time 1-tick cadence, unit=${unitMs}ms).`
-        : `Avg ${metrics.avgTickMs}ms/tick, peak ${metrics.maxTickMs}ms (~${estThinkTicks} ticks/decision inertial coasting, unit=${unitMs}ms).`
-      : smokePassed
-        ? `Exceeded hard infinite-loop cap: peak ${metrics.maxTickMs}ms (hard cap ${hardCapMs}ms).`
-        : "Skipped because smoke simulation failed."
-  });
+  stages.push(
+    latencyStage(
+      "Squad Latency & Thinking Profile",
+      smokePassed,
+      metrics.avgTickMs,
+      Number(peakWallMs.toFixed(3)),
+      TACTICAL_THINKING_CONFIG.hardTimeoutMs,
+      latency
+    )
+  );
 
   return { valid: stages.every((s) => s.passed), codeHash, byteLength, stages, metrics };
 }

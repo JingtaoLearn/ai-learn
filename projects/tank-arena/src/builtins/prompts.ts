@@ -1,6 +1,7 @@
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import {
   CLASSIC_THINKING_CONFIG,
+  FIRST_CALL_CPU_WEIGHT,
   INIT_TIMEOUT_MS,
   TACTICAL_THINKING_CONFIG
 } from "../sandbox/genericDriver.js";
@@ -130,7 +131,7 @@ ${JSON.stringify(rules)}
 
 ## Thinking time and faults
 Values below are also in \`limits\` of the spec.
-- Thinking unit ${limits.thinkingUnitMs} ms: each decision's normalized CPU time (first call weighted by 0.35) costs \`ceil(ms / ${limits.thinkingUnitMs})\` ticks, at least 1 and at most ${limits.maxThinkingTicks}. A slower decision stalls the tank: for the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}, then the queued action executes, with no new decision meanwhile. Every slow decision costs ticks, so keep each one, not just the average, under the unit; \`telemetry.totalStalledTicks\` counts the loss.
+- Thinking unit ${limits.thinkingUnitMs} ms: each decision's normalized CPU time (first call weighted by ${FIRST_CALL_CPU_WEIGHT}) costs \`ceil(ms / ${limits.thinkingUnitMs})\` ticks, at least 1 and at most ${limits.maxThinkingTicks}. A slower decision stalls the tank: for the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}, then the queued action executes, with no new decision meanwhile. Every slow decision costs ticks, so keep each one, not just the average, under the unit; \`telemetry.totalStalledTicks\` counts the loss.
 - Hard cap ${limits.decisionHardCapMs} ms: a decision still running then is interrupted and counts as a fault; the tank coasts while it restarts. An exception or invalid action is also a fault. A single fault is not fatal; ${limits.maxConsecutiveFaults} consecutive faults disqualify the strategy.
 - Init timeout ${limits.initTimeoutMs} ms: loading the code and running \`init\` happen once at boot. A boot failure (missing entry function, exception or timeout) disqualifies immediately.
 - Validation checks syntax, sandbox security, the interface and a smoke simulation. It rejects only failures, not slow decisions under the hard cap; its report shows decision timings and estimated stalled ticks, not a promise of one decision per tick.`;

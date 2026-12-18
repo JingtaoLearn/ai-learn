@@ -1,7 +1,13 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { createServer } from "../src/server/index.js";
-import { STARTER_TEMPLATE_CODE } from "../src/builtins/strategies.js";
+import { BUILTIN_STRATEGIES, STARTER_TEMPLATE_CODE } from "../src/builtins/strategies.js";
+import { ANALYSIS_REPLAY_LIMIT, buildStrategyAnalysis } from "../src/server/analysis.js";
+import { ArenaDatabase } from "../src/server/db.js";
+import { computeRatings } from "../src/server/rating.js";
+import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
+import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
+import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
 
 const VERSION_REGEX = /^\d{8}-\d{6}$/;
 
@@ -207,19 +213,36 @@ describe("Tank Arena REST API", () => {
     expect(body1.strategy.promptVersion).toBe(activePromptVersion);
     expect(body1.receipt.viewUrl).toContain(`/submit?strategy=${body1.strategy.id}`);
 
-    // Exact duplicate code returns 200 with duplicate=true
+    // Exact duplicate code and provenance returns 200 with duplicate=true
     const dup = await app.inject({
       method: "POST",
       url: "/api/strategies",
       payload: {
         name: "MyCustomBot",
         model: "claude-opus-4-6",
+        agentHarness: "claude-code",
         promptVersion: activePromptVersion,
         code: STARTER_TEMPLATE_CODE
       }
     });
     expect(dup.statusCode).toBe(200);
     expect(dup.json().duplicate).toBe(true);
+
+    // Same code under a different model is a distinct record, so a mislabeled receipt never absorbs a corrected one
+    const relabeled = await app.inject({
+      method: "POST",
+      url: "/api/strategies",
+      payload: {
+        name: "MyCustomBot",
+        model: "gpt-5.4",
+        agentHarness: "claude-code",
+        promptVersion: activePromptVersion,
+        code: STARTER_TEMPLATE_CODE
+      }
+    });
+    expect(relabeled.statusCode).toBe(201);
+    expect(relabeled.json().strategy.id).not.toBe(body1.strategy.id);
+    expect(relabeled.json().strategy.model).toBe("gpt-5.4");
 
     // Updated code gets a distinct YYYYMMDD-HHMMSS version
     const ok2 = await app.inject({
@@ -417,5 +440,87 @@ describe("Tank Arena REST API", () => {
     const iterIds = lbIter.json().standings.map((s: { strategyId: string }) => s.strategyId);
     expect(iterIds).toContain(r2.json().strategy.id);
     expect(iterIds).not.toContain(r1Id);
+  });
+});
+
+describe("Strategy analysis", () => {
+  const stubValidation = (codeHash: string) => ({
+    valid: true, codeHash, byteLength: 1, stages: [],
+    metrics: { ticksSimulated: 0, avgTickMs: 0, maxTickMs: 0, fireCount: 0, moveCount: 0, sampleActions: [] }
+  });
+  const register = (db: ArenaDatabase, name: string, code: string, gameVariant: GameVariant = "classic") =>
+    db.createStrategy({
+      gameVariant, name, code, model: "m", author: "a", agentHarness: "h", promptVersion: "p", description: "",
+      validation: stubValidation(`${name}-${code.length}`)
+    }).record;
+  const analyze = (db: ArenaDatabase, s: StrategyRecord, tournamentId?: string) =>
+    buildStrategyAnalysis(db, s, "http://x", "public", tournamentId);
+
+  it("separates Tactical zone and collision deaths from direct fire, per tank", () => {
+    const db = new ArenaDatabase(":memory:");
+    const squads = ["Idle A", "Idle B"].map((name) =>
+      register(db, name, `function decideSquad() { return {}; } // ${name}`, "tactical-fog"));
+    db.saveMatch({ mode: "casual", replay: executeTacticalMatchInProcess(squads, 101).replay, durationMs: 1 });
+    for (const s of squads) {
+      const { summary } = analyze(db, s);
+      expect(summary.tankDeathsByCause).toEqual({ directFire: 0, ricochet: 0, zone: 2, collision: 0, selfHit: 0, friendlyFire: 0 });
+      expect(summary.deathsByDirect).toBe(0);
+    }
+    db.close();
+  });
+
+  it("does not record losses between non-winners of a free-for-all", () => {
+    const db = new ArenaDatabase(":memory:");
+    const bots = ["builtin-ricochet-sniper", "builtin-phantom-dodger", "builtin-chaser-bot"].map((id) => {
+      const spec = BUILTIN_STRATEGIES.find((b) => b.id === id)!;
+      return register(db, spec.name, spec.code);
+    });
+    // A fixed CPU clock keeps thinking stalls, and so the outcome, deterministic.
+    let cpuUs = 0;
+    const clock = vi.spyOn(process, "threadCpuUsage").mockImplementation(() => ({ user: (cpuUs += 100), system: 0 }));
+    const { replay } = executeMatchInProcess(bots, 101);
+    clock.mockRestore();
+    expect(replay.outcome).toBe("win");
+    db.saveMatch({ mode: "casual", replay, durationMs: 1 });
+    const { matrix } = computeRatings(bots, db.listMatchSummariesForStrategy(bots[0].id));
+    for (const s of bots.filter((b) => b.id !== replay.winnerStrategyId)) {
+      const { byOpponent, summary } = analyze(db, s);
+      expect(summary.losses).toBe(1);
+      expect(byOpponent.map((o) => [o.opponentId, o.wins, o.draws, o.losses])).toEqual([[replay.winnerStrategyId, 0, 0, 1]]);
+      expect(Object.keys(matrix[s.id])).toEqual([replay.winnerStrategyId]);
+    }
+    db.close();
+  });
+
+  it("totals every eligible match and reports the bounded replay window", () => {
+    const db = new ArenaDatabase(":memory:");
+    const [a, b] = ["A", "B"].map((n) => register(db, n, `function decide() { return { drive: 0, turn: 0, fire: false }; } // ${n}`));
+    const { replay } = executeMatchInProcess([a, b], 101, 5);
+    for (let i = 0; i < ANALYSIS_REPLAY_LIMIT + 1; i++) db.saveMatch({ mode: "casual", replay, durationMs: 1 });
+    db.saveMatch({ mode: "tournament", tournamentId: "cup", replay, durationMs: 1 });
+
+    const all = analyze(db, a);
+    expect(all.scope).toEqual({ tournamentId: null, eligibleMatches: 202, matchesAnalyzed: 200, truncated: true, excludedMatches: 0 });
+    expect(all.summary.draws).toBe(202);
+    expect(all.byOpponent[0].games).toBe(202);
+
+    const cup = analyze(db, a, "cup");
+    expect(cup.scope).toEqual({ tournamentId: "cup", eligibleMatches: 1, matchesAnalyzed: 1, truncated: false, excludedMatches: 0 });
+    db.close();
+  });
+
+  it("excludes same-strategy matches from analysis like ratings, but keeps them replayable", () => {
+    const db = new ArenaDatabase(":memory:");
+    const s = register(db, "Mirror", "function decide() { return { drive: 1, turn: 0, fire: true }; }");
+    const { replay } = executeMatchInProcess([s, s], 101, 200);
+    const saved = db.saveMatch({ mode: "casual", replay, durationMs: 1 });
+
+    const report = analyze(db, s);
+    expect(report.scope).toMatchObject({ eligibleMatches: 0, matchesAnalyzed: 0, excludedMatches: 1 });
+    expect([report.summary.wins, report.summary.draws, report.summary.losses, report.summary.winRate]).toEqual([0, 0, 0, 0]);
+    expect(report.byOpponent).toEqual([]);
+    expect(computeRatings([s], db.listMatchSummariesForStrategy(s.id)).standings[0].games).toBe(0);
+    expect(db.getMatch(saved.id)?.replay.participants).toHaveLength(2);
+    db.close();
   });
 });

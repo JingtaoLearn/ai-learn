@@ -575,7 +575,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             ? {
                 id: tournamentRecord.id,
                 name: tournamentRecord.name,
-                matchCount: analysis.scope.matchesAnalyzed
+                matchCount: analysis.scope.eligibleMatches
               }
             : tournamentId
               ? { id: tournamentId, name: tournamentId }

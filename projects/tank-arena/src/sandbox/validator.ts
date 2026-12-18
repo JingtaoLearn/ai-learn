@@ -1,15 +1,40 @@
 import crypto from "node:crypto";
 import vm from "node:vm";
 import { Worker } from "node:worker_threads";
-import type { StrategyAction, StrategyState, ValidationReport, ValidationStage } from "../shared/types.js";
+import type {
+  StrategyAction,
+  StrategyState,
+  ValidationLatencyProfile,
+  ValidationReport,
+  ValidationStage
+} from "../shared/types.js";
 import { TankSimulation } from "../engine/index.js";
-import { CLASSIC_THINKING_CONFIG } from "./genericDriver.js";
+import { CLASSIC_THINKING_CONFIG, getCpuNormalizationScale, INIT_TIMEOUT_MS } from "./genericDriver.js";
+import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
 
 export const MAX_STRATEGY_BYTES = 64 * 1024;
 export const TICK_TIMEOUT_MS = 25;
 export const MAX_AVG_TICK_MS = 8;
 export const MAX_PEAK_TICK_MS = 25;
+
+// Windows thread CPU clocks advance in ~15.6 ms steps, coarser than a thinking unit, so only Linux uses them.
+const THREAD_CPU =
+  process.platform === "linux" &&
+  typeof (process as unknown as { threadCpuUsage?: unknown }).threadCpuUsage === "function";
+export const VALIDATION_TIMING_MEASURE: ValidationLatencyProfile["measure"] = THREAD_CPU ? "thread-cpu" : "wall-clock";
+
+/** Each validation run seats the candidate on a different side so seat-specific IDs and spawns are exercised. */
+export const VALIDATION_RUNS = [
+  { seed: 101, seat: 0 },
+  { seed: 101, seat: 1 },
+  { seed: 202, seat: 0 },
+  { seed: 202, seat: 1 }
+] as const;
+export const VALIDATION_TICKS_PER_RUN = 30;
+
+// The in-worker vm limit (INIT_TIMEOUT_MS, as in matches) decides; this only catches a hung or slow-spawning worker.
+const WORKER_SLACK_MS = 500;
 
 interface ForbiddenRule {
   pattern: RegExp;
@@ -69,7 +94,14 @@ export class StrategyWorkerClient {
     return new Promise((resolve) => {
       const worker = new Worker(STRATEGY_WORKER_SOURCE, {
         eval: true,
-        workerData: { code, mode, tickTimeoutMs, initTimeoutMs: 120 },
+        workerData: {
+          code,
+          mode,
+          tickTimeoutMs,
+          initTimeoutMs: INIT_TIMEOUT_MS,
+          threadCpu: THREAD_CPU,
+          cpuScale: THREAD_CPU ? getCpuNormalizationScale() : 1
+        },
         resourceLimits: {
           maxOldGenerationSizeMb: 48,
           maxYoungGenerationSizeMb: 16
@@ -78,8 +110,8 @@ export class StrategyWorkerClient {
 
       const timer = setTimeout(() => {
         worker.terminate().catch(() => {});
-        resolve({ client: null, error: "Strategy initialization timed out (> 300ms)." });
-      }, 300);
+        resolve({ client: null, error: "Strategy worker did not start in time." });
+      }, WORKER_SLACK_MS + INIT_TIMEOUT_MS);
 
       worker.once("message", (msg: { type?: string; ok?: boolean; error?: string; hasInit?: boolean }) => {
         clearTimeout(timer);
@@ -106,7 +138,7 @@ export class StrategyWorkerClient {
       const timer = setTimeout(() => {
         this.dispose();
         resolve({ ok: false, error: "init(meta, memory) timed out." });
-      }, 200);
+      }, WORKER_SLACK_MS + INIT_TIMEOUT_MS);
 
       const onMsg = (msg: { type?: string; id?: number; ok?: boolean; error?: string }) => {
         if (msg.type === "reset_done" && msg.id === id) {
@@ -124,11 +156,13 @@ export class StrategyWorkerClient {
     ok: boolean;
     action?: StrategyAction;
     elapsedMs: number;
+    /** Strategy timing in VALIDATION_TIMING_MEASURE units. */
+    cpuMs: number;
     error?: string;
     timedOut?: boolean;
   }> {
     if (this.disposed) {
-      return { ok: false, elapsedMs: hardTimeoutMs, error: "Worker terminated." };
+      return { ok: false, elapsedMs: hardTimeoutMs, cpuMs: hardTimeoutMs, error: "Worker terminated." };
     }
     const id = this.nextId++;
     const started = performance.now();
@@ -136,9 +170,11 @@ export class StrategyWorkerClient {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.dispose();
+        const elapsedMs = Number((performance.now() - started).toFixed(2));
         resolve({
           ok: false,
-          elapsedMs: Number((performance.now() - started).toFixed(2)),
+          elapsedMs,
+          cpuMs: elapsedMs,
           error: `Strategy exceeded hard tick limit (${hardTimeoutMs}ms) and was terminated.`,
           timedOut: true
         });
@@ -150,15 +186,18 @@ export class StrategyWorkerClient {
         ok?: boolean;
         action?: StrategyAction;
         elapsedMs?: number;
+        cpuMs?: number;
         error?: string;
       }) => {
         if (msg.type === "action" && msg.id === id) {
           clearTimeout(timer);
           this.worker.off("message", onMsg);
+          const elapsedMs = Number((msg.elapsedMs ?? performance.now() - started).toFixed(3));
           resolve({
             ok: Boolean(msg.ok),
             action: msg.action,
-            elapsedMs: Number((msg.elapsedMs ?? performance.now() - started).toFixed(3)),
+            elapsedMs,
+            cpuMs: Number((msg.cpuMs ?? elapsedMs).toFixed(3)),
             error: msg.error
           });
         }
@@ -175,10 +214,12 @@ export class StrategyWorkerClient {
     ok: boolean;
     raw?: unknown;
     elapsedMs: number;
+    /** Strategy timing in VALIDATION_TIMING_MEASURE units. */
+    cpuMs: number;
     timedOut?: boolean;
     error?: string;
   }> {
-    if (this.disposed) return { ok: false, elapsedMs: 0, error: "Worker disposed" };
+    if (this.disposed) return { ok: false, elapsedMs: 0, cpuMs: 0, error: "Worker disposed" };
     const id = this.nextId++;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -186,6 +227,7 @@ export class StrategyWorkerClient {
         resolve({
           ok: false,
           elapsedMs: hardTimeoutMs,
+          cpuMs: hardTimeoutMs,
           timedOut: true,
           error: `Strategy hard-timed out (> ${hardTimeoutMs}ms).`
         });
@@ -196,6 +238,7 @@ export class StrategyWorkerClient {
         ok?: boolean;
         raw?: unknown;
         elapsedMs?: number;
+        cpuMs?: number;
         timedOut?: boolean;
         error?: string;
       }) => {
@@ -206,6 +249,7 @@ export class StrategyWorkerClient {
           ok: Boolean(msg.ok),
           raw: msg.raw,
           elapsedMs: Number(msg.elapsedMs || 0),
+          cpuMs: Number(msg.cpuMs ?? msg.elapsedMs ?? 0),
           timedOut: msg.timedOut,
           error: msg.error
         });
@@ -227,20 +271,20 @@ export class StrategyWorkerClient {
  * Runs the 4-stage unified strategy validation pipeline:
  * 1. Static security & syntax verification
  * 2. Unified interface contract check (`decide(state, memory)`)
- * 3. 120-tick smoke simulation across 2 deterministic ricochet seeds
- * 4. Latency budget check (avg <= 8ms, peak <= 25ms)
+ * 3. 120-tick smoke simulation across 2 deterministic ricochet seeds, candidate in both seats
+ * 4. Hard-cap check plus decision percentiles and the stalls the match driver would charge
  */
 export async function validateStrategyCode(code: string): Promise<ValidationReport> {
   const byteLength = Buffer.byteLength(code || "", "utf8");
   const codeHash = hashCode(code || "");
   const stages: ValidationStage[] = [];
-  const metrics = {
+  const metrics: ValidationReport["metrics"] = {
     ticksSimulated: 0,
     avgTickMs: 0,
     maxTickMs: 0,
     fireCount: 0,
     moveCount: 0,
-    sampleActions: [] as StrategyAction[]
+    sampleActions: []
   };
 
   // Stage 1: Static security & syntax check
@@ -337,39 +381,45 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
       : "Found required decide(state, memory) function."
   });
 
-  // Stage 3: 120-tick smoke simulation across 2 seeds (60 ticks each)
+  // Stage 3: 120-tick smoke simulation, 2 seeds x both seats
   const smokeErrors: string[] = [];
+  const runTimings: number[][] = [];
   let totalMs = 0;
   let maxMs = 0;
+  let peakWallMs = 0;
   let ticksRun = 0;
   let fireCount = 0;
   let moveCount = 0;
   const samples: StrategyAction[] = [];
 
   try {
-    for (const seed of [101, 202]) {
-      const sim = new TankSimulation(seed, [
-        { strategyId: "candidate", name: "Candidate" },
-        { strategyId: "sparring", name: "SparringDummy" }
-      ]);
-      const resetRes = await client.reset({ seed, seat: 0, totalTanks: 2, strategyName: sim.tanks[0].name });
+    for (const { seed, seat } of VALIDATION_RUNS) {
+      const candidate = { strategyId: "candidate", name: "Candidate" };
+      const dummy = { strategyId: "sparring", name: "SparringDummy" };
+      const sim = new TankSimulation(seed, seat === 0 ? [candidate, dummy] : [dummy, candidate]);
+      const where = `seed ${seed}, seat ${seat}`;
+      const resetRes = await client.reset({ seed, seat, totalTanks: 2, strategyName: sim.tanks[seat].name });
       if (!resetRes.ok) {
-        smokeErrors.push(`init() failed on seed ${seed}: ${resetRes.error}`);
+        smokeErrors.push(`init() failed (${where}): ${resetRes.error}`);
         break;
       }
 
+      const timings: number[] = [];
+      runTimings.push(timings);
       let lastCpuMs = 0;
-      for (let t = 0; t < 60 && !sim.done; t++) {
-        const state = sim.buildStateForTank(0);
+      for (let t = 0; t < VALIDATION_TICKS_PER_RUN && !sim.done; t++) {
+        const state = sim.buildStateForTank(seat);
         state.telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: CLASSIC_THINKING_CONFIG.unitCpuMs };
         const res = await client.decide(state, CLASSIC_THINKING_CONFIG.hardTimeoutMs + 100);
-        lastCpuMs = res.elapsedMs;
+        lastCpuMs = res.cpuMs;
         ticksRun++;
-        totalMs += res.elapsedMs;
-        if (res.elapsedMs > maxMs) maxMs = res.elapsedMs;
+        timings.push(res.cpuMs);
+        totalMs += res.cpuMs;
+        maxMs = Math.max(maxMs, res.cpuMs);
+        peakWallMs = Math.max(peakWallMs, res.elapsedMs);
 
         if (!res.ok || !res.action) {
-          smokeErrors.push(`Tick ${t} (seed ${seed}): ${res.error || "Invalid action"}`);
+          smokeErrors.push(`Tick ${t} (${where}): ${res.error || "Invalid action"}`);
           break;
         }
         if (res.action.fire) fireCount++;
@@ -382,7 +432,7 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
           turn: Math.sin(t * 0.2) * 0.5,
           fire: t % 15 === 0
         };
-        sim.step([res.action, sparringAction]);
+        sim.step(seat === 0 ? [res.action, sparringAction] : [sparringAction, res.action]);
       }
       if (smokeErrors.length > 0) break;
     }
@@ -396,6 +446,8 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
   metrics.fireCount = fireCount;
   metrics.moveCount = moveCount;
   metrics.sampleActions = samples;
+  const latency = profileValidationLatency(runTimings, CLASSIC_THINKING_CONFIG, VALIDATION_TIMING_MEASURE);
+  metrics.latency = latency;
 
   const smokePassed = smokeErrors.length === 0 && ticksRun >= 10;
   stages.push({
@@ -403,28 +455,22 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
     label: "120-Tick Physics Smoke Test",
     passed: smokePassed,
     message: smokePassed
-      ? `Completed ${ticksRun} ticks cleanly across 2 ricochet arenas (moves=${moveCount}, fires=${fireCount}).`
+      ? `Completed ${ticksRun} ticks cleanly across 2 ricochet arenas from both seats (moves=${moveCount}, fires=${fireCount}).`
       : smokeErrors[0] || "Smoke simulation failed.",
     details: smokeErrors.length > 0 ? smokeErrors : undefined
   });
 
-  // Stage 4: Thinking latency profile (aligned with GenericMatchDriver: no 25ms instant DQ; only hard cap)
-  const hardCapMs = CLASSIC_THINKING_CONFIG.hardTimeoutMs;
-  const unitMs = CLASSIC_THINKING_CONFIG.unitCpuMs;
-  const latencyPassed = smokePassed && metrics.maxTickMs <= hardCapMs;
-  const estThinkTicks = Math.max(1, Math.ceil(metrics.avgTickMs / unitMs));
-  stages.push({
-    stage: "latency_budget",
-    label: "Tick Latency & Thinking Profile",
-    passed: latencyPassed,
-    message: latencyPassed
-      ? estThinkTicks === 1
-        ? `Avg ${metrics.avgTickMs}ms/tick, peak ${metrics.maxTickMs}ms (real-time 1-tick cadence, unit=${unitMs}ms).`
-        : `Avg ${metrics.avgTickMs}ms/tick, peak ${metrics.maxTickMs}ms (~${estThinkTicks} ticks/decision inertial coasting, unit=${unitMs}ms).`
-      : smokePassed
-        ? `Exceeded hard infinite-loop cap: peak ${metrics.maxTickMs}ms (hard cap ${hardCapMs}ms).`
-        : "Skipped because smoke simulation failed."
-  });
+  // Stage 4: only the hard cap fails validation; stalls are reported as the driver would charge them.
+  stages.push(
+    latencyStage(
+      "Tick Latency & Thinking Profile",
+      smokePassed,
+      metrics.avgTickMs,
+      Number(peakWallMs.toFixed(3)),
+      CLASSIC_THINKING_CONFIG.hardTimeoutMs,
+      latency
+    )
+  );
 
   const valid = stages.every((s) => s.passed);
   return { valid, codeHash, byteLength, stages, metrics };
