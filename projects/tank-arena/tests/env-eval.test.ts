@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,10 +10,11 @@ import { TACTICAL_STARTER_TEMPLATE_CODE } from "../src/builtins/tacticalStrategi
 const portalToken = "a".repeat(64);
 const workerSecret = "test-worker-secret";
 const portal = `/api/console/${portalToken}`;
+const worker = { authorization: `Bearer ${workerSecret}` };
 
-async function createPortalServer(withWorker = false) {
+async function createPortalServer(withWorker = true) {
   vi.stubEnv("EVAL_CONSOLE_TOKEN", portalToken);
-  if (withWorker) vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+  vi.stubEnv("COMPUTE_WORKER_TOKEN", withWorker ? workerSecret : "");
   try {
     return await createServer(":memory:");
   } finally {
@@ -265,6 +266,17 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         headers: { "x-eval-console-token": portalToken }
       });
       expect(remove.json().error).toContain("active experiment");
+      // A guide activated during the pause must not reach the rest of the round.
+      const pinned = experiment.promptVersions;
+      expect(pinned).toEqual({
+        initial: (await arena.inject(`/api/env/${experiment.envId}/games/classic/spec`)).json().activePromptVersion,
+        iterate: paused.rounds[1].tasks[0].promptVersion
+      });
+      const newer = (await arena.inject({
+        method: "POST", url: `/api/env/${experiment.envId}/prompts`,
+        payload: { gameVariant: "classic", kind: "iterate", title: "Newer", content: "x".repeat(60), activate: true }
+      })).json().prompt.version;
+      expect(newer).not.toBe(pinned.iterate);
       const resume = (amount: number) => arena.inject({
         method: "POST", url: `${portal}/env/${experiment.envId}/resume`,
         payload: { additionalUsd: amount, expectedBudgetUsd: 1 }
@@ -281,6 +293,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 3]);
       const [initial, child] = view.experiment.rounds;
       expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
+      const versionOf = (id: string) => view.strategies.find((s: { id: string }) => s.id === id).promptVersion;
+      expect(child.tasks.map((t: { strategyId: string }) => versionOf(t.strategyId))).toEqual([pinned.iterate, pinned.iterate]);
+      expect(view.experiment.promptVersions).toEqual(pinned);
     } finally {
       await arena.close();
       rmSync(workspaceRoot, { recursive: true, force: true });
@@ -320,12 +335,14 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       payload: { maxTotalCostUsd: 1, competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
     })).json();
     const claim = () => arena.inject({
-      method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "budget-test" }
+      method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "budget-test" }
     });
     const state = (await claim()).json().experiment;
     state.status = state.rounds[0].status = "awaiting_budget";
     state.totalCostUsd = 1.1;
-    await arena.inject({ method: "POST", url: `/api/eval/runner/${state.id}/state`, payload: { experiment: state } });
+    await arena.inject({
+      method: "POST", url: `/api/eval/runner/${state.id}/state`, headers: worker, payload: { experiment: state }
+    });
     expect((await claim()).json().experiment).toBeNull();
     const path = `${portal}/env/${experiment.envId}`;
     const ended = (await arena.inject({ method: "POST", url: `${path}/cancel` })).json().experiment;
@@ -403,6 +420,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const passcode = "fixture";
     vi.stubEnv("EVAL_CONSOLE_TOKEN", "");
     vi.stubEnv("EVAL_TRIGGER_PASSCODE", passcode);
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
     onTestFinished(() => vi.unstubAllEnvs());
     const cli = await createServer(":memory:");
     onTestFinished(() => cli.close());
@@ -416,6 +434,94 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     for (const url of [`${portal}/experiments`, `${envPath}/cancel`, `${envPath}/resume`]) {
       expect((await cli.inject({ method: "POST", url, payload: {} })).statusCode).toBe(404);
     }
+  });
+
+  it.each([
+    ["console token", { EVAL_CONSOLE_TOKEN: portalToken }],
+    ["trigger passcode", { EVAL_TRIGGER_PASSCODE: "fixture" }]
+  ])("refuses Auto Eval before any AI spend when a %s is set without a worker token", async (_, vars: Record<string, string>) => {
+    for (const [name, value] of Object.entries({ EVAL_CONSOLE_TOKEN: "", EVAL_TRIGGER_PASSCODE: "", ...vars })) {
+      vi.stubEnv(name, value);
+    }
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", "");
+    onTestFinished(() => vi.unstubAllEnvs());
+    const arena = await createServer(":memory:");
+    onTestFinished(() => arena.close());
+    const payload = { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) };
+    const headers = { "x-eval-passcode": "fixture" };
+    const created = vars.EVAL_CONSOLE_TOKEN
+      ? await arena.inject({ method: "POST", url: `${portal}/experiments`, payload })
+      : await arena.inject({ method: "POST", url: "/api/eval/experiments", headers, payload });
+    expect(created.statusCode).toBe(409);
+    expect(created.json().error).toMatch(/COMPUTE_WORKER_TOKEN on the server and the eval Runner/);
+    for (const [method, url] of [["POST", "/api/eval/runner/claim"], ["GET", "/api/eval/runner/strategies/x/code"]] as const) {
+      expect((await arena.inject({ method, url, payload: method === "POST" ? {} : undefined })).statusCode).toBe(409);
+    }
+  });
+
+  it("lets only the claiming runner enter only its experiment's submissions in the blind tournament", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { totalRounds: 1, competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
+    })).json();
+    const claimed = (await arena.inject({
+      method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "owner" }
+    })).json().experiment;
+    const submit = async (name: string, model: string, code: string) => (await arena.inject({
+      method: "POST", url: `/api/env/${experiment.envId}/strategies`,
+      payload: {
+        gameVariant: "classic", name, model, agentHarness: "pi", promptVersion: experiment.promptVersions.initial, code
+      }
+    })).json().strategy.id;
+    const ids = [
+      await submit(claimed.rounds[0].tasks[0].strategyName, "A", "function decide() { return { drive: 1, turn: 0, fire: true }; }"),
+      await submit(claimed.rounds[0].tasks[1].strategyName, "B", "function decide() { return { drive: 0, turn: 1, fire: true }; }")
+    ];
+    const stray = await submit("Stray", "A", "function decide() { return { drive: 1, turn: 1, fire: false }; }");
+    claimed.rounds[0].tasks.forEach((t: { strategyId: string; status: string }, i: number) => {
+      t.strategyId = ids[i];
+      t.status = "submitted";
+    });
+    await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
+    });
+    const create = (headers: Record<string, string>, runnerId: string, strategyIds: string[]) => arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/tournaments`, headers,
+      payload: { runnerId, strategyIds, seedCount: 1, swapSeats: false }
+    });
+    expect((await create({}, "owner", ids)).statusCode).toBe(401);
+    expect((await create(worker, "other", ids)).statusCode).toBe(409);
+    expect((await create(worker, "owner", [ids[0], stray])).statusCode).toBe(403);
+    const official = await create(worker, "owner", ids);
+    expect(official.statusCode).toBe(202);
+    expect(official.json().tournament.strategyIds).toEqual(ids);
+    const agent = await arena.inject({
+      method: "POST", url: `/api/env/${experiment.envId}/tournaments`, payload: { strategyIds: ids, seedCount: 1 }
+    });
+    expect(agent.statusCode).toBe(403);
+  });
+
+  it("pins the experiment's guides at creation and refuses a runner state that changes them", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { gameVariant: "tactical-fog", competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
+    })).json();
+    const spec = (await arena.inject(`/api/env/${experiment.envId}/games/tactical-fog/spec`)).json();
+    expect(experiment.promptVersions).toEqual({
+      initial: spec.activePromptVersion, iterate: spec.activeIteratePromptVersion
+    });
+    const claimed = (await arena.inject({
+      method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "pin" }
+    })).json().experiment;
+    const rewritten = { ...claimed, promptVersions: { ...claimed.promptVersions, iterate: spec.activePromptVersion } };
+    const state = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${claimed.id}/state`, headers: worker, payload: { experiment: rewritten }
+    });
+    expect(state.statusCode).toBe(409);
   });
 
   it("gates /api/console/:token/* strictly behind EVAL_CONSOLE_TOKEN when configured", async () => {

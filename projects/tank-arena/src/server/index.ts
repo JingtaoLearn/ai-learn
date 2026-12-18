@@ -27,11 +27,8 @@ import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_TOURNAMENT_ST
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
-import {
-  buildBootstrapInstruction,
-  buildIterateBootstrapInstruction,
-  renderPromptContent
-} from "../builtins/prompts.js";
+import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
+import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
 import { validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
@@ -103,6 +100,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
   const evalConsoleToken = (process.env.EVAL_CONSOLE_TOKEN || "").trim().toLowerCase();
+  // Without a worker token, runner routes are open, which a protected deployment cannot allow.
+  const evalRunnerConfigIssue = !workerToken && (evalConsoleToken || evalTriggerPasscode)
+    ? "Auto Eval is disabled: set the same COMPUTE_WORKER_TOKEN on the server and the eval Runner " +
+      "whenever EVAL_CONSOLE_TOKEN or EVAL_TRIGGER_PASSCODE is set."
+    : null;
 
   const timingSafeEq = (a: string, b: string): boolean => {
     if (!a || !b) return false;
@@ -218,6 +220,86 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { environment: env, experiment };
   });
 
+  // Shared by the env route and the claim-scoped runner route; `authorized` gates blind rival execution.
+  const createTournament = async (
+    req: FastifyRequest, reply: FastifyReply, envId: string, authorized: () => boolean
+  ) => {
+    const body = (req.body || {}) as {
+      name?: string;
+      strategyIds?: string[];
+      mode?: "1v1" | "ffa";
+      seedCount?: number;
+      baseSeed?: number;
+      swapSeats?: boolean;
+    };
+    const rawIds = Array.isArray(body.strategyIds) ? Array.from(new Set(body.strategyIds)) : [];
+    const mode = body.mode === "ffa" ? "ffa" : "1v1";
+    if (rawIds.length < 2 || rawIds.length > MAX_TOURNAMENT_STRATEGIES || rawIds.length !== body.strategyIds?.length) {
+      return reply.code(400).send({ error: `Select between 2 and ${MAX_TOURNAMENT_STRATEGIES} unique strategies.` });
+    }
+    if (mode === "ffa" && rawIds.length > 4) {
+      return reply.code(400).send({ error: "Free-for-all mode supports up to 4 strategies per map." });
+    }
+
+    const key = requestKey(req);
+    const tournamentId = key
+      ? `tour-${crypto.createHash("sha256").update(JSON.stringify([envId, key])).digest("hex")}`
+      : `tour-${crypto.randomUUID()}`;
+    const previous = key ? db.getTournament(tournamentId, envId) : null;
+    const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
+    const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
+      ? Math.floor(Math.abs(body.baseSeed)) % 1000000
+      : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
+    const swapSeats = body.swapSeats !== false;
+    const cupName = (variant: GameVariant) =>
+      body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`;
+    if (previous) {
+      if (previous.name !== cupName(previous.gameVariant) || previous.seeds.length !== seedCount ||
+          previous.seeds[0] !== baseSeed || previous.swapSeats !== swapSeats ||
+          previous.mode !== (previous.gameVariant === "tactical-fog" ? "1v1" : mode) ||
+          JSON.stringify(previous.strategyIds) !== JSON.stringify(rawIds)) {
+        return reply.code(409).send({ error: "Idempotency key already used for a different tournament." });
+      }
+      return reply.code(202).send({ tournament: previous, matches: db.listMatchesByTournament(previous.id, envId) });
+    }
+
+    const strategies: StrategyRecord[] = [];
+    for (const id of rawIds) {
+      const s = db.getStrategy(id, envId);
+      if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
+      strategies.push(s);
+    }
+    if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !authorized()) {
+      return reply.code(403).send({
+        error: "Creating tournaments with non-builtin strategies in a blind environment requires console/runner auth."
+      });
+    }
+
+    const variant = strategies[0].gameVariant;
+    if (strategies.some((s) => s.gameVariant !== variant)) {
+      return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
+    }
+    const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
+
+    const seeds: number[] = [];
+    for (let k = 0; k < seedCount; k++) {
+      seeds.push(baseSeed + k * 17);
+    }
+
+    const summary = coordinator.enqueueTournament({
+      id: tournamentId,
+      envId,
+      gameVariant: variant,
+      name: cupName(variant),
+      mode: effectiveMode,
+      strategies,
+      seeds,
+      swapSeats
+    });
+
+    return reply.code(202).send({ tournament: summary, matches: [] });
+  };
+
   // ---- Register unified Env-Scoped APIs under BOTH `/api/env/:envId` AND legacy `/api` (env=public) ----
 
   function registerEnvScopedRoutes(prefix: string, fixedEnvId?: string) {
@@ -248,11 +330,26 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.type("text/plain; charset=utf-8").send(rendered);
     });
 
+    const specLimits = (variant: GameVariant) => {
+      const limits = strategyLimits(variant);
+      return {
+        ...limits,
+        // Pre-20261218 field names, kept for old clients.
+        avgTickMs: limits.thinkingUnitMs,
+        peakTickMs: getGameVariantMeta(variant).legacyLimits.peakTickMs,
+        maxStrikes: limits.maxConsecutiveFaults,
+        deprecated: {
+          avgTickMs: "Alias of thinkingUnitMs: a one-tick target, not a limit.",
+          peakTickMs: "Retired and not enforced; decisions are only interrupted at decisionHardCapMs.",
+          maxStrikes: "Alias of maxConsecutiveFaults."
+        }
+      };
+    };
+
     // Spec (both /games/:variant/spec and legacy /spec?variant=)
     const handleSpec = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const meta = getGameVariantMeta(variant);
       const active = db.getActivePrompt("initial", variant, envId);
       const activeIterate = db.getActivePrompt("iterate", variant, envId);
       const baseUrl = resolveBaseUrl(req);
@@ -272,7 +369,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           ? "function decideSquad(state, memory) -> { [allyId]: { drive, turn, turretTurn, fire } }"
           : "function decide(state, memory) -> { drive, turn, fire }",
         optionalFunction: "function init(meta, memory) -> void",
-        limits: meta.limits,
+        limits: specLimits(variant),
         rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
         starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
         aiPrompt: renderPromptContent(active.content, baseUrl, active.version, envId)
@@ -478,7 +575,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             ? {
                 id: tournamentRecord.id,
                 name: tournamentRecord.name,
-                matchCount: analysis.scope.matchesAnalyzed
+                matchCount: analysis.scope.eligibleMatches
               }
             : tournamentId
               ? { id: tournamentId, name: tournamentId }
@@ -593,7 +690,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           id: "sparring-self",
           envId,
           gameVariant: variant,
-          name: "Self (Mirror)",
+          name: "Self (Mirror) — symmetry check",
           model: "self",
           author: "local",
           agentHarness: "sparring",
@@ -603,7 +700,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           iterationRound: 1,
           basedOnTournamentId: null,
           iterationNotes: "",
-          description: "Self-play mirror copy of candidate strategy",
+          description: "Mirror copy of the candidate: a symmetry check, not a comparison with a previous version",
           code,
           codeHash: selfVal.codeHash,
           isBuiltin: false,
@@ -878,80 +975,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.post(`${prefix}/tournaments`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const body = (req.body || {}) as {
-        name?: string;
-        strategyIds?: string[];
-        mode?: "1v1" | "ffa";
-        seedCount?: number;
-        baseSeed?: number;
-        swapSeats?: boolean;
-      };
-      const rawIds = Array.isArray(body.strategyIds) ? Array.from(new Set(body.strategyIds)) : [];
-      const mode = body.mode === "ffa" ? "ffa" : "1v1";
-      if (rawIds.length < 2 || rawIds.length > MAX_TOURNAMENT_STRATEGIES || rawIds.length !== body.strategyIds?.length) {
-        return reply.code(400).send({ error: `Select between 2 and ${MAX_TOURNAMENT_STRATEGIES} unique strategies.` });
-      }
-      if (mode === "ffa" && rawIds.length > 4) {
-        return reply.code(400).send({ error: "Free-for-all mode supports up to 4 strategies per map." });
-      }
-
-      const key = requestKey(req);
-      const tournamentId = key
-        ? `tour-${crypto.createHash("sha256").update(JSON.stringify([envId, key])).digest("hex")}`
-        : `tour-${crypto.randomUUID()}`;
-      const previous = key ? db.getTournament(tournamentId, envId) : null;
-      const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
-      const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
-        ? Math.floor(Math.abs(body.baseSeed)) % 1000000
-        : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
-      const swapSeats = body.swapSeats !== false;
-      const cupName = (variant: GameVariant) =>
-        body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`;
-      if (previous) {
-        if (previous.name !== cupName(previous.gameVariant) || previous.seeds.length !== seedCount ||
-            previous.seeds[0] !== baseSeed || previous.swapSeats !== swapSeats ||
-            previous.mode !== (previous.gameVariant === "tactical-fog" ? "1v1" : mode) ||
-            JSON.stringify(previous.strategyIds) !== JSON.stringify(rawIds)) {
-          return reply.code(409).send({ error: "Idempotency key already used for a different tournament." });
-        }
-        return reply.code(202).send({ tournament: previous, matches: db.listMatchesByTournament(previous.id, envId) });
-      }
-
-      const strategies: StrategyRecord[] = [];
-      for (const id of rawIds) {
-        const s = db.getStrategy(id, envId);
-        if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
-        strategies.push(s);
-      }
-      if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !verifyEvalTriggerAuth(req)) {
-        return reply.code(403).send({
-          error: "Creating tournaments with non-builtin strategies in a blind environment requires console/runner auth."
-        });
-      }
-
-      const variant = strategies[0].gameVariant;
-      if (strategies.some((s) => s.gameVariant !== variant)) {
-        return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
-      }
-      const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
-
-      const seeds: number[] = [];
-      for (let k = 0; k < seedCount; k++) {
-        seeds.push(baseSeed + k * 17);
-      }
-
-      const summary = coordinator.enqueueTournament({
-        id: tournamentId,
-        envId,
-        gameVariant: variant,
-        name: cupName(variant),
-        mode: effectiveMode,
-        strategies,
-        seeds,
-        swapSeats
-      });
-
-      return reply.code(202).send({ tournament: summary, matches: [] });
+      return createTournament(req, reply, envId, () => verifyEvalTriggerAuth(req));
     });
 
     app.get(`${prefix}/games/:variant/tournaments`, async (req, reply) => {
@@ -1180,6 +1204,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     evalRunnerState = {
       runnerId: (req.body?.runnerId || "ailearn-eval-runner").trim(),
       hostname: (req.body?.hostname || "ailearn").trim(),
@@ -1199,12 +1224,14 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS);
     return { ok: true, recovered };
   });
 
   app.get<{ Params: { id: string } }>("/api/eval/runner/strategies/:id/code", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const strat = db.getStrategy(req.params.id);
     if (!strat) return reply.code(404).send({ error: "Strategy not found." });
     return { id: strat.id, code: strat.code };
@@ -1212,6 +1239,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
     const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req));
     return { experiment };
@@ -1222,13 +1250,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { experiment?: EvalExperimentRecord };
   }>("/api/eval/runner/:id/state", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const existing = db.getEvalExperiment(req.params.id);
     if (!existing) return reply.code(404).send({ error: "Experiment not found." });
     if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
     const incoming = req.body.experiment;
     if (incoming.id !== existing.id || incoming.envId !== existing.envId ||
         incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId ||
-        incoming.maxTotalCostUsd !== existing.maxTotalCostUsd) {
+        incoming.maxTotalCostUsd !== existing.maxTotalCostUsd ||
+        JSON.stringify(incoming.promptVersions) !== JSON.stringify(existing.promptVersions)) {
       return reply.code(409).send({ error: "Experiment does not match the current claim." });
     }
     if (existing.status === "cancelled" || existing.status === "failed") {
@@ -1243,9 +1273,29 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Params: { id: string };
+    Body: { runnerId?: string; strategyIds?: string[] };
+  }>("/api/eval/runner/:id/tournaments", async (req, reply) => {
+    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
+    const exp = db.getEvalExperiment(req.params.id);
+    if (!exp) return reply.code(404).send({ error: "Experiment not found." });
+    if (exp.status !== "running" || !req.body?.runnerId || exp.runnerId !== req.body.runnerId) {
+      return reply.code(409).send({ error: "Experiment is not claimed by this runner." });
+    }
+    const own = new Set(exp.rounds.flatMap((r) => r.tasks.map((t) => t.strategyId)).filter(Boolean));
+    const ids = Array.isArray(req.body.strategyIds) ? req.body.strategyIds : [];
+    if (ids.some((id) => !own.has(id))) {
+      return reply.code(403).send({ error: "Only this experiment's recorded submissions can enter its tournament." });
+    }
+    return createTournament(req, reply, exp.envId, () => true);
+  });
+
+  app.post<{
+    Params: { id: string };
     Body: { telemetry?: StrategyTelemetry };
   }>("/api/eval/runner/strategies/:id/telemetry", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     if (!req.body?.telemetry) return reply.code(400).send({ error: "Missing telemetry payload." });
     const updated = db.updateStrategyTelemetry(req.params.id, req.body.telemetry);
     if (!updated) return reply.code(404).send({ error: "Strategy not found." });
@@ -1264,6 +1314,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       maxTotalCostUsd?: number;
       competitors?: EvalCompetitorSpec[];
     };
+    // Refuse before queueing: the Runner could not create the tournament after paid work.
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const gameVariant = parseVariant(body.gameVariant);
     const totalRounds = Math.min(5, Math.max(1, Math.floor(Number(body.totalRounds) || 2)));
     const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
@@ -1396,6 +1448,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const worker = coordinator.recordHeartbeat({
       workerId: req.body?.workerId || "feng-learn",
       hostname: req.body?.hostname || "feng-learn",
@@ -1411,6 +1464,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{ Body: { workerId?: string } }>("/api/compute/claim", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const workerId = (req.body?.workerId || "feng-learn").trim();
     return coordinator.claimRemoteJob(workerId);
   });
@@ -1426,6 +1480,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
   }>("/api/compute/jobs/:id/match", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     if (typeof req.body?.planIndex !== "number" || !req.body?.replay) {
       return reply.code(400).send({ error: "Fields planIndex and replay are required." });
     }
@@ -1445,6 +1500,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Body: { workerId?: string; errorMessage?: string };
   }>("/api/compute/jobs/:id/complete", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
+    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.trim() : "";
     if (!workerId) return reply.code(400).send({ error: "workerId is required to complete a job." });
     const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage, workerId);

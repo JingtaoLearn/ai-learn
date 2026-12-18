@@ -8,6 +8,7 @@ import type {
 import { getGameVariantMeta } from "../shared/variants.js";
 import { hydrateMatchReplay } from "../engine/hydrateReplay.js";
 import type { ArenaDatabase } from "./db.js";
+import { isRatedMatch, pairwiseResults } from "./rating.js";
 
 export interface AnalysisRequest {
   dbPath: string;
@@ -17,7 +18,10 @@ export interface AnalysisRequest {
   tournamentId?: string;
 }
 
-// Hydrating 200 long replays is CPU-intensive. Serialize requests off the HTTP
+/** Newest eligible matches whose replays are hydrated for death causes, survival and samples. */
+export const ANALYSIS_REPLAY_LIMIT = 200;
+
+// Hydrating up to ANALYSIS_REPLAY_LIMIT long replays is CPU-intensive. Serialize requests off the HTTP
 // thread, keeping only one read-only SQLite reader and one hydrated game live.
 export function createAnalysisReader(db: ArenaDatabase, dbPath: string) {
   const workerUrl = new URL("./analysisWorker.js", import.meta.url);
@@ -52,7 +56,8 @@ export function buildStrategyAnalysis(
   tournamentId?: string
 ): StrategyAnalysisReport {
   const cleanBase = baseUrl.replace(/\/+$/, "");
-  const matches = db.listMatchesForStrategy(strategy.id, tournamentId, 200, envId);
+  const inScope = db.listMatchSummariesForStrategy(strategy.id, tournamentId, envId, strategy.gameVariant);
+  const eligible = inScope.filter(isRatedMatch);
   const allStrategies = db.listStrategies({ envId, gameVariant: strategy.gameVariant });
   const stratMap = new Map<string, StrategyRecord>();
   for (const s of allStrategies) stratMap.set(s.id, s);
@@ -61,13 +66,8 @@ export function buildStrategyAnalysis(
   let draws = 0;
   let losses = 0;
   let kills = 0;
-  let ricochetKills = 0;
-  let selfKills = 0;
-  let deathsByDirect = 0;
-  let deathsByRicochet = 0;
   let faults = 0;
   let totalStalledTicks = 0;
-  let totalSurvivalTicks = 0;
   let totalAvgMs = 0;
   let maxTickMs = 0;
 
@@ -84,28 +84,59 @@ export function buildStrategyAnalysis(
     }
   >();
 
-  const lossAndDrawSamples: StrategyAnalysisMatchSample[] = [];
-
-  for (const full of matches) {
-    const { summary } = full;
-    const replay = hydrateMatchReplay(full.replay);
-    const mePart = replay.participants.find((p) => p.strategyId === strategy.id);
+  // Totals over every eligible match come from summaries alone.
+  for (const m of eligible) {
+    const mePart = m.participants.find((p) => p.strategyId === strategy.id);
     if (!mePart) continue;
-    const mySeat = mePart.seat;
-
-    let outcome: "win" | "loss" | "draw" = "draw";
-    if (replay.outcome === "win") {
-      outcome = replay.winnerStrategyId === strategy.id ? "win" : "loss";
-    }
-    if (outcome === "win") wins++;
-    else if (outcome === "loss") losses++;
-    else draws++;
-
+    if (m.outcome !== "win") draws++;
+    else if (m.winnerStrategyId === strategy.id) wins++;
+    else losses++;
     kills += mePart.kills;
     faults += mePart.faults;
     totalStalledTicks += mePart.stalledTicks ?? 0;
     totalAvgMs += mePart.avgTickMs;
     if (mePart.maxTickMs > maxTickMs) maxTickMs = mePart.maxTickMs;
+
+    for (const { a, b, scoreA } of pairwiseResults(m)) {
+      if (a !== strategy.id) continue;
+      let st = oppStats.get(b);
+      if (!st) {
+        const opp = m.participants.find((p) => p.strategyId === b);
+        st = {
+          opponentId: b,
+          opponentName: opp?.name ?? b,
+          opponentModel: opp?.model || stratMap.get(b)?.model || "unknown",
+          wins: 0,
+          draws: 0,
+          losses: 0,
+          games: 0
+        };
+        oppStats.set(b, st);
+      }
+      st.games++;
+      if (scoreA === 1) st.wins++;
+      else if (scoreA === 0) st.losses++;
+      else st.draws++;
+    }
+  }
+
+  // Replay diagnostics are bounded to the newest eligible matches.
+  let ricochetKills = 0;
+  let totalSurvivalTicks = 0;
+  let matchesAnalyzed = 0;
+  const deaths = { directFire: 0, ricochet: 0, zone: 0, collision: 0, selfHit: 0, friendlyFire: 0 };
+  const lossAndDrawSamples: StrategyAnalysisMatchSample[] = [];
+
+  for (const summary of eligible.slice(0, ANALYSIS_REPLAY_LIMIT)) {
+    const full = db.getMatch(summary.id, envId);
+    if (!full) continue;
+    const replay = hydrateMatchReplay(full.replay);
+    const mePart = replay.participants.find((p) => p.strategyId === strategy.id);
+    if (!mePart) continue;
+    matchesAnalyzed++;
+    const mySeat = mePart.seat;
+    const outcome: "win" | "loss" | "draw" =
+      replay.outcome !== "win" ? "draw" : replay.winnerStrategyId === strategy.id ? "win" : "loss";
 
     let shotsFired = 0;
     let bouncesTriggered = 0;
@@ -123,32 +154,35 @@ export function buildStrategyAnalysis(
         for (const ev of f.events) {
           if (ev.type === "fire" && myTankIds.has(ev.tankId)) shotsFired++;
           if (ev.type === "bounce" && myTankIds.has(ev.ownerId)) bouncesTriggered++;
-          if (ev.type === "kill") {
-            if (myTankIds.has(ev.victimId)) {
-              myDeathsInMatch++;
-              lastDeathTick = ev.tick;
-              if (ev.selfKill || ev.friendlyFire) {
-                matchSelfKilled = true;
-                selfKills++;
-                cause = `${ev.selfKill ? "Self-killed" : "Friendly-fire eliminated"} Tank #${ev.victimId} at tick ${ev.tick}`;
-              } else if (ev.cause === "ram") {
-                deathsByDirect++;
-                cause = `Tank #${ev.victimId} destroyed by ramming collision at tick ${ev.tick}`;
-              } else if (ev.cause === "zone") {
-                deathsByDirect++;
-                cause = `Tank #${ev.victimId} burned outside safe zone at tick ${ev.tick}`;
-              } else if (ev.ricochet) {
-                matchKilledByRicochet = true;
-                deathsByRicochet++;
-                cause = `Tank #${ev.victimId} eliminated via ricochet bank-shot at tick ${ev.tick}`;
-              } else {
-                deathsByDirect++;
-                cause = `Tank #${ev.victimId} eliminated via direct fire at tick ${ev.tick}`;
-              }
-            } else if (ev.killerId !== null && myTankIds.has(ev.killerId) && !ev.selfKill && !ev.friendlyFire && ev.ricochet) {
-              matchRicochetKills++;
-              ricochetKills++;
+          if (ev.type !== "kill") continue;
+          if (myTankIds.has(ev.victimId)) {
+            myDeathsInMatch++;
+            lastDeathTick = ev.tick;
+            const tank = `Tank #${ev.victimId}`;
+            if (ev.cause === "zone") {
+              deaths.zone++;
+              cause = `${tank} burned outside safe zone at tick ${ev.tick}`;
+            } else if (ev.cause === "ram") {
+              deaths.collision++;
+              cause = `${tank} destroyed by ${ev.friendlyFire ? "ramming an ally" : "ramming collision"} at tick ${ev.tick}`;
+            } else if (ev.selfKill) {
+              deaths.selfHit++;
+              matchSelfKilled = true;
+              cause = `Self-killed ${tank} at tick ${ev.tick}`;
+            } else if (ev.friendlyFire) {
+              deaths.friendlyFire++;
+              matchSelfKilled = true;
+              cause = `Friendly-fire eliminated ${tank} at tick ${ev.tick}`;
+            } else if (ev.ricochet) {
+              deaths.ricochet++;
+              matchKilledByRicochet = true;
+              cause = `${tank} eliminated via ricochet bank-shot at tick ${ev.tick}`;
+            } else {
+              deaths.directFire++;
+              cause = `${tank} eliminated via direct fire at tick ${ev.tick}`;
             }
+          } else if (ev.killerId !== null && myTankIds.has(ev.killerId) && !ev.selfKill && !ev.friendlyFire && ev.ricochet) {
+            matchRicochetKills++;
           }
         }
       }
@@ -159,35 +193,35 @@ export function buildStrategyAnalysis(
         for (const ev of f.events) {
           if (ev.type === "fire" && ev.tankId === mySeat) shotsFired++;
           if (ev.type === "bounce" && ev.ownerId === mySeat) bouncesTriggered++;
-          if (ev.type === "kill") {
-            if (ev.victimId === mySeat) {
-              deathTick = ev.tick;
-              if (ev.cause === "zone") {
-                cause = `Outside safe zone at tick ${ev.tick}`;
-              } else if (ev.selfKill) {
-                matchSelfKilled = true;
-                selfKills++;
-                cause = `Self-killed by own reflected shell at tick ${ev.tick}`;
+          if (ev.type !== "kill") continue;
+          if (ev.victimId === mySeat) {
+            deathTick = ev.tick;
+            if (ev.cause === "zone") {
+              deaths.zone++;
+              cause = `Outside safe zone at tick ${ev.tick}`;
+            } else if (ev.selfKill) {
+              deaths.selfHit++;
+              matchSelfKilled = true;
+              cause = `Self-killed by own reflected shell at tick ${ev.tick}`;
+            } else {
+              const killer = replay.participants[ev.killerId]?.name || `Seat ${ev.killerId}`;
+              if (ev.ricochet) {
+                deaths.ricochet++;
+                matchKilledByRicochet = true;
+                cause = `Eliminated by ${killer} via ricochet bank-shot at tick ${ev.tick}`;
               } else {
-                const killer = replay.participants[ev.killerId]?.name || `Seat ${ev.killerId}`;
-                if (ev.ricochet) {
-                  matchKilledByRicochet = true;
-                  deathsByRicochet++;
-                  cause = `Eliminated by ${killer} via ricochet bank-shot at tick ${ev.tick}`;
-                } else {
-                  deathsByDirect++;
-                  cause = `Eliminated by ${killer} via direct shot at tick ${ev.tick}`;
-                }
+                deaths.directFire++;
+                cause = `Eliminated by ${killer} via direct shot at tick ${ev.tick}`;
               }
-            } else if (ev.killerId === mySeat && !ev.selfKill && ev.ricochet) {
-              matchRicochetKills++;
-              ricochetKills++;
             }
+          } else if (ev.killerId === mySeat && !ev.selfKill && ev.ricochet) {
+            matchRicochetKills++;
           }
         }
       }
     }
 
+    ricochetKills += matchRicochetKills;
     totalSurvivalTicks += deathTick;
 
     if (!cause) {
@@ -202,39 +236,18 @@ export function buildStrategyAnalysis(
       }
     }
 
-    const opponents = replay.participants
-      .filter((p) => p.strategyId !== strategy.id)
-      .map((p) => ({
-        strategyId: p.strategyId,
-        name: p.name,
-        model: p.model || stratMap.get(p.strategyId)?.model || "unknown"
-      }));
-
-    for (const opp of opponents) {
-      if (!oppStats.has(opp.strategyId)) {
-        oppStats.set(opp.strategyId, {
-          opponentId: opp.strategyId,
-          opponentName: opp.name,
-          opponentModel: opp.model,
-          wins: 0,
-          draws: 0,
-          losses: 0,
-          games: 0
-        });
-      }
-      const st = oppStats.get(opp.strategyId)!;
-      st.games++;
-      if (outcome === "win") st.wins++;
-      else if (outcome === "loss") st.losses++;
-      else st.draws++;
-    }
-
     if ((outcome === "loss" || outcome === "draw") && lossAndDrawSamples.length < 10) {
       lossAndDrawSamples.push({
         matchId: summary.id,
         tournamentId: summary.tournamentId,
         seed: summary.seed,
-        opponents,
+        opponents: replay.participants
+          .filter((p) => p.strategyId !== strategy.id)
+          .map((p) => ({
+            strategyId: p.strategyId,
+            name: p.name,
+            model: p.model || stratMap.get(p.strategyId)?.model || "unknown"
+          })),
         outcome,
         ticks: replay.totalTicks,
         cause,
@@ -325,7 +338,10 @@ export function buildStrategyAnalysis(
     code: db.isBlindEnvironment(envId) && !strategy.isBuiltin ? "" : strategy.code,
     scope: {
       tournamentId: tournamentId || null,
-      matchesAnalyzed: games
+      eligibleMatches: games,
+      matchesAnalyzed,
+      truncated: matchesAnalyzed < games,
+      excludedMatches: inScope.length - eligible.length
     },
     summary: {
       wins,
@@ -334,13 +350,14 @@ export function buildStrategyAnalysis(
       winRate: games > 0 ? Number((((wins + draws * 0.5) / games) * 100).toFixed(1)) : 0,
       kills,
       ricochetKills,
-      selfKills,
-      deathsByDirect,
-      deathsByRicochet,
+      selfKills: deaths.selfHit + deaths.friendlyFire,
+      deathsByDirect: deaths.directFire,
+      deathsByRicochet: deaths.ricochet,
+      tankDeathsByCause: deaths,
       faults,
       stalledTicks: totalStalledTicks,
       avgStalledTicks: games > 0 ? Number((totalStalledTicks / games).toFixed(1)) : 0,
-      avgSurvivalTicks: games > 0 ? Math.round(totalSurvivalTicks / games) : 0,
+      avgSurvivalTicks: matchesAnalyzed > 0 ? Math.round(totalSurvivalTicks / matchesAnalyzed) : 0,
       avgTickMs: games > 0 ? Number((totalAvgMs / games).toFixed(3)) : strategy.validation.metrics.avgTickMs,
       maxTickMs: Number(Math.max(maxTickMs, strategy.validation.metrics.maxTickMs).toFixed(3))
     },

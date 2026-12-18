@@ -20,8 +20,9 @@ Leave `LOCAL_TOURNAMENT_CONCURRENCY` empty for automatic scheduling. Set it on t
 mkdir -p ~/.config/systemd/user
 cp deploy/feng-worker/tank-arena-worker.service ~/.config/systemd/user/
 
-# 2. Optional shared token (must match COMPUTE_WORKER_TOKEN on ailearn if configured)
-# echo "COMPUTE_WORKER_TOKEN=..." > ~/tank-arena-worker/.env
+# 2. Shared token: must match COMPUTE_WORKER_TOKEN on ailearn. It is required there whenever
+#    EVAL_CONSOLE_TOKEN or EVAL_TRIGGER_PASSCODE is set; leave it empty only on a fully open test server.
+echo "COMPUTE_WORKER_TOKEN=..." > ~/tank-arena-worker/.env
 
 # 3. Enable and start user service
 systemctl --user daemon-reload

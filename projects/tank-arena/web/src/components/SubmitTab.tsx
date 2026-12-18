@@ -636,6 +636,20 @@ export const SubmitTab: React.FC<Props> = ({
                     <div className="metric-val">{report.metrics.maxTickMs}ms</div>
                     <div className="metric-lbl">Peak Tick</div>
                   </div>
+                  {report.metrics.latency && (
+                    <>
+                      <div className="metric-box">
+                        <div className="metric-val">{report.metrics.latency.p95Ms}ms</div>
+                        <div className="metric-lbl">p95 Decision</div>
+                      </div>
+                      <div className="metric-box">
+                        <div className="metric-val">{report.metrics.latency.estimatedStalledTicks}</div>
+                        <div className="metric-lbl">
+                          Est. Stalled Ticks ({(report.metrics.latency.stallFraction * 100).toFixed(1)}%)
+                        </div>
+                      </div>
+                    </>
+                  )}
                   <div className="metric-box">
                     <div className="metric-val">{report.metrics.fireCount}</div>
                     <div className="metric-lbl">Shots Fired</div>
@@ -699,6 +713,16 @@ export const SubmitTab: React.FC<Props> = ({
                   Close
                 </button>
               </div>
+              <p className="muted" style={{ marginTop: 0 }}>
+                {analysis.scope.eligibleMatches ?? analysis.scope.matchesAnalyzed} rated matches
+                {analysis.scope.truncated
+                  ? `; replay diagnostics cover the newest ${analysis.scope.matchesAnalyzed}`
+                  : ""}
+                {analysis.scope.excludedMatches > 0
+                  ? `; ${analysis.scope.excludedMatches} self-play records excluded`
+                  : ""}
+                .
+              </p>
               <div className="metrics-strip" style={{ marginTop: 0, marginBottom: 10 }}>
                 <div className="metric-box">
                   <div className="metric-val">

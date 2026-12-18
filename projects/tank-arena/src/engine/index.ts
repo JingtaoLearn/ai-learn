@@ -23,6 +23,7 @@ export {
   TACTICAL_WIDTH,
   TACTICAL_HEIGHT,
   TACTICAL_RULES,
+  TACTICAL_RULES_REVISION,
   TEAM_COLORS,
   generateTacticalArena,
   classifyArmorArc,

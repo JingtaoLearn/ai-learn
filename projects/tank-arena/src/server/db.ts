@@ -46,6 +46,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261217-220003": [
+    "bfaaf4bdd2504eebdcba1149d215c3c26fccd938bf7ac61584a79448a4c4b0fd",
+    "1933d222745fd9d5d401faed6fd9fd553fbad3ca7a733ff01c473dc6f7807e55"
+  ],
+  "20261217-220002": [
+    "ab793f0638043475ae72194adf14c7042ec3268822c8db5a948c529ed2484a49",
+    "f21deca545eecf86326c6e5ad53dcbb26de1364a154a4afc6bdbd7477657566f"
+  ],
+  "20261217-220001": [
+    "b41625ff27b9ab51e59c4caedbc14fbaff16946f12afd13f738c7df383933476",
+    "736e6fc5baca0345b618dc9afd492b3f51eded410f9e0245a36184df774c3550"
+  ],
+  "20261217-220000": [
+    "913965f93431b253674abee089c51bf7dd1c46c808fa4383f78ad6def67f476e",
+    "96843a65fcd044a7dbe5edf3a7836e970fc555ec2c9411a8cb440fecbbc705e9"
+  ],
   "20261217-184503": [
     "30ba8c2a60eac231046c27369cd1ab0ec94f5a22c83c912b3a4660f3bab5d93b",
     "c74a2d4a209813f0c7544b5ed986f84cf2d203557d97268d0749fb57798374af"
@@ -102,6 +118,13 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
     "9c73466f3df6ca2777af3d29278bfecd5020fd03a9643938afb8d82f00091ad2"
   ],
   "20261216-083000": ["26947ffe6ff35709f7e2b7586192e57196efa95652cee9d4f5d49e17c937f969"]
+};
+
+// Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
+// A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
+const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
+  "20261218-120000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261218-120001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 const STRATEGY_SELECT = `
@@ -415,7 +438,8 @@ export class ArenaDatabase {
       // Newest first: support skipped releases without overriding a deliberate rollback.
       const previousDefault = scoped.find(row => PRIOR_GUIDES[String(row.version)]?.includes(String(row.content_hash)));
       const active = scoped.find(row => row.is_active);
-      const activate = !active || active === previousDefault;
+      const approved = active && SUPERSEDED_SELECTIONS[defaultVer]?.[String(active.version)] === String(active.content_hash);
+      const activate = !active || active === previousDefault || approved;
       const existingVersions = new Set(rows.map(row => String(row.version)));
       const ver = existingVersions.has(defaultVer) ? nextUniqueVersion(existingVersions) : defaultVer;
       this.db
@@ -710,18 +734,29 @@ export class ArenaDatabase {
     const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant = input.gameVariant === "tactical-fog" ? "tactical-fog" : "classic";
     const cleanName = input.name.trim();
+    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId, cleanEnv) : null;
+    const cleanModel = input.model.trim();
+    const cleanHarness = input.agentHarness.trim() || "api";
+    const cleanPromptVersion = input.promptVersion.trim();
+    const cleanParentId = parent ? parent.id : null;
+    const cleanTourId = input.basedOnTournamentId?.trim() || null;
+    // Same code under different provenance is a new record, so a mislabeled receipt never absorbs a corrected one.
     const existingSame = this.db
       .prepare(
         `SELECT ${STRATEGY_SELECT}
-         FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_hash = ? LIMIT 1`
+         FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_hash = ?
+           AND model = ? AND agent_harness = ? AND prompt_version = ?
+           AND parent_strategy_id IS ? AND based_on_tournament_id IS ? LIMIT 1`
       )
-      .get(cleanEnv, gameVariant, cleanName, input.validation.codeHash) as Record<string, unknown> | undefined;
+      .get(
+        cleanEnv, gameVariant, cleanName, input.validation.codeHash,
+        cleanModel, cleanHarness, cleanPromptVersion, cleanParentId, cleanTourId
+      ) as Record<string, unknown> | undefined;
 
     if (existingSame) {
       return { record: this.mapStrategy(existingSame), duplicate: true };
     }
 
-    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId, cleanEnv) : null;
     const iterationRound = parent ? parent.iterationRound + 1 : 1;
 
     const existingVersions = this.db
@@ -731,13 +766,8 @@ export class ArenaDatabase {
 
     const id = `strat-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
-    const cleanModel = input.model.trim();
     const cleanAuthor = input.author.trim() || "Anonymous";
-    const cleanHarness = input.agentHarness.trim() || "api";
-    const cleanPromptVersion = input.promptVersion.trim();
     const cleanDesc = input.description.trim();
-    const cleanParentId = parent ? parent.id : null;
-    const cleanTourId = input.basedOnTournamentId?.trim() || null;
     const cleanIterNotes = (input.iterationNotes || "").trim();
     const telemetryJson = input.telemetry ? JSON.stringify(input.telemetry) : null;
 
@@ -960,39 +990,36 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  *listMatchesForStrategy(
+  /** Summaries only (no replay JSON), newest first, so analysis can total every match cheaply. */
+  listMatchSummariesForStrategy(
     strategyId: string,
     tournamentId?: string,
-    limit = 200,
-    envId?: string
-  ): Iterable<{ summary: MatchSummary; replay: MatchReplay }> {
-    const likePattern = `%"strategyId":"${strategyId}"%`;
+    envId?: string,
+    gameVariant?: GameVariant
+  ): MatchSummary[] {
     const where: string[] = ["participants_json LIKE ?"];
-    const params: Array<string | number> = [likePattern];
+    const params: string[] = [`%"strategyId":"${strategyId}"%`];
     if (envId) {
       where.push("env_id = ?");
       params.push(normalizeEnvId(envId));
+    }
+    if (gameVariant) {
+      where.push("game_variant = ?");
+      params.push(gameVariant);
     }
     if (tournamentId) {
       where.push("tournament_id = ?");
       params.push(tournamentId);
     }
-    params.push(limit);
-
     const rows = this.db
       .prepare(
-        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
          FROM matches
          WHERE ${where.join(" AND ")}
-         ORDER BY created_at DESC LIMIT ?`
+         ORDER BY created_at DESC`
       )
-      .iterate(...params);
-    for (const row of rows) {
-      yield {
-        summary: this.mapMatchSummary(row),
-        replay: JSON.parse(String(row.replay_json)) as MatchReplay
-      };
-    }
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMatchSummary(r));
   }
 
   *listAllMatchesForRatings(variant: GameVariant, envId: string): Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">> {
@@ -1174,6 +1201,10 @@ export class ArenaDatabase {
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
       competitors: input.competitors,
+      promptVersions: {
+        initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
+        iterate: this.getActivePrompt("iterate", input.gameVariant, env.id).version
+      },
       rounds,
       totalCostUsd: 0,
       runnerId: null,

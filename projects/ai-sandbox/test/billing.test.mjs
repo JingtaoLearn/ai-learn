@@ -220,3 +220,28 @@ test('close drains for 15–30s, preserves known headers and ignores late result
   assert.equal(proxy.getMetrics().cost.totalUsd, 0.21);
   assert.equal(proxy.getMetrics().cost.source, 'unavailable');
 });
+
+test('lastStatus reports the most recent inference even after the request trace is full', async (t) => {
+  const replies = Array.from({ length: 501 }, () => ({ headers: { 'x-litellm-response-cost': '0' } }));
+  replies.push({ status: 503, json: { error: { message: 'overloaded' } } });
+  const { post, proxy } = await localProxy(t, { replies });
+  for (let i = 0; i < 501; i++) await post('/chat/completions', { model: 'text' });
+  assert.equal(proxy.getMetrics().lastStatus, 200);
+  assert.equal(await post('/chat/completions', { model: 'text' }), 503);
+  const metrics = proxy.getMetrics();
+  assert.equal(metrics.requests.length, 500);
+  assert.equal(metrics.requests.at(-1).status, 200);
+  assert.equal(metrics.lastStatus, 503);
+});
+
+test('a model listed only for its limits never turns unknown usage into a known $0', async (t) => {
+  const bills = [];
+  const { post, proxy } = await localProxy(t, {
+    pricing: { max_input_tokens: 512_000, max_tokens: 32_768 },
+    onInferenceCost: (usd) => bills.push(usd),
+    replies: [{ json: { usage: { prompt_tokens: 40, completion_tokens: 9 } } }],
+  });
+  assert.equal(await post('/chat/completions', { model: 'text' }), 200);
+  assert.deepEqual(bills, [null]);
+  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+});

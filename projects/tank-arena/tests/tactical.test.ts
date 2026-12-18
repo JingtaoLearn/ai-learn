@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { TACTICAL_RULES, TacticalFogSimulation, classifyArmorArc } from "../src/engine/tacticalFog.js";
 import { compactReplayForStorage, hydrateMatchReplay } from "../src/engine/hydrateReplay.js";
 import {
@@ -253,5 +253,90 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
     } finally {
       await app.close();
     }
+  });
+
+  describe("wreck smoke sight (rules revision 2)", () => {
+    // Two observers 150px apart in open ground; other tanks dead so only this pair matters.
+    const open = (revision?: number) => {
+      const sim = new TacticalFogSimulation(101, TACTICAL_RULES, revision);
+      sim.arena.walls.length = 0;
+      sim.arena.bushes.length = 0;
+      for (const t of sim.tanks) {
+        t.alive = t.id === 0 || t.id === 2;
+        t.inBush = false;
+      }
+      Object.assign(sim.tanks[0], { x: 300, y: 300 });
+      Object.assign(sim.tanks[2], { x: 450, y: 300 });
+      return sim;
+    };
+    const smoke = (id: number, x: number, y: number) => ({ id, x, y, radius: TACTICAL_RULES.wreckSmokeRadius, ttl: 10 });
+    const seen = (sim: TacticalFogSimulation) =>
+      [0, 1].map((team) => {
+        const st = sim.buildStateForTeam(team);
+        return [st.visibleEnemies.length, st.visibleSmokes.length];
+      });
+
+    it("blocks sight symmetrically, including from inside a cloud, and never hides the cloud itself", () => {
+      const cases: Array<[string, Array<ReturnType<typeof smoke>>, number[][]]> = [
+        ["no smoke", [], [[1, 0], [1, 0]]],
+        ["midpoint", [smoke(1, 375, 300)], [[0, 1], [0, 1]]],
+        ["contains observer 0", [smoke(1, 300, 300)], [[0, 1], [0, 1]]],
+        ["contains observer 1", [smoke(1, 450, 300)], [[0, 1], [0, 1]]],
+        ["overlapping clouds", [smoke(1, 360, 300), smoke(2, 400, 300)], [[0, 2], [0, 2]]]
+      ];
+      for (const [name, smokes, expected] of cases) {
+        const sim = open();
+        sim.smokes = smokes;
+        expect(seen(sim), name).toEqual(expected);
+      }
+    });
+
+    it("shows a cloud when any part is in range and walls do not hide both its nearest point and center", () => {
+      const sim = open();
+      const reach = TACTICAL_RULES.visionRadius + TACTICAL_RULES.wreckSmokeRadius;
+      sim.smokes = [smoke(1, 300 - reach + 1, 300), smoke(2, 300, 300 - reach - 1)];
+      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => s.id)).toEqual([1]);
+
+      sim.arena.walls.push({ x1: 200, y1: 400, x2: 400, y2: 400 });
+      sim.smokes = [smoke(3, 300, 500), smoke(4, 300, 420)];
+      // Cloud 3 is fully behind the wall; cloud 4 spills over it toward the observer.
+      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => s.id)).toEqual([4]);
+    });
+
+    it("keeps revision 1 sight for replays recorded before symmetric smoke", () => {
+      const sim = open(1);
+      sim.smokes = [smoke(1, 300, 300)];
+      expect(seen(sim)).toEqual([[1, 1], [0, 0]]);
+    });
+
+    it("hydrates old tapes with their recorded sight rules without changing match physics", () => {
+      // This pairing leaves wreck smoke on the field mid-match.
+      const bots = [BUILTIN_TACTICAL_STRATEGIES[0], BUILTIN_TACTICAL_STRATEGIES[2]].map((spec) => ({
+        id: spec.id, name: spec.name, code: spec.code, codeHash: spec.id
+      })) as Parameters<typeof executeTacticalMatchInProcess>[0];
+      // A fixed CPU clock keeps thinking stalls, and so the match, deterministic.
+      let cpuUs = 0;
+      const clock = vi.spyOn(process, "threadCpuUsage").mockImplementation(() => ({ user: (cpuUs += 100), system: 0 }));
+      const { replay } = (() => {
+        try {
+          return executeTacticalMatchInProcess(bots, 101);
+        } finally {
+          clock.mockRestore();
+        }
+      })();
+      expect(replay.tacticalRulesRevision).toBe(2);
+      expect(hydrateMatchReplay(compactReplayForStorage(replay)).tacticalFrames).toEqual(replay.tacticalFrames);
+
+      const { tacticalRulesRevision: _rev, ...legacy } = compactReplayForStorage(replay);
+      const old = hydrateMatchReplay(legacy).tacticalFrames!;
+      const physics = (f: (typeof old)[number]) => ({
+        tanks: f.tanks,
+        shells: f.shells,
+        events: f.events.filter((e) => e.type !== "fault")
+      });
+      expect(old.map(physics)).toEqual(replay.tacticalFrames!.map(physics));
+      const sight = (f: (typeof old)[number]) => JSON.stringify([f.visibleCells, f.soundPings]);
+      expect(old.some((f, i) => sight(f) !== sight(replay.tacticalFrames![i]))).toBe(true);
+    });
   });
 });

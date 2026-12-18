@@ -125,19 +125,144 @@ function readBody(req, maxBytes = MAX_BODY_BYTES) {
 
 const LITELLM_RETRYABLE_STREAM_RE =
   /messages_translation_error|An unexpected error occurred during streaming/i;
+const RETRYABLE_PREFIX = 'upstream_stream_read_error (server_error): ';
+const SSE_LINE_END_RE = /\r\n|\r|\n/g;
+const SSE_EVENT_HOLD_MAX = 1024 * 1024;
 
-function normalizeRetryableSseChunk(chunk) {
-  const text = chunk.toString('utf8');
-  if (!LITELLM_RETRYABLE_STREAM_RE.test(text) || /upstream_stream_read_error/i.test(text)) {
-    return chunk;
+function prefixRetryable(text) {
+  return LITELLM_RETRYABLE_STREAM_RE.test(text) && !/upstream_stream_read_error/i.test(text)
+    ? RETRYABLE_PREFIX + text
+    : text;
+}
+
+// Prefix retryable phrases only inside error fields, never in model output.
+function rewriteErrorData(eventName, data) {
+  let parsed;
+  try {
+    parsed = JSON.parse(data);
+  } catch {
+    // Non-JSON payloads are rewritten only when the event itself is named error.
   }
-  const rewritten = text
-    .replace(/messages_translation_error/gi, 'upstream_stream_read_error (server_error): messages_translation_error')
-    .replace(
-      /(?<!upstream_stream_read_error \(server_error\): )An unexpected error occurred during streaming/gi,
-      'upstream_stream_read_error (server_error): An unexpected error occurred during streaming'
-    );
-  return Buffer.from(rewritten, 'utf8');
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (eventName !== 'error') return null;
+    const out = prefixRetryable(data);
+    return out === data ? null : out;
+  }
+  let changed = false;
+  const visit = (value) => {
+    if (typeof value === 'string') {
+      const out = prefixRetryable(value);
+      changed ||= out !== value;
+      return out;
+    }
+    if (value && typeof value === 'object') {
+      for (const key of Object.keys(value)) value[key] = visit(value[key]);
+    }
+    return value;
+  };
+  if (eventName === 'error' || parsed.type === 'error') {
+    visit(parsed);
+  } else {
+    if ('error' in parsed) parsed.error = visit(parsed.error);
+    if (parsed.response && typeof parsed.response === 'object' && 'error' in parsed.response) {
+      parsed.response.error = visit(parsed.response.error);
+    }
+  }
+  return changed ? JSON.stringify(parsed) : null;
+}
+
+// Mark a whole LiteLLM error event as a retryable upstream stream error; returns other events unchanged.
+function normalizeSseEvent(span) {
+  if (!LITELLM_RETRYABLE_STREAM_RE.test(span.toString('latin1'))) return span;
+  const text = span.toString('utf8');
+  const [, body, trailer] = /^([\s\S]*?)((?:\r\n|\r|\n)*)$/.exec(text);
+  const eol = /\r\n|\r|\n/.exec(text)?.[0] ?? '\n';
+  const lines = body.split(/\r\n|\r|\n/);
+  const fieldOf = (line) => {
+    const colon = line.indexOf(':');
+    return colon === -1 ? [line, ''] : [line.slice(0, colon), line.slice(colon + 1).replace(/^ /, '')];
+  };
+  let eventName = 'message';
+  const data = [];
+  for (const line of lines) {
+    const [field, value] = fieldOf(line);
+    if (field === 'event') eventName = value;
+    else if (field === 'data') data.push(value);
+  }
+  const rewritten = rewriteErrorData(eventName, data.join('\n'));
+  if (rewritten === null) return span;
+  const out = [];
+  let placed = false;
+  for (const line of lines) {
+    if (fieldOf(line)[0] !== 'data') out.push(line);
+    else if (!placed) {
+      out.push(...rewritten.split('\n').map((l) => `data: ${l}`));
+      placed = true;
+    }
+  }
+  return Buffer.from(out.join(eol) + trailer, 'utf8');
+}
+
+/**
+ * Re-frame an SSE byte stream on event boundaries so a LiteLLM error event is normalized the
+ * same way however the transport splits it. Holding an incomplete event adds no client latency:
+ * SSE clients dispatch only on the blank line. Bytes outside rewritten error events pass through exactly.
+ */
+function createSseEventNormalizer() {
+  let pending = Buffer.alloc(0);
+  let scanPos = 0;
+  let lineStart = 0; // negative once the current line's head has been forwarded
+  let headForwarded = false; // oversized event: stream the rest raw until its boundary
+
+  function push(chunk) {
+    pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+    const text = pending.toString('latin1');
+    const ends = [];
+    SSE_LINE_END_RE.lastIndex = scanPos;
+    for (let m; (m = SSE_LINE_END_RE.exec(text));) {
+      // A trailing CR may still be the first half of a CRLF.
+      if (m[0] === '\r' && m.index === text.length - 1) break;
+      const next = m.index + m[0].length;
+      if (m.index === lineStart) ends.push(next);
+      lineStart = next;
+      scanPos = next;
+    }
+
+    const parts = [];
+    const done = ends.at(-1) ?? 0;
+    if (LITELLM_RETRYABLE_STREAM_RE.test(text.slice(0, done))) {
+      let start = 0;
+      for (const end of ends) {
+        const span = pending.subarray(start, end);
+        parts.push(start === 0 && headForwarded ? span : normalizeSseEvent(span));
+        start = end;
+      }
+    } else if (done) {
+      parts.push(pending.subarray(0, done));
+    }
+    if (done) headForwarded = false;
+    pending = pending.subarray(done);
+    scanPos -= done;
+    lineStart -= done;
+
+    if (headForwarded || pending.length > SSE_EVENT_HOLD_MAX) {
+      const cut = pending.length - (pending.at(-1) === 0x0d ? 1 : 0);
+      parts.push(pending.subarray(0, cut));
+      pending = pending.subarray(cut);
+      lineStart -= cut;
+      scanPos = 0;
+      headForwarded = true;
+    }
+    return parts.length === 1 ? parts[0] : Buffer.concat(parts);
+  }
+
+  function flush() {
+    const rest = headForwarded ? pending : normalizeSseEvent(pending);
+    pending = Buffer.alloc(0);
+    return rest;
+  }
+
+  return { push, flush };
 }
 
 function createSseKeepalive(res, intervalMs) {
@@ -146,6 +271,7 @@ function createSseKeepalive(res, intervalMs) {
   }
   let lastActivityMs = Date.now();
   let safeToPing = true;
+  let tail = '';
   let stopped = false;
 
   const timer = setInterval(() => {
@@ -166,9 +292,9 @@ function createSseKeepalive(res, intervalMs) {
   function touch(chunk) {
     lastActivityMs = Date.now();
     if (!chunk || chunk.length === 0) return;
-    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-    // Only inject SSE comments on clean frame boundaries (\n\n) so we never split a JSON data line.
-    safeToPing = text.endsWith('\n\n') || text.endsWith('\r\n\r\n');
+    // Ping only after a blank line, even one split across writes, so a comment never lands inside an event.
+    tail = (tail + (typeof chunk === 'string' ? chunk.slice(-3) : chunk.subarray(-3).toString('latin1'))).slice(-3);
+    safeToPing = /\n\r?\n$/.test(tail);
   }
 
   function stop() {
@@ -299,6 +425,8 @@ export async function startLlmProxy({
     estimatedCostUsd: 0,
     byModel: {},
     requests: [],
+    // Status of the most recently completed inference; the trace above is capped.
+    lastStatus: null,
   };
 
   let incompleteCost = false;
@@ -345,7 +473,7 @@ export async function startLlmProxy({
         // Only an actual provider error is uncharged, not a local transport failure.
         costSource = 'no_charge';
         costBreakdown = { totalUsd: 0 };
-      } else if (calculated && Number.isFinite(calculated.totalUsd) && calculated.totalUsd >= 0) {
+      } else if (calculated?.available && Number.isFinite(calculated.totalUsd) && calculated.totalUsd >= 0) {
         costSource = 'litellm_model_info';
         costBreakdown = calculated;
       } else {
@@ -454,6 +582,7 @@ export async function startLlmProxy({
       metrics.estimatedCostUsd += totalUsd;
     }
 
+    metrics.lastStatus = status;
     traceSeq += 1;
     if (metrics.requests.length < MAX_TRACE_ENTRIES) {
       metrics.requests.push({
@@ -881,24 +1010,41 @@ export async function startLlmProxy({
           }
 
           // Unpiping a closed response pauses the readable, even with the usage tap attached.
+          const isSseResponse =
+            isStreamRequest &&
+            String(upstreamRes.headers['content-type'] || '')
+              .toLowerCase()
+              .includes('text/event-stream');
           if (res.destroyed) {
             upstreamRes.resume();
-          } else if (isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream')) {
+          } else if (isSseResponse) {
+            // Rewritten error events and SSE keepalive comments change byte length; force chunked transfer.
+            delete resHeaders['content-length'];
             res.writeHead(status, resHeaders);
             const keepalive = createSseKeepalive(res, sseKeepaliveMs);
+            const normalizer = createSseEventNormalizer();
             upstreamRes.on('data', (chunk) => {
               if (!res.destroyed && !res.writableEnded) {
-                const out = normalizeRetryableSseChunk(chunk);
+                const out = normalizer.push(chunk);
+                if (out.length === 0) return;
                 res.write(out);
                 keepalive.touch(out);
               }
             });
             upstreamRes.on('end', () => {
               keepalive.stop();
-              if (!res.destroyed && !res.writableEnded) res.end();
+              if (!res.destroyed && !res.writableEnded) res.end(normalizer.flush());
               resolve();
             });
-            upstreamRes.once('error', keepalive.stop);
+            upstreamRes.once('error', () => {
+              keepalive.stop();
+              metrics.upstreamErrors += 1;
+              if (!res.destroyed && !res.writableEnded) {
+                const tail = normalizer.flush();
+                res.end(tail.length > 0 ? tail : undefined);
+              }
+              resolve();
+            });
             upstreamRes.once('close', keepalive.stop);
             res.once('close', () => {
               keepalive.stop();
@@ -912,15 +1058,14 @@ export async function startLlmProxy({
             });
           }
 
-          if (!(isStreamRequest && String(upstreamRes.headers['content-type'] || '').includes('text/event-stream'))) {
+          if (!isSseResponse) {
             upstreamRes.on('end', resolve);
+            upstreamRes.on('error', () => {
+              metrics.upstreamErrors += 1;
+              if (!res.writableEnded) res.end();
+              resolve();
+            });
           }
-
-          upstreamRes.on('error', () => {
-            metrics.upstreamErrors += 1;
-            if (!res.writableEnded) res.end();
-            resolve();
-          });
         }
       );
 
@@ -1038,7 +1183,8 @@ export async function startLlmProxy({
     socketPath: socketPath || null,
     listenUrl,
     sessionToken,
-    pricingMap,
+    // The resolved table, so the launcher can hand advertised model limits to the CLI.
+    pricingMap: livePricing,
     getMetrics() {
       let costSource = 'no_inference';
       if (incompleteCost || pendingBills.size) costSource = 'unavailable';

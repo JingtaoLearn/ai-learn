@@ -41,7 +41,7 @@ export function hydrateMatchReplay(replay: MatchReplay): MatchReplay {
     if (!replay.actionTape || replay.actionTape.variant !== "tactical-fog") return replay;
 
     const tape = replay.actionTape;
-    const sim = new TacticalFogSimulation(replay.seed, replay.tacticalRules);
+    const sim = new TacticalFogSimulation(replay.seed, replay.tacticalRules, replay.tacticalRulesRevision ?? 1);
 
     // Group faults by tick (-1 = boot-time init fault)
     const faultsByTick = new Map<number, typeof tape.faults>();

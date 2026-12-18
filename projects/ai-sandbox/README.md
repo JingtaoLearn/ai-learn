@@ -129,6 +129,7 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Claude Code** speaks Anthropic `/v1/messages` (all auxiliary haiku/sonnet/opus env vars are mapped to `--model` so background calls stay within `--allowed-models`).
 - **Codex CLI** speaks OpenAI `/v1/responses` (`web_search = "disabled"` is set in generated `config.toml` so non-OpenAI LiteLLM models also work cleanly).
 - **Copilot CLI** and **Pi CLI** auto-select `responses` vs `completions` (`*-chat` models default to `completions`; override with `--wire-api completions|responses`).
+- **Pi CLI** gets each model's `contextWindow` / `maxTokens` from LiteLLM `/model/info` (`max_input_tokens` / `max_output_tokens`). A limit LiteLLM does not advertise falls back to 1,000,000 / 65,536 (output capped at the context), is logged to stderr, and is listed in `summary.modelLimits[<model>].fallback`.
 - **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry).
 
 ## Testing

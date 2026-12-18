@@ -11,7 +11,7 @@ import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
 import { TournamentTab } from "../web/src/components/TournamentTab";
-import { parseRoute } from "../web/src/router";
+import { experimentEvalPath, navigateTo, parseRoute, replaceTo } from "../web/src/router";
 
 const envId = "a".repeat(64);
 
@@ -35,6 +35,53 @@ it("keeps Tactical Fog on the Auto Eval round trip and respects an explicit Clas
   expect(page(`${dashboard}?variant=tactical-fog`)).toContain(`href="${arena}"`);
   expect(page(`${dashboard}?variant=classic`)).toContain(`href="/env/${envId}/games/classic/arena"`);
   expect(parseRoute(dashboard, "")).toMatchObject({ tab: "eval", envId });
+});
+
+function browser(start: string) {
+  const entries = [new URL(start, "https://arena.test")];
+  let index = 0;
+  const window = {
+    get location() { return entries[index]; },
+    history: {
+      pushState: (_: unknown, __: string, url: string) => { entries.splice(++index, Infinity, new URL(url, entries[0])); },
+      replaceState: (_: unknown, __: string, url: string) => { entries[index] = new URL(url, entries[0]); },
+      back: () => { index--; },
+      forward: () => { index++; }
+    },
+    dispatchEvent: () => true
+  };
+  vi.stubGlobal("window", window);
+  vi.stubGlobal("localStorage", { getItem: () => null });
+  vi.stubGlobal("PopStateEvent", class extends Event {});
+  return {
+    history: window.history,
+    route: () => parseRoute(window.location.pathname, window.location.search),
+    render: () => renderToStaticMarkup(createElement(App))
+  };
+}
+
+it("lets a loaded experiment's game drive the dashboard header, navigation and history", () => {
+  const tab = browser(`/env/${envId}/games/classic/arena`);
+  const classicEval = `/env/${envId}/eval?variant=classic`;
+  expect(tab.render()).toContain(`href="${classicEval}"`);
+  navigateTo(classicEval);
+  // EvalTab reports that this environment's experiment is Tactical Fog.
+  const target = experimentEvalPath(tab.route(), "tactical-fog");
+  expect(target).toBe(`/env/${envId}/eval?variant=tactical-fog`);
+  replaceTo(target!);
+  const dashboard = tab.render();
+  expect(dashboard).toMatch(/<h1>Tactical Fog 2v2/);
+  expect(dashboard).toContain(`href="/env/${envId}/games/tactical-fog/arena"`);
+  expect(dashboard).not.toContain("/games/classic/");
+  expect(experimentEvalPath(tab.route(), "tactical-fog")).toBeNull();
+
+  tab.history.back();
+  expect(tab.route()).toMatchObject({ tab: "arena", variant: "classic" });
+  tab.history.forward();
+  expect(tab.route()).toMatchObject({ tab: "eval", variant: "tactical-fog" });
+
+  expect(experimentEvalPath(parseRoute(`/env/${envId}/eval`, ""), "classic")).toBe(classicEval);
+  expect(experimentEvalPath(parseRoute(`/console/${"b".repeat(64)}`, ""), "classic")).toBeNull();
 });
 
 it("does not offer public guides or empty prompts while a private scope loads", () => {
@@ -66,6 +113,9 @@ it("uses the same private namespace for Submit examples and autonomous iteration
   expect(privateGuide).toContain(`/api/env/${envId}/strategies/A/analysis`);
   expect(privateGuide).toContain("./strategy.js");
   expect(privateGuide).not.toMatch(/subfolder|confirm .*with me/i);
+  // A manual copy is not a Runner job: missing parent code or metadata must stop the agent.
+  expect(privateGuide).toMatch(/ask the owner for it and do not submit/);
+  expect(privateGuide).not.toMatch(/submit directly|without waiting/i);
   expect(prompts("public")).toMatch(/confirm .*with me/i);
 });
 

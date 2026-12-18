@@ -438,6 +438,8 @@ export interface MatchReplay {
   frames: ReplayFrame[];
   tacticalArena?: TacticalArenaLayout;
   tacticalRules?: TacticalRules;
+  /** Tactical engine sight rules the match was played under; absent = 1 (pre symmetric smoke). */
+  tacticalRulesRevision?: number;
   tacticalFrames?: TacticalReplayFrame[];
   /** Compact action-sequence tape allowing deterministic frontend/backend frame hydration. */
   actionTape?: MatchActionTape;
@@ -467,7 +469,30 @@ export interface ValidationReport {
     fireCount: number;
     moveCount: number;
     sampleActions: StrategyAction[];
+    /** Absent on reports stored before the stall estimate existed. */
+    latency?: ValidationLatencyProfile;
   };
+}
+
+/** Validation-time decision timings and the stalls they would cost under the match charging rule. */
+export interface ValidationLatencyProfile {
+  /** "thread-cpu": normalized thread CPU like matches; "wall-clock": validator worker wall time. */
+  measure: "thread-cpu" | "wall-clock";
+  unitCpuMs: number;
+  decisions: number;
+  p50Ms: number;
+  p95Ms: number;
+  p99Ms: number;
+  peakMs: number;
+  /** Decisions that would take more than one tick (first call of each run weighted 0.35, ceil(ms / unit)). */
+  stalledDecisions: number;
+  /** Coasting ticks those decisions would cost in a match. */
+  estimatedStalledTicks: number;
+  /** Match ticks the sampled decisions would span, stalled ticks included. */
+  estimatedMatchTicks: number;
+  /** estimatedStalledTicks / estimatedMatchTicks. */
+  stallFraction: number;
+  maxThinkTicks: number;
 }
 
 export const DEFAULT_ENV_ID = "public";
@@ -534,10 +559,18 @@ export interface EvalCompetitorRoundState {
   costPending?: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
+  cacheReadTokens?: number | null;
+  reasoningTokens?: number | null;
   cacheHitRate: number | null;
   effortsObserved: string[];
   summary: string;
   error: string | null;
+  /** Guide revision assigned at the first launch; absent on tasks that never launched. */
+  promptVersion?: string;
+  /** Sandbox launches so far, including a transient-failure retry. */
+  attempts?: number;
+  /** A queued task whose one transient-failure retry waits for budget; its workspace is kept. */
+  retryPending?: boolean;
 }
 
 export interface EvalRoundSummary {
@@ -564,6 +597,8 @@ export interface EvalExperimentRecord {
   timeoutSec: number;
   maxTotalCostUsd: number;
   competitors: EvalCompetitorSpec[];
+  /** Guides pinned at creation for every round; absent on experiments created before pinning. */
+  promptVersions?: { initial: string; iterate: string };
   rounds: EvalRoundSummary[];
   totalCostUsd: number;
   /** totalCostUsd is only the known subtotal when a provider did not report pricing. */
@@ -647,7 +682,14 @@ export interface StrategyAnalysisReport {
   code: string;
   scope: {
     tournamentId: string | null;
+    /** Matches in scope that count (no strategy in two seats). W-D-L, kills, faults, timing and byOpponent cover all of them. */
+    eligibleMatches: number;
+    /** Newest eligible matches whose replays feed death causes, ricochet/self kills, survival and samples. */
     matchesAnalyzed: number;
+    /** True when replay diagnostics cover fewer matches than eligibleMatches. */
+    truncated: boolean;
+    /** Same-strategy (self-play) records in scope: still replayable, excluded from every statistic. */
+    excludedMatches: number;
   };
   summary: {
     wins: number;
@@ -656,9 +698,26 @@ export interface StrategyAnalysisReport {
     winRate: number;
     kills: number;
     ricochetKills: number;
+    /** Own tanks destroyed by own-team shells (tankDeathsByCause.selfHit + friendlyFire). */
     selfKills: number;
+    /** = tankDeathsByCause.directFire */
     deathsByDirect: number;
+    /** = tankDeathsByCause.ricochet */
     deathsByRicochet: number;
+    /** Own tanks destroyed in analyzed matches, by cause (Tactical counts up to 2 per match). */
+    tankDeathsByCause: {
+      /** Enemy shell without a bounce. */
+      directFire: number;
+      /** Enemy shell after at least one bounce. */
+      ricochet: number;
+      zone: number;
+      /** Ramming, with an enemy or an ally. */
+      collision: number;
+      /** The tank's own shell. */
+      selfHit: number;
+      /** An ally's shell. */
+      friendlyFire: number;
+    };
     faults: number;
     stalledTicks?: number;
     avgStalledTicks?: number;

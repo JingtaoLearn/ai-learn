@@ -12,7 +12,7 @@ import {
 } from './config.mjs';
 import { startLlmProxy } from './proxy.mjs';
 import { listModels } from './models.mjs';
-import { lookupModelPricing } from './pricing.mjs';
+import { resolveModelLimits } from './pricing.mjs';
 import { formatRunTelemetry } from './telemetry.mjs';
 import {
   buildDockerRunArgs,
@@ -37,6 +37,8 @@ export {
  * Optional host-only onInferenceCost(usd) observes each inference result once.
  * The charge comes from a response header or priced usage, or is null if unknown.
  * Observation is passive: neither pricing nor the callback controls forwarding.
+ * Optional shouldLaunch() is checked right before the container starts; false rejects
+ * with code SANDBOX_LAUNCH_DECLINED and nothing runs.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -95,13 +97,14 @@ export async function runSandbox(rawOptions = {}) {
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
     }
 
-    const modelLimits = {};
-    for (const id of new Set([opts.model, ...opts.allowedList])) {
-      const info = lookupModelPricing(proxy.pricingMap, id);
-      modelLimits[id] = {
-        contextWindow: info?.maxInputTokens && info.maxInputTokens > 0 ? info.maxInputTokens : 1_000_000,
-        maxTokens: info?.maxOutputTokens && info.maxOutputTokens > 0 ? info.maxOutputTokens : 65_536,
-      };
+    const modelLimits = resolveModelLimits(proxy.pricingMap, [opts.model, ...opts.allowedList]);
+    for (const [id, { fallback, contextWindow, maxTokens }] of Object.entries(modelLimits)) {
+      // Only the Pi adapter consumes these limits.
+      if (fallback.length && opts.cli === 'pi') {
+        console.warn(
+          `[ai-sandbox] ${id}: LiteLLM does not advertise ${fallback.join(', ')}; using contextWindow=${contextWindow}, maxTokens=${maxTokens}.`
+        );
+      }
     }
 
     const dockerArgs = buildDockerRunArgs({
@@ -132,6 +135,11 @@ export async function runSandbox(rawOptions = {}) {
       interactive: opts.interactive,
     });
 
+    // Host-side admission gate after async setup (pricing load), right before any model can run.
+    if (rawOptions.shouldLaunch && !rawOptions.shouldLaunch()) {
+      throw Object.assign(new Error('Sandbox launch declined by shouldLaunch()'), { code: 'SANDBOX_LAUNCH_DECLINED' });
+    }
+
     const execResult = await executeDockerRun(dockerArgs, {
       containerName,
       interactive: opts.interactive,
@@ -150,6 +158,7 @@ export async function runSandbox(rawOptions = {}) {
       model: opts.model,
       modelsUsed: proxyMetrics.modelsUsed,
       allowedModels: opts.allowedList,
+      modelLimits,
       wireApi: opts.wireApi,
       reasoningEffort: opts.reasoningEffort || null,
       effortsObserved: proxyMetrics.effortsObserved,

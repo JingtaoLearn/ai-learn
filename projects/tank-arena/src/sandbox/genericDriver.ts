@@ -23,6 +23,11 @@ function readThreadCpuUs(): number | null {
   return u.user + u.system;
 }
 
+/** Test hook: pin `cpuScale` (or clear it with null) so timing-dependent outcomes are deterministic. */
+export function setCpuNormalizationScaleForTest(scale: number | null): void {
+  cachedCpuScale = scale;
+}
+
 /**
  * Returns `cpuScale` such that `normalizedMs = rawThreadCpuMs * cpuScale`.
  * Faster CPUs get `cpuScale > 1` (not rewarded with extra ticks); slower CPUs get `cpuScale < 1`.
@@ -70,6 +75,17 @@ export const TACTICAL_THINKING_CONFIG: ThinkingLatencyConfig = {
   hardTimeoutMs: 500,
   maxConsecutiveFaults: 3
 };
+
+/** Wall-clock cap (ms) for loading a strategy and running its optional init() in a match. */
+export const INIT_TIMEOUT_MS = 150;
+
+/** First decision of a match is charged at this weight to discount V8 JIT cold start. */
+export const FIRST_CALL_CPU_WEIGHT = 0.35;
+
+/** Ticks one decision occupies in a match: the executing tick plus the coasting (stalled) ticks before it. */
+export function thinkTicksFor(effectiveCpuMs: number, cfg: ThinkingLatencyConfig): number {
+  return Math.max(1, Math.min(cfg.maxStallTicks, Math.ceil(effectiveCpuMs / cfg.unitCpuMs)));
+}
 
 export interface CompiledActorRuntime {
   ctx: vm.Context;
@@ -219,7 +235,7 @@ function measureDecideCall(
 export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   adapter: StrategyGameAdapter<TState, TAction, TEvent, TFrame>,
   compiledScripts: Array<{ script: vm.Script; name: string }>,
-  initTimeoutMs = 150
+  initTimeoutMs = INIT_TIMEOUT_MS
 ): { frames: TFrame[]; metrics: ActorRunMetrics[] } {
   const n = adapter.actorCount;
   const cfg = adapter.thinkingConfig;
@@ -321,8 +337,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
       const isColdTick = !warmedUp[i];
       warmedUp[i] = true;
 
-      // Discount V8 JIT cold-start on tick 0 so first-frame compilation doesn't unfairly stall
-      const effectiveCpuMs = isColdTick ? res.cpuMs * 0.35 : res.cpuMs;
+      const effectiveCpuMs = isColdTick ? res.cpuMs * FIRST_CALL_CPU_WEIGHT : res.cpuMs;
 
       decisionCounts[i]++;
       totalCpuMs[i] += effectiveCpuMs;
@@ -363,10 +378,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
         }
       } else if (parsedAction !== null) {
         consecutiveFaults[i] = 0;
-        const thinkTicks = Math.max(
-          1,
-          Math.min(cfg.maxStallTicks, Math.ceil(effectiveCpuMs / cfg.unitCpuMs))
-        );
+        const thinkTicks = thinkTicksFor(effectiveCpuMs, cfg);
         lastThinkTicks[i] = thinkTicks;
 
         if (thinkTicks === 1) {

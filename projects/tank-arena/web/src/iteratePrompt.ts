@@ -1,4 +1,4 @@
-import { buildIterateBootstrapInstruction } from "../../src/builtins/prompts";
+import { buildIterateBootstrapInstruction } from "../../src/builtins/bootstrap";
 import type { StrategyRecord, TournamentSummary } from "../../src/shared/types";
 import { parseRoute } from "./router";
 

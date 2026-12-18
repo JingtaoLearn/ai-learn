@@ -24,7 +24,7 @@ interface Props {
   envId: string;
   variant: GameVariant;
   consoleToken?: string;
-  onVariantInferred?: (variant: GameVariant) => void;
+  onExperimentVariant?: (variant: GameVariant) => void;
 }
 
 const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity"];
@@ -129,7 +129,7 @@ export const EvalBudget: React.FC<{
   );
 };
 
-export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVariantInferred, isCurrent }) => {
+export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExperimentVariant, isCurrent }) => {
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
   const isConsoleMode = Boolean(consoleToken);
 
@@ -242,7 +242,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
           if (ac.signal.aborted || !isCurrent()) return;
           setExperiment(res.experiment);
           if (res.experiment.status !== "awaiting_budget") setAdditionalBudget("");
-          onVariantInferred?.(res.experiment.gameVariant);
+          onExperimentVariant?.(res.experiment.gameVariant);
           setTournaments(res.tournaments);
           setStrategies(res.strategies);
           setLoadingExp(false);
@@ -270,7 +270,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
       ac.abort();
       window.clearInterval(timer);
     };
-  }, [envId, isPrivateEnv, onVariantInferred, isCurrent, actionPending]);
+  }, [envId, isPrivateEnv, onExperimentVariant, isCurrent, actionPending]);
 
   const runner = runnerStatus?.online ? runnerStatus.runner : null;
   const modelsFor = (cli: EvalCli) => runner?.clis.includes(cli)
@@ -427,6 +427,15 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onVaria
               <span className="badge badge-blue mono">
                 Round {experiment.currentRound}/{experiment.totalRounds}
               </span>
+              {experiment.promptVersions ? (
+                <span className="badge badge-neutral mono" title="Guide revisions pinned for every round">
+                  Guides {experiment.promptVersions.initial} / {experiment.promptVersions.iterate}
+                </span>
+              ) : (
+                <span className="badge badge-amber mono" title="Created before guide pinning; each task records its own guide">
+                  Guides not pinned
+                </span>
+              )}
             </div>
             <div className="eval-action-bar">
               {rememberedConsoleToken && (

@@ -22,20 +22,26 @@ export function parseLiteLLMModelInfo(payload) {
 
     const inputCostPerToken = toFiniteNumber(info.input_cost_per_token);
     const outputCostPerToken = toFiniteNumber(info.output_cost_per_token);
-    if (inputCostPerToken === null || outputCostPerToken === null) continue;
+    const hasPrice = inputCostPerToken !== null && outputCostPerToken !== null;
+    const maxInputTokens = toFiniteNumber(info.max_input_tokens);
+    const maxOutputTokens = toFiniteNumber(info.max_output_tokens) ?? toFiniteNumber(info.max_tokens);
+    if (!hasPrice && !(maxInputTokens > 0) && !(maxOutputTokens > 0)) continue;
 
-    const cacheReadCostPerToken =
-      toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken;
-    const cacheWriteCostPerToken =
-      toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken;
+    const prev = table.get(name);
+    const cacheReadCostPerToken = hasPrice
+      ? toFiniteNumber(info.cache_read_input_token_cost) ?? inputCostPerToken
+      : prev?.cacheReadCostPerToken ?? null;
+    const cacheWriteCostPerToken = hasPrice
+      ? toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken
+      : prev?.cacheWriteCostPerToken ?? null;
 
     table.set(name, {
-      inputCostPerToken,
-      outputCostPerToken,
+      inputCostPerToken: hasPrice ? inputCostPerToken : prev?.inputCostPerToken ?? null,
+      outputCostPerToken: hasPrice ? outputCostPerToken : prev?.outputCostPerToken ?? null,
       cacheReadCostPerToken,
       cacheWriteCostPerToken,
-      maxInputTokens: toFiniteNumber(info.max_input_tokens),
-      maxOutputTokens: toFiniteNumber(info.max_output_tokens),
+      maxInputTokens: maxInputTokens > 0 ? maxInputTokens : prev?.maxInputTokens ?? null,
+      maxOutputTokens: maxOutputTokens > 0 ? maxOutputTokens : prev?.maxOutputTokens ?? null,
     });
   }
 
@@ -79,11 +85,40 @@ export function lookupModelPricing(pricingMap, ...candidates) {
   return null;
 }
 
+export const FALLBACK_CONTEXT_WINDOW = 1_000_000;
+export const FALLBACK_MAX_TOKENS = 65_536;
+
+/**
+ * Per-model context and output limits for the sandbox CLI, from the advertised /model/info values.
+ * `fallback` lists the limits that were not advertised and use a default instead.
+ */
+export function resolveModelLimits(pricingMap, modelIds) {
+  const limits = {};
+  for (const id of new Set(modelIds)) {
+    if (!id || id === '*') continue;
+    const info = lookupModelPricing(pricingMap, id);
+    const fallback = [];
+    let contextWindow = info?.maxInputTokens;
+    if (!(contextWindow > 0)) {
+      contextWindow = FALLBACK_CONTEXT_WINDOW;
+      fallback.push('contextWindow');
+    }
+    let maxTokens = info?.maxOutputTokens;
+    if (!(maxTokens > 0)) {
+      // A guessed output budget must never exceed the advertised context.
+      maxTokens = Math.min(FALLBACK_MAX_TOKENS, contextWindow);
+      fallback.push('maxTokens');
+    }
+    limits[id] = { contextWindow, maxTokens, fallback };
+  }
+  return limits;
+}
+
 /**
  * Compute USD breakdown for a normalized token usage record.
  */
 export function calculateTokenCost(usage, pricing) {
-  if (!usage || !pricing) {
+  if (!usage || !pricing || pricing.inputCostPerToken === null || pricing.outputCostPerToken === null) {
     return {
       inputUsd: 0,
       cacheReadUsd: 0,
