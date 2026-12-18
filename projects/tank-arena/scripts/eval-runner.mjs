@@ -441,16 +441,16 @@ async function executeExperiment(exp, runner) {
       let found = {};
       while (true) {
         if (terminal) return;
-        // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
-        if (budget.exhausted()) {
+        const pauseForBudget = async () => {
           task.status = "queued";
           if (task.attempts) {
             task.retryPending = true;
             task.summary = `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
           }
           await pushState();
-          return;
-        }
+        };
+        // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
+        if (budget.exhausted()) return pauseForBudget();
         const attempt = (task.attempts ?? 0) + 1;
         task.attempts = attempt;
         if (task.retryPending) task.summary = "";
@@ -476,9 +476,19 @@ async function executeExperiment(exp, runner) {
             timeoutSec: exp.timeoutSec,
             captureOutput: true,
             quiet: true,
-            prompt: attempt === 1 ? promptText : retryPrompt
+            prompt: attempt === 1 ? promptText : retryPrompt,
+            // Final gate after async proxy setup, immediately before the container starts.
+            shouldLaunch: () => !terminal && !budget.exhausted()
           });
         } catch (err) {
+          if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
+            billing.finish(null);
+            if (attempt === 1) delete task.startedAt;
+            if (attempt > 1) task.attempts = attempt - 1;
+            else delete task.attempts;
+            if (terminal) return;
+            return pauseForBudget();
+          }
           thrown = err instanceof Error ? err.message : String(err);
           logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
         }

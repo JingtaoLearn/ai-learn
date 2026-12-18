@@ -197,12 +197,15 @@ function jobHost({
       return [...entries.values()];
     }
   };
-  // Mirrors the server: same name and code is a duplicate; lineage comes from the parent record.
+  // Mirrors the server: same name, code and provenance is a duplicate; lineage comes from the parent record.
   function register(body) {
     const name = body.name.trim();
-    const dup = strategies.find((s) => s.name.toLowerCase() === name.toLowerCase() && s.code === body.code);
-    if (dup) return dup;
     const parent = strategies.find((s) => s.id === body.parentStrategyId) ?? null;
+    const dup = strategies.find((s) =>
+      s.name.toLowerCase() === name.toLowerCase() && s.code === body.code && s.model === body.model &&
+      s.agentHarness === body.agentHarness && s.promptVersion === body.promptVersion &&
+      s.parentStrategyId === (parent?.id ?? null) && s.basedOnTournamentId === (body.basedOnTournamentId || null));
+    if (dup) return dup;
     let id = `s-${name}`;
     for (let n = 2; strategies.some((s) => s.id === id); n++) id = `s-${name}-${n}`;
     const strategy = {
@@ -725,6 +728,42 @@ test("S-01: a retry is admitted only after the failed attempt's bill settles and
   assert.equal(done.totalCostUsd, 1.2);
 });
 
+test("S-01: a peer charge during sandbox setup declines the launch and leaves the task queued for a top-up", async () => {
+  const charged = Promise.withResolvers();
+  const bInSetup = Promise.withResolvers();
+  const launched = [];
+  const { runner, topUp } = jobHost({
+    concurrency: 2,
+    async run({ options, name, submit }) {
+      // B passes the runner's pre-launch check, then A settles the bill while B is still in setup.
+      if (name === "a-R1" && !launched.length) await bInSetup.promise;
+      if (name === "b-R1" && !launched.length) {
+        bInSetup.resolve();
+        await charged.promise;
+      }
+      // Mirrors runSandbox: shouldLaunch is checked after async proxy setup, before the container.
+      if (options.shouldLaunch && !options.shouldLaunch()) {
+        throw Object.assign(new Error("declined"), { code: "SANDBOX_LAUNCH_DECLINED" });
+      }
+      launched.push(name);
+      options.onInferenceCost(5);
+      charged.resolve();
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 5 } };
+    }
+  });
+  const paused = await runner.pollOnce();
+  assert.deepEqual(launched, ["a-R1"]);
+  assert.equal(paused.status, "awaiting_budget");
+  const deferred = paused.rounds[0].tasks[1];
+  assert.equal(deferred.status, "queued");
+  assert.ok(!deferred.attempts && !deferred.startedAt && !deferred.retryPending && !deferred.error);
+  topUp(20);
+  const done = await runner.pollOnce();
+  assert.deepEqual(launched, ["a-R1", "b-R1"]);
+  assert.deepEqual(done.rounds[0].tasks.map((t) => t.status), ["submitted", "submitted"]);
+});
+
 test("S-02: a peer exhausting the budget during the retry backoff keeps the retry pending, not failed", async () => {
   let billB;
   const bStarted = Promise.withResolvers();
@@ -794,7 +833,7 @@ test("S-04: an uncharged provider error followed by a priced retry is a complete
   assert.ok(!result.costIncomplete);
 });
 
-test("E-01: a mislabeled submission is never attached or entered, even through a fallback duplicate", async () => {
+test("E-01: a mislabeled same-code submission is never attached; the fallback registers a correctly labeled record", async () => {
   for (const override of [
     { model: "Other" }, { agentHarness: "codex" }, { promptVersion: "20261201-090000" }, { promptVersion: "manual" },
     { parentStrategyId: "s-b-R1" }, { basedOnTournamentId: "" }
@@ -810,10 +849,9 @@ test("E-01: a mislabeled submission is never attached or entered, even through a
     const result = await runner.pollOnce();
     const task = result.rounds[1].tasks[0];
     const label = JSON.stringify(override);
-    assert.deepEqual([task.status, task.strategyId], ["failed", null], label);
-    assert.match(task.error, /Fallback receipt s-a-R2 rejected/, label);
+    assert.deepEqual([task.status, task.strategyId, task.error], ["submitted", "s-a-R2-2", null], label);
     assert.equal(requests.some((r) => r.path.endsWith("/s-a-R2/telemetry")), false, label);
-    assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-b-R2", "s-a-R1"]);
+    assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-a-R2-2", "s-b-R2", "s-a-R1"], label);
   }
 });
 

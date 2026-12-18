@@ -37,6 +37,8 @@ export {
  * Optional host-only onInferenceCost(usd) observes each inference result once.
  * The charge comes from a response header or priced usage, or is null if unknown.
  * Observation is passive: neither pricing nor the callback controls forwarding.
+ * Optional shouldLaunch() is checked right before the container starts; false rejects
+ * with code SANDBOX_LAUNCH_DECLINED and nothing runs.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -132,6 +134,11 @@ export async function runSandbox(rawOptions = {}) {
       keepContainer: opts.keepContainer,
       interactive: opts.interactive,
     });
+
+    // Host-side admission gate after async setup (pricing load), right before any model can run.
+    if (rawOptions.shouldLaunch && !rawOptions.shouldLaunch()) {
+      throw Object.assign(new Error('Sandbox launch declined by shouldLaunch()'), { code: 'SANDBOX_LAUNCH_DECLINED' });
+    }
 
     const execResult = await executeDockerRun(dockerArgs, {
       containerName,

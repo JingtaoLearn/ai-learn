@@ -734,18 +734,29 @@ export class ArenaDatabase {
     const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant = input.gameVariant === "tactical-fog" ? "tactical-fog" : "classic";
     const cleanName = input.name.trim();
+    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId, cleanEnv) : null;
+    const cleanModel = input.model.trim();
+    const cleanHarness = input.agentHarness.trim() || "api";
+    const cleanPromptVersion = input.promptVersion.trim();
+    const cleanParentId = parent ? parent.id : null;
+    const cleanTourId = input.basedOnTournamentId?.trim() || null;
+    // Same code under different provenance is a new record, so a mislabeled receipt never absorbs a corrected one.
     const existingSame = this.db
       .prepare(
         `SELECT ${STRATEGY_SELECT}
-         FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_hash = ? LIMIT 1`
+         FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_hash = ?
+           AND model = ? AND agent_harness = ? AND prompt_version = ?
+           AND parent_strategy_id IS ? AND based_on_tournament_id IS ? LIMIT 1`
       )
-      .get(cleanEnv, gameVariant, cleanName, input.validation.codeHash) as Record<string, unknown> | undefined;
+      .get(
+        cleanEnv, gameVariant, cleanName, input.validation.codeHash,
+        cleanModel, cleanHarness, cleanPromptVersion, cleanParentId, cleanTourId
+      ) as Record<string, unknown> | undefined;
 
     if (existingSame) {
       return { record: this.mapStrategy(existingSame), duplicate: true };
     }
 
-    const parent = input.parentStrategyId ? this.getStrategy(input.parentStrategyId, cleanEnv) : null;
     const iterationRound = parent ? parent.iterationRound + 1 : 1;
 
     const existingVersions = this.db
@@ -755,13 +766,8 @@ export class ArenaDatabase {
 
     const id = `strat-${crypto.randomUUID()}`;
     const createdAt = new Date().toISOString();
-    const cleanModel = input.model.trim();
     const cleanAuthor = input.author.trim() || "Anonymous";
-    const cleanHarness = input.agentHarness.trim() || "api";
-    const cleanPromptVersion = input.promptVersion.trim();
     const cleanDesc = input.description.trim();
-    const cleanParentId = parent ? parent.id : null;
-    const cleanTourId = input.basedOnTournamentId?.trim() || null;
     const cleanIterNotes = (input.iterationNotes || "").trim();
     const telemetryJson = input.telemetry ? JSON.stringify(input.telemetry) : null;
 
