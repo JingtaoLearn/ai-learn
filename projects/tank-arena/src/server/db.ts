@@ -38,7 +38,8 @@ import {
 } from "../builtins/prompts.js";
 import { hashCode, validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
-import { compactReplayForStorage } from "../engine/hydrateReplay.js";
+import { compactReplayForStorage, hydrateMatchReplay } from "../engine/hydrateReplay.js";
+import { extractMatchHighlights } from "../engine/matchHighlights.js";
 import { nextUniqueVersion } from "./version.js";
 
 const BUILTIN_VERSION = "20261216-000000";
@@ -274,6 +275,11 @@ export class ArenaDatabase {
       this.db.exec("ALTER TABLE eval_experiments ADD COLUMN claim_key TEXT;");
     }
     this.db.exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_claim ON eval_experiments(claim_key);");
+
+    const matchCols = this.db.prepare("PRAGMA table_info(matches)").all();
+    if (!matchCols.some((column) => column.name === "highlights_json")) {
+      this.db.exec("ALTER TABLE matches ADD COLUMN highlights_json TEXT;");
+    }
 
     // Ensure 'public' environment always exists
     this.db
@@ -931,11 +937,19 @@ export class ArenaDatabase {
       input.replay.winnerSeat !== null ? input.replay.participants[input.replay.winnerSeat] : null;
     const winnerLabel = winnerParticipant ? `${winnerParticipant.name} (${winnerParticipant.version})` : null;
 
+    const hydratedForHighlights =
+      (gameVariant === "tactical-fog"
+        ? (input.replay.tacticalFrames?.length ?? 0) === 0
+        : (input.replay.frames?.length ?? 0) === 0) && input.replay.actionTape
+        ? hydrateMatchReplay(input.replay)
+        : input.replay;
+    const highlights = extractMatchHighlights(hydratedForHighlights);
+
     const storedReplay = compactReplayForStorage(input.replay);
     this.db
       .prepare(
-        `INSERT INTO matches (id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO matches (id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, replay_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -950,6 +964,7 @@ export class ArenaDatabase {
         input.replay.outcome,
         input.replay.totalTicks,
         input.durationMs,
+        JSON.stringify(highlights),
         JSON.stringify(storedReplay),
         createdAt
       );
@@ -967,6 +982,7 @@ export class ArenaDatabase {
       outcome: input.replay.outcome,
       totalTicks: input.replay.totalTicks,
       durationMs: input.durationMs,
+      highlights,
       createdAt
     };
   }
@@ -976,13 +992,13 @@ export class ArenaDatabase {
     const rows = variant
       ? (this.db
           .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
              FROM matches WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
           )
           .all(cleanEnv, variant, limit) as Array<Record<string, unknown>>)
       : (this.db
           .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
              FROM matches WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`
           )
           .all(cleanEnv, limit) as Array<Record<string, unknown>>);
@@ -993,13 +1009,13 @@ export class ArenaDatabase {
     const rows = envId
       ? (this.db
           .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
-             FROM matches WHERE tournament_id = ? AND env_id = ? ORDER BY created_at ASC`
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
+             FROM matches WHERE env_id = ? AND tournament_id = ? ORDER BY created_at ASC`
           )
-          .all(tournamentId, normalizeEnvId(envId)) as Array<Record<string, unknown>>)
+          .all(normalizeEnvId(envId), tournamentId) as Array<Record<string, unknown>>)
       : (this.db
           .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, created_at
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
              FROM matches WHERE tournament_id = ? ORDER BY created_at ASC`
           )
           .all(tournamentId) as Array<Record<string, unknown>>);
@@ -1459,6 +1475,14 @@ export class ArenaDatabase {
   }
 
   private mapMatchSummary(r: Record<string, unknown>): MatchSummary {
+    let highlights: MatchSummary["highlights"];
+    if (typeof r.highlights_json === "string" && r.highlights_json) {
+      try {
+        highlights = JSON.parse(r.highlights_json) as MatchSummary["highlights"];
+      } catch {
+        highlights = undefined;
+      }
+    }
     return {
       id: String(r.id),
       envId: normalizeEnvId(String(r.env_id || ENV_ID_PUBLIC)),
@@ -1472,6 +1496,7 @@ export class ArenaDatabase {
       outcome: String(r.outcome) === "win" ? "win" : "draw",
       totalTicks: Number(r.total_ticks),
       durationMs: Number(r.duration_ms),
+      ...(highlights ? { highlights } : {}),
       createdAt: String(r.created_at)
     };
   }

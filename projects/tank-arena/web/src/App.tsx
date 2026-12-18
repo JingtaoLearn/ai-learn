@@ -114,7 +114,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
       api.getSpec(variant, signal, envId),
       api.listPrompts(variant, undefined, signal, envId),
       api.listStrategies({ envId, variant }, signal),
-      api.listMatches(30, variant, signal, envId),
+      api.listMatches(120, variant, signal, envId),
       api.listTournaments(variant, signal, envId),
       api.getLeaderboard(variant, route.promptVersion, route.round, signal, envId),
       api.getComputeStatus(signal)

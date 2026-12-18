@@ -944,7 +944,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const variant = (req.params as { variant: string }).variant;
       if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
       const q = req.query as { limit?: string };
-      const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
+      const limit = Math.min(200, Math.max(1, Number(q.limit) || 30));
       return { matches: db.listMatches(limit, variant, envId) };
     });
 

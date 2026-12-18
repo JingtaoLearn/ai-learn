@@ -800,6 +800,18 @@ export interface SparringReport {
   matches: SparringMatchDiagnostic[];
 }
 
+export interface MatchHighlights {
+  ricochetKills: number;
+  selfKills: number;
+  zoneKills: number;
+  bounces: number;
+  shots: number;
+  rearHits?: number;
+  ramHits?: number;
+  resupplies?: number;
+  ricochetHits?: number;
+}
+
 export interface MatchSummary {
   id: string;
   envId: string;
@@ -813,6 +825,7 @@ export interface MatchSummary {
   outcome: "win" | "draw";
   totalTicks: number;
   durationMs: number;
+  highlights?: MatchHighlights;
   createdAt: string;
 }
 

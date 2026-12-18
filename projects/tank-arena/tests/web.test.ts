@@ -12,6 +12,8 @@ import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
 import { TournamentTab } from "../web/src/components/TournamentTab";
 import { experimentEvalPath, navigateTo, parseRoute, replaceTo } from "../web/src/router";
+import { applyMatchFilters, EMPTY_MATCH_FILTER, extractFilterFacets, getMatchTraitBadges } from "../web/src/matchFilters";
+import { MatchFilterBar } from "../web/src/components/MatchFilterBar";
 
 const envId = "a".repeat(64);
 
@@ -288,4 +290,79 @@ it("keeps scoped game pages strictly single-game without an inline variant switc
   expect(fogArena).not.toContain("Game Variant Switcher");
   expect(fogArena).not.toContain("Classic Ricochet");
   expect(fogArena).toContain("Tactical Fog 2v2");
+});
+
+it("filters and sorts replay lists by model, role, seed, and match characteristics", () => {
+  const mkMatch = (overrides: Record<string, unknown>) =>
+    ({
+      id: "m1",
+      envId: "public",
+      gameVariant: "classic",
+      tournamentId: null,
+      seed: 101,
+      mode: "1v1",
+      participants: [
+        { seat: 0, strategyId: "s-a", name: "Astra-R3", version: "1", model: "gpt-6.3-astra", promptVersion: "v1", color: "#c96442", alive: true, kills: 1, faults: 0, avgTickMs: 1.2, maxTickMs: 3, stalledTicks: 0 },
+        { seat: 1, strategyId: "s-n", name: "Neon-R3", version: "1", model: "gemini-4-neon", promptVersion: "v1", color: "#26597a", alive: false, kills: 0, faults: 0, avgTickMs: 4.5, maxTickMs: 14, stalledTicks: 12 }
+      ],
+      winnerStrategyId: "s-a",
+      winnerName: "Astra-R3 (1)",
+      outcome: "win",
+      totalTicks: 240,
+      durationMs: 80,
+      highlights: { ricochetKills: 1, selfKills: 0, zoneKills: 0, bounces: 18, shots: 14 },
+      createdAt: "2026-12-18T00:00:00.000Z",
+      ...overrides
+    }) as any;
+
+  const list = [
+    mkMatch({ id: "m-blitz-ricochet" }),
+    mkMatch({
+      id: "m-zone-draw",
+      seed: 202,
+      outcome: "draw",
+      winnerStrategyId: null,
+      winnerName: null,
+      totalTicks: 1900,
+      participants: [
+        { seat: 0, strategyId: "s-a", name: "Astra-R3", version: "1", model: "gpt-6.3-astra", promptVersion: "v1", color: "#c96442", alive: false, kills: 0, faults: 0, avgTickMs: 1.0, maxTickMs: 2, stalledTicks: 0 },
+        { seat: 1, strategyId: "s-b", name: "Sniper", version: "1", model: "builtin", promptVersion: "v1", color: "#26597a", alive: false, kills: 0, faults: 1, avgTickMs: 1.0, maxTickMs: 2, stalledTicks: 0 }
+      ],
+      highlights: { ricochetKills: 0, selfKills: 1, zoneKills: 1, bounces: 4, shots: 10 }
+    })
+  ];
+
+  // Filter by model + role
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gemini-4-neon" }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gemini-4-neon", role: "winner" })).toHaveLength(0);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gpt-6.3-astra", role: "winner" }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gpt-6.3-astra", role: "non-winner" }).map((m) => m.id)).toEqual(["m-zone-draw"]);
+
+  // Filter by characteristics (stalled + ricochet + blitz vs self-kill + fault-dq + seed)
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, traits: ["stalled", "ricochet", "blitz"] }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, traits: ["self-kill", "fault-dq", "late-zone"] }).map((m) => m.id)).toEqual(["m-zone-draw"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, seed: "202" }).map((m) => m.id)).toEqual(["m-zone-draw"]);
+
+  // Sorting
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, sort: "longest" }).map((m) => m.id)).toEqual(["m-zone-draw", "m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, sort: "most-stalls" }).map((m) => m.id)).toEqual(["m-blitz-ricochet", "m-zone-draw"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, sort: "most-bounces" }).map((m) => m.id)).toEqual(["m-blitz-ricochet", "m-zone-draw"]);
+
+  // Facets & rendered filter bar stay clean English
+  const facets = extractFilterFacets(list, "");
+  expect(facets.models.map((m) => m.value)).toContain("gemini-4-neon");
+  expect(getMatchTraitBadges(list[0]).map((b) => b.label)).toContain("Ricochet ×1");
+  const html = renderToStaticMarkup(
+    createElement(MatchFilterBar, {
+      variant: "classic",
+      matches: list,
+      filteredCount: list.length,
+      filter: EMPTY_MATCH_FILTER,
+      onChange: () => {}
+    })
+  );
+  expect(html).toContain("gpt-6.3-astra (2)");
+  expect(html).toContain("Ricochet Kill");
+  expect(html).toContain("Thinking Stall");
+  expect(html).not.toMatch(/\p{Script=Han}/u);
 });

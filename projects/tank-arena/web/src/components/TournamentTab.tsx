@@ -11,6 +11,8 @@ import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
 import { shortStrategyName, stripVersionSuffix } from "../format";
+import { applyMatchFilters, EMPTY_MATCH_FILTER, hasActiveMatchFilters, type MatchFilterState } from "../matchFilters";
+import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 
 interface Props {
   isCurrent: () => boolean;
@@ -47,6 +49,11 @@ export const TournamentTab: React.FC<Props> = ({
   const [detailRetry, setDetailRetry] = useState(0);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
   const [showBaselines, setShowBuiltins] = useState<boolean | null>(null);
+  const [matchFilter, setMatchFilter] = useState<MatchFilterState>(EMPTY_MATCH_FILTER);
+
+  useEffect(() => {
+    setMatchFilter(EMPTY_MATCH_FILTER);
+  }, [initialTournamentId, variant]);
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
@@ -598,50 +605,105 @@ export const TournamentTab: React.FC<Props> = ({
             <div className="card-title">
               <span>Tournament Matches &amp; History</span>
             </div>
-            {activeTour && activeMatches.length > 0 && (
-              <div style={{ marginBottom: 14 }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
-                  Click any match to open 2D Replay ({activeMatches.length})
-                </div>
-                <div className="event-feed" style={{ maxHeight: 260 }}>
-                  {activeMatches.map((m) => {
-                    const cleanWin = stripVersionSuffix(m.winnerName);
-                    return (
-                      <div
-                        key={m.id}
-                        className="event-row row"
-                        style={{ justifyContent: "space-between", flexWrap: "nowrap", gap: 8 }}
+            {activeTour && activeMatches.length > 0 && (() => {
+              const filteredTourMatches = applyMatchFilters(activeMatches, matchFilter);
+              return (
+                <div style={{ marginBottom: 14 }}>
+                  <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                    <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)" }}>
+                      Tournament Replays ({hasActiveMatchFilters(matchFilter) ? `${filteredTourMatches.length} / ${activeMatches.length}` : activeMatches.length})
+                    </div>
+                  </div>
+                  <MatchFilterBar
+                    variant={activeTour.gameVariant || variant}
+                    matches={activeMatches}
+                    filteredCount={filteredTourMatches.length}
+                    filter={matchFilter}
+                    onChange={setMatchFilter}
+                    compact
+                  />
+                  {filteredTourMatches.length === 0 ? (
+                    <div className="match-filter-empty">
+                      <p>No tournament matches match the current filters.</p>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setMatchFilter({ ...EMPTY_MATCH_FILTER })}
                       >
-                        <div className="matchup-stack" style={{ flex: 1 }}>
-                          <div className="matchup-line" title={m.participants.map((p) => p.name).join(" vs ")}>
-                            {m.participants.map((p, idx) => (
-                              <React.Fragment key={p.seat}>
-                                {idx > 0 && <span className="matchup-vs">vs</span>}
-                                <span>{p.name}</span>
-                              </React.Fragment>
-                            ))}
+                        Clear filters
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="event-feed" style={{ maxHeight: 340 }}>
+                      {filteredTourMatches.map((m) => {
+                        const cleanWin = stripVersionSuffix(m.winnerName);
+                        return (
+                          <div
+                            key={m.id}
+                            className="event-row row"
+                            style={{ justifyContent: "space-between", flexWrap: "nowrap", gap: 8, alignItems: "flex-start" }}
+                          >
+                            <div className="matchup-stack" style={{ flex: 1 }}>
+                              <div className="matchup-line" title={m.participants.map((p) => `${p.name} [${p.model}]`).join(" vs ")}>
+                                {m.participants.map((p, idx) => (
+                                  <React.Fragment key={p.seat}>
+                                    {idx > 0 && <span className="matchup-vs">vs</span>}
+                                    <span>{p.name}</span>
+                                  </React.Fragment>
+                                ))}
+                              </div>
+                              <div className="match-meta-line mono">
+                                <button
+                                  type="button"
+                                  className="match-meta-link"
+                                  title="Filter tournament replays on this map seed"
+                                  onClick={() => setMatchFilter((prev) => ({ ...prev, seed: String(m.seed) }))}
+                                >
+                                  #{m.seed}
+                                </button>
+                                <span>· {m.totalTicks}t · {m.outcome === "win" ? `Won by ${cleanWin}` : "Draw"}</span>
+                                {Array.from(new Set(m.participants.map((p) => (p.model || "unknown").trim()))).map(
+                                  (model) => (
+                                    <button
+                                      key={model}
+                                      type="button"
+                                      className={`match-model-tag ${matchFilter.model === model ? "active" : ""}`}
+                                      title={`Filter matches containing model ${model}`}
+                                      onClick={() =>
+                                        setMatchFilter((prev) => ({
+                                          ...prev,
+                                          model: prev.model === model ? "" : model,
+                                          strategy: ""
+                                        }))
+                                      }
+                                    >
+                                      {model}
+                                    </button>
+                                  )
+                                )}
+                              </div>
+                              <MatchTraitBadges match={m} />
+                            </div>
+                            <a
+                              className="btn btn-sm"
+                              style={{ flexShrink: 0 }}
+                              href={gamePath(m.gameVariant || variant, `matches/${m.id}`)}
+                              onClick={(e) => {
+                                if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                                e.preventDefault();
+                                navigateTo(gamePath(m.gameVariant || variant, `matches/${m.id}`));
+                              }}
+                            >
+                              Replay
+                            </a>
                           </div>
-                          <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
-                            seed #{m.seed} · {m.outcome === "win" ? `Won by ${cleanWin}` : "Draw"}
-                          </div>
-                        </div>
-                        <a
-                          className="btn btn-sm"
-                          style={{ flexShrink: 0 }}
-                          href={gamePath(m.gameVariant || variant, `matches/${m.id}`)}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            navigateTo(gamePath(m.gameVariant || variant, `matches/${m.id}`));
-                          }}
-                        >
-                          Replay
-                        </a>
-                      </div>
-                    );
-                  })}
+                        );
+                      })}
+                    </div>
+                  )}
                 </div>
-              </div>
-            )}
+              );
+            })()}
 
             <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
               Past Tournaments ({tournaments.length})
