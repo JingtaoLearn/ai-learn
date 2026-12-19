@@ -508,6 +508,8 @@ export interface StrategyTelemetry {
   costUsd?: number | null;
   /** costUsd is a lower bound: some of the build's spend was never reported. */
   costIncomplete?: boolean;
+  unmeteredRequests?: number;
+  totalRequests?: number;
   inputTokens?: number | null;
   outputTokens?: number | null;
   cacheReadTokens?: number | null;
@@ -560,6 +562,8 @@ export interface EvalCompetitorRoundState {
   costUsd: number | null;
   /** Some of this task's spend was never reported, so costUsd is a lower bound. */
   costIncomplete?: boolean;
+  unmeteredRequests?: number;
+  totalRequests?: number;
   /** The task was coding at interruption, possibly before its start time was published. */
   costPending?: boolean;
   inputTokens: number | null;

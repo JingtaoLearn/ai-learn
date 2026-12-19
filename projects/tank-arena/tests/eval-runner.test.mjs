@@ -9,13 +9,13 @@ import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 test("only actual spend affects launch decisions; known zero and unknown cost are distinct", () => {
   const exp = { totalCostUsd: 0, maxTotalCostUsd: 1 };
   const budget = createExperimentBudget(exp);
-  assert.deepEqual(budget.startTask().finish({ cost: { source: "unavailable", totalUsd: 0 }, proxy: { requests: [] } }), { usd: 0, incomplete: false });
-  assert.deepEqual(budget.startTask().finish({ cost: { source: "header", totalUsd: 0 } }), { usd: 0, incomplete: false });
+  assert.deepEqual(budget.startTask().finish({ cost: { source: "unavailable", totalUsd: 0 }, proxy: { requests: [] } }), { usd: 0, incomplete: false, unmeteredRequests: 0, totalRequests: 0 });
+  assert.deepEqual(budget.startTask().finish({ cost: { source: "header", totalUsd: 0 } }), { usd: 0, incomplete: false, unmeteredRequests: 0, totalRequests: 0 });
   assert.ok(!exp.costIncomplete);
   const task = budget.startTask();
   task.onInferenceCost(0.4);
   task.onInferenceCost(null);
-  assert.deepEqual(task.finish({ cost: { source: "unavailable", totalUsd: 0.4 } }), { usd: 0.4, incomplete: true });
+  assert.deepEqual(task.finish({ cost: { source: "unavailable", totalUsd: 0.4 } }), { usd: 0.4, incomplete: true, unmeteredRequests: 1, totalRequests: 2 });
   assert.equal(exp.costIncomplete, true);
   assert.equal(exp.totalCostUsd, 0.4);
   assert.equal(budget.exhausted(), false);

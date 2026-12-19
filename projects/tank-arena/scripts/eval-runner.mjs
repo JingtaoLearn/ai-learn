@@ -551,6 +551,12 @@ async function executeExperiment(exp, runner) {
         const settled = billing.finish(sum);
         costs.push(settled.usd);
         if (settled.incomplete) task.costIncomplete = true;
+        if (settled.unmeteredRequests > 0) {
+          task.unmeteredRequests = (task.unmeteredRequests ?? 0) + settled.unmeteredRequests;
+        }
+        if (settled.totalRequests > 0) {
+          task.totalRequests = (task.totalRequests ?? 0) + settled.totalRequests;
+        }
         task.costUsd = sumKnown(costs);
         usage = mergeUsage(usage, sum);
         if (usage) {
@@ -634,6 +640,8 @@ async function executeExperiment(exp, runner) {
             telemetry: {
               costUsd: task.costUsd,
               ...(task.costIncomplete ? { costIncomplete: true } : {}),
+              ...(task.unmeteredRequests ? { unmeteredRequests: task.unmeteredRequests } : {}),
+              ...(task.totalRequests ? { totalRequests: task.totalRequests } : {}),
               inputTokens: task.inputTokens,
               outputTokens: task.outputTokens,
               cacheReadTokens: task.cacheReadTokens ?? null,

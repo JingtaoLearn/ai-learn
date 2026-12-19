@@ -6,7 +6,7 @@ import { App } from "../web/src/App";
 import { api, type ApiSpec } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
-import { EvalBudget } from "../web/src/components/EvalTab";
+import { CostDisplay, EvalBudget } from "../web/src/components/EvalTab";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
@@ -382,4 +382,15 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
   expect(idleHtml).not.toContain("live-refresh-ring");
   expect(idleHtml).toContain("Finished · idle");
   expect(liveHtml + idleHtml).not.toMatch(/\p{Script=Han}/u);
+
+  const fullCost = renderToStaticMarkup(createElement(CostDisplay, { costUsd: 4.175, costIncomplete: false }));
+  expect(fullCost).toBe("$4.1750");
+  const partialCost = renderToStaticMarkup(
+    createElement(CostDisplay, { costUsd: 4.45, costIncomplete: true, unmeteredRequests: 2, totalRequests: 47 })
+  );
+  expect(partialCost).toContain("$4.4500+");
+  expect(partialCost).toContain("45/47 calls (2 interrupted or unpriced)");
+  const unpricedCost = renderToStaticMarkup(createElement(CostDisplay, { costUsd: 0, costIncomplete: true }));
+  expect(unpricedCost).toContain("Unpriced");
+  expect(unpricedCost).not.toContain("$0.0000+");
 });

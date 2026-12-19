@@ -439,6 +439,7 @@ export async function startLlmProxy({
   }
 
   let incompleteCost = false;
+  let unmeteredRequests = 0;
   let closing = false;
   const pendingBills = new Map();
   const drainAbort = new AbortController();
@@ -487,6 +488,7 @@ export async function startLlmProxy({
         costBreakdown = calculated;
       } else {
         incompleteCost = true;
+        unmeteredRequests += 1;
       }
 
       recordInference({
@@ -1234,6 +1236,9 @@ export async function startLlmProxy({
           cacheWriteUsd: roundUsd(metrics.cost.cacheWriteUsd),
           outputUsd: roundUsd(metrics.cost.outputUsd),
           source: costSource,
+          incomplete: Boolean(incompleteCost || pendingBills.size),
+          unmeteredRequests: unmeteredRequests + pendingBills.size,
+          totalRequests: traceSeq,
         },
         estimatedCostUsd: roundUsd(metrics.estimatedCostUsd),
         byModel: byModelOut,
