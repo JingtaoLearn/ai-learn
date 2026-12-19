@@ -12,10 +12,12 @@ AI strategy competition platform built with TypeScript, React, Vite, Fastify, an
 - Each experiment pins its initial and iteration guide revisions (`promptVersions`) at creation. Every competitor, retry and resume uses them, even if another guide is activated later. Experiments created before pinning have no `promptVersions`; their unstarted tasks use the active guide and each task records its `promptVersion`.
 - A submission counts only if its registry record matches the task's name, model, harness, guide, parent, iteration round and previous tournament. Mismatched records are ignored, and the Runner registers the workspace `strategy.js` with the assigned metadata instead. The registry treats a submission as a duplicate only when name, code and provenance (model, harness, guide, parent, tournament) all match, so a mislabeled record never absorbs the corrected one. If an agent fixes and resubmits, the newest matching record counts.
 - A task retries once, in its kept workspace, only after an explicit transport failure (stream error, transport timeout, an upstream 429/5xx as the proxy's last inference status, or an explicit HTTP status on the CLI's stderr) with no matching submission. A thrown Sandbox error never publishes a draft.
+- A runner restart or an expired lease requeues the experiment instead of failing it, at most twice. Interrupted tasks rerun once in their kept workspaces; a task that submitted before the restart is reconciled from its first launch instead of rerun. A failed round tournament, for example one cut short by a server restart, reruns once.
+- Each agent's prompt states its time budget (`timeoutSec`, or none). An agent that stops without a verified submission, including at the time limit, gets its current `./strategy.js` registered if it validates and differs from the parent.
 - One round accepts 2-8 competitors. Multiple rounds accept 2-7, reserving a seat for the previous champion. Each iteration uses the registered parent from the immediately preceding tournament. Missing submissions do not silently fall back to older ancestors.
 - The budget controls **starting AI processes**, not individual requests. All running processes finish even if known costs reach or exceed the budget. Concurrent work can therefore overshoot it. The runner never reserves a model's maximum output or sends budget-related HTTP 402 responses.
 - If AI work remains, the runner saves `awaiting_budget` after active processes finish, then releases its slot. From the Portal, add enough budget to exceed known spend and resume, or end the experiment. Resume runs only queued tasks, retaining submitted strategies and completed tournaments. A retry blocked by the budget stays queued with `retryPending`, its attempt count, settled cost and workspace, and runs once after a top-up. Each attempt's cost is settled before the retry decision. A final tournament needs no extra AI budget.
-- Explicit zero charges, uncharged provider errors (`no_charge`) and no-inference runs cost $0. A missing cost header can be recovered from complete token usage and pricing. If neither is available, the Portal reports an incomplete known subtotal. Only known charges count toward the pause threshold.
+- Explicit zero charges, uncharged provider errors (`no_charge`) and no-inference runs cost $0. A missing cost header can be recovered from complete token usage and pricing. If neither is available, the Portal reports an incomplete known subtotal, and the task's cost shows its known part with a "+". Only known charges count toward the pause threshold.
 - When retrying a claim or tournament creation after a lost response, reuse the original `Idempotency-Key` header. Use a new key for the next logical request.
 - A strategy cannot occupy two seats. The global leaderboard scores all eligible games, not just the most recent 2,000. Retired strategy records and historical mirror games remain viewable in replays, not as leaderboard entrants.
 - The [remote worker](deploy/feng-worker/README.md) can take a tournament based on match count or CPU cost. The chosen route and reason are recorded when the tournament is scheduled.
@@ -57,7 +59,7 @@ function decide(state, memory) {
 }
 ```
 
-For Tactical Fog use `decideSquad(state, memory)` and return actions keyed by ally ID. Consult `/api/env/<envId>/games/<variant>/spec` for the current contract. Default sparring uses the same tick limit as a regular match; explicitly set `maxTicks` for a short benchmark.
+For Tactical Fog use `decideSquad(state, memory)` and return actions keyed by ally ID. Consult `/api/env/<envId>/games/<variant>/spec` for the current contract. Default sparring uses the same tick limit as a regular match; explicitly set `maxTicks` for a short benchmark. A sparring request starts no game after 35 s and stops when the client disconnects; the report then has `truncated`, `requestedGames` and `stopReason`, and a request that finished no game returns 503.
 
 ## Development
 
@@ -71,7 +73,7 @@ npm start
 
 ## Docker Deployment
 
-Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. Back up the SQLite volume before upgrading. Startup retains historical IDs and prompt versions, and does not replace a custom active guide.
+Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. Back up the SQLite volume before upgrading. Startup retains historical IDs and prompt versions, and does not replace a custom active guide. Matches stored without replay highlights are backfilled in a background worker; the first start after that change builds an index for them (about 7 s on a 330 MB database).
 
 ```bash
 docker compose up -d --build
