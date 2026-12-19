@@ -12,6 +12,7 @@ const INFO_FIELDS = [
   'cache_read_input_token_cost', 'cache_creation_input_token_cost',
 ];
 const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:/-]{0,127}$/;
+const RUN_ID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const MAX_BYTES = 32 * 1024 * 1024;
 const PROBE_MS = 3000;
 
@@ -149,8 +150,23 @@ function makeCatalog(source, accept) {
 
 function forwardHeaders(req, extra) {
   const result = {};
-  const names = extra ? ['anthropic-beta'] : ['anthropic-beta', 'x-litellm-tags', 'x-litellm-spend-logs-metadata'];
-  for (const name of names) {
+  if (req.headers['anthropic-beta']) result['anthropic-beta'] = req.headers['anthropic-beta'];
+  if (extra) {
+    // The host proxy replaces sandbox-supplied metadata. Never use a client interaction header.
+    let metadata;
+    try {
+      metadata = JSON.parse(req.headers['x-litellm-spend-logs-metadata'] ?? 'null');
+    } catch (error) {
+      if (error instanceof SyntaxError) return null;
+      throw error;
+    }
+    if (metadata?.sandbox !== 'ai-sandbox' || typeof metadata.run_id !== 'string' || !RUN_ID.test(metadata.run_id)) {
+      return null;
+    }
+    result['x-interactionid'] = metadata.run_id;
+    return result;
+  }
+  for (const name of ['x-litellm-tags', 'x-litellm-spend-logs-metadata']) {
     if (req.headers[name]) result[name] = req.headers[name];
   }
   return result;
@@ -177,6 +193,16 @@ function forwardCosts(res, response) {
   }
 }
 
+function retryDeadline(value) {
+  if (typeof value !== 'string') return null;
+  if (/^\d+$/.test(value)) {
+    const deadline = Date.now() + Number(value) * 1000;
+    return Number.isSafeInteger(deadline) ? deadline : null;
+  }
+  const timestamp = Date.parse(value);
+  return Number.isFinite(timestamp) && new Date(timestamp).toUTCString() === value ? timestamp : null;
+}
+
 async function relay(res, response, path, body, translate, extra) {
   const type = response.headers['content-type']?.split(';')[0].trim().toLowerCase();
   if (extra) res.setHeader('x-model-status', 'guarded');
@@ -201,6 +227,15 @@ export function createGateway(env) {
   const catalogs = [main, optional].filter(Boolean);
   let windowStart = 0;
   let starts = 0;
+  let optionalRetryAt = 0;
+
+  function coolingDown(res) {
+    const remaining = optionalRetryAt - Date.now();
+    if (remaining <= 0) return false;
+    res.setHeader('retry-after', Math.ceil(remaining / 1000));
+    reject(res, 429, 'rate_limit_error');
+    return true;
+  }
 
   async function inference(req, res, path) {
     let input;
@@ -213,7 +248,13 @@ export function createGateway(env) {
     if (typeof model !== 'string' || !MODEL_ID.test(model)) return reject(res, 400, 'invalid_model');
     const secondary = reserved.has(model.toLowerCase());
     const target = secondary ? optional : main;
-    const online = await target?.models();
+    if (!target) return reject(res, 503, 'provider_offline');
+    const headers = forwardHeaders(req, secondary);
+    if (!headers) return reject(res, 400, 'invalid_run_metadata');
+    if (secondary && coolingDown(res)) return;
+    const online = await target.models();
+    // A different launch can receive a 429 while this request waits for discovery.
+    if (secondary && coolingDown(res)) return;
     if (!online || (secondary && !online.has(model))) return reject(res, 503, 'provider_offline');
     if (!online.has(model)) return reject(res, 403, 'model_not_allowed');
     if (res.destroyed) return;
@@ -248,10 +289,18 @@ export function createGateway(env) {
     let response;
     try {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]);
-      response = await open(target.source, translate ? '/v1/messages' : path, signal, body, forwardHeaders(req, secondary));
+      response = await open(target.source, translate ? '/v1/messages' : path, signal, body, headers);
       const status = response.statusCode;
       forwardCosts(res, response);
       if (status !== 200) {
+        if (secondary && status === 429) {
+          const retryAfter = response.headers['retry-after'];
+          const deadline = retryDeadline(retryAfter);
+          if (deadline !== null) {
+            optionalRetryAt = deadline;
+            res.setHeader('retry-after', retryAfter);
+          }
+        }
         if (status === 408 || status >= 500) res.setHeader('x-inference-uncertain', '1');
         if ((status === 404 || (!secondary && status >= 500)) && !(await target.models(true))?.has(model)) {
           return reject(res, 503, 'provider_offline');
