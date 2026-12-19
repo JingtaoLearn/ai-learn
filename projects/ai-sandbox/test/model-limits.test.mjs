@@ -74,6 +74,17 @@ test('Pi receives advertised model limits and a fallback is surfaced only for mi
     Object.fromEntries(Object.entries(models).map(([id, m]) => [id, [m.contextWindow, m.maxTokens]])),
     { small: [131_072, 8_192], 'ctx-only': [32_768, 32_768], missing: [1_000_000, 65_536] }
   );
+  assert.deepEqual(models.small.thinkingLevelMap, { xhigh: 'xhigh', max: 'max' });
+
+  const chatModels = generatePiModels({
+    ...env,
+    SANDBOX_MODEL: 'demo-chat',
+    SANDBOX_ALLOWED_MODELS: 'demo-chat,gpt-6.3-astra',
+  });
+  assert.equal(chatModels['demo-chat'].reasoning, false);
+  assert.equal(chatModels['demo-chat'].thinkingLevelMap, undefined);
+  assert.equal(chatModels['gpt-6.3-astra'].reasoning, true);
+  assert.deepEqual(chatModels['gpt-6.3-astra'].thinkingLevelMap, { xhigh: 'xhigh', max: 'max' });
 });
 
 test('advertised limits are preserved even when LiteLLM omits per-token pricing or uses max_tokens', async (t) => {
