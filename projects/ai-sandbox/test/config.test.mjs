@@ -8,6 +8,7 @@ import {
   resolveImageName,
 } from '../src/config.mjs';
 import { buildDockerRunArgs } from '../src/docker.mjs';
+import { classifyModel } from '../src/models.mjs';
 
 describe('Sandbox config & Docker hardening', () => {
   it('resolves model allowlist securely (defaults to primary model only)', () => {
@@ -95,5 +96,11 @@ describe('Sandbox config & Docker hardening', () => {
     assert.ok(joined.includes('LLM_SESSION_TOKEN=sbx_ephemeral_token'));
     assert.ok(!joined.includes('LITELLM_API_KEY'));
     assert.ok(!joined.includes('S_LITELLM_API_KEY'));
+  });
+
+  it('classifies grok-4.7 and grok-4.7-chat as grok-compatible', () => {
+    assert.ok(classifyModel('grok-4.7').clis.includes('grok'));
+    assert.ok(classifyModel('grok-4.7-chat').clis.includes('grok'));
+    assert.ok(!classifyModel('grok-4.7').clis.includes('antigravity'));
   });
 });

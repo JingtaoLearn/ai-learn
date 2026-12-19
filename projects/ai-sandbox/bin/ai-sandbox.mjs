@@ -15,7 +15,7 @@ function printHelp() {
 USAGE:
   ai-sandbox run [options] [-- <extra-cli-args>]
   ai-sandbox models [--json] [--all]
-  ai-sandbox build [base|claude|codex|copilot|pi|antigravity|all ...]
+  ai-sandbox build [base|claude|codex|copilot|pi|antigravity|grok|all ...]
   ai-sandbox doctor [--json]
 
 RUN OPTIONS (identical across all 4 CLIs):

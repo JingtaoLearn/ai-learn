@@ -28,18 +28,28 @@ interface Props {
   onExperimentVariant?: (variant: GameVariant) => void;
 }
 
-const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity"];
+const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity", "grok"];
 
 const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompetitorSpec[] }> = [
   {
     id: "top-5-harness",
     label: "5-Harness × Top Models (including Antigravity)",
     competitors: [
+      { key: "pi-gpt-6.3-astra", cli: "pi", model: "gpt-6.3-astra", reasoningEffort: "high" },
       { key: "pi-gemini-4-neon", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" },
-      { key: "claude-astra", cli: "claude", model: "gpt-6.3-astra", reasoningEffort: "high" },
       { key: "codex-gpt-6.3-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "high" },
       { key: "copilot-gemini-4-neon", cli: "copilot", model: "gemini-4-neon", reasoningEffort: "high" },
       { key: "antigravity-gemini-4-neon", cli: "antigravity", model: "gemini-4-neon", reasoningEffort: "high" }
+    ]
+  },
+  {
+    id: "four-vendor-native",
+    label: "4-Vendor First-Party (Codex · Agy · Copilot · Grok)",
+    competitors: [
+      { key: "codex-gpt-6.3-astra", cli: "codex", model: "gpt-6.3-astra", reasoningEffort: "xhigh" },
+      { key: "antigravity-gemini-4-neon", cli: "antigravity", model: "gemini-4-neon", reasoningEffort: "xhigh" },
+      { key: "copilot-mai-code-2", cli: "copilot", model: "mai-code-2", reasoningEffort: "xhigh" },
+      { key: "grok-grok-4.7", cli: "grok", model: "grok-4.7", reasoningEffort: "xhigh" }
     ]
   },
   {
@@ -947,7 +957,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                       {!activeClis.includes(c.cli) && <option value="" disabled>{c.cli} (unavailable)</option>}
                       {activeClis.map((cli) => (
                         <option key={cli} value={cli}>
-                          {cli === "antigravity" ? "antigravity (agy)" : cli}
+                          {cli === "antigravity" ? "antigravity (agy)" : cli === "grok" ? "grok (Grok Build)" : cli}
                         </option>
                       ))}
                     </select>
