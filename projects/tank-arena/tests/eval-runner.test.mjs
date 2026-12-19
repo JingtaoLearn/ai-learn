@@ -1019,6 +1019,25 @@ test("E-06: only explicit transport failures qualify, and only for one retry", a
   }
 });
 
+test("prompts state the time budget, the deadline fallback and the environment scope", async () => {
+  const prompts = [];
+  const { runner } = jobHost({
+    run({ name, options, submit }) {
+      prompts.push(options.prompt);
+      submit(name, `final ${name}`);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  await runner.pollOnce();
+  for (const prompt of prompts) {
+    assert.match(prompt, /Time budget: 5 minutes of wall-clock time for this run; the process is stopped at the limit\./);
+    assert.match(prompt, /the Runner registers the current \.\/strategy\.js with your assigned metadata, provided it passes validation/);
+    assert.match(prompt, /never fetch strategies from another environment \(including public\)/);
+    assert.match(prompt, /Send one sparring request at a time/);
+    assert.doesNotMatch(prompt, /keep time for submission/);
+  }
+});
+
 test("P-02/P-03: the parent copy is read-only and the parent comparison is separate from mirror play", async () => {
   const modes = new Map();
   const checked = [];
@@ -1028,7 +1047,9 @@ test("P-02/P-03: the parent copy is read-only and the parent comparison is separ
       if (name.endsWith("R2")) {
         const prev = path.join(options.workspace, "prev-strategy.js");
         checked.push([files.get(prev), modes.get(prev)]);
-        assert.match(options.prompt, /two SEPARATE runs with identical seeds, swapSeats and maxTicks/);
+        assert.match(options.prompt, /SEPARATE runs with identical seeds, swapSeats and maxTicks, one request at a time/);
+        assert.match(options.prompt, /\(c\) a rival-model run: write a sparring partner that copies the strongest rival's habits/);
+        assert.ok(options.prompt.includes(`(${Buffer.byteLength(files.get(prev))} bytes; the guide states the size limit)`));
         assert.match(options.prompt, /only a symmetry check/);
         assert.doesNotMatch(options.prompt, /or selfPlay: true/);
       }

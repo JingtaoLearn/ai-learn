@@ -79,6 +79,24 @@ it("plays the late phase in a default benchmark and distinguishes zone exits fro
   }
 });
 
+it("reports how many sparring games were requested and why a request stopped early", async () => {
+  const code = "function decide(){return {drive:0,turn:0,fire:false}}";
+  const idle = { id: "idle", name: "idle", code, codeHash: "idle", gameVariant: "classic" } as StrategyRecord;
+  const options = { seeds: [101, 202, 303], swapSeats: true, maxTicks: 120 };
+
+  const late = await runSparring(code, [idle], { ...options, deadlineMs: Date.now() - 1 });
+  expect(late.ok && late.report).toMatchObject({ totalGames: 0, requestedGames: 6, truncated: true, stopReason: "time_budget" });
+
+  const caller = new AbortController();
+  caller.abort();
+  const gone = await runSparring(code, [idle], { ...options, signal: caller.signal });
+  expect(gone.ok && gone.report).toMatchObject({ totalGames: 0, truncated: true, stopReason: "client_closed" });
+
+  const full = await runSparring(code, [idle], options);
+  expect(full.ok && full.report).toMatchObject({ totalGames: 6, requestedGames: 6, truncated: false });
+  expect(full.ok && "stopReason" in full.report).toBe(false);
+});
+
 describe("published limits and guides", () => {
   const variants = ["classic", "tactical-fog"] as const;
   const config = (variant: GameVariant) => variant === "tactical-fog" ? TACTICAL_THINKING_CONFIG : CLASSIC_THINKING_CONFIG;
@@ -132,13 +150,18 @@ describe("published limits and guides", () => {
       expect(text, label).toMatch(/## Goal\nWin as many games as possible against the other/);
       expect(text, label).toMatch(/Bradley-Terry rating, where a draw is half a win/);
       expect(text, label).toMatch(/built-in benchmarks are only a floor/);
-      expect(text, label).toMatch(/up to 6 per request/);
+      expect(text, label).toMatch(/at most 6 per request/);
+      expect(text, label).toMatch(/send one sparring request at a time\. A request starts no new game after 35 s/);
+      expect(text.includes("Use only this environment's API"), label).toBe(headless);
+      if (variant === "tactical-fog") expect(text, label).toContain("there is no `alive` field");
       expect(text.includes("public leaderboard"), label).toBe(!headless);
       expect(text.includes("previous round's champion"), label).toBe(headless && kind === "iterate");
       expect(text, label).not.toContain("Rival runs:");
       expect(text, label).toMatch(/as `baselineCode`/);
       if (kind === "iterate") {
         expect(text, label).toMatch(/Beating your parent is evidence, not the goal/);
+        expect(text, label).toMatch(/Rival model: .*copies the strongest rival's habits you saw in the replays/);
+        expect(text, label).toMatch(/remove code your changes make obsolete/);
         expect(text.includes("all recorded match replays"), label).toBe(!headless);
         expect(text.includes("previous round's tournament replays"), label).toBe(headless);
       }

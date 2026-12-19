@@ -779,7 +779,11 @@ export interface SparringMatchDiagnostic {
 
 export interface SparringReport {
   validation: ValidationReport;
+  /** Games finished; fewer than requestedGames when the request stopped early (see stopReason). */
   totalGames: number;
+  requestedGames: number;
+  truncated: boolean;
+  stopReason?: "time_budget" | "client_closed";
   wins: number;
   draws: number;
   losses: number;

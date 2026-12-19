@@ -33,7 +33,7 @@ import { validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
-import { runSparring } from "../sandbox/sparring.js";
+import { runSparring, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { createAnalysisReader } from "./analysis.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
@@ -598,6 +598,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     });
 
     app.post(`${prefix}/strategies/sparring`, async (req, reply) => {
+      const deadlineMs = Date.now() + SPARRING_TIME_BUDGET_MS;
+      const clientGone = new AbortController();
+      reply.raw.once("close", () => {
+        if (!reply.raw.writableFinished) clientGone.abort();
+      });
       const envId = getEnv(req, reply);
       if (!envId) return;
       const body = (req.body || {}) as {
@@ -717,13 +722,20 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         variant,
         seeds: Array.isArray(body.seeds) ? body.seeds : undefined,
         swapSeats: body.swapSeats,
-        maxTicks: body.maxTicks
+        maxTicks: body.maxTicks,
+        signal: clientGone.signal,
+        deadlineMs
       });
 
       if (!res.ok) {
         return reply.code(422).send({
           error: "Strategy failed validation before sparring.",
           report: res.validation
+        });
+      }
+      if (res.report.totalGames === 0) {
+        return reply.code(503).send({
+          error: `The server is busy: no sparring game finished within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry with fewer seeds or opponents.`
         });
       }
 

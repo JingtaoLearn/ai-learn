@@ -151,6 +151,17 @@ async function loadSandboxModule() {
   return import(pathToFileURL(AI_SANDBOX_INDEX).href);
 }
 
+// The Runner registers ./strategy.js itself when an agent stops without a verified submission.
+function runConditions(timeoutSec) {
+  return [
+    timeoutSec > 0
+      ? `Time budget: ${Math.round(timeoutSec / 60)} minutes of wall-clock time for this run; the process is stopped at the limit.`
+      : `Time budget: none set. Stop once further changes no longer improve your results.`,
+    `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js with your assigned metadata, provided it passes validation and differs from the parent. Keep it valid at every step.`,
+    `Use only this environment's API: never fetch strategies from another environment (including public) or from source repositories.`
+  ];
+}
+
 function buildHeadlessPrompt({
   serverUrl,
   envId,
@@ -161,7 +172,9 @@ function buildHeadlessPrompt({
   parentStrategyId,
   prevTournamentId,
   prevTournamentName,
-  rivals
+  rivals,
+  timeoutSec = 0,
+  parentBytes = null
 }) {
   const envApi = `${serverUrl}/api/env/${envId}`;
   const isTactical = variant === "tactical-fog";
@@ -172,11 +185,12 @@ function buildHeadlessPrompt({
     return [
       `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round 1 Cold-Start).`,
       `Do NOT ask the user questions or wait for confirmation — complete development, validation, sparring, and final HTTP submission autonomously.`,
+      ...runConditions(timeoutSec),
       ``,
       `1. Read the assigned rules and contract first: curl -fsS '${guideUrl}'`,
       `2. Write your ${isTactical ? "decideSquad" : "decide"} strategy into ./strategy.js inside your current workspace.`,
       `3. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against the built-ins and against differently styled rivals you write yourself, passed as baselineCode (never rival strategy IDs). The built-ins are only a floor: you are ranked against the other agents' strategies. Compare both seats and keep time for submission.`,
+      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against the built-ins and against differently styled rivals you write yourself, passed as baselineCode (never rival strategy IDs). The built-ins are only a floor: you are ranked against the other agents' strategies. Send one sparring request at a time and compare both seats.`,
       `5. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
       `   - gameVariant: "${variant}"`,
       `   - name: "${task.strategyName}"`,
@@ -196,11 +210,12 @@ function buildHeadlessPrompt({
   return [
     `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round ${round} Black-Box Iteration).`,
     `Do NOT ask the user questions or wait for confirmation — diagnose, improve, validate, spar, and submit autonomously.`,
+    ...runConditions(timeoutSec),
     ``,
     `[Iteration Context]`,
     `- Environment: ${envId} (blindMode: competitor source code is hidden and sparring against rivals is disabled by the server; your registered parent strategy is placed at ./strategy.js and a read-only copy at ./prev-strategy.js)`,
     `- Game Variant: ${variant}`,
-    `- Parent Strategy ID: ${parentStrategyId}`,
+    `- Parent Strategy ID: ${parentStrategyId}${parentBytes == null ? "" : ` (${parentBytes} bytes; the guide states the size limit)`}`,
     `- Previous Tournament: "${prevTournamentName}" (${prevTournamentId})`,
     `- Tournament Standings & Match List: GET ${envApi}/tournaments/${prevTournamentId}`,
     `- Post-Mortem Analysis: GET ${envApi}/strategies/${parentStrategyId}/analysis?tournamentId=${prevTournamentId}`,
@@ -211,7 +226,7 @@ function buildHeadlessPrompt({
     `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays from the official tournament to diagnose rival tactics and your own weaknesses (tip: summarize large replay JSONs with a quick node script instead of printing raw JSON to stdout).`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") in two SEPARATE runs with identical seeds, swapSeats and maxTicks: (a) the built-in benchmark run (omit opponentIds, baselineCode and selfPlay — built-ins are only a floor); (b) the parent comparison run with only baselineCode: fs.readFileSync("prev-strategy.js","utf8"); plus optional extra baselineCode runs against differently styled rivals you write yourself. Check report.byOpponent in each run before claiming an improvement over your parent, and verify on fresh seeds you did not tune on. selfPlay: true (a mirror match) is only a symmetry check, never a comparison with your parent. Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
+    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") in SEPARATE runs with identical seeds, swapSeats and maxTicks, one request at a time: (a) the built-in benchmark run (omit opponentIds, baselineCode and selfPlay — built-ins are only a floor); (b) the parent comparison run with only baselineCode: fs.readFileSync("prev-strategy.js","utf8"); (c) a rival-model run: write a sparring partner that copies the strongest rival's habits you saw in the tournament replays (movement, armor facing, shot choice) and pass it as baselineCode, because the next tournament plays rivals, not your parent. Check report.byOpponent in each run before claiming an improvement, and verify on fresh seeds you did not tune on. selfPlay: true (a mirror match) is only a symmetry check, never a comparison with your parent. Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
     `6. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
     `   - gameVariant: "${variant}"`,
     `   - name: "${task.strategyName}"`,
@@ -426,9 +441,11 @@ async function executeExperiment(exp, runner) {
         parentStrategyId: task.parentStrategyId,
         prevTournamentId: prevTournament?.id || "",
         prevTournamentName: prevTournament?.name || "",
-        rivals: rivalsFromPrev
+        rivals: rivalsFromPrev,
+        timeoutSec: exp.timeoutSec,
+        parentBytes: parentCode == null ? null : Buffer.byteLength(parentCode, "utf8")
       });
-      const retryPrompt = `Your previous attempt was interrupted by a transient upstream API/streaming error before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, complete remaining validation/sparring, and submit your final strategy now.\n\n${promptText}`;
+      const retryPrompt = `Your previous attempt was interrupted (an upstream API error or a runner restart) before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
 
       task.status = "coding";
       await pushState();
