@@ -16,6 +16,7 @@ import { resolveModelLimits } from './pricing.mjs';
 import { formatRunTelemetry } from './telemetry.mjs';
 import {
   buildDockerRunArgs,
+  buildDockerRunEnv,
   dockerImageExists,
   executeDockerRun,
   resolveProxyBinding,
@@ -122,13 +123,11 @@ export async function runSandbox(rawOptions = {}) {
       allowedList: opts.allowedList,
       modelLimits,
       wireApi: opts.wireApi,
-      prompt: opts.prompt,
       reasoningEffort: opts.reasoningEffort,
       extraArgs: opts.extraArgs,
       passthroughArgs: opts.passthroughArgs,
       proxyUrl: containerProxyUrl,
       proxySocketHostPath: socketPath,
-      sessionToken: proxy.sessionToken,
       dockerNetwork,
       addHostGateway,
       memory: opts.memory,
@@ -151,6 +150,7 @@ export async function runSandbox(rawOptions = {}) {
       interactive: opts.interactive,
       timeoutMs: opts.timeoutMs,
       captureOutput: opts.captureOutput,
+      env: buildDockerRunEnv({ sessionToken: proxy.sessionToken, prompt: opts.prompt }),
     });
 
     // A CLI may exit before the last streamed usage event reaches the host.

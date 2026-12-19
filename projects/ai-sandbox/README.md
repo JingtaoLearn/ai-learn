@@ -18,11 +18,15 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
 - **Full Streaming & Non-Streaming Telemetry**:
   - Automatically queries LiteLLM `/model/info` on proxy startup and taps SSE/JSON responses across `/v1/responses`, `/v1/chat/completions` (auto-injecting `stream_options.include_usage: true`), and `/v1/messages`.
   - Records exact `modelsUsed`, `effortsObserved` (requested & response-confirmed), `inputTokens`, `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheHitRate`, `outputTokens`, `reasoningTokens`, per-request trace, and exact USD cost (`cost.totalUsd`) in `summary.json`, `runSandbox()` return value, and the post-run stderr banner.
+  - Without a LiteLLM cost header, cost is priced from `/model/info`, including long-context tiers (`input_cost_per_token_above_200k_tokens` and the matching output/cache rates) once the full prompt exceeds the threshold.
   - A request that ended without billable usage carries `terminalEvent` (the last stream event) in the trace, and refused requests are listed in `proxy.blocked` with their reason, path and requested model (never a credential).
 - **Zero-key-in-container secret security**:
   - Real `LITELLM_API_KEY` / `S_LITELLM_API_KEY` stays strictly in the host launcher process and **never enters the container** (absent from container `env`, mounted files, and `docker inspect`).
   - Each run starts an ephemeral host-side credential-injecting reverse proxy authenticated with a 256-bit per-session random token (`sbx_<hex>`).
   - The proxy enforces a strict **path allowlist** (only inference endpoints + `/v1/models`; blocks LiteLLM admin/key/spend endpoints with `403`) and a strict **model allowlist** (filters `GET /v1/models` and rejects disallowed models in `POST` payloads with `403`).
+  - So the allowlist cannot be bypassed through LiteLLM itself, inference requests reach the upstream without a query string (except Anthropic `?beta=…`), and a body carrying a LiteLLM routing or control field (`fallbacks`, `context_window_fallbacks`, `content_policy_fallbacks`, `user_config`, `model_list`, `api_base`, `base_url`, `api_key`, `api_version`, `custom_llm_provider`, `num_retries`, `mock_*`, `litellm_*`) is rejected with `400`.
+  - The session token and the prompt reach the container as name-only `docker run -e NAME` flags with the values in the docker process environment, so they do not appear in the host process list.
+- **Per-session request limits**: each session may have at most 32 inference requests in flight and 64 MB of request bodies buffered at once; beyond that the proxy answers `429` (CLIs retry). A single body over 32 MB gets `413`. A malformed request gets `400` and never affects other sessions sharing the host process.
 - **Permission toggle (`--allow-all`)**:
   - `--allow-all` enables full autonomous execution inside the container (ideal for AI Arena strategy loops).
   - Omitting `--allow-all` keeps each CLI in workspace-restricted / confirmation mode; `--read-only` additionally mounts `/workspace` read-only (`:ro`).
@@ -133,7 +137,7 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Copilot CLI** and **Pi CLI** auto-select `responses` vs `completions` (`*-chat` models default to `completions`; override with `--wire-api completions|responses`).
 - **Pi CLI** gets each model's `contextWindow` / `maxTokens` from LiteLLM `/model/info` (`max_input_tokens` / `max_output_tokens`). A limit LiteLLM does not advertise falls back to 1,000,000 / 65,536 (output capped at the context), is logged to stderr, and is listed in `summary.modelLimits[<model>].fallback`.
 - **Grok Build CLI (`grok`)** speaks OpenAI `/v1/responses` (or `/v1/chat/completions` for `*-chat` models), with the model's context window and output limit from LiteLLM. It may send auxiliary calls at a lower effort or for other models; refused ones are listed in `summary.proxy.blocked`.
-- **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry).
+- **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry). An upstream error, a broken-off stream or unparsable tool-call arguments end the stream with a Gemini `{"error": …}` chunk instead of a `STOP` completion.
 
 ## Runner session retention
 

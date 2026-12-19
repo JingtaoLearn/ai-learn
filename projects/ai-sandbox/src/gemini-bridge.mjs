@@ -13,6 +13,17 @@
  * This gives Antigravity CLI full multi-turn tool execution AND exact token/cache/USD telemetry.
  */
 import crypto from 'node:crypto';
+import { StringDecoder } from 'node:string_decoder';
+
+function invalidRequest(message) {
+  return Object.assign(new TypeError(message), { statusCode: 400 });
+}
+
+function optionalArray(value, field) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw invalidRequest(`"${field}" must be an array.`);
+  return value;
+}
 
 /**
  * Normalize Gemini thinkingLevel / reasoning_effort to values accepted by LiteLLM + copilot-api
@@ -124,8 +135,9 @@ export function geminiRequestToOpenAIChat(geminiBody, model, { stream = false } 
   // Track tool call IDs by function name in FIFO order for functionResponses lacking IDs
   const pendingIdsByName = new Map();
 
-  for (const turn of geminiBody?.contents || []) {
-    const parts = Array.isArray(turn?.parts) ? turn.parts : [];
+  for (const turn of optionalArray(geminiBody?.contents, 'contents')) {
+    if (!turn || typeof turn !== 'object') throw invalidRequest('Each "contents" entry must be an object.');
+    const parts = optionalArray(turn.parts, 'contents[].parts');
     const fnCalls = parts.filter((p) => p && p.functionCall);
     const fnResponses = parts.filter((p) => p && p.functionResponse);
     const textContent = extractTextParts(parts);
@@ -196,8 +208,8 @@ export function geminiRequestToOpenAIChat(geminiBody, model, { stream = false } 
 
   // Convert Gemini tool declarations -> OpenAI tools
   const tools = [];
-  for (const toolGroup of geminiBody?.tools || []) {
-    const decls = toolGroup?.functionDeclarations || toolGroup?.function_declarations || [];
+  for (const toolGroup of optionalArray(geminiBody?.tools, 'tools')) {
+    const decls = optionalArray(toolGroup?.functionDeclarations ?? toolGroup?.function_declarations, 'tools[].functionDeclarations');
     for (const fn of decls) {
       if (!fn?.name) continue;
       tools.push({
@@ -244,6 +256,29 @@ export function geminiRequestToOpenAIChat(geminiBody, model, { stream = false } 
   return out;
 }
 
+function parseToolArgs(raw, name) {
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error(`Upstream returned unparsable arguments for tool "${name}".`);
+  }
+}
+
+const GEMINI_ERROR_STATUS = { 400: 'INVALID_ARGUMENT', 429: 'RESOURCE_EXHAUSTED', 503: 'UNAVAILABLE' };
+
+function upstreamErrorMessage(error) {
+  if (typeof error === 'string') return error;
+  return typeof error?.message === 'string' ? error.message : JSON.stringify(error);
+}
+
+// Gemini's in-stream error shape, so a failed turn is never read as a completed one.
+function geminiErrorChunk(message, rawCode) {
+  const n = Number(rawCode);
+  const code = Number.isInteger(n) && n >= 400 && n <= 599 ? n : 502;
+  return `data: ${JSON.stringify({ error: { code, message, status: GEMINI_ERROR_STATUS[code] ?? 'INTERNAL' } })}\n\n`;
+}
+
 function mapFinishReason(reason) {
   if (reason === 'length') return 'MAX_TOKENS';
   if (reason === 'content_filter') return 'SAFETY';
@@ -273,6 +308,7 @@ function openAIUsageToGeminiMetadata(usage) {
  * Convert a non-streaming OpenAI Chat Completions JSON response into a Gemini generateContent JSON response.
  */
 export function openAIChatToGeminiResponse(openaiResp) {
+  if (openaiResp?.error) throw new Error(upstreamErrorMessage(openaiResp.error));
   const choice = openaiResp?.choices?.[0];
   const msg = choice?.message || {};
   const reasoning = extractOpenAIReasoning(msg);
@@ -290,17 +326,12 @@ export function openAIChatToGeminiResponse(openaiResp) {
 
   let firstFnCallPart = null;
   for (const tc of msg.tool_calls || []) {
-    let args = {};
-    try {
-      args = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
-    } catch {
-      args = {};
-    }
+    const name = tc.function?.name || 'tool';
     const fnPart = {
       functionCall: {
         ...(tc.id ? { id: tc.id } : {}),
-        name: tc.function?.name || 'tool',
-        args,
+        name,
+        args: parseToolArgs(tc.function?.arguments, name),
       },
     };
     if (!firstFnCallPart) firstFnCallPart = fnPart;
@@ -342,7 +373,10 @@ export function openAIChatToGeminiResponse(openaiResp) {
  * Buffers tool_call argument deltas until the turn completes so each Gemini functionCall part has valid JSON args.
  */
 export function createOpenAISseToGeminiSseTranslator() {
+  const decoder = new StringDecoder('utf8');
   let buffer = '';
+  let failed = false;
+  let sawDone = false;
   let finishReason = null;
   let modelVersion = null;
   let lastUsage = null;
@@ -353,16 +387,29 @@ export function createOpenAISseToGeminiSseTranslator() {
     return `data: ${JSON.stringify(obj)}\n\n`;
   }
 
+  function fail(message, code) {
+    if (failed) return '';
+    failed = true;
+    return geminiErrorChunk(message, code);
+  }
+
   function processLine(line, outChunks) {
+    if (failed) return;
     const trimmed = line.trim();
     if (!trimmed.startsWith('data:')) return;
     const dataStr = trimmed.slice(5).trim();
+    if (dataStr === '[DONE]') sawDone = true;
     if (!dataStr || dataStr === '[DONE]') return;
 
     let ev;
     try {
       ev = JSON.parse(dataStr);
     } catch {
+      return;
+    }
+    if (!ev || typeof ev !== 'object') return;
+    if (ev.error) {
+      outChunks.push(fail(upstreamErrorMessage(ev.error), ev.error?.code));
       return;
     }
 
@@ -421,6 +468,7 @@ export function createOpenAISseToGeminiSseTranslator() {
 
     if (Array.isArray(delta.tool_calls)) {
       for (const tc of delta.tool_calls) {
+        if (!tc || typeof tc !== 'object') continue;
         const idx = typeof tc.index === 'number' ? tc.index : 0;
         if (!toolCalls.has(idx)) {
           toolCalls.set(idx, {
@@ -442,7 +490,7 @@ export function createOpenAISseToGeminiSseTranslator() {
   return {
     push(chunk) {
       const outChunks = [];
-      buffer += chunk.toString('utf8');
+      buffer += decoder.write(chunk);
       let idx;
       while ((idx = buffer.indexOf('\n')) !== -1) {
         const line = buffer.slice(0, idx);
@@ -454,18 +502,21 @@ export function createOpenAISseToGeminiSseTranslator() {
 
     finish() {
       const outChunks = [];
+      buffer += decoder.end();
       if (buffer.trim()) {
         processLine(buffer, outChunks);
         buffer = '';
       }
+      if (failed) return outChunks.join('');
+      if (!finishReason && !sawDone) return outChunks.join('') + fail('Upstream stream ended before completion.');
 
       const finalParts = [];
       for (const [, tc] of Array.from(toolCalls.entries()).sort((a, b) => a[0] - b[0])) {
-        let args = {};
+        let args;
         try {
-          args = tc.argsStr ? JSON.parse(tc.argsStr) : {};
-        } catch {
-          args = {};
+          args = parseToolArgs(tc.argsStr, tc.name || 'tool');
+        } catch (err) {
+          return outChunks.join('') + fail(err.message);
         }
         finalParts.push({
           functionCall: {
@@ -503,6 +554,11 @@ export function createOpenAISseToGeminiSseTranslator() {
       );
 
       return outChunks.join('');
+    },
+
+    // Ends a stream the upstream broke off; empty if an error was already sent.
+    fail(message) {
+      return fail(message);
     },
   };
 }

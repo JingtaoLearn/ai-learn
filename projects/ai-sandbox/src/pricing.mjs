@@ -8,6 +8,27 @@ function toFiniteNumber(value) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
+const TIER_KEY_RE = /^input_cost_per_token_above_(\d+)k_tokens$/;
+
+// LiteLLM's long-context rates (e.g. `*_above_200k_tokens`), highest threshold first; unset rates fall back to base.
+function parseContextTiers(info, base) {
+  const tiers = [];
+  for (const [key, value] of Object.entries(info)) {
+    const match = TIER_KEY_RE.exec(key);
+    const input = toFiniteNumber(value);
+    if (!match || input === null) continue;
+    const suffix = `_above_${match[1]}k_tokens`;
+    tiers.push({
+      aboveTokens: Number(match[1]) * 1000,
+      inputCostPerToken: input,
+      outputCostPerToken: toFiniteNumber(info[`output_cost_per_token${suffix}`]) ?? base.outputCostPerToken,
+      cacheReadCostPerToken: toFiniteNumber(info[`cache_read_input_token_cost${suffix}`]) ?? base.cacheReadCostPerToken,
+      cacheWriteCostPerToken: toFiniteNumber(info[`cache_creation_input_token_cost${suffix}`]) ?? base.cacheWriteCostPerToken,
+    });
+  }
+  return tiers.sort((a, b) => b.aboveTokens - a.aboveTokens);
+}
+
 /**
  * Normalize LiteLLM /model/info JSON into a map keyed by model_name.
  */
@@ -35,11 +56,15 @@ export function parseLiteLLMModelInfo(payload) {
       ? toFiniteNumber(info.cache_creation_input_token_cost) ?? inputCostPerToken
       : prev?.cacheWriteCostPerToken ?? null;
 
-    table.set(name, {
+    const rates = {
       inputCostPerToken: hasPrice ? inputCostPerToken : prev?.inputCostPerToken ?? null,
       outputCostPerToken: hasPrice ? outputCostPerToken : prev?.outputCostPerToken ?? null,
       cacheReadCostPerToken,
       cacheWriteCostPerToken,
+    };
+    table.set(name, {
+      ...rates,
+      contextTiers: hasPrice ? parseContextTiers(info, rates) : prev?.contextTiers ?? [],
       maxInputTokens: maxInputTokens > 0 ? maxInputTokens : prev?.maxInputTokens ?? null,
       maxOutputTokens: maxOutputTokens > 0 ? maxOutputTokens : prev?.maxOutputTokens ?? null,
     });
@@ -129,10 +154,12 @@ export function calculateTokenCost(usage, pricing) {
     };
   }
 
-  const inputUsd = (usage.uncachedInputTokens || 0) * pricing.inputCostPerToken;
-  const cacheReadUsd = (usage.cacheReadTokens || 0) * pricing.cacheReadCostPerToken;
-  const cacheWriteUsd = (usage.cacheWriteTokens || 0) * pricing.cacheWriteCostPerToken;
-  const outputUsd = (usage.outputTokens || 0) * pricing.outputCostPerToken;
+  // Like LiteLLM, the whole request moves to a tier once the full prompt (cache included) exceeds it.
+  const rates = pricing.contextTiers?.find((tier) => (usage.inputTokens || 0) > tier.aboveTokens) ?? pricing;
+  const inputUsd = (usage.uncachedInputTokens || 0) * rates.inputCostPerToken;
+  const cacheReadUsd = (usage.cacheReadTokens || 0) * rates.cacheReadCostPerToken;
+  const cacheWriteUsd = (usage.cacheWriteTokens || 0) * rates.cacheWriteCostPerToken;
+  const outputUsd = (usage.outputTokens || 0) * rates.outputCostPerToken;
   const totalUsd = inputUsd + cacheReadUsd + cacheWriteUsd + outputUsd;
 
   return {
