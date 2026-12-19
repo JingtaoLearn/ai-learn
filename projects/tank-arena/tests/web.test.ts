@@ -238,9 +238,9 @@ it("lets only operators resume queued AI work above known spend, even with unkno
   expect(paused).not.toMatch(blocked);
   expect(budget("2.25")).toMatch(blocked);
   expect(budget("2.250000001")).toMatch(blocked);
-  expect(budget("102.26")).toMatch(blocked);
-  expect(budget("101", true, 110)).not.toMatch(blocked);
-  expect(budget("100")).not.toMatch(blocked);
+  expect(budget("502.26")).toMatch(blocked);
+  expect(budget("501", true, 510)).not.toMatch(blocked);
+  expect(budget("500")).not.toMatch(blocked);
   expect(budget("2.26", false)).not.toMatch(/<button|<input/);
 });
 

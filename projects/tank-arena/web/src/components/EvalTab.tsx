@@ -976,7 +976,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               id="eval-threshold"
               type="number"
               min={1}
-              max={100}
+              max={500}
               step="any"
               value={costInput}
               onChange={(e) => setCostInput(e.target.value)}

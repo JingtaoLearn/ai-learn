@@ -1,10 +1,11 @@
 import type { EvalCli } from "./types.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 10;
+export const MAX_EVAL_BUDGET_USD = 500;
 
-// The $100 limit is for fresh spend, not for covering an overrun already incurred.
+// The $500 limit is for fresh spend, not for covering an overrun already incurred.
 export function evalTopUp(threshold: number, spent: number, additional: number) {
-  const maximum = Number((Math.max(0, spent - threshold) + 100).toFixed(8));
+  const maximum = Number((Math.max(0, spent - threshold) + MAX_EVAL_BUDGET_USD).toFixed(8));
   const nextThreshold = Number.isFinite(additional) ? Number((threshold + additional).toFixed(8)) : threshold;
   const issue = !Number.isFinite(additional) || additional < 0.01 || additional > maximum
     ? `Add $0.01 to $${maximum}.`

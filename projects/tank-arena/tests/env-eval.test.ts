@@ -283,7 +283,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         payload: { additionalUsd: amount, expectedBudgetUsd: 1 }
       });
       expect((await resume(0.2)).statusCode).toBe(400);
-      expect((await resume(101)).statusCode).toBe(400);
+      expect((await resume(501)).statusCode).toBe(400);
       expect((await resume(1)).json().experiment).toMatchObject({ maxTotalCostUsd: 2, status: "queued" });
       expect((await resume(1)).statusCode).toBe(409);
       await runner.pollOnce();
