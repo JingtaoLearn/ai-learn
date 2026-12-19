@@ -9,13 +9,13 @@ import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 test("only actual spend affects launch decisions; known zero and unknown cost are distinct", () => {
   const exp = { totalCostUsd: 0, maxTotalCostUsd: 1 };
   const budget = createExperimentBudget(exp);
-  assert.equal(budget.startTask().finish({ cost: { source: "unavailable", totalUsd: 0 }, proxy: { requests: [] } }), 0);
-  assert.equal(budget.startTask().finish({ cost: { source: "header", totalUsd: 0 } }), 0);
+  assert.deepEqual(budget.startTask().finish({ cost: { source: "unavailable", totalUsd: 0 }, proxy: { requests: [] } }), { usd: 0, incomplete: false });
+  assert.deepEqual(budget.startTask().finish({ cost: { source: "header", totalUsd: 0 } }), { usd: 0, incomplete: false });
   assert.ok(!exp.costIncomplete);
   const task = budget.startTask();
   task.onInferenceCost(0.4);
   task.onInferenceCost(null);
-  assert.equal(task.finish({ cost: { source: "unavailable", totalUsd: 0.4 } }), null);
+  assert.deepEqual(task.finish({ cost: { source: "unavailable", totalUsd: 0.4 } }), { usd: 0.4, incomplete: true });
   assert.equal(exp.costIncomplete, true);
   assert.equal(exp.totalCostUsd, 0.4);
   assert.equal(budget.exhausted(), false);
@@ -159,7 +159,7 @@ function promptMetadata(prompt) {
 }
 
 function jobHost({
-  rounds = 1, concurrency = 1, gameVariant = "classic", budget = 5, pinned = true, intercept, run, sleep
+  rounds = 1, concurrency = 1, gameVariant = "classic", budget = 5, pinned = true, intercept, run, sleep, setup
 } = {}) {
   const experiment = {
     id: "eval-1", envId: jobEnv, name: "Eval", gameVariant, status: "running",
@@ -177,6 +177,7 @@ function jobHost({
   const active = { ...GUIDES[gameVariant] };
   const runs = [];
   const strategies = [];
+  setup?.({ experiment, strategies });
   const files = new Map();
   const fs = {
     mkdirSync() {},
@@ -495,13 +496,17 @@ test("missing charges leave a known subtotal and do not stop sibling processes o
     });
     await runner.pollOnce();
     const last = states().at(-1);
-    assert.equal(last.rounds[0].tasks[1].costUsd, null);
+    // The known part stays visible; the flag marks it as a lower bound.
+    assert.equal(last.rounds[0].tasks[1].costUsd, 0);
+    assert.equal(last.rounds[0].tasks[1].costIncomplete, true);
+    assert.equal(last.rounds[0].tasks[0].costIncomplete, undefined);
     assert.equal(last.costIncomplete, true);
     assert.equal(last.totalCostUsd, 0.3);
     assert.equal(runs.length, 4);
     assert.equal(last.status, "completed");
     const telemetry = requests.find((r) => r.path.endsWith("/s-b-R1/telemetry"));
-    assert.equal(telemetry.body.telemetry.costUsd, null);
+    assert.equal(telemetry.body.telemetry.costUsd, 0);
+    assert.equal(telemetry.body.telemetry.costIncomplete, true);
   }
 });
 
@@ -1036,6 +1041,58 @@ test("prompts state the time budget, the deadline fallback and the environment s
     assert.match(prompt, /Send one sparring request at a time/);
     assert.doesNotMatch(prompt, /keep time for submission/);
   }
+});
+
+test("a task resumed after a restart reuses a submission made before the restart instead of rerunning the agent", async () => {
+  const { runner, runs, states } = jobHost({
+    setup({ experiment, strategies }) {
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, attempts: 1, costUsd: 0.4, costIncomplete: true, costPending: true,
+        startedAt: "2025-12-31T23:00:00.000Z", promptVersion: GUIDES.classic.initial
+      });
+      strategies.push({
+        id: "s-a-R1", envId: jobEnv, gameVariant: "classic", name: "a-R1", code: "", isBuiltin: false,
+        model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
+        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+      });
+    }
+  });
+  assert.equal((await runner.pollOnce()).status, "completed");
+  assert.deepEqual(runs.map((r) => r.name), ["b-R1"]);
+  const task = states().at(-1).rounds[0].tasks[0];
+  assert.equal(task.status, "submitted");
+  assert.equal(task.strategyId, "s-a-R1");
+  assert.equal(task.retryPending, undefined);
+  assert.equal(task.costUsd, 0.4);
+});
+
+test("a resumed round waits for its existing tournament and a failed tournament reruns once", async () => {
+  const created = [];
+  const { runner } = jobHost({
+    setup({ experiment }) {
+      Object.assign(experiment.rounds[0], { status: "tournament", tournamentId: "tour-old" });
+      for (const task of experiment.rounds[0].tasks) {
+        Object.assign(task, { status: "submitted", strategyId: `s-${task.strategyName}`, costUsd: 0 });
+      }
+    },
+    intercept({ path: url, method, body }) {
+      if (url === `${jobApi}/tournaments/tour-old`) {
+        return { tournament: { id: "tour-old", status: "failed", errorMessage: "Interrupted by server restart before completion." } };
+      }
+      if (url === "/api/eval/runner/eval-1/tournaments" && method === "POST") {
+        created.push(body.strategyIds);
+        return { tournament: { ...body, id: "tour-new", status: "queued" } };
+      }
+      if (url === `${jobApi}/tournaments/tour-new`) {
+        return { tournament: { id: "tour-new", status: "completed", standings: [{ strategyId: "s-a-R1" }] } };
+      }
+      return undefined;
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.deepEqual(created, [["s-a-R1", "s-b-R1"]]);
+  assert.equal(result.rounds[0].tournamentId, "tour-new");
 });
 
 test("P-02/P-03: the parent copy is read-only and the parent comparison is separate from mirror play", async () => {

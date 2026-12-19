@@ -506,6 +506,8 @@ export interface EnvironmentRecord {
 
 export interface StrategyTelemetry {
   costUsd?: number | null;
+  /** costUsd is a lower bound: some of the build's spend was never reported. */
+  costIncomplete?: boolean;
   inputTokens?: number | null;
   outputTokens?: number | null;
   cacheReadTokens?: number | null;
@@ -554,7 +556,10 @@ export interface EvalCompetitorRoundState {
   startedAt: string | null;
   finishedAt: string | null;
   durationSec: number | null;
+  /** Known spend; with costIncomplete it is only a subtotal. */
   costUsd: number | null;
+  /** Some of this task's spend was never reported, so costUsd is a lower bound. */
+  costIncomplete?: boolean;
   /** The task was coding at interruption, possibly before its start time was published. */
   costPending?: boolean;
   inputTokens: number | null;
@@ -569,7 +574,7 @@ export interface EvalCompetitorRoundState {
   promptVersion?: string;
   /** Sandbox launches so far, including a transient-failure retry. */
   attempts?: number;
-  /** A queued task whose one transient-failure retry waits for budget; its workspace is kept. */
+  /** A queued task that reruns once in its kept workspace: after a transient failure that waits for budget, or after a restart. */
   retryPending?: boolean;
 }
 
@@ -604,6 +609,8 @@ export interface EvalExperimentRecord {
   /** totalCostUsd is only the known subtotal when a provider did not report pricing. */
   costIncomplete?: boolean;
   runnerId: string | null;
+  /** Times a runner or server restart requeued this experiment. */
+  autoResumes?: number;
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;

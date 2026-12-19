@@ -656,7 +656,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                               }`
                             : "—"}
                         </td>
-                        <td className="mono">{t.costUsd !== null ? `$${t.costUsd.toFixed(4)}` : "—"}</td>
+                        <td className="mono" title={t.costIncomplete ? "Known subtotal: some spend was not reported" : undefined}>{t.costUsd !== null ? `$${t.costUsd.toFixed(4)}${t.costIncomplete ? "+" : ""}` : "—"}</td>
                         <td style={{ fontSize: 12 }}>
                           {t.error ? (
                             <span style={{ color: "var(--red)" }}>{t.error}</span>
@@ -699,7 +699,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                     </div>
                     <div className="eval-mobile-task-stats mono">
                       <span>⏱ {t.durationSec !== null ? `${t.durationSec}s` : "—"}</span>
-                      <span>💰 {t.costUsd !== null ? `$${t.costUsd.toFixed(4)}` : "—"}</span>
+                      <span title={t.costIncomplete ? "Known subtotal: some spend was not reported" : undefined}>💰 {t.costUsd !== null ? `$${t.costUsd.toFixed(4)}${t.costIncomplete ? "+" : ""}` : "—"}</span>
                       <span>
                         📊{" "}
                         {t.inputTokens !== null
@@ -765,7 +765,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                               <td className="mono">{s.winRate}%</td>
                               <td className="mono">
                                 {typeof rec?.telemetry?.costUsd === "number"
-                                  ? `$${rec.telemetry.costUsd.toFixed(3)}`
+                                  ? `$${rec.telemetry.costUsd.toFixed(3)}${rec.telemetry.costIncomplete ? "+" : ""}`
                                   : "—"}
                               </td>
                             </tr>

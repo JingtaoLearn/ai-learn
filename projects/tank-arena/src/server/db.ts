@@ -160,6 +160,9 @@ const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
   "20261219-150001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
+/** Restarts an experiment survives by requeueing; after that it fails instead of looping. */
+export const MAX_EVAL_AUTO_RESUMES = 2;
+
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
   parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes,
@@ -1321,20 +1324,37 @@ export class ArenaDatabase {
     return { id, status: exp.status, errorMessage: exp.errorMessage };
   }
 
-  recoverInterruptedEvalExperiments(staleMs: number): number {
+  /**
+   * Requeue experiments whose runner went silent, or that a restarted runner owned, so the next claim
+   * resumes them; interrupted tasks rerun once in their kept workspaces.
+   */
+  recoverInterruptedEvalExperiments(staleMs: number, restartedRunnerId?: string): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'running' AND updated_at <= ?")
-      .all(cutoff) as Array<{ state_json: string }>;
+      .prepare(
+        `SELECT state_json FROM eval_experiments WHERE status = 'running'
+         AND (updated_at <= ? OR json_extract(state_json, '$.runnerId') = ?)`
+      )
+      .all(cutoff, restartedRunnerId ?? null) as Array<{ state_json: string }>;
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
-      exp.status = "failed";
-      exp.errorMessage = "Interrupted by eval-runner or server restart before completion.";
+      const resumes = exp.autoResumes ?? 0;
+      const resume = resumes < MAX_EVAL_AUTO_RESUMES;
       for (const rd of exp.rounds) {
-        if (rd.status === "coding" || rd.status === "tournament") rd.status = "failed";
+        if (rd.status === "coding") rd.status = resume ? "pending" : "failed";
+        else if (rd.status === "tournament" && !resume) rd.status = "failed";
         for (const t of rd.tasks) {
-          if (t.status === "coding") {
+          if (t.status !== "coding") continue;
+          if (resume) {
+            // A requeued claim accepts no late report, so the killed attempt's spend stays unknown.
+            t.costPending = true;
+            t.costIncomplete = true;
+            exp.costIncomplete = true;
+            t.status = "queued";
+            t.retryPending = true;
+            t.summary = `Interrupted by a runner or server restart on attempt ${t.attempts ?? 1}; resumes in its kept workspace.`;
+          } else {
             if (t.costUsd == null) {
               t.costPending = true;
               exp.costIncomplete = true;
@@ -1344,6 +1364,22 @@ export class ArenaDatabase {
           }
         }
       }
+      if (resume) {
+        exp.status = "queued";
+        exp.runnerId = null;
+        exp.autoResumes = resumes + 1;
+        exp.errorMessage = null;
+        exp.updatedAt = new Date().toISOString();
+        const result = this.db
+          .prepare(
+            "UPDATE eval_experiments SET status = 'queued', claim_key = NULL, state_json = ?, updated_at = ? WHERE id = ? AND status = 'running'"
+          )
+          .run(JSON.stringify(exp), exp.updatedAt, exp.id);
+        if (result.changes) recovered++;
+        continue;
+      }
+      exp.status = "failed";
+      exp.errorMessage = `Interrupted by eval-runner or server restart before completion (after ${resumes} automatic resumes).`;
       this.saveEvalExperiment(exp);
       recovered++;
     }
@@ -1413,6 +1449,8 @@ export class ArenaDatabase {
         if (!peer || peer.costUsd == null || peer.costUsd < (task.costUsd ?? 0)) continue;
         delete task.costPending;
         task.costUsd = peer.costUsd;
+        if (peer.costIncomplete) task.costIncomplete = true;
+        else delete task.costIncomplete;
         task.inputTokens = peer.inputTokens;
         task.outputTokens = peer.outputTokens;
         task.cacheHitRate = peer.cacheHitRate;
@@ -1420,7 +1458,7 @@ export class ArenaDatabase {
     }
     existing.totalCostUsd = report.totalCostUsd;
     existing.costIncomplete = report.costIncomplete || existing.rounds.some(round =>
-      round.tasks.some(task => (task.costPending || task.startedAt) && task.costUsd == null)
+      round.tasks.some(task => task.costIncomplete || ((task.costPending || task.startedAt) && task.costUsd == null))
     );
     this.saveEvalExperiment(existing);
   }

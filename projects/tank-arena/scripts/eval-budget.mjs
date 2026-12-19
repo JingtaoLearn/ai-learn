@@ -23,10 +23,11 @@ export function createExperimentBudget(exp) {
       exp.totalCostUsd = Number(spent.toFixed(8));
     }
 
+    // Returns this task's known spend; incomplete means some of it was never reported.
     function finish(summary) {
       const cost = summary?.cost;
       if (!observed && (!summary || (summary.proxy?.requests?.length === 0 && !cost?.totalUsd))) {
-        return 0;
+        return { usd: 0, incomplete: false };
       }
       // A summary may include additional charges; do not charge live reports twice.
       if (isUsd(cost?.totalUsd) && cost.totalUsd > metered) {
@@ -35,7 +36,7 @@ export function createExperimentBudget(exp) {
       if (summary && (!isUsd(cost?.totalUsd) || cost.source === "unavailable")) {
         onInferenceCost(null);
       }
-      return incomplete ? null : Number(metered.toFixed(8));
+      return { usd: Number(metered.toFixed(8)), incomplete };
     }
 
     return { onInferenceCost, finish };

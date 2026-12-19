@@ -42,8 +42,8 @@ function mergeUsage(first, second) {
   };
 }
 
-function sumCosts(costs) {
-  return costs.some((c) => c == null) ? null : Number(costs.reduce((a, b) => a + b, 0).toFixed(8));
+function sumKnown(costs) {
+  return Number(costs.reduce((a, b) => a + b, 0).toFixed(8));
 }
 
 // Registry fields the assigned task fixes; anything else is not this task's submission.
@@ -404,8 +404,12 @@ async function executeExperiment(exp, runner) {
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
 
       const beforeList = await apiJson(listPath);
-      if (terminal || budget.exhausted()) return;
-      const beforeIds = new Set(beforeList.strategies.map((s) => s.id));
+      if (terminal) return;
+      // A resumed task may have submitted before its restart, so its window starts at the first launch.
+      const since = retrying && task.startedAt ? Date.parse(task.startedAt) : NaN;
+      const beforeIds = new Set(
+        beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
+      );
       const expected = {
         envId: exp.envId,
         gameVariant: exp.gameVariant,
@@ -430,6 +434,8 @@ async function executeExperiment(exp, runner) {
         if (rejected.length) logger.error(`[eval-runner] Ignoring mismatched submissions: ${rejected.join("; ")}`);
         return { rejected };
       };
+      let found = retrying ? await reconcile() : {};
+      if (terminal || (!found.receipt && budget.exhausted())) return;
 
       const promptText = buildHeadlessPrompt({
         serverUrl,
@@ -454,7 +460,7 @@ async function executeExperiment(exp, runner) {
         return;
       }
 
-      const costs = retrying ? [task.costUsd] : [];
+      const costs = retrying ? [task.costUsd ?? 0] : [];
       let usage = retrying
         ? {
             usage: {
@@ -466,9 +472,8 @@ async function executeExperiment(exp, runner) {
         : null;
       const priorSec = retrying ? task.durationSec ?? 0 : 0;
       let t0 = null;
-      let last = null;
-      let found = {};
-      while (true) {
+      let last = { runResult: null, thrown: null };
+      while (!found.receipt) {
         if (terminal) {
           if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
           return;
@@ -516,8 +521,8 @@ async function executeExperiment(exp, runner) {
         } catch (err) {
           if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
             // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
-            costs.push(billing.finish(null));
-            task.costUsd = sumCosts(costs);
+            costs.push(billing.finish(null).usd);
+            task.costUsd = sumKnown(costs);
             if (attempt === 1) delete task.startedAt;
             if (attempt > 1) task.attempts = attempt - 1;
             else delete task.attempts;
@@ -542,8 +547,10 @@ async function executeExperiment(exp, runner) {
           }
         }
         // Settle this attempt exactly once before any retry admission decision.
-        costs.push(billing.finish(sum));
-        task.costUsd = sumCosts(costs);
+        const settled = billing.finish(sum);
+        costs.push(settled.usd);
+        if (settled.incomplete) task.costIncomplete = true;
+        task.costUsd = sumKnown(costs);
         usage = mergeUsage(usage, sum);
         if (usage) {
           for (const k of USAGE_FIELDS) task[k] = usage.usage?.[k] ?? null;
@@ -613,6 +620,7 @@ async function executeExperiment(exp, runner) {
 
       if (terminal) return;
       if (receipt) {
+        delete task.retryPending;
         task.strategyId = receipt.id;
         task.status = "submitted";
         task.error = null;
@@ -624,6 +632,7 @@ async function executeExperiment(exp, runner) {
           body: JSON.stringify({
             telemetry: {
               costUsd: task.costUsd,
+              ...(task.costIncomplete ? { costIncomplete: true } : {}),
               inputTokens: task.inputTokens,
               outputTokens: task.outputTokens,
               cacheReadTokens: task.cacheReadTokens ?? null,
@@ -687,28 +696,43 @@ async function executeExperiment(exp, runner) {
     await pushState();
     if (terminal) break;
 
-    // The claim-scoped route admits only this experiment's submissions, so agents cannot use it.
-    const tourRes = await apiJson(`/api/eval/runner/${exp.id}/tournaments`, {
-      method: "POST",
-      keyed: true,
-      body: JSON.stringify({
-        runnerId: runner.runnerId,
-        name: roundObj.tournamentName,
-        strategyIds: roundStrategyIds,
-        mode: "1v1",
-        seedCount: exp.seedCount,
-        swapSeats: exp.swapSeats
-      })
-    });
-    roundObj.tournamentId = tourRes.tournament.id;
-    await pushState();
-    if (terminal) break;
-
-    const { tournament: finishedTour, experiment } = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId);
-    if (experiment) {
-      observe(experiment);
-      break;
+    // A resumed round waits for its existing tournament. A failed one (for example cut short by a
+    // server restart) reruns once: tournaments cost CPU, not AI spend.
+    let finishedTour = null;
+    let experimentEnded = false;
+    for (let tourAttempt = 1; tourAttempt <= 2; tourAttempt++) {
+      if (!roundObj.tournamentId) {
+        // The claim-scoped route admits only this experiment's submissions, so agents cannot use it.
+        const tourRes = await apiJson(`/api/eval/runner/${exp.id}/tournaments`, {
+          method: "POST",
+          keyed: true,
+          body: JSON.stringify({
+            runnerId: runner.runnerId,
+            name: roundObj.tournamentName,
+            strategyIds: roundStrategyIds,
+            mode: "1v1",
+            seedCount: exp.seedCount,
+            swapSeats: exp.swapSeats
+          })
+        });
+        roundObj.tournamentId = tourRes.tournament.id;
+        await pushState();
+        if (terminal) break;
+      }
+      const waited = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId);
+      if (waited.experiment) {
+        observe(waited.experiment);
+        experimentEnded = true;
+        break;
+      }
+      finishedTour = waited.tournament;
+      if (finishedTour.status === "completed" || tourAttempt === 2) break;
+      logger.error(
+        `[eval-runner] Round ${round} tournament ${finishedTour.id} failed (${finishedTour.errorMessage || "unknown"}); rerunning it once.`
+      );
+      roundObj.tournamentId = null;
     }
+    if (terminal || experimentEnded) break;
     if (finishedTour.status !== "completed") {
       roundObj.status = "failed";
       roundObj.finishedAt = timestamp();

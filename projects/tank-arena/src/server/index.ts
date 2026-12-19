@@ -1237,7 +1237,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
-    const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS);
+    // A runner calls this as it starts, so nothing it claimed earlier is still running.
+    const runnerId = typeof req.body?.runnerId === "string" ? req.body.runnerId.trim() : "";
+    const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS, runnerId || undefined);
     return { ok: true, recovered };
   });
 
