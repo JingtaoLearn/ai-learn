@@ -28,6 +28,16 @@ export interface SparringOptions {
   deadlineMs?: number;
 }
 
+export type SparringOutcome = { ok: true; report: SparringReport } | { ok: false; validation: ValidationReport };
+
+/** A sparring request handed to a remote compute worker; `budgetMs` replaces the host-local deadline. */
+export interface SparringJob {
+  id: string;
+  code: string;
+  opponents: StrategyRecord[];
+  options: Pick<SparringOptions, "variant" | "seeds" | "swapSeats" | "maxTicks"> & { budgetMs?: number };
+}
+
 interface SparringTask {
   opp: StrategyRecord;
   seed: number;
@@ -38,7 +48,7 @@ export async function runSparring(
   code: string,
   opponents: StrategyRecord[],
   options: SparringOptions = {}
-): Promise<{ ok: true; report: SparringReport } | { ok: false; validation: ValidationReport }> {
+): Promise<SparringOutcome> {
   const variant: GameVariant = options.variant || opponents[0]?.gameVariant || "classic";
   const validation =
     variant === "tactical-fog" ? await validateTacticalStrategyCode(code) : await validateStrategyCode(code);

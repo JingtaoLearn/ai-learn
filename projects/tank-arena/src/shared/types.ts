@@ -918,6 +918,15 @@ export interface ComputeStatusResponse {
     freeMemMb: number;
   };
   workers: ComputeWorkerInfo[];
+  sparring?: SparringRelayStatus;
+}
+
+/** Counts since the server started; a fallback is also counted as a local run. */
+export interface SparringRelayStatus {
+  idleRemoteSlots: number;
+  remoteRuns: number;
+  localRuns: number;
+  remoteFallbacks: number;
 }
 
 export interface TournamentSummary {
