@@ -66,9 +66,11 @@ function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: u
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
-/** A replay-list cursor: an ISO timestamp, ignored when malformed. */
-function parseBefore(raw: string | undefined): string | undefined {
-  return raw && Number.isFinite(Date.parse(raw)) ? raw : undefined;
+/** A replay-list cursor from the last match of the previous page; ignored when malformed. */
+function parseBefore(createdAt: string | undefined, id: string | undefined): { createdAt: string; id: string } | undefined {
+  if (!createdAt || !id || id.length > 200 || !Number.isFinite(Date.parse(createdAt))) return undefined;
+  // Stored createdAt values are ISO strings and are compared as text.
+  return { createdAt: new Date(createdAt).toISOString(), id };
 }
 const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = process.env.DB_PATH || path.resolve(process.cwd(), "data/tank-arena.db");
@@ -965,18 +967,18 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const variant = (req.params as { variant: string }).variant;
       if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
-      const q = req.query as { limit?: string; before?: string };
+      const q = req.query as { limit?: string; before?: string; beforeId?: string };
       const limit = Math.min(200, Math.max(1, Number(q.limit) || 30));
-      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before)) };
+      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before, q.beforeId)) };
     });
 
     app.get(`${prefix}/matches`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const q = req.query as { limit?: string; variant?: string; before?: string };
+      const q = req.query as { limit?: string; variant?: string; before?: string; beforeId?: string };
       const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
       const variant = q.variant ? parseVariant(q.variant) : undefined;
-      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before)) };
+      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before, q.beforeId)) };
     });
 
     app.get(`${prefix}/matches/:id`, async (req, reply) => {
@@ -1247,9 +1249,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
-    // A runner calls this as it starts, so nothing it claimed earlier is still running.
-    const runnerId = typeof req.body?.runnerId === "string" ? req.body.runnerId.trim() : "";
-    const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS, runnerId || undefined);
+    const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS);
     return { ok: true, recovered };
   });
 

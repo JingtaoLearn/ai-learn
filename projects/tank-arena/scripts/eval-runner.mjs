@@ -369,7 +369,8 @@ async function executeExperiment(exp, runner) {
         return;
       }
 
-      if (budget.exhausted()) return;
+      // A resumed task may only need to reconcile an earlier submission, which costs nothing.
+      if (budget.exhausted() && !task.retryPending) return;
       task.parentStrategyId = parent?.strategyId ?? null;
       // Competitors, retries and resumes keep the revision assigned before the first launch.
       const promptVersion = task.promptVersion ??= round === 1 ? guides.initial : guides.iterate;

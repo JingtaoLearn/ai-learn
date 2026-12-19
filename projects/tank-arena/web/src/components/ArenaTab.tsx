@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { GameVariant, MatchReplay, MatchSummary, StrategyRecord } from "../../../src/shared/types";
 import { getGameVariantMeta } from "../../../src/shared/variants";
 import { api } from "../api";
@@ -27,7 +27,7 @@ interface Props {
   onRetryReplay: () => void;
   onSelectReplay: (summary: MatchSummary, replay: MatchReplay) => void;
   onMatchCreated: () => void;
-  onLoadOlder: (before: string) => Promise<MatchSummary[]>;
+  onLoadOlder: (before: { createdAt: string; id: string }) => Promise<MatchSummary[]>;
 }
 
 export const ArenaTab: React.FC<Props> = ({
@@ -57,9 +57,19 @@ export const ArenaTab: React.FC<Props> = ({
 
   const [older, setOlder] = useState<MatchSummary[]>([]);
   const [olderState, setOlderState] = useState<"idle" | "loading" | "done">("idle");
-  // The live list refreshes in place; older pages stay loaded below it.
+  // The live list refreshes in place; once older pages are loaded, matches it drops stay loaded too.
+  const previousLive = useRef(matches);
+  useEffect(() => {
+    const liveNow = new Set(matches.map((m) => m.id));
+    const dropped = previousLive.current.filter((m) => !liveNow.has(m.id));
+    previousLive.current = matches;
+    if (dropped.length) setOlder((prev) => (prev.length ? [...dropped, ...prev] : prev));
+  }, [matches]);
   const liveIds = new Set(matches.map((m) => m.id));
-  const loadedMatches = [...matches, ...older.filter((m) => !liveIds.has(m.id))];
+  const seen = new Set<string>();
+  const loadedMatches = [...matches, ...older.filter((m) => !liveIds.has(m.id))]
+    .filter((m) => !seen.has(m.id) && seen.add(m.id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
   const canLoadOlder = matches.length >= REPLAY_PAGE_SIZE && olderState !== "done";
   const filteredMatches = applyMatchFilters(loadedMatches, matchFilter);
   const shownMatches = filteredMatches.slice(0, visibleLimit);
@@ -103,8 +113,9 @@ export const ArenaTab: React.FC<Props> = ({
   };
 
   const handleLoadOlder = async () => {
-    const oldest = loadedMatches.at(-1)?.createdAt;
-    if (!oldest) return;
+    const last = loadedMatches.at(-1);
+    if (!last) return;
+    const oldest = { createdAt: last.createdAt, id: last.id };
     setOlderState("loading");
     try {
       const page = await onLoadOlder(oldest);

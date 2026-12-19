@@ -537,10 +537,44 @@ describe("Strategy analysis", () => {
     await backfill.stop();
     expect(db.getMatch(compact.id)?.summary.highlights).toEqual(expected);
 
-    const newestFirst = db.listMatches(10, "tactical-fog");
-    expect(newestFirst.map((m) => m.id)).toEqual([compact.id, sent.id, full.id]);
-    expect(db.listMatches(10, "tactical-fog", "public", newestFirst[0].createdAt).map((m) => m.id))
-      .toEqual(newestFirst.slice(1).filter((m) => m.createdAt < newestFirst[0].createdAt).map((m) => m.id));
+    // Matches saved in the same millisecond still page without gaps: id breaks the tie.
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(new Date("2026-12-19T00:00:00.000Z"));
+      for (let i = 0; i < 3; i++) db.saveMatch({ mode: "casual", replay, durationMs: 1, highlights: expected });
+    } finally {
+      vi.useRealTimers();
+    }
+    const all = db.listMatches(10, "tactical-fog");
+    expect(all).toHaveLength(6);
+    const paged = [];
+    for (let before; ;) {
+      const page = db.listMatches(2, "tactical-fog", "public", before);
+      if (!page.length) break;
+      paged.push(...page);
+      before = { createdAt: page.at(-1)!.createdAt, id: page.at(-1)!.id };
+    }
+    expect(paged.map((m) => m.id)).toEqual(all.map((m) => m.id));
+    db.close();
+  });
+
+  it("gives up on a replay that keeps failing and still fills the rest of its batch", async () => {
+    const db = new ArenaDatabase(":memory:");
+    const squads = ["Idle A", "Idle B"].map((name) =>
+      register(db, name, `function decideSquad() { return {}; } // ${name}`, "tactical-fog"));
+    const { replay } = executeTacticalMatchInProcess(squads, 101);
+    const [bad, good] = [0, 1].map(() => db.saveMatch({ mode: "casual", replay: compactReplayForStorage(replay), durationMs: 1 }));
+    const real = db.computeMatchHighlights.bind(db);
+    vi.spyOn(db, "computeMatchHighlights").mockImplementation((id) => {
+      if (id === bad.id) throw new Error("worker crashed");
+      return real(id);
+    });
+    const backfill = startHighlightBackfill(db, ":memory:");
+    backfill.kick();
+    await vi.waitFor(() => expect(db.listMatchIdsMissingHighlights(10)).toEqual([]));
+    await backfill.stop();
+    expect(db.getMatch(bad.id)?.summary.highlights).toBeUndefined();
+    expect(db.getMatch(good.id)?.summary.highlights).toEqual(extractMatchHighlights(replay));
     db.close();
   });
 

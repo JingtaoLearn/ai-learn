@@ -1015,16 +1015,30 @@ export class ArenaDatabase {
     };
   }
 
-  /** Newest first; `before` (an ISO createdAt) pages back through older matches. */
-  listMatches(limit = 50, variant?: GameVariant, envId: string = ENV_ID_PUBLIC, before?: string): MatchSummary[] {
-    const cleanEnv = normalizeEnvId(envId);
+  /** Newest first; `before` (the last match of the previous page) pages back through older matches. */
+  listMatches(
+    limit = 50,
+    variant?: GameVariant,
+    envId: string = ENV_ID_PUBLIC,
+    before?: { createdAt: string; id: string }
+  ): MatchSummary[] {
+    // Separate statements keep idx_matches_env_var usable; id breaks createdAt ties so no row is skipped.
+    const where = ["env_id = ?"];
+    const args: Array<string | number> = [normalizeEnvId(envId)];
+    if (variant) {
+      where.push("game_variant = ?");
+      args.push(variant);
+    }
+    if (before) {
+      where.push("(created_at < ? OR (created_at = ? AND id < ?))");
+      args.push(before.createdAt, before.createdAt, before.id);
+    }
     const rows = this.db
       .prepare(
         `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
-         FROM matches WHERE env_id = ? AND (? IS NULL OR game_variant = ?) AND (? IS NULL OR created_at < ?)
-         ORDER BY created_at DESC LIMIT ?`
+         FROM matches WHERE ${where.join(" AND ")} ORDER BY created_at DESC, id DESC LIMIT ?`
       )
-      .all(cleanEnv, variant ?? null, variant ?? null, before ?? null, before ?? null, limit) as Array<Record<string, unknown>>;
+      .all(...args, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
@@ -1354,18 +1368,12 @@ export class ArenaDatabase {
     return { id, status: exp.status, errorMessage: exp.errorMessage };
   }
 
-  /**
-   * Requeue experiments whose runner went silent, or that a restarted runner owned, so the next claim
-   * resumes them; interrupted tasks rerun once in their kept workspaces.
-   */
-  recoverInterruptedEvalExperiments(staleMs: number, restartedRunnerId?: string): number {
+  /** Requeue experiments whose runner stopped heartbeating; interrupted tasks rerun once in their kept workspaces. */
+  recoverInterruptedEvalExperiments(staleMs: number): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
-      .prepare(
-        `SELECT state_json FROM eval_experiments WHERE status = 'running'
-         AND (updated_at <= ? OR json_extract(state_json, '$.runnerId') = ?)`
-      )
-      .all(cutoff, restartedRunnerId ?? null) as Array<{ state_json: string }>;
+      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'running' AND updated_at <= ?")
+      .all(cutoff) as Array<{ state_json: string }>;
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;

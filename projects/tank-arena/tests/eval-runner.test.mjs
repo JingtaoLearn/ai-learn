@@ -1066,6 +1066,31 @@ test("a task resumed after a restart reuses a submission made before the restart
   assert.equal(task.costUsd, 0.4);
 });
 
+test("a resumed task reconciles its earlier submission even when the budget is used up", async () => {
+  const { runner, runs, states } = jobHost({
+    budget: 1,
+    setup({ experiment, strategies }) {
+      experiment.totalCostUsd = 1;
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, attempts: 1, costUsd: 1, startedAt: "2025-12-31T23:00:00.000Z",
+        promptVersion: GUIDES.classic.initial
+      });
+      strategies.push({
+        id: "s-a-R1", envId: jobEnv, gameVariant: "classic", name: "a-R1", code: "", isBuiltin: false,
+        model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
+        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+      });
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.deepEqual(runs, []);
+  assert.equal(result.status, "awaiting_budget");
+  const [a, b] = states().at(-1).rounds[0].tasks;
+  assert.equal(a.status, "submitted");
+  assert.equal(a.strategyId, "s-a-R1");
+  assert.equal(b.status, "queued");
+});
+
 test("a resumed round waits for its existing tournament and a failed tournament reruns once", async () => {
   const created = [];
   const { runner } = jobHost({

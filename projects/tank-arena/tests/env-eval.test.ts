@@ -397,7 +397,13 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const claim = async (runnerId: string) => (await app.inject({
       method: "POST", url: "/api/eval/runner/claim", payload: { runnerId }
     })).json().experiment;
-    const restart = (runnerId: string) => app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId } });
+    // The owner stopped heartbeating; any runner's sweep finds the expired lease.
+    const sweep = async () => {
+      vi.setSystemTime(Date.now() + 120_000);
+      return app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
+    };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => vi.useRealTimers());
 
     let experiment = await claim("restarting");
     for (let resumes = 1; resumes <= MAX_EVAL_AUTO_RESUMES; resumes++) {
@@ -410,8 +416,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       second.attempts = resumes;
       second.costUsd = resumes > 1 ? 0.1 : null;
       await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
-      // A runner that just started owns nothing that is still running, so no lease has to expire.
-      expect((await restart("restarting")).json().recovered).toBe(1);
+      // A live owner keeps its lease: only the expired one is requeued.
+      expect((await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } })).json().recovered).toBe(0);
+      expect((await sweep()).json().recovered).toBe(1);
       const view = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
       expect(view).toMatchObject({ status: "queued", runnerId: null, autoResumes: resumes, costIncomplete: true, errorMessage: null });
       expect(view.rounds[0].status).toBe("pending");
@@ -422,7 +429,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     }
     experiment.rounds[0].tasks[1].status = "coding";
     await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
-    await restart("restarting");
+    await sweep();
     const final = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
     expect(final.status).toBe("failed");
     expect(final.errorMessage).toContain(`after ${MAX_EVAL_AUTO_RESUMES} automatic resumes`);
