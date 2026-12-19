@@ -252,9 +252,9 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input)
     }),
-  listMatches: (limit = 30, variant: GameVariant = "classic", signal?: AbortSignal, envId?: string) =>
+  listMatches: (limit = 30, variant: GameVariant = "classic", signal?: AbortSignal, envId?: string, before?: string) =>
     request<{ matches: MatchSummary[] }>(
-      `${envPrefix(envId)}/games/${encodeURIComponent(variant)}/matches?limit=${limit}`,
+      `${envPrefix(envId)}/games/${encodeURIComponent(variant)}/matches?limit=${limit}${before ? `&before=${encodeURIComponent(before)}` : ""}`,
       { signal }
     ),
   getMatch: async (id: string, signal?: AbortSignal, envId?: string) => {

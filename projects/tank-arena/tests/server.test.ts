@@ -7,6 +7,9 @@ import { ArenaDatabase } from "../src/server/db.js";
 import { computeRatings } from "../src/server/rating.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
+import { compactReplayForStorage } from "../src/engine/hydrateReplay.js";
+import { extractMatchHighlights, sanitizeHighlights } from "../src/engine/matchHighlights.js";
+import { startHighlightBackfill } from "../src/server/highlightBackfill.js";
 import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
 
 const VERSION_REGEX = /^\d{8}-\d{6}$/;
@@ -507,6 +510,48 @@ describe("Strategy analysis", () => {
     const cup = analyze(db, a, "cup");
     expect(cup.scope).toEqual({ tournamentId: "cup", eligibleMatches: 1, matchesAnalyzed: 1, truncated: false, excludedMatches: 0 });
     db.close();
+  });
+
+  it("stores producer highlights, defers compact replays to the backfill and pages older matches", async () => {
+    const db = new ArenaDatabase(":memory:");
+    const squads = ["Idle A", "Idle B"].map((name) =>
+      register(db, name, `function decideSquad() { return {}; } // ${name}`, "tactical-fog"));
+    const { replay } = executeTacticalMatchInProcess(squads, 101);
+    const expected = extractMatchHighlights(replay);
+    let missing = 0;
+    db.onHighlightsMissing = () => { missing++; };
+
+    const full = db.saveMatch({ mode: "casual", replay, durationMs: 1 });
+    expect(full.highlights).toEqual(expected);
+    const sent = db.saveMatch({ mode: "casual", replay: compactReplayForStorage(replay), durationMs: 1, highlights: expected });
+    expect(sent.highlights).toEqual(expected);
+    // Without producer highlights a compact replay is not re-simulated on the request path.
+    const compact = db.saveMatch({ mode: "casual", replay: compactReplayForStorage(replay), durationMs: 1 });
+    expect(compact.highlights).toBeUndefined();
+    expect(missing).toBe(1);
+    expect(db.listMatchIdsMissingHighlights(10)).toEqual([compact.id]);
+
+    const backfill = startHighlightBackfill(db, ":memory:");
+    backfill.kick();
+    await vi.waitFor(() => expect(db.listMatchIdsMissingHighlights(10)).toEqual([]));
+    await backfill.stop();
+    expect(db.getMatch(compact.id)?.summary.highlights).toEqual(expected);
+
+    const newestFirst = db.listMatches(10, "tactical-fog");
+    expect(newestFirst.map((m) => m.id)).toEqual([compact.id, sent.id, full.id]);
+    expect(db.listMatches(10, "tactical-fog", "public", newestFirst[0].createdAt).map((m) => m.id))
+      .toEqual(newestFirst.slice(1).filter((m) => m.createdAt < newestFirst[0].createdAt).map((m) => m.id));
+    db.close();
+  });
+
+  it("accepts producer highlights only when every count is a non-negative integer", () => {
+    const counts = { ricochetKills: 1, selfKills: 0, zoneKills: 0, bounces: 3, shots: 9 };
+    expect(sanitizeHighlights(counts, "classic")).toEqual(counts);
+    expect(sanitizeHighlights({ ...counts, shots: -1 }, "classic")).toBeNull();
+    expect(sanitizeHighlights({ ...counts, bounces: 1.5 }, "classic")).toBeNull();
+    expect(sanitizeHighlights(counts, "tactical-fog")).toBeNull();
+    const tactical = { ...counts, rearHits: 0, ramHits: 1, resupplies: 2, ricochetHits: 0 };
+    expect(sanitizeHighlights({ ...tactical, extra: "x" }, "tactical-fog")).toEqual(tactical);
   });
 
   it("excludes same-strategy matches from analysis like ratings, but keeps them replayable", () => {

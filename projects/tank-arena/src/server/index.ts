@@ -36,6 +36,8 @@ import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { runSparring, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { createAnalysisReader } from "./analysis.js";
+import { startHighlightBackfill } from "./highlightBackfill.js";
+import { sanitizeHighlights } from "../engine/matchHighlights.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
 
@@ -63,6 +65,11 @@ function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: u
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** A replay-list cursor: an ISO timestamp, ignored when malformed. */
+function parseBefore(raw: string | undefined): string | undefined {
+  return raw && Number.isFinite(Date.parse(raw)) ? raw : undefined;
+}
 const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = process.env.DB_PATH || path.resolve(process.cwd(), "data/tank-arena.db");
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
@@ -94,6 +101,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
   const analyze = createAnalysisReader(db, dbPath);
+  const highlightBackfill = startHighlightBackfill(db, dbPath);
+  db.onHighlightsMissing = highlightBackfill.kick;
+  highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
 
@@ -955,18 +965,18 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const variant = (req.params as { variant: string }).variant;
       if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
-      const q = req.query as { limit?: string };
+      const q = req.query as { limit?: string; before?: string };
       const limit = Math.min(200, Math.max(1, Number(q.limit) || 30));
-      return { matches: db.listMatches(limit, variant, envId) };
+      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before)) };
     });
 
     app.get(`${prefix}/matches`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const q = req.query as { limit?: string; variant?: string };
+      const q = req.query as { limit?: string; variant?: string; before?: string };
       const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
       const variant = q.variant ? parseVariant(q.variant) : undefined;
-      return { matches: db.listMatches(limit, variant, envId) };
+      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before)) };
     });
 
     app.get(`${prefix}/matches/:id`, async (req, reply) => {
@@ -1491,6 +1501,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       mode?: string;
       replay?: MatchReplay;
       durationMs?: number;
+      highlights?: unknown;
     };
   }>("/api/compute/jobs/:id/match", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
@@ -1503,7 +1514,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       planIndex: req.body.planIndex,
       mode: req.body.mode || "1v1",
       replay: req.body.replay,
-      durationMs: Number(req.body.durationMs || 0)
+      durationMs: Number(req.body.durationMs || 0),
+      highlights: sanitizeHighlights(req.body.highlights, req.body.replay.variant)
     });
     if (!res.ok) return reply.code(404).send({ error: res.error });
     return res;
@@ -1538,6 +1550,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.addHook("onClose", async () => {
     clearInterval(evalRecovery);
+    db.onHighlightsMissing = null;
+    await highlightBackfill.stop();
     coordinator.close();
     await shutdownSharedMatchPool();
     db.close();

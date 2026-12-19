@@ -1,5 +1,8 @@
 import type { GameVariant, MatchSummary } from "../../src/shared/types";
 
+/** Replays loaded per page; filters only see the pages loaded so far. */
+export const REPLAY_PAGE_SIZE = 120;
+
 export type MatchOutcomeFilter = "all" | "win" | "draw";
 export type ParticipantRoleFilter = "any" | "winner" | "non-winner";
 export type MatchSortKey = "newest" | "longest" | "shortest" | "most-stalls" | "most-bounces";

@@ -1,5 +1,22 @@
 import type { MatchHighlights, MatchReplay } from "../shared/types.js";
 
+const COUNTS = ["ricochetKills", "selfKills", "zoneKills", "bounces", "shots"] as const;
+const TACTICAL_COUNTS = ["rearHits", "ramHits", "resupplies", "ricochetHits"] as const;
+
+/** Accept highlights a remote worker computed only if every count is a non-negative integer. */
+export function sanitizeHighlights(raw: unknown, variant: MatchReplay["variant"]): MatchHighlights | null {
+  if (!raw || typeof raw !== "object") return null;
+  const src = raw as Record<string, unknown>;
+  const keys = variant === "tactical-fog" ? [...COUNTS, ...TACTICAL_COUNTS] : COUNTS;
+  const out: Record<string, number> = {};
+  for (const key of keys) {
+    const value = src[key];
+    if (!Number.isSafeInteger(value) || (value as number) < 0) return null;
+    out[key] = value as number;
+  }
+  return out as unknown as MatchHighlights;
+}
+
 /**
  * Extracts compact combat highlights from a hydrated MatchReplay in a single linear pass.
  * Persisted alongside each MatchSummary so replay lists can filter by match traits without

@@ -1,5 +1,6 @@
 import os from "node:os";
 import type {
+  MatchHighlights,
   ComputeStatusResponse,
   ComputeWorkerInfo,
   MatchReplay,
@@ -397,6 +398,7 @@ export class TournamentCoordinator {
       mode: string;
       replay: MatchReplay;
       durationMs: number;
+      highlights?: MatchHighlights | null;
     }
   ): { ok: boolean; completedMatches: number; totalMatches: number; done: boolean; error?: string } {
     const t = this.db.getTournament(tournamentId);
@@ -429,7 +431,8 @@ export class TournamentCoordinator {
       tournamentId,
       mode: input.mode,
       replay: input.replay,
-      durationMs: input.durationMs
+      durationMs: input.durationMs,
+      highlights: input.highlights
     });
     rt.completedIndices.add(input.planIndex);
     rt.lastProgressMs = Date.now();

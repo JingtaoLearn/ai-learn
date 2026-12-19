@@ -9,6 +9,7 @@ import type {
   EvalRoundSummary,
   GameVariant,
   MatchParticipant,
+  MatchHighlights,
   MatchReplay,
   MatchSummary,
   PromptKind,
@@ -171,6 +172,8 @@ const STRATEGY_SELECT = `
 
 export class ArenaDatabase {
   private db: DatabaseSync;
+  /** Called after a match is stored without highlights, so the backfill can pick it up. */
+  onHighlightsMissing: (() => void) | null = null;
 
   constructor(dbPath: string, options: { readOnly?: boolean } = {}) {
     if (options.readOnly) {
@@ -299,6 +302,10 @@ export class ArenaDatabase {
     if (!matchCols.some((column) => column.name === "highlights_json")) {
       this.db.exec("ALTER TABLE matches ADD COLUMN highlights_json TEXT;");
     }
+    // highlights_json follows the large replay column, so finding missing rows needs this index.
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_matches_missing_highlights ON matches(created_at) WHERE highlights_json IS NULL;"
+    );
 
     // Ensure 'public' environment always exists
     this.db
@@ -944,6 +951,8 @@ export class ArenaDatabase {
     mode: string;
     replay: MatchReplay;
     durationMs: number;
+    /** Computed by the producer from the full replay; a compact replay without them is backfilled later. */
+    highlights?: MatchHighlights | null;
   }): MatchSummary {
     const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant =
@@ -956,13 +965,12 @@ export class ArenaDatabase {
       input.replay.winnerSeat !== null ? input.replay.participants[input.replay.winnerSeat] : null;
     const winnerLabel = winnerParticipant ? `${winnerParticipant.name} (${winnerParticipant.version})` : null;
 
-    const hydratedForHighlights =
+    const compact =
       (gameVariant === "tactical-fog"
         ? (input.replay.tacticalFrames?.length ?? 0) === 0
-        : (input.replay.frames?.length ?? 0) === 0) && input.replay.actionTape
-        ? hydrateMatchReplay(input.replay)
-        : input.replay;
-    const highlights = extractMatchHighlights(hydratedForHighlights);
+        : (input.replay.frames?.length ?? 0) === 0) && Boolean(input.replay.actionTape);
+    // Hydrating here would re-simulate the match on the request thread.
+    const highlights = input.highlights ?? (compact ? null : extractMatchHighlights(input.replay));
 
     const storedReplay = compactReplayForStorage(input.replay);
     this.db
@@ -983,11 +991,12 @@ export class ArenaDatabase {
         input.replay.outcome,
         input.replay.totalTicks,
         input.durationMs,
-        JSON.stringify(highlights),
+        highlights ? JSON.stringify(highlights) : null,
         JSON.stringify(storedReplay),
         createdAt
       );
 
+    if (!highlights) this.onHighlightsMissing?.();
     return {
       id,
       envId: cleanEnv,
@@ -1001,27 +1010,48 @@ export class ArenaDatabase {
       outcome: input.replay.outcome,
       totalTicks: input.replay.totalTicks,
       durationMs: input.durationMs,
-      highlights,
+      ...(highlights ? { highlights } : {}),
       createdAt
     };
   }
 
-  listMatches(limit = 50, variant?: GameVariant, envId: string = ENV_ID_PUBLIC): MatchSummary[] {
+  /** Newest first; `before` (an ISO createdAt) pages back through older matches. */
+  listMatches(limit = 50, variant?: GameVariant, envId: string = ENV_ID_PUBLIC, before?: string): MatchSummary[] {
     const cleanEnv = normalizeEnvId(envId);
-    const rows = variant
-      ? (this.db
-          .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
-             FROM matches WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(cleanEnv, variant, limit) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
-             FROM matches WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(cleanEnv, limit) as Array<Record<string, unknown>>);
+    const rows = this.db
+      .prepare(
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
+         FROM matches WHERE env_id = ? AND (? IS NULL OR game_variant = ?) AND (? IS NULL OR created_at < ?)
+         ORDER BY created_at DESC LIMIT ?`
+      )
+      .all(cleanEnv, variant ?? null, variant ?? null, before ?? null, before ?? null, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMatchSummary(r));
+  }
+
+  listMatchIdsMissingHighlights(limit: number): string[] {
+    return (this.db
+      .prepare("SELECT id FROM matches WHERE highlights_json IS NULL ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as Array<{ id: string }>).map((r) => r.id);
+  }
+
+  /** Re-simulates a stored replay; null when it cannot be hydrated, so the backfill does not retry it. */
+  computeMatchHighlights(id: string): MatchHighlights | null {
+    const row = this.db.prepare("SELECT replay_json FROM matches WHERE id = ?").get(id) as
+      | { replay_json: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      return extractMatchHighlights(hydrateMatchReplay(JSON.parse(row.replay_json) as MatchReplay));
+    } catch {
+      return null;
+    }
+  }
+
+  /** Stores JSON null for a replay that could not be hydrated, which leaves the summary without highlights. */
+  setMatchHighlights(id: string, highlights: MatchHighlights | null): void {
+    this.db
+      .prepare("UPDATE matches SET highlights_json = ? WHERE id = ? AND highlights_json IS NULL")
+      .run(JSON.stringify(highlights), id);
   }
 
   listMatchesByTournament(tournamentId: string, envId?: string): MatchSummary[] {
@@ -1089,7 +1119,7 @@ export class ArenaDatabase {
   getMatch(id: string, envId?: string): { summary: MatchSummary; replay: MatchReplay } | null {
     const row = this.db
       .prepare(
-        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, replay_json, created_at
          FROM matches WHERE id = ?`
       )
       .get(id) as Record<string, unknown> | undefined;
