@@ -1,3 +1,4 @@
+import { types } from "node:util";
 import vm from "node:vm";
 
 /**
@@ -82,6 +83,11 @@ export const INIT_TIMEOUT_MS = 150;
 /** First decision of a match is charged at this weight to discount V8 JIT cold start. */
 export const FIRST_CALL_CPU_WEIGHT = 0.35;
 
+/** Wall-clock a strategy may spend deciding in one match: twice what thinking latency allows, so repeated hard-cap faults or blocking calls cannot outlast the pool's hard timeout. */
+export function actorDecisionBudgetMs(maxTicks: number, cfg: ThinkingLatencyConfig): number {
+  return Math.max(1_000, maxTicks * cfg.unitCpuMs * 2);
+}
+
 /** Ticks one decision occupies in a match: the executing tick plus the coasting (stalled) ticks before it. */
 export function thinkTicksFor(effectiveCpuMs: number, cfg: ThinkingLatencyConfig): number {
   return Math.max(1, Math.min(cfg.maxStallTicks, Math.ceil(effectiveCpuMs / cfg.unitCpuMs)));
@@ -102,6 +108,7 @@ export interface ActorTickTelemetry {
 export interface StrategyGameAdapter<TState, TAction, TEvent, TFrame> {
   readonly variant: string;
   readonly actorCount: number;
+  readonly maxTicks: number;
   readonly thinkingConfig: ThinkingLatencyConfig;
   readonly staticPayload: Record<string, unknown>;
   readonly entryNames: string[];
@@ -142,17 +149,71 @@ const INVOKE_INIT_SCRIPT = new vm.Script("__invokeInit(__argJson)", { filename: 
 const INVOKE_DECIDE_SCRIPT = new vm.Script("__invokeDecide(__argJson)", { filename: "driver-tick.js" });
 const SET_STATIC_SCRIPT = new vm.Script("__setStatic(__argJson)", { filename: "driver-static.js" });
 
+const MAX_REASON_CHARS = 500;
+
+let actorProbe: Int32Array | null = null;
+
+/** Lets a pool learn which actor was inside realm code when its worker died. */
+export function setActorProbe(probe: Int32Array | null): void {
+  actorProbe = probe;
+}
+
+function markActor(actor: number): void {
+  if (actorProbe) Atomics.store(actorProbe, 0, actor);
+}
+
+function ownString(o: object, key: string): string | undefined {
+  const d = Object.getOwnPropertyDescriptor(o, key);
+  return d && "value" in d && typeof d.value === "string" ? d.value : undefined;
+}
+
+/** Describes a value thrown out of a realm without running realm code: no toString, getters or proxy traps. */
+export function describeThrown(err: unknown): { message: string; timedOut: boolean } {
+  let text: string;
+  let timedOut = false;
+  if (err === null || (typeof err !== "object" && typeof err !== "function")) {
+    text = String(err);
+  } else if (types.isProxy(err) || !types.isNativeError(err)) {
+    text = "Strategy threw a non-Error value.";
+  } else {
+    const message = ownString(err, "message") ?? "";
+    let name: string | undefined;
+    let hostError = false;
+    for (let o: object | null = err, depth = 0; o && depth < 8 && !types.isProxy(o); depth++) {
+      if (o === Error.prototype) hostError = true;
+      name ??= ownString(o, "name");
+      o = Object.getPrototypeOf(o);
+    }
+    name ??= "Error";
+    // Host errors read as their message; realm errors as Error.prototype.toString formats them.
+    text = hostError || !name ? message : !message ? name : `${name}: ${message}`;
+    timedOut = ownString(err, "code") === "ERR_SCRIPT_EXECUTION_TIMEOUT";
+  }
+  return { message: (text || "Strategy threw an empty error.").slice(0, MAX_REASON_CHARS), timedOut };
+}
+
+/** `__argJson` is a locked data property, so this assignment never runs strategy code. */
+function setArg(ctx: vm.Context, json: string): void {
+  ctx.__argJson = json;
+}
+
 /**
  * Creates a strictly isolated VM Realm with ZERO host-realm object references
  * and pre-injected static arena/rules merged inside the sandbox on each tick
  * (eliminating redundant per-tick serialization of static walls/bushes/rules).
  */
 export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Context {
+  // afterEvaluate drains promise jobs inside each timed call, not later on the host's queue.
   const ctx = vm.createContext(Object.create(null), {
-    codeGeneration: { strings: false, wasm: false }
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: "afterEvaluate"
   });
+  // Non-configurable, so strategy code cannot redefine it as an accessor.
+  Object.defineProperty(ctx, "__argJson", { value: "", writable: true });
   vm.runInContext(
     `"use strict";
+     // Its callbacks would run on the host event loop, outside any timed call.
+     delete globalThis.FinalizationRegistry;
      const __mem = Object.create(null);
      let __decideFn = null;
      let __initFn = null;
@@ -176,50 +237,55 @@ export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Co
     ctx,
     { timeout: 50 }
   );
-  ctx.__argJson = JSON.stringify(staticPayload);
+  setArg(ctx, JSON.stringify(staticPayload));
   try {
     SET_STATIC_SCRIPT.runInContext(ctx, { timeout: 50 });
   } finally {
-    ctx.__argJson = "";
+    setArg(ctx, "");
   }
   return ctx;
 }
 
 /**
  * Executes a single decision call inside an isolated Realm and measures fair thread-CPU time.
+ * Only a returned string primitive is read back; anything else the realm returns or throws is untrusted.
  */
 function measureDecideCall(
   ctx: vm.Context,
+  actor: number,
   dynStateJson: string,
   hardTimeoutMs: number,
   cpuScale: number
-): { raw?: unknown; cpuMs: number; error?: string; timedOut?: boolean } {
-  ctx.__argJson = dynStateJson;
+): { raw?: unknown; cpuMs: number; wallMs: number; error?: string; timedOut?: boolean } {
+  setArg(ctx, dynStateJson);
   const cpuStartUs = readThreadCpuUs();
   const wallStart = performance.now();
   let rawJson: unknown;
   let error: string | undefined;
   let timedOut = false;
 
+  markActor(actor);
   try {
     rawJson = INVOKE_DECIDE_SCRIPT.runInContext(ctx, { timeout: hardTimeoutMs });
   } catch (err) {
-    error = err instanceof Error ? err.message : String(err);
-    if (error.includes("timed out")) timedOut = true;
+    ({ message: error, timedOut } = describeThrown(err));
   } finally {
-    ctx.__argJson = "";
+    markActor(-1);
+    setArg(ctx, "");
   }
 
   const cpuEndUs = readThreadCpuUs();
-  const rawMs =
-    cpuStartUs !== null && cpuEndUs !== null
-      ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000)
-      : Math.max(0, performance.now() - wallStart);
+  const wallMs = Math.max(0, performance.now() - wallStart);
+  const rawMs = cpuStartUs !== null && cpuEndUs !== null ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000) : wallMs;
   const cpuMs = rawMs * cpuScale;
 
-  if (error) return { cpuMs, error, timedOut };
-  if (typeof rawJson !== "string") return { raw: undefined, cpuMs };
-  return { raw: JSON.parse(rawJson), cpuMs };
+  if (error !== undefined) return { cpuMs, wallMs, error, timedOut };
+  if (typeof rawJson !== "string") return { raw: undefined, cpuMs, wallMs };
+  try {
+    return { raw: JSON.parse(rawJson), cpuMs, wallMs };
+  } catch {
+    return { cpuMs, wallMs, error: "Strategy output is not valid JSON." };
+  }
 }
 
 /**
@@ -235,11 +301,15 @@ function measureDecideCall(
 export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   adapter: StrategyGameAdapter<TState, TAction, TEvent, TFrame>,
   compiledScripts: Array<{ script: vm.Script; name: string }>,
-  initTimeoutMs = INIT_TIMEOUT_MS
+  initTimeoutMs = INIT_TIMEOUT_MS,
+  /** Reason per actor that forfeits at boot without running its code. */
+  forfeits: ReadonlyArray<string | null | undefined> = []
 ): { frames: TFrame[]; metrics: ActorRunMetrics[] } {
   const n = adapter.actorCount;
   const cfg = adapter.thinkingConfig;
   const cpuScale = getCpuNormalizationScale();
+  const decisionBudgetMs = actorDecisionBudgetMs(adapter.maxTicks, cfg);
+  const decisionWallMs = new Array<number>(n).fill(0);
 
   const contexts: Array<vm.Context | null> = new Array(n).fill(null);
   const consecutiveFaults = new Array<number>(n).fill(0);
@@ -262,30 +332,38 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
 
   // 1. Boot each actor in its own isolated Realm with pre-injected static arena/rules
   for (let i = 0; i < n; i++) {
-    try {
-      const ctx = createDriverRealm(adapter.staticPayload);
-      const rawLoaded = compiledScripts[i].script.runInContext(ctx, { timeout: initTimeoutMs });
-      const loaded =
-        typeof rawLoaded === "string"
-          ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
-          : null;
+    let reason = forfeits[i] || null;
+    if (!reason) {
+      markActor(i);
+      try {
+        const ctx = createDriverRealm(adapter.staticPayload);
+        const rawLoaded = compiledScripts[i].script.runInContext(ctx, { timeout: initTimeoutMs });
+        const loaded =
+          typeof rawLoaded === "string"
+            ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
+            : null;
 
-      if (!loaded || !loaded.hasDecide) {
-        throw new Error(`Strategy must define ${adapter.entryNames.join(" or ")}.`);
-      }
-
-      if (loaded.hasInit) {
-        ctx.__argJson = JSON.stringify(adapter.buildInitMeta(i));
-        try {
-          INVOKE_INIT_SCRIPT.runInContext(ctx, { timeout: initTimeoutMs });
-        } finally {
-          ctx.__argJson = "";
+        if (!loaded || !loaded.hasDecide) {
+          throw new Error(`Strategy must define ${adapter.entryNames.join(" or ")}.`);
         }
-      }
 
-      contexts[i] = ctx;
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err);
+        if (loaded.hasInit) {
+          setArg(ctx, JSON.stringify(adapter.buildInitMeta(i)));
+          try {
+            INVOKE_INIT_SCRIPT.runInContext(ctx, { timeout: initTimeoutMs });
+          } finally {
+            setArg(ctx, "");
+          }
+        }
+
+        contexts[i] = ctx;
+      } catch (err) {
+        reason = describeThrown(err).message;
+      } finally {
+        markActor(-1);
+      }
+    }
+    if (reason) {
       dqReason[i] = reason;
       totalFaults[i]++;
       adapter.disqualifyActor(i, reason, bootEvents);
@@ -333,7 +411,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
       const dynState = adapter.buildDynamicState(i, telemetry);
       const dynJson = JSON.stringify(dynState);
 
-      const res = measureDecideCall(ctx, dynJson, cfg.hardTimeoutMs, cpuScale);
+      const res = measureDecideCall(ctx, i, dynJson, cfg.hardTimeoutMs, cpuScale);
       const isColdTick = !warmedUp[i];
       warmedUp[i] = true;
 
@@ -346,6 +424,9 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
 
       let errMsg: string | null = res.error ?? null;
       let parsedAction: TAction | null = null;
+      decisionWallMs[i] += res.wallMs;
+      const overBudget = decisionWallMs[i] > decisionBudgetMs;
+      if (overBudget) errMsg = `Exceeded the match decision time budget (${decisionBudgetMs} ms wall-clock).`;
 
       if (!errMsg) {
         const parsed = adapter.parseAction(i, res.raw);
@@ -360,7 +441,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
         consecutiveFaults[i]++;
         totalFaults[i]++;
 
-        if (consecutiveFaults[i] >= cfg.maxConsecutiveFaults) {
+        if (overBudget || consecutiveFaults[i] >= cfg.maxConsecutiveFaults) {
           dqReason[i] = errMsg;
           contexts[i] = null;
           adapter.disqualifyActor(i, errMsg, preEvents);

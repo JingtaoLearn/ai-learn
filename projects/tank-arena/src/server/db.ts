@@ -48,6 +48,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261219-150003": [
+    "64aea70e530dc0f8d2bf3983455a6660164dad3da549845d3aa00e18a14a3087",
+    "fb2498b606e58ccee2023f305c58a37fda6fa95b0950295a7ca1a1910ce75661"
+  ],
+  "20261219-150002": [
+    "66b7890908f41358af72c2a98d18cf559d749dea596102f6b049c5f27e328e70",
+    "ce053b3fd2dab9ace55dcfe47ca02f3e8d5e527107b6f0990b48e7d7a20a0145"
+  ],
+  "20261219-150001": [
+    "d7a713485a592fa9c28f686cee33ced31f2da782380bcf3471c6cb70ad9c2fbc",
+    "6bf0b1102dafe6fa23a0e4177bb5703ca16ab7329acbb6019fa901b831d369d4"
+  ],
+  "20261219-150000": [
+    "6fe3aff18f5d7b370f8260054cf00b857d502fda01ba35cb59f4e856edd45faf",
+    "afc4a7bccfbe2115481b071d88a44e8d17d2ac2662dd9df93466b1f477cd2f24"
+  ],
   "20261218-230003": [
     "c6cdbfc439f3b0619912e622253e490cecb7148cfd0e23a6849eb6c9d42beab5",
     "84794050cfd7c2506ab172c17fb2a68233eb463529341c7b747d97bf1c40c555"
@@ -157,8 +173,8 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
 // Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
 // A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
 const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
-  "20261219-150000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
-  "20261219-150001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
+  "20261219-220000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261219-220001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 /** Restarts an experiment survives by requeueing; after that it fails instead of looping. */
