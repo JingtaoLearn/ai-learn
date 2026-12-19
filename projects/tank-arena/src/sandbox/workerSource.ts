@@ -25,6 +25,8 @@ function buildIsolatedRealm() {
   vm.runInContext(\`
     "use strict";
     delete globalThis.FinalizationRegistry;
+    delete Atomics.wait;
+    delete Atomics.waitAsync;
     let __mem = Object.create(null);
     let __decideFn = null;
     let __initFn = null;

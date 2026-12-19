@@ -15,6 +15,9 @@ const CALIBRATION_ITERS = 250_000;
 // Reference duration (ms) for CALIBRATION_ITERS of 2D geometry math on a ~2.5GHz Xeon core
 const REFERENCE_MS = 12.0;
 
+/** Slowest host the CPU normalization accounts for; slower readings are clamped. */
+export const MIN_CPU_SCALE = 0.5;
+
 let cachedCpuScale: number | null = null;
 
 function readThreadCpuUs(): number | null {
@@ -47,7 +50,7 @@ export function getCpuNormalizationScale(): number {
   const elapsedMs = t0Us !== null && t1Us !== null ? (t1Us - t0Us) / 1000 : performance.now() - t0Wall;
   // Clamp scale to [0.5, 2.0] to guard against degenerate readings
   const rawScale = elapsedMs > 0.2 ? REFERENCE_MS / elapsedMs : 1.0;
-  cachedCpuScale = Math.max(0.5, Math.min(2.0, Number(rawScale.toFixed(3))));
+  cachedCpuScale = Math.max(MIN_CPU_SCALE, Math.min(2.0, Number(rawScale.toFixed(3))));
   if (acc < 0) cachedCpuScale = 1.0; // prevent dead-code elimination
   return cachedCpuScale;
 }
@@ -83,7 +86,7 @@ export const INIT_TIMEOUT_MS = 150;
 /** First decision of a match is charged at this weight to discount V8 JIT cold start. */
 export const FIRST_CALL_CPU_WEIGHT = 0.35;
 
-/** Wall-clock a strategy may spend deciding in one match: twice what thinking latency allows, so repeated hard-cap faults or blocking calls cannot outlast the pool's hard timeout. */
+/** Normalized thinking CPU one strategy may spend in a match: twice what thinking latency can charge, so only repeated hard-cap faults reach it. */
 export function actorDecisionBudgetMs(maxTicks: number, cfg: ThinkingLatencyConfig): number {
   return Math.max(1_000, maxTicks * cfg.unitCpuMs * 2);
 }
@@ -214,6 +217,9 @@ export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Co
     `"use strict";
      // Its callbacks would run on the host event loop, outside any timed call.
      delete globalThis.FinalizationRegistry;
+     // Blocking without CPU would dodge both thinking latency and the CPU budget.
+     delete Atomics.wait;
+     delete Atomics.waitAsync;
      const __mem = Object.create(null);
      let __decideFn = null;
      let __initFn = null;
@@ -256,7 +262,7 @@ function measureDecideCall(
   dynStateJson: string,
   hardTimeoutMs: number,
   cpuScale: number
-): { raw?: unknown; cpuMs: number; wallMs: number; error?: string; timedOut?: boolean } {
+): { raw?: unknown; cpuMs: number; error?: string; timedOut?: boolean } {
   setArg(ctx, dynStateJson);
   const cpuStartUs = readThreadCpuUs();
   const wallStart = performance.now();
@@ -275,16 +281,18 @@ function measureDecideCall(
   }
 
   const cpuEndUs = readThreadCpuUs();
-  const wallMs = Math.max(0, performance.now() - wallStart);
-  const rawMs = cpuStartUs !== null && cpuEndUs !== null ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000) : wallMs;
+  const rawMs =
+    cpuStartUs !== null && cpuEndUs !== null
+      ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000)
+      : Math.max(0, performance.now() - wallStart);
   const cpuMs = rawMs * cpuScale;
 
-  if (error !== undefined) return { cpuMs, wallMs, error, timedOut };
-  if (typeof rawJson !== "string") return { raw: undefined, cpuMs, wallMs };
+  if (error !== undefined) return { cpuMs, error, timedOut };
+  if (typeof rawJson !== "string") return { raw: undefined, cpuMs };
   try {
-    return { raw: JSON.parse(rawJson), cpuMs, wallMs };
+    return { raw: JSON.parse(rawJson), cpuMs };
   } catch {
-    return { cpuMs, wallMs, error: "Strategy output is not valid JSON." };
+    return { cpuMs, error: "Strategy output is not valid JSON." };
   }
 }
 
@@ -308,8 +316,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   const n = adapter.actorCount;
   const cfg = adapter.thinkingConfig;
   const cpuScale = getCpuNormalizationScale();
-  const decisionBudgetMs = actorDecisionBudgetMs(adapter.maxTicks, cfg);
-  const decisionWallMs = new Array<number>(n).fill(0);
+  const cpuBudgetMs = actorDecisionBudgetMs(adapter.maxTicks, cfg);
 
   const contexts: Array<vm.Context | null> = new Array(n).fill(null);
   const consecutiveFaults = new Array<number>(n).fill(0);
@@ -424,9 +431,8 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
 
       let errMsg: string | null = res.error ?? null;
       let parsedAction: TAction | null = null;
-      decisionWallMs[i] += res.wallMs;
-      const overBudget = decisionWallMs[i] > decisionBudgetMs;
-      if (overBudget) errMsg = `Exceeded the match decision time budget (${decisionBudgetMs} ms wall-clock).`;
+      const overBudget = totalCpuMs[i] > cpuBudgetMs;
+      if (overBudget) errMsg = `Exceeded the match CPU budget (${cpuBudgetMs} ms of normalized thinking CPU).`;
 
       if (!errMsg) {
         const parsed = adapter.parseAction(i, res.raw);

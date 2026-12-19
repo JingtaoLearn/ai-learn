@@ -65,10 +65,16 @@ describe("compiled match worker pool", () => {
     expect(replay.participants[0].faults).toBeGreaterThan(0);
   }, 90_000);
 
-  it("disqualifies a blocking strategy before the pool's hard timeout", async () => {
+  it("disqualifies a strategy that burns its CPU budget on timeouts before the pool's hard timeout", async () => {
+    const burner = hostile("cpu-burner", "if (calls % 3 !== 0) for (;;) {}");
+    const { replay } = await pool.runMatch([burner, idle], 101, 200);
+    expect(replay.participants[0].disqualifiedReason).toMatch(/CPU budget/);
+  }, 90_000);
+
+  it("faults a strategy that tries to sleep instead of letting it block the worker", async () => {
     const sleeper = hostile("sleeper", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 160);");
     const { replay } = await pool.runMatch([sleeper, idle], 101, 200);
-    expect(replay.participants[0].disqualifiedReason).toMatch(/decision time budget/);
+    expect(replay.participants[0].disqualifiedReason).toMatch(/not a function/);
   }, 90_000);
 
   it("forfeits the seat whose strategy exhausts the worker heap and still records the match", async () => {

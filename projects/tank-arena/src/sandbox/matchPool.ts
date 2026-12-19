@@ -9,6 +9,7 @@ import {
   actorDecisionBudgetMs,
   CLASSIC_THINKING_CONFIG,
   INIT_TIMEOUT_MS,
+  MIN_CPU_SCALE,
   TACTICAL_THINKING_CONFIG
 } from "./genericDriver.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
@@ -21,14 +22,17 @@ const WORKER_JS_PATH = path.resolve(__dirname, "matchWorker.js");
 const MAX_MATCH_ACTORS = 4;
 const ENGINE_MS_PER_TICK = 10;
 
-/** Exceeds the decision budgets of all actors combined, so it only fires for a hung worker. */
+/**
+ * Exceeds all seats' CPU budgets in raw CPU on the slowest normalized host, plus one last hard-capped call,
+ * so it only fires for a hung worker (or contention beyond that headroom on a faster host).
+ */
 export function matchHardTimeoutMs(
   maxTicks = DEFAULT_RULES.maxTicks,
   actorCount = MAX_MATCH_ACTORS,
   variant: GameVariant = "classic"
 ): number {
   const cfg = variant === "tactical-fog" ? TACTICAL_THINKING_CONFIG : CLASSIC_THINKING_CONFIG;
-  const perActorMs = actorDecisionBudgetMs(maxTicks, cfg) + 2 * INIT_TIMEOUT_MS;
+  const perActorMs = actorDecisionBudgetMs(maxTicks, cfg) / MIN_CPU_SCALE + cfg.hardTimeoutMs + 2 * INIT_TIMEOUT_MS;
   return Math.max(30_000, actorCount * perActorMs + maxTicks * ENGINE_MS_PER_TICK);
 }
 
@@ -155,7 +159,8 @@ export class MatchWorkerPool {
       this.failSlot(
         slot!,
         new Error(`Match worker exceeded hard timeout (${hardTimeoutMs}ms).`),
-        "Strategy stalled the match worker past its hard timeout and forfeited."
+        // Under heavy load the seat mid-call at the deadline need not be the culprit.
+        null
       );
     }, hardTimeoutMs);
 
@@ -173,11 +178,11 @@ export class MatchWorkerPool {
    * Recycles a dead or hung worker. If it died inside one seat's strategy code, that seat forfeits
    * and the match reruns, so a hostile strategy cannot fail the tournament; otherwise the match fails.
    */
-  private failSlot(slot: WorkerSlot, err: Error, forfeitReason: string): void {
+  private failSlot(slot: WorkerSlot, err: Error, forfeitReason: string | null): void {
     const task = slot.currentTask;
     const seat = Atomics.load(slot.actorProbe, 0);
     this.recycleSlot(slot);
-    if (task && seat >= 0 && seat < task.forfeits.length && !task.forfeits[seat] && !this.closed) {
+    if (task && forfeitReason && seat >= 0 && seat < task.forfeits.length && !task.forfeits[seat] && !this.closed) {
       task.forfeits[seat] = forfeitReason;
       this.queue.unshift(task);
     } else {
