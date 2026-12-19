@@ -9,6 +9,7 @@ import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
 import { buildTournamentPlan, TournamentCoordinator, type CoordinatorOptions } from "../src/server/compute.js";
 import { chooseDynamicConcurrency } from "../src/server/scheduler.js";
+import { matchHardTimeoutMs } from "../src/sandbox/matchPool.js";
 import { RemoteComputeWorker } from "../src/worker/remoteWorker.js";
 
 describe("Tournament execution and recovery", () => {
@@ -108,17 +109,19 @@ describe("Tournament execution and recovery", () => {
     coordinator.claimRemoteJob(heartbeat.workerId);
     const active = { ...heartbeat, busy: true, activeJobId: id };
     const first = await report(0, 101);
-    clock.mockReturnValue(108_000);
+    const fullMatch = matchHardTimeoutMs();
+    const lease = coordinator.remoteLeaseTimeoutMs;
+    clock.mockReturnValue(fullMatch);
     coordinator.recordHeartbeat(active);
     coordinator.checkStaleRemoteJobs();
     expect(coordinator.recordRemoteMatch(id, first).ok).toBe(true);
 
-    clock.mockReturnValue(200_000);
+    clock.mockReturnValue(fullMatch + lease - 1_000);
     coordinator.recordHeartbeat(active);
     coordinator.checkStaleRemoteJobs();
     expect(db.getTournament(id)?.computeTarget).toBe("feng-learn");
 
-    clock.mockReturnValue(300_000);
+    clock.mockReturnValue(fullMatch + lease + 1_000);
     coordinator.recordHeartbeat(active);
     coordinator.recordRemoteMatch(id, first);
     coordinator.checkStaleRemoteJobs();

@@ -9,7 +9,7 @@ import type {
   ValidationReport
 } from "../shared/types.js";
 import { runMatch } from "./runner.js";
-import { validateStrategyCode } from "./validator.js";
+import { hashCode, validateStrategyCode, ValidationCancelledError } from "./validator.js";
 import { validateTacticalStrategyCode } from "./tacticalRunner.js";
 
 /** No sparring game starts after this; nginx and some agent shells give up on a request at 60 s. */
@@ -34,15 +34,40 @@ interface SparringTask {
   candidateSeat: 0 | 1;
 }
 
+/** Aborts once the caller leaves or the deadline passes; cancels sparring validations with a 503. */
+export function sparringValidationSignal(signal?: AbortSignal, deadlineMs?: number): AbortSignal {
+  const signals = signal ? [signal] : [];
+  if (deadlineMs !== undefined) signals.push(AbortSignal.timeout(Math.max(0, deadlineMs - Date.now())));
+  return AbortSignal.any(signals);
+}
+
 export async function runSparring(
   code: string,
   opponents: StrategyRecord[],
   options: SparringOptions = {}
 ): Promise<{ ok: true; report: SparringReport } | { ok: false; validation: ValidationReport }> {
   const variant: GameVariant = options.variant || opponents[0]?.gameVariant || "classic";
-  const validation =
-    variant === "tactical-fog" ? await validateTacticalStrategyCode(code) : await validateStrategyCode(code);
-  if (!validation.valid) {
+  const validationOptions = { signal: sparringValidationSignal(options.signal, options.deadlineMs) };
+  let validation: ValidationReport;
+  let cancelled = false;
+  try {
+    validation =
+      variant === "tactical-fog"
+        ? await validateTacticalStrategyCode(code, validationOptions)
+        : await validateStrategyCode(code, validationOptions);
+  } catch (err) {
+    if (!(err instanceof ValidationCancelledError)) throw err;
+    // Stopped before the candidate was validated: report no games, as when stopped before the first one.
+    cancelled = true;
+    validation = {
+      valid: false,
+      codeHash: hashCode(code),
+      byteLength: Buffer.byteLength(code, "utf8"),
+      stages: [],
+      metrics: { ticksSimulated: 0, avgTickMs: 0, maxTickMs: 0, fireCount: 0, moveCount: 0, sampleActions: [] }
+    };
+  }
+  if (!validation.valid && !cancelled) {
     return { ok: false, validation };
   }
 
@@ -110,6 +135,7 @@ export async function runSparring(
   const deadlineTimer = options.deadlineMs === undefined
     ? null
     : setTimeout(() => halt("time_budget"), Math.max(0, options.deadlineMs - Date.now()));
+  if (cancelled) halt("time_budget");
 
   const workerFn = async () => {
     while (!stop.signal.aborted) {

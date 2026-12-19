@@ -3,16 +3,33 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
-import type { MatchReplay, StrategyRecord } from "../shared/types.js";
+import type { GameVariant, MatchReplay, StrategyRecord } from "../shared/types.js";
 import { DEFAULT_RULES } from "../engine/index.js";
+import {
+  actorDecisionBudgetMs,
+  CLASSIC_THINKING_CONFIG,
+  INIT_TIMEOUT_MS,
+  TACTICAL_THINKING_CONFIG
+} from "./genericDriver.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_JS_PATH = path.resolve(__dirname, "matchWorker.js");
 
-export function matchHardTimeoutMs(maxTicks = DEFAULT_RULES.maxTicks): number {
-  return Math.max(30_000, maxTicks * 45);
+/** Classic free-for-all seats up to four strategies; Tactical Fog two. */
+const MAX_MATCH_ACTORS = 4;
+const ENGINE_MS_PER_TICK = 10;
+
+/** Exceeds the decision budgets of all actors combined, so it only fires for a hung worker. */
+export function matchHardTimeoutMs(
+  maxTicks = DEFAULT_RULES.maxTicks,
+  actorCount = MAX_MATCH_ACTORS,
+  variant: GameVariant = "classic"
+): number {
+  const cfg = variant === "tactical-fog" ? TACTICAL_THINKING_CONFIG : CLASSIC_THINKING_CONFIG;
+  const perActorMs = actorDecisionBudgetMs(maxTicks, cfg) + 2 * INIT_TIMEOUT_MS;
+  return Math.max(30_000, actorCount * perActorMs + maxTicks * ENGINE_MS_PER_TICK);
 }
 
 export function matchAbortedError(): Error {
@@ -28,6 +45,8 @@ interface QueuedTask {
   reject: (err: Error) => void;
   signal?: AbortSignal;
   onAbort?: () => void;
+  /** Per seat: why it forfeits a rerun after its strategy brought the worker down. */
+  forfeits: Array<string | null>;
 }
 
 interface WorkerSlot {
@@ -35,6 +54,8 @@ interface WorkerSlot {
   busy: boolean;
   currentTask: QueuedTask | null;
   timer: NodeJS.Timeout | null;
+  /** Seat whose strategy code the worker is running, or -1. */
+  actorProbe: Int32Array;
 }
 
 /**
@@ -97,7 +118,8 @@ export class MatchWorkerPool {
         maxTicks,
         resolve,
         reject,
-        signal
+        signal,
+        forfeits: strategies.map(() => null)
       };
       if (signal) {
         task.onAbort = () => {
@@ -128,24 +150,46 @@ export class MatchWorkerPool {
     slot.busy = true;
     slot.currentTask = task;
 
-    const hardTimeoutMs = matchHardTimeoutMs(task.maxTicks);
+    const hardTimeoutMs = matchHardTimeoutMs(task.maxTicks, task.strategies.length, task.strategies[0]?.gameVariant);
     slot.timer = setTimeout(() => {
-      const timedOutTask = slot!.currentTask;
-      this.recycleSlot(slot!);
-      timedOutTask?.reject(new Error(`Match worker exceeded hard timeout (${hardTimeoutMs}ms).`));
-      this.dispatch();
+      this.failSlot(
+        slot!,
+        new Error(`Match worker exceeded hard timeout (${hardTimeoutMs}ms).`),
+        "Strategy stalled the match worker past its hard timeout and forfeited."
+      );
     }, hardTimeoutMs);
 
+    Atomics.store(slot.actorProbe, 0, -1);
     slot.worker.postMessage({
       id: task.id,
       strategies: task.strategies,
       seed: task.seed,
-      maxTicks: task.maxTicks
+      maxTicks: task.maxTicks,
+      forfeits: task.forfeits
     });
   }
 
+  /**
+   * Recycles a dead or hung worker. If it died inside one seat's strategy code, that seat forfeits
+   * and the match reruns, so a hostile strategy cannot fail the tournament; otherwise the match fails.
+   */
+  private failSlot(slot: WorkerSlot, err: Error, forfeitReason: string): void {
+    const task = slot.currentTask;
+    const seat = Atomics.load(slot.actorProbe, 0);
+    this.recycleSlot(slot);
+    if (task && seat >= 0 && seat < task.forfeits.length && !task.forfeits[seat] && !this.closed) {
+      task.forfeits[seat] = forfeitReason;
+      this.queue.unshift(task);
+    } else {
+      task?.reject(err);
+    }
+    this.dispatch();
+  }
+
   private spawnSlot(): WorkerSlot {
+    const actorProbe = new SharedArrayBuffer(4);
     const worker = new Worker(WORKER_JS_PATH, {
+      workerData: { actorProbe },
       resourceLimits: {
         maxOldGenerationSizeMb: 128,
         maxYoungGenerationSizeMb: 32
@@ -156,7 +200,8 @@ export class MatchWorkerPool {
       worker,
       busy: false,
       currentTask: null,
-      timer: null
+      timer: null,
+      actorProbe: new Int32Array(actorProbe)
     };
 
     worker.on(
@@ -181,18 +226,23 @@ export class MatchWorkerPool {
     );
 
     worker.on("error", (err) => {
-      const task = slot.currentTask;
-      this.recycleSlot(slot);
-      task?.reject(err instanceof Error ? err : new Error(String(err)));
-      this.dispatch();
+      const outOfMemory = (err as { code?: string }).code === "ERR_WORKER_OUT_OF_MEMORY";
+      this.failSlot(
+        slot,
+        err instanceof Error ? err : new Error(String(err)),
+        outOfMemory
+          ? "Strategy exhausted the match worker's memory and forfeited."
+          : "Strategy crashed the match worker and forfeited."
+      );
     });
 
     worker.on("exit", (code) => {
       if (slot.currentTask && !this.closed) {
-        const task = slot.currentTask;
-        this.recycleSlot(slot);
-        task.reject(new Error(`Match worker exited unexpectedly with code ${code}.`));
-        this.dispatch();
+        this.failSlot(
+          slot,
+          new Error(`Match worker exited unexpectedly with code ${code}.`),
+          "Strategy crashed the match worker and forfeited."
+        );
       }
     });
 

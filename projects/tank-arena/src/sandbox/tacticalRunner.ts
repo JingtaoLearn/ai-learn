@@ -18,12 +18,16 @@ import {
   generateArena
 } from "../engine/index.js";
 import {
+  decisionBudgetError,
   hashCode,
   MAX_STRATEGY_BYTES,
   StrategyWorkerClient,
+  throwIfValidationCancelled,
+  VALIDATION_DECISION_BUDGET_MS,
   VALIDATION_RUNS,
   VALIDATION_TICKS_PER_RUN,
-  VALIDATION_TIMING_MEASURE
+  VALIDATION_TIMING_MEASURE,
+  type ValidationOptions
 } from "./validator.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import {
@@ -171,7 +175,8 @@ export function executeTacticalMatchInProcess(
   strategies: StrategyRecord[],
   seed: number,
   maxTicks = TACTICAL_RULES.maxTicks,
-  scriptCache: Map<string, vm.Script> = defaultTacticalCache
+  scriptCache: Map<string, vm.Script> = defaultTacticalCache,
+  forfeits: ReadonlyArray<string | null | undefined> = []
 ): { replay: MatchReplay; durationMs: number } {
   if (strategies.length !== 2) {
     throw new Error(`Tactical Fog 2v2 requires exactly 2 squad strategies, got ${strategies.length}`);
@@ -191,6 +196,7 @@ export function executeTacticalMatchInProcess(
   > = {
     variant: "tactical-fog",
     actorCount: 2,
+    maxTicks: sim.rules.maxTicks,
     thinkingConfig: TACTICAL_THINKING_CONFIG,
     staticPayload: { rules: sim.rules },
     entryNames: ["decideSquad(state, memory)", "decide(state, memory)"],
@@ -280,7 +286,7 @@ export function executeTacticalMatchInProcess(
     name: strategies[team].name
   }));
 
-  const { frames: tacticalFrames, metrics } = runGenericMatch(adapter, compiled);
+  const { frames: tacticalFrames, metrics } = runGenericMatch(adapter, compiled, undefined, forfeits);
 
   const participants: MatchParticipant[] = [0, 1].map((team) => {
     const teamTanks = sim.tanks.filter((t) => t.team === team);
@@ -333,7 +339,11 @@ export function executeTacticalMatchInProcess(
 /**
  * 4-stage unified validator for `tactical-fog` 2v2 squad strategies.
  */
-export async function validateTacticalStrategyCode(code: string): Promise<ValidationReport> {
+export async function validateTacticalStrategyCode(
+  code: string,
+  options: ValidationOptions = {}
+): Promise<ValidationReport> {
+  const { signal, decisionBudgetMs = VALIDATION_DECISION_BUDGET_MS } = options;
   const byteLength = Buffer.byteLength(code || "", "utf8");
   const codeHash = hashCode(code || "");
   const stages: ValidationStage[] = [];
@@ -406,7 +416,8 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
   const { client, error: initErr, hasInit } = await StrategyWorkerClient.create(
     code,
     TACTICAL_THINKING_CONFIG.hardTimeoutMs,
-    "tactical-fog"
+    "tactical-fog",
+    signal
   );
   if (!client) {
     stages.push({
@@ -445,6 +456,7 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
   let totalMs = 0;
   let maxMs = 0;
   let peakWallMs = 0;
+  let decisionWallMs = 0;
   let ticksRun = 0;
   let fireCount = 0;
   let moveCount = 0;
@@ -470,6 +482,7 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
       const opponentIds = sim.tanks.filter((tk) => tk.team !== team).map((tk) => String(tk.id));
       let lastCpuMs = 0;
       for (let t = 0; t < VALIDATION_TICKS_PER_RUN && !sim.done; t++) {
+        throwIfValidationCancelled(signal);
         const state = sim.buildStateForTeam(team);
         const telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: TACTICAL_THINKING_CONFIG.unitCpuMs };
         const tickRes = await client.tickRaw({ ...state, telemetry }, TACTICAL_THINKING_CONFIG.hardTimeoutMs + 100);
@@ -479,9 +492,14 @@ export async function validateTacticalStrategyCode(code: string): Promise<Valida
         totalMs += tickRes.cpuMs;
         maxMs = Math.max(maxMs, tickRes.cpuMs);
         peakWallMs = Math.max(peakWallMs, tickRes.elapsedMs);
+        decisionWallMs += tickRes.elapsedMs;
 
         if (!tickRes.ok) {
           smokeErrors.push(`Tick ${t} (${where}): ${tickRes.error || "Execution failed"}`);
+          break;
+        }
+        if (decisionWallMs > decisionBudgetMs) {
+          smokeErrors.push(decisionBudgetError(decisionBudgetMs, ticksRun));
           break;
         }
 

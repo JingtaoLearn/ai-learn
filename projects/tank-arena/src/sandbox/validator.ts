@@ -36,6 +36,70 @@ export const VALIDATION_TICKS_PER_RUN = 30;
 // The in-worker vm limit (INIT_TIMEOUT_MS, as in matches) decides; this only catches a hung or slow-spawning worker.
 const WORKER_SLACK_MS = 500;
 
+/** Wall-clock the smoke test's decisions may take in total, bounding the CPU one validation uses. */
+export const VALIDATION_DECISION_BUDGET_MS = 15_000;
+/** Validation workers alive at once; each can keep a core busy. */
+export const MAX_CONCURRENT_VALIDATIONS = 2;
+
+export interface ValidationOptions {
+  /** Aborting cancels a queued or running validation with a 503 ValidationCancelledError. */
+  signal?: AbortSignal;
+  decisionBudgetMs?: number;
+}
+
+export class ValidationCancelledError extends Error {
+  readonly statusCode = 503;
+  constructor() {
+    super("Validation was cancelled: the request ran out of time or its client disconnected. Retry later.");
+    this.name = "ValidationCancelledError";
+  }
+}
+
+export function throwIfValidationCancelled(signal?: AbortSignal): void {
+  if (signal?.aborted) throw new ValidationCancelledError();
+}
+
+let validationSlotsInUse = 0;
+const validationWaiters: Array<() => void> = [];
+
+export function validationsRunning(): number {
+  return validationSlotsInUse;
+}
+
+/** Waits for a validation slot; the returned release hands it to the next waiter. */
+async function acquireValidationSlot(signal?: AbortSignal): Promise<() => void> {
+  throwIfValidationCancelled(signal);
+  if (validationSlotsInUse < MAX_CONCURRENT_VALIDATIONS) {
+    validationSlotsInUse++;
+  } else {
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        const i = validationWaiters.indexOf(granted);
+        if (i >= 0) validationWaiters.splice(i, 1);
+        reject(new ValidationCancelledError());
+      };
+      const granted = () => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      validationWaiters.push(granted);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const next = validationWaiters.shift();
+    if (next) next();
+    else validationSlotsInUse--;
+  };
+}
+
+export function decisionBudgetError(budgetMs: number, ticks: number): string {
+  return `Smoke-test decisions used up the ${budgetMs / 1000} s total decision budget after ${ticks} ticks.`;
+}
+
 interface ForbiddenRule {
   pattern: RegExp;
   label: string;
@@ -78,20 +142,23 @@ export class StrategyWorkerClient {
   private nextId = 1;
   private disposed = false;
 
-  private constructor(worker: Worker) {
+  private constructor(worker: Worker, private readonly releaseSlot: () => void) {
     this.worker = worker;
   }
 
+  /** Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, held until dispose(). */
   static async create(
     code: string,
     tickTimeoutMs = TICK_TIMEOUT_MS,
-    mode: "classic" | "tactical-fog" = "classic"
+    mode: "classic" | "tactical-fog" = "classic",
+    signal?: AbortSignal
   ): Promise<{
     client: StrategyWorkerClient | null;
     error?: string;
     hasInit?: boolean;
   }> {
-    return new Promise((resolve) => {
+    const release = await acquireValidationSlot(signal);
+    const created = await new Promise<{ client: StrategyWorkerClient | null; error?: string; hasInit?: boolean }>((resolve) => {
       const worker = new Worker(STRATEGY_WORKER_SOURCE, {
         eval: true,
         workerData: {
@@ -116,7 +183,7 @@ export class StrategyWorkerClient {
       worker.once("message", (msg: { type?: string; ok?: boolean; error?: string; hasInit?: boolean }) => {
         clearTimeout(timer);
         if (msg.type === "ready" && msg.ok) {
-          resolve({ client: new StrategyWorkerClient(worker), hasInit: msg.hasInit });
+          resolve({ client: new StrategyWorkerClient(worker, release), hasInit: msg.hasInit });
         } else {
           worker.terminate().catch(() => {});
           resolve({ client: null, error: msg.error || "Failed to load strategy." });
@@ -129,6 +196,8 @@ export class StrategyWorkerClient {
         resolve({ client: null, error: err.message || String(err) });
       });
     });
+    if (!created.client) release();
+    return created;
   }
 
   async reset(meta: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
@@ -264,6 +333,7 @@ export class StrategyWorkerClient {
     if (this.disposed) return;
     this.disposed = true;
     this.worker.terminate().catch(() => {});
+    this.releaseSlot();
   }
 }
 
@@ -274,7 +344,8 @@ export class StrategyWorkerClient {
  * 3. 120-tick smoke simulation across 2 deterministic ricochet seeds, candidate in both seats
  * 4. Hard-cap check plus decision percentiles and the stalls the match driver would charge
  */
-export async function validateStrategyCode(code: string): Promise<ValidationReport> {
+export async function validateStrategyCode(code: string, options: ValidationOptions = {}): Promise<ValidationReport> {
+  const { signal, decisionBudgetMs = VALIDATION_DECISION_BUDGET_MS } = options;
   const byteLength = Buffer.byteLength(code || "", "utf8");
   const codeHash = hashCode(code || "");
   const stages: ValidationStage[] = [];
@@ -348,7 +419,7 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
   });
 
   // Stage 2: Load in isolated worker & check unified interface
-  const created = await StrategyWorkerClient.create(code, CLASSIC_THINKING_CONFIG.hardTimeoutMs);
+  const created = await StrategyWorkerClient.create(code, CLASSIC_THINKING_CONFIG.hardTimeoutMs, "classic", signal);
   if (!created.client) {
     stages.push({
       stage: "interface_contract",
@@ -387,6 +458,7 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
   let totalMs = 0;
   let maxMs = 0;
   let peakWallMs = 0;
+  let decisionWallMs = 0;
   let ticksRun = 0;
   let fireCount = 0;
   let moveCount = 0;
@@ -408,6 +480,7 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
       runTimings.push(timings);
       let lastCpuMs = 0;
       for (let t = 0; t < VALIDATION_TICKS_PER_RUN && !sim.done; t++) {
+        throwIfValidationCancelled(signal);
         const state = sim.buildStateForTank(seat);
         state.telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: CLASSIC_THINKING_CONFIG.unitCpuMs };
         const res = await client.decide(state, CLASSIC_THINKING_CONFIG.hardTimeoutMs + 100);
@@ -417,9 +490,14 @@ export async function validateStrategyCode(code: string): Promise<ValidationRepo
         totalMs += res.cpuMs;
         maxMs = Math.max(maxMs, res.cpuMs);
         peakWallMs = Math.max(peakWallMs, res.elapsedMs);
+        decisionWallMs += res.elapsedMs;
 
         if (!res.ok || !res.action) {
           smokeErrors.push(`Tick ${t} (${where}): ${res.error || "Invalid action"}`);
+          break;
+        }
+        if (decisionWallMs > decisionBudgetMs) {
+          smokeErrors.push(decisionBudgetError(decisionBudgetMs, ticksRun));
           break;
         }
         if (res.action.fire) fireCount++;

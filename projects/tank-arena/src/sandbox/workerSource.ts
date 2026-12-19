@@ -15,12 +15,16 @@ const readCpuUs = threadCpu && typeof process.threadCpuUsage === "function"
   ? () => { const u = process.threadCpuUsage(); return u.user + u.system; }
   : null;
 
+// Same realm hardening as genericDriver.createDriverRealm, so validation sees the match environment.
 function buildIsolatedRealm() {
   const ctx = vm.createContext(Object.create(null), {
-    codeGeneration: { strings: false, wasm: false }
+    codeGeneration: { strings: false, wasm: false },
+    microtaskMode: "afterEvaluate"
   });
+  Object.defineProperty(ctx, "__argJson", { value: "", writable: true });
   vm.runInContext(\`
     "use strict";
+    delete globalThis.FinalizationRegistry;
     let __mem = Object.create(null);
     let __decideFn = null;
     let __initFn = null;

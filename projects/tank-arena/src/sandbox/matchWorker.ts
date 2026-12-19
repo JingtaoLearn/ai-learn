@@ -1,16 +1,19 @@
 import vm from "node:vm";
-import { parentPort } from "node:worker_threads";
+import { parentPort, workerData } from "node:worker_threads";
 import type { StrategyRecord } from "../shared/types.js";
+import { setActorProbe } from "./genericDriver.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
 
 const scriptCache = new Map<string, vm.Script>();
+if (workerData?.actorProbe) setActorProbe(new Int32Array(workerData.actorProbe as SharedArrayBuffer));
 
 interface RunMatchMsg {
   id: number;
   strategies: StrategyRecord[];
   seed: number;
   maxTicks?: number;
+  forfeits?: Array<string | null>;
 }
 
 if (parentPort) {
@@ -18,8 +21,8 @@ if (parentPort) {
     try {
       const isTactical = msg.strategies[0]?.gameVariant === "tactical-fog";
       const result = isTactical
-        ? executeTacticalMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache)
-        : executeMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache);
+        ? executeTacticalMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache, msg.forfeits)
+        : executeMatchInProcess(msg.strategies, msg.seed, msg.maxTicks, scriptCache, msg.forfeits);
       parentPort!.postMessage({
         id: msg.id,
         ok: true,

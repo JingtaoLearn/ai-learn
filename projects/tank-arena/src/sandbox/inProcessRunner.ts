@@ -64,7 +64,8 @@ export function executeMatchInProcess(
   strategies: StrategyRecord[],
   seed: number,
   maxTicks = DEFAULT_RULES.maxTicks,
-  scriptCache: Map<string, vm.Script> = defaultScriptCache
+  scriptCache: Map<string, vm.Script> = defaultScriptCache,
+  forfeits: ReadonlyArray<string | null | undefined> = []
 ): { replay: MatchReplay; durationMs: number } {
   const started = performance.now();
   const sim = new TankSimulation(
@@ -79,6 +80,7 @@ export function executeMatchInProcess(
   const adapter: StrategyGameAdapter<Record<string, unknown>, StrategyAction, MatchEvent, ReplayFrame> = {
     variant: "classic",
     actorCount: strategies.length,
+    maxTicks: sim.rules.maxTicks,
     thinkingConfig: CLASSIC_THINKING_CONFIG,
     staticPayload: sim.staticState(),
     entryNames: ["decide(state, memory)"],
@@ -172,7 +174,7 @@ export function executeMatchInProcess(
     name: s.name
   }));
 
-  const { frames, metrics } = runGenericMatch(adapter, compiled);
+  const { frames, metrics } = runGenericMatch(adapter, compiled, undefined, forfeits);
 
   const participants: MatchParticipant[] = sim.tanks.map((t, i) => ({
     seat: i,
