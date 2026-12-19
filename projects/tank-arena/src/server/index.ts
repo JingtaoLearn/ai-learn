@@ -113,7 +113,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
-  const sparringRelay = new SparringRelay();
+  const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
@@ -1630,6 +1630,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // Sparring offload: a worker long-polls for a request, pings while it runs, then posts the outcome.
   const sparringWorkerId = (req: FastifyRequest<{ Body: { workerId?: string } }>, reply: FastifyReply): string | null => {
+    // Jobs carry unsubmitted code, so an open server never hands them out.
+    if (!workerToken) {
+      void reply.code(404).send({ error: "Sparring offload requires COMPUTE_WORKER_TOKEN." });
+      return null;
+    }
     if (!verifyWorkerAuth(req)) {
       void reply.code(401).send({ error: "Unauthorized worker token." });
       return null;

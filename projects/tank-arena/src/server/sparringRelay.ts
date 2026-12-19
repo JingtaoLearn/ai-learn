@@ -11,6 +11,7 @@ export interface SparringRelayOptions {
   claimHoldMs?: number;
   lostAfterMs?: number;
   runLocal?: typeof runSparring;
+  workerBusy?: (workerId: string) => boolean;
 }
 
 interface Waiter {
@@ -33,6 +34,7 @@ export class SparringRelay {
   private readonly claimHoldMs: number;
   private readonly lostAfterMs: number;
   private readonly runLocal: typeof runSparring;
+  private readonly workerBusy: (workerId: string) => boolean;
   private waiters: Waiter[] = [];
   private dispatched = new Map<string, Dispatched>();
   private counts = { remoteRuns: 0, localRuns: 0, remoteFallbacks: 0 };
@@ -41,11 +43,14 @@ export class SparringRelay {
     this.claimHoldMs = options.claimHoldMs ?? SPARRING_CLAIM_HOLD_MS;
     this.lostAfterMs = options.lostAfterMs ?? SPARRING_PING_INTERVAL_MS * 3;
     this.runLocal = options.runLocal ?? runSparring;
+    this.workerBusy = options.workerBusy ?? (() => false);
   }
 
   async run(code: string, opponents: StrategyRecord[], options: SparringOptions): Promise<SparringOutcome> {
-    const waiter = this.waiters.shift();
-    if (waiter) {
+    // A caller that already left gets the local run, which returns without playing.
+    const idx = options.signal?.aborted ? -1 : this.waiters.findIndex((w) => !this.workerBusy(w.workerId));
+    if (idx >= 0) {
+      const [waiter] = this.waiters.splice(idx, 1);
       const outcome = await this.dispatch(waiter, code, opponents, options);
       if (outcome) {
         this.counts.remoteRuns++;
