@@ -76,7 +76,6 @@ export async function runSandbox(rawOptions = {}) {
         tags: opts.tags,
         runId,
         onInferenceCost: rawOptions.onInferenceCost,
-        onProviderOffline: rawOptions.onProviderOffline,
         socketPath,
       });
       fs.chmodSync(socketPath, 0o666);
@@ -93,7 +92,6 @@ export async function runSandbox(rawOptions = {}) {
         tags: opts.tags,
         runId,
         onInferenceCost: rawOptions.onInferenceCost,
-        onProviderOffline: rawOptions.onProviderOffline,
         bindHost: binding.bindHost,
       });
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;

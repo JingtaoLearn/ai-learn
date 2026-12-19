@@ -521,6 +521,7 @@ export interface StrategyTelemetry {
 }
 
 export type EvalCli = "claude" | "codex" | "copilot" | "pi" | "antigravity" | "grok";
+export type EvalTarget = "cloud" | "local";
 
 export interface EvalCompetitorSpec {
   key: string;
@@ -603,6 +604,9 @@ export interface EvalRoundSummary {
 
 export interface EvalExperimentRecord {
   id: string;
+  /** Records created before routing belong to Cloud. A Local assignment survives every claim. */
+  executionTarget?: EvalTarget;
+  targetRunnerId?: string;
   envId: string;
   gameVariant: GameVariant;
   name: string;

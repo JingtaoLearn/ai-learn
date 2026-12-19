@@ -385,10 +385,11 @@ test("a lost provider stops new launches, settles a peer, and never submits an i
       }
       await started.promise;
       files.set(root, "draft");
-      options.onProviderOffline();
+      host.runner.sandbox.listModels = async () => ["a", "c"].map(id => ({ id, clis: ["pi"] }));
+      await host.runner.refreshModels();
       interrupted.resolve();
       assert.equal(options.signal.aborted, true);
-      return { exitCode: 1, proxy: { providerOffline: true, lastStatus: 503 }, cost: { source: "unavailable" } };
+      return { exitCode: 1, proxy: { lastStatus: 503 }, cost: { source: "unavailable" } };
     }
   });
   const paused = await host.runner.pollOnce();

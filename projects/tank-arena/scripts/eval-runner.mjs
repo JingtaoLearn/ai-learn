@@ -141,9 +141,14 @@ function transientTransportError(err) {
   return code ? TRANSIENT_NETWORK.has(code) : err instanceof TypeError && err.message === "fetch failed";
 }
 
-async function requestJson({ fetch, serverUrl, token, sleep }, urlPath, { method = "GET", body, keyed, replayable } = {}) {
+class LocalDisconnect extends Error {}
+
+async function requestJson({ fetch, serverUrl, token, sleep, claim, target }, urlPath, { method = "GET", body, keyed, replayable } = {}) {
   const headers = {};
-  if (token) headers.Authorization = `Bearer ${token}`;
+  if (token && urlPath.startsWith("/api/eval/runner/")) {
+    headers.Authorization = `Bearer ${token}`;
+    if (urlPath.startsWith("/api/eval/runner/strategies/")) headers["X-Eval-Claim"] = claim();
+  }
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (keyed) headers["Idempotency-Key"] = typeof keyed === "string" ? keyed : crypto.randomUUID();
 
@@ -151,13 +156,18 @@ async function requestJson({ fetch, serverUrl, token, sleep }, urlPath, { method
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
-      res = await fetch(`${serverUrl}${urlPath}`, { method, body, headers, signal: AbortSignal.timeout(15_000) });
+      res = await fetch(`${serverUrl}${urlPath}`, { method, body, headers, redirect: "error", signal: AbortSignal.timeout(15_000) });
       if (res.ok) return await res.json();
       const data = await res.json().catch(() => null); // Gateways can return HTML.
       throw new Error(data?.error || `HTTP ${res.status} on ${urlPath}`);
     } catch (err) {
       const transient = res && !res.ok ? TRANSIENT_HTTP.has(res.status) : transientTransportError(err);
-      if (!transient || attempt >= maxAttempts) throw err;
+      if (!transient || attempt >= maxAttempts) {
+        if (target === "local" && (transient || !res || res.ok || res.status >= 500)) {
+          throw new LocalDisconnect("Lost contact with the arena.", { cause: err });
+        }
+        throw err;
+      }
     }
     await sleep(600 * 2 ** (attempt - 1));
   }
@@ -282,9 +292,10 @@ function isTerminal(status) {
 
 class StateWriteError extends Error {}
 
-async function waitForTournament(apiJson, sleep, envId, tournamentId) {
+async function waitForTournament(apiJson, sleep, envId, tournamentId, signal) {
   while (true) {
     await sleep(3000);
+    if (signal.aborted) return { experiment: { status: "pausing" } };
     const { tournament } = await apiJson(`/api/env/${envId}/tournaments/${tournamentId}`);
     const { experiment } = await apiJson(`/api/env/${envId}/eval`);
     if (isTerminal(experiment.status) || experiment.status === "pausing" || experiment.status === "paused") {
@@ -339,6 +350,7 @@ async function executeExperiment(exp, runner) {
     }
   };
   runner.observeActive = observe;
+  if (runner.stopping || runner.disconnected) pause.abort();
 
   const postState = async () => {
     try {
@@ -349,6 +361,7 @@ async function executeExperiment(exp, runner) {
       });
       observe(res.experiment);
     } catch (err) {
+      if (err instanceof LocalDisconnect) throw err;
       throw new StateWriteError(`State update failed: ${err.message}`, { cause: err });
     }
   };
@@ -389,7 +402,7 @@ async function executeExperiment(exp, runner) {
       const known = charges.filter(n => Number.isFinite(n) && n >= 0);
       summary = { cost: { source: "unavailable", totalUsd: sumKnown(known), totalRequests: known.length } };
     }
-    if (summary?.exitCode === 0 && !summary.proxy?.providerOffline) task.fallbackPending = true;
+    if ((summary?.exitCode === 0 || summary?.timedOut) && !exp.unavailableModels?.includes(task.model)) task.fallbackPending = true;
     task.attempts = bill.attempt;
     task.costIncomplete = bill.priorIncomplete || !summary;
     settleAttempt(task, budget.startTask(bill.observedUsd), summary);
@@ -507,6 +520,7 @@ async function executeExperiment(exp, runner) {
           writeReadOnly(fs, path.join(workDir, "prev-strategy.js"), code);
           parentCode = code;
         } catch (err) {
+          if (err instanceof LocalDisconnect) throw err;
           delete task.retryPending;
           task.status = "failed";
           task.costUsd ??= 0;
@@ -516,7 +530,9 @@ async function executeExperiment(exp, runner) {
           return;
         }
       }
-      const logOutPath = path.join(workDir, "agent.log");
+      const logOutPath = runner.target === "local"
+        ? path.join(expRoot, "logs", `${round}-${task.competitorKey}.log`)
+        : path.join(workDir, "agent.log");
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
 
       const beforeList = await apiJson(listPath);
@@ -526,6 +542,8 @@ async function executeExperiment(exp, runner) {
       const beforeIds = new Set(
         beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
       );
+      // A confirmed receipt is stronger than a timestamp comparison across two machines.
+      if (retrying && task.strategyId) beforeIds.delete(task.strategyId);
       const expected = {
         envId: exp.envId,
         gameVariant: exp.gameVariant,
@@ -632,7 +650,6 @@ async function executeExperiment(exp, runner) {
                 fs.appendFileSync(`${summaryOut}.charges`, `${usd}\n`, { mode: 0o600, flush: true });
               }
             },
-            onProviderOffline: () => pauseProvider(task.model),
             signal: AbortSignal.any([pause.signal, signals.get(task.model).signal]),
             cli: task.cli,
             model: task.model,
@@ -670,6 +687,7 @@ async function executeExperiment(exp, runner) {
           logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
         }
         if (runResult && (runResult.stdout || runResult.stderr)) {
+          if (runner.target === "local") fs.mkdirSync(path.dirname(logOutPath), { recursive: true });
           const entry = `=== attempt=${attempt} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
           if (attempt === 1) fs.writeFileSync(logOutPath, entry, "utf8");
           else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
@@ -678,10 +696,11 @@ async function executeExperiment(exp, runner) {
         const sum = runResult ?? readBill(pendingBill.id);
         // Settle this attempt exactly once before any retry admission decision.
         settleAttempt(task, billing, sum);
-        if (runResult?.exitCode === 0 && !pause.signal.aborted && !sum?.proxy?.providerOffline) task.fallbackPending = true;
+        if ((runResult?.exitCode === 0 || runResult?.timedOut) && !pause.signal.aborted && !unavailable.has(task.model)) {
+          task.fallbackPending = true;
+        }
         task.durationSec = priorSec + Math.round((now() - t0) / 1000);
         last = { runResult, thrown };
-        if (sum?.proxy?.providerOffline) pauseProvider(task.model);
 
         // Report metering even if the user cancelled while the sandbox was running.
         await pushState();
@@ -696,7 +715,6 @@ async function executeExperiment(exp, runner) {
         if (!budget.exhausted()) await sleep(5000);
       }
 
-      delete task.fallbackPending;
       task.finishedAt = timestamp();
       const { runResult, thrown } = last;
       let receipt = found.receipt ?? null;
@@ -739,11 +757,13 @@ async function executeExperiment(exp, runner) {
               : "Agent exited without modifying parent strategy.js.";
           }
         } catch (subErr) {
+          if (subErr instanceof LocalDisconnect) throw subErr;
           task.error = `Fallback submit failed: ${subErr instanceof Error ? subErr.message : String(subErr)}`;
         }
       }
 
       if (terminal) return;
+      delete task.fallbackPending;
       if (receipt) {
         delete task.retryPending;
         task.strategyId = receipt.id;
@@ -770,7 +790,13 @@ async function executeExperiment(exp, runner) {
               buildDurationSec: task.durationSec
             }
           })
-        }).catch((err) => logger.error(`[eval-runner] Telemetry failed for ${receipt.id}:`, err.message));
+        }).catch((err) => {
+          if (err instanceof LocalDisconnect) {
+            task.status = "coding";
+            throw err;
+          }
+          logger.error(`[eval-runner] Telemetry failed for ${receipt.id}:`, err.message);
+        });
       } else {
         task.status = "failed";
         task.error ||= found.rejected?.length
@@ -783,11 +809,13 @@ async function executeExperiment(exp, runner) {
       if (terminal) logger.error(`[eval-runner] Error while stopping ${exp.id}:`, err);
       else failure = err;
       terminal = true;
+      if (err instanceof LocalDisconnect) pause.abort();
     });
 
     runner.observeModels = null;
     await writes.catch(err => { failure ??= err; });
     if (failure && exp.status === "running") {
+      if (failure instanceof LocalDisconnect) throw failure;
       roundObj.status = "failed";
       roundObj.finishedAt = timestamp();
       throw failure;
@@ -854,7 +882,7 @@ async function executeExperiment(exp, runner) {
         await pushState();
         if (terminal || pause.signal.aborted) break;
       }
-      const waited = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId);
+      const waited = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId, pause.signal);
       if (waited.experiment) {
         observe(waited.experiment);
         experimentEnded = true;
@@ -918,12 +946,41 @@ async function executeExperiment(exp, runner) {
   }
 }
 
+export const LOCAL_EXPERIMENT_ID = /^eval-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+function validateLocalClaim(exp, id, runnerId) {
+  if (exp.id !== id || exp.targetRunnerId !== runnerId || exp.runnerId !== runnerId ||
+      !LOCAL_EXPERIMENT_ID.test(id) || !/^[a-f0-9]{64}$/.test(exp.envId) || !Number.isInteger(exp.claimGeneration)) {
+    throw new Error("Claim does not match this Runner or its local approval.");
+  }
+  // Never use unchecked queue data as bind mount paths on the workstation.
+  const keys = new Set(exp.competitors.map(c => c.key));
+  if (keys.size !== exp.competitors.length || [...keys].some(key =>
+    typeof key !== "string" || !/^[a-zA-Z0-9._-]{1,200}$/.test(key) || key === "." || key === ".."
+  )) throw new Error("Invalid Local workspace key.");
+  for (const [i, round] of exp.rounds.entries()) {
+    if (round.round !== i + 1 || round.tasks.length !== exp.competitors.length || round.tasks.some((task, j) => {
+      const seat = exp.competitors[j];
+      return task.competitorKey !== seat.key || task.round !== round.round || task.cli !== seat.cli ||
+        task.model !== seat.model || /[*,]/.test(task.model);
+    })) throw new Error("Local workspace does not match the assigned competitors.");
+  }
+}
+
 export class Runner {
   constructor({
-    sandbox, runnerId, serverUrl, workspaceRoot, historyRoot = "", token = "",
+    sandbox, runnerId, serverUrl, workspaceRoot, historyRoot = "", token = "", target = "cloud",
     fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console
   }) {
     this.sandbox = sandbox;
+    this.target = target;
+    if (!["local", "cloud"].includes(target)) throw new Error("Invalid Runner target.");
+    if (target === "local") {
+      const server = new URL(serverUrl);
+      if (!token || !runnerId || server.protocol !== "https:" || server.origin !== serverUrl) {
+        throw new Error("A Local Runner requires an HTTPS origin, an ID and a dedicated credential.");
+      }
+    }
     this.runnerId = runnerId;
     this.serverUrl = serverUrl;
     this.workspaceRoot = workspaceRoot;
@@ -938,7 +995,9 @@ export class Runner {
     this.now = now;
     this.logger = logger;
     this.sleep = sleep;
-    this.apiJson = requestJson.bind(null, { fetch, serverUrl, token, sleep });
+    this.apiJson = requestJson.bind(null, {
+      fetch, serverUrl, token, sleep, target, claim: () => `${this.activeEvalId}:${this.claimGeneration}`
+    });
     this.activeEvalId = null;
     this.modelClis = {};
     this.clis = [];
@@ -994,7 +1053,7 @@ export class Runner {
         method: "POST",
         body: JSON.stringify({
           runnerId: this.runnerId,
-          hostname: os.hostname(),
+          hostname: this.target === "local" ? "Local" : os.hostname(),
           models: Object.keys(this.modelClis),
           modelClis: this.modelClis,
           catalogAt: this.catalogAt,
@@ -1009,7 +1068,16 @@ export class Runner {
       }
     } catch (err) {
       this.logger.error("[eval-runner] heartbeat error:", err.message);
+      if (this.target === "local" && this.activeEvalId) {
+        this.disconnected = true;
+        this.observeActive?.({ status: "pausing" });
+      }
     }
+  }
+
+  stop() {
+    this.stopping = true;
+    this.observeActive?.({ status: "pausing" });
   }
 
   async start() {
@@ -1018,6 +1086,7 @@ export class Runner {
       `[eval-runner:${this.runnerId}] Online -> ${this.serverUrl} (${Object.keys(this.modelClis).length} coding models, clis=[${this.clis.join(",")}], workspace=${this.workspaceRoot})`
     );
     await this.sendHeartbeat();
+    if (this.target === "local") return;
     try {
       const { recovered } = await this.apiJson("/api/eval/runner/recover", {
         method: "POST",
@@ -1029,32 +1098,55 @@ export class Runner {
     }
   }
 
-  async pollOnce() {
+  async pollOnce(experimentId, onClaim) {
+    if (this.stopping || (this.target === "local" && !experimentId)) return null;
+    if (this.activeEvalId) throw new Error("Runner is already executing an experiment.");
     const { experiment: exp } = await this.apiJson("/api/eval/runner/claim", {
       method: "POST",
       keyed: true,
-      body: JSON.stringify({ runnerId: this.runnerId })
+      body: JSON.stringify({ runnerId: this.runnerId, experimentId })
     });
     if (!exp || exp.status !== "running") return exp ?? null;
+    if ((exp.executionTarget ?? "cloud") !== this.target) {
+      throw new Error("Claim does not match this Runner or its local approval.");
+    }
+    if (this.target === "local") validateLocalClaim(exp, experimentId, this.runnerId);
 
     this.activeEvalId = exp.id;
     this.claimGeneration = exp.claimGeneration;
+    this.disconnected = false;
     await this.sendHeartbeat();
     this.logger.log(`[eval-runner:${this.runnerId}] Claimed experiment ${exp.id} (${exp.name})`);
     try {
+      onClaim?.(exp.id);
       await executeExperiment(exp, this);
       this.logger.log(`[eval-runner:${this.runnerId}] Finished experiment ${exp.id} status=${exp.status} cost=$${exp.totalCostUsd}`);
     } catch (err) {
-      this.logger.error(`[eval-runner:${this.runnerId}] Experiment ${exp.id} crashed:`, err);
       if (exp.status !== "running" || err instanceof StateWriteError) throw err;
-      exp.status = "failed";
-      exp.errorMessage = err instanceof Error ? err.message : String(err);
+      if (err instanceof LocalDisconnect || this.disconnected) {
+        // A lost POST response is ambiguous. Reconcile durable receipts before spending again.
+        this.logger.error(`[eval-runner:${this.runnerId}] Connection lost; parking ${exp.id}.`);
+        for (const round of exp.rounds) {
+          if (round.status === "coding" || round.status === "tournament") round.status = "paused";
+          for (const task of round.tasks) {
+            if (task.status !== "coding") continue;
+            task.status = "queued";
+            task.retryPending = true;
+          }
+        }
+        exp.status = "paused";
+      } else {
+        this.logger.error(`[eval-runner:${this.runnerId}] Experiment ${exp.id} crashed:`, err);
+        exp.status = "failed";
+        exp.errorMessage = err instanceof Error ? err.message : String(err);
+      }
+      // If the host is still unreachable, its lease expires and the server parks the last checkpoint.
       const { experiment } = await this.apiJson(`/api/eval/runner/${exp.id}/state`, {
         method: "POST",
         replayable: true,
         body: JSON.stringify({ experiment: exp })
       });
-      if (isTerminal(experiment?.status)) return experiment;
+      if (isTerminal(experiment?.status) || experiment?.status === "paused") return experiment;
     } finally {
       this.observeActive = null;
       this.observeModels = null;
