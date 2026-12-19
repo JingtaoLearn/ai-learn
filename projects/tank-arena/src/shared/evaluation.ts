@@ -1,6 +1,6 @@
 import type { EvalCli } from "./types.js";
 
-export const MAX_TOURNAMENT_STRATEGIES = 8;
+export const MAX_TOURNAMENT_STRATEGIES = 10;
 
 // The $100 limit is for fresh spend, not for covering an overrun already incurred.
 export function evalTopUp(threshold: number, spent: number, additional: number) {

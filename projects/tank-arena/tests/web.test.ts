@@ -189,7 +189,7 @@ it("reserves each strategy for one seat and blocks a duel with only one entrant"
 it("opens the bookmarked console directly and estimates the extra champion in rounds 2 and 3", () => {
   const console = page(`/console/${"b".repeat(64)}`);
   expect(console).toContain("Auto Eval Private Console");
-  expect(console).toContain("5/7 competitors");
+  expect(console).toContain("5/9 competitors");
   expect(console).toContain("R1: 100 matches");
   expect(console).toContain("R2+: 150 matches");
   expect(console).toMatch(/<button[^>]*disabled[^>]*>Waiting for Host Eval Runner/);

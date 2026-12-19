@@ -41,10 +41,12 @@ for (const id of modelSet) {
   const contextWindow = Number(lim.contextWindow) > 0 ? Number(lim.contextWindow) : 1000000;
   const maxTokens = Number(lim.maxTokens) > 0 ? Number(lim.maxTokens) : 65536;
   if (!byApi.has(api)) byApi.set(api, []);
+  const isReasoning = !id.endsWith("-chat");
   byApi.get(api).push({
     id,
     name: id,
-    reasoning: !id.endsWith("-chat"),
+    reasoning: isReasoning,
+    ...(isReasoning ? { thinkingLevelMap: { xhigh: "xhigh", max: "max" } } : {}),
     input: ["text"],
     contextWindow,
     maxTokens,

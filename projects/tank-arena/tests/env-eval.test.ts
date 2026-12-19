@@ -45,9 +45,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         }
       });
     expect((await create(2, 1, 0)).statusCode).toBe(400);
-    expect((await create(9, 1)).statusCode).toBe(400);
-    expect((await create(8, 2)).statusCode).toBe(400);
-    for (const [count, rounds] of [[8, 1], [7, 2]]) {
+    expect((await create(11, 1)).statusCode).toBe(400);
+    expect((await create(10, 2)).statusCode).toBe(400);
+    for (const [count, rounds] of [[10, 1], [9, 2]]) {
       const reply = await create(count, rounds);
       expect(reply.statusCode).toBe(201);
       const { experiment } = reply.json();
