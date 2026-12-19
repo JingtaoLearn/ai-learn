@@ -233,21 +233,7 @@ export const ReplayModal: React.FC<Props> = ({
 
         <div className="ux-modal-body">
           {activeSummary && (
-            <div className="ux-replay-meta-strip">
-              <div className="ux-replay-participants">
-                {activeSummary.participants.map((p) => (
-                  <div key={p.seat} className="ux-part-chip mono">
-                    <span className="ux-part-dot" style={{ background: p.color }} />
-                    <strong>{p.name}</strong>
-                    <span className="ux-part-model">{p.model}</span>
-                    <span>
-                      {p.avgTickMs.toFixed(1)}ms avg
-                      {(p.stalledTicks ?? 0) > 0 ? ` · ${p.stalledTicks}t stall` : ""}
-                      {p.faults > 0 ? ` · ${p.faults} fault` : ""}
-                    </span>
-                  </div>
-                ))}
-              </div>
+            <div className="ux-replay-traits-bar">
               <MatchTraitBadges match={activeSummary} />
             </div>
           )}

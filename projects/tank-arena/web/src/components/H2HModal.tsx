@@ -1,7 +1,7 @@
 import React, { useEffect } from "react";
 import type { GameVariant, MatchSummary, TournamentSummary } from "../../../src/shared/types";
 import { stripVersionSuffix } from "../format";
-import { computeH2HBreakdown, totalStalledTicks } from "../matchFilters";
+import { computeH2HBreakdown } from "../matchFilters";
 import { MatchTraitBadges } from "./MatchFilterBar";
 
 type StandingRow = TournamentSummary["standings"][number];
@@ -118,14 +118,14 @@ export const H2HModal: React.FC<Props> = ({
           </div>
 
           <div className="h2h-metrics-strip mono">
-            <div className="h2h-stat-pill">
-              <span className="h2h-stat-lbl">{row.name} as {seat0Label}</span>
+            <div className="h2h-stat-pill" title={`${row.name} playing as ${seat0Label}`}>
+              <span className="h2h-stat-lbl">As {seat0Label}</span>
               <strong>
                 {h2h.rowAsSeat0.wins}W-{h2h.rowAsSeat0.draws}D-{h2h.rowAsSeat0.losses}L
               </strong>
             </div>
-            <div className="h2h-stat-pill">
-              <span className="h2h-stat-lbl">{row.name} as {seat1Label}</span>
+            <div className="h2h-stat-pill" title={`${row.name} playing as ${seat1Label}`}>
+              <span className="h2h-stat-lbl">As {seat1Label}</span>
               <strong>
                 {h2h.rowAsSeat1.wins}W-{h2h.rowAsSeat1.draws}D-{h2h.rowAsSeat1.losses}L
               </strong>
@@ -156,7 +156,6 @@ export const H2HModal: React.FC<Props> = ({
                       const cleanWin = stripVersionSuffix(m.winnerName);
                       const rowWon = m.outcome === "win" && m.winnerStrategyId === row.strategyId;
                       const colWon = m.outcome === "win" && m.winnerStrategyId === col.strategyId;
-                      const stalls = totalStalledTicks(m);
                       const matchHref = gamePath(m.gameVariant || variant, `matches/${m.id}`);
                       return (
                         <div key={m.id} className="h2h-match-card">
@@ -170,17 +169,13 @@ export const H2HModal: React.FC<Props> = ({
                             </div>
                             <div className="match-meta-line mono">
                               <span>{m.totalTicks}t ({(m.totalTicks * 0.05).toFixed(1)}s)</span>
-                              {stalls > 0 && <span>· {stalls}t stall</span>}
-                              <span>
-                                ·{" "}
-                                {m.outcome === "win" ? (
-                                  <span className={`badge ${rowWon ? "badge-green" : colWon ? "badge-red" : "badge-neutral"}`}>
-                                    Won by {cleanWin}
-                                  </span>
-                                ) : (
-                                  <span className="badge badge-amber">Draw</span>
-                                )}
-                              </span>
+                              {m.outcome === "win" ? (
+                                <span className={`badge ${rowWon ? "badge-green" : colWon ? "badge-red" : "badge-neutral"}`}>
+                                  Won by {cleanWin}
+                                </span>
+                              ) : (
+                                <span className="badge badge-amber">Draw</span>
+                              )}
                             </div>
                             <MatchTraitBadges match={m} />
                           </div>

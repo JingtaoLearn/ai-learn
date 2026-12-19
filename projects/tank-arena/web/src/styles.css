@@ -2506,12 +2506,31 @@ tr:last-child td {
   font-size: 12.5px;
 }
 
+.ux-replay-traits-bar:empty {
+  display: none;
+}
+
+.ux-replay-traits-bar {
+  margin-bottom: 8px;
+}
+
+.ux-replay-panel .canvas-frame canvas,
+.ux-replay-panel canvas {
+  max-height: calc(92vh - 255px);
+  width: auto !important;
+  max-width: 100%;
+  margin: 0 auto;
+  display: block;
+}
+
 .h2h-side-tag {
   font-size: 10px;
   font-weight: 700;
   padding: 1px 5px;
   border-radius: 4px;
   text-transform: uppercase;
+  min-width: 68px;
+  text-align: center;
 }
 
 .h2h-side-red {
@@ -2575,6 +2594,17 @@ tr:last-child td {
     align-items: stretch;
     padding: 10px 12px;
     gap: 8px;
+  }
+
+  .ux-h2h-panel .ux-modal-header {
+    flex-direction: row;
+    align-items: flex-start;
+  }
+
+  .ux-replay-panel .canvas-frame canvas,
+  .ux-replay-panel canvas {
+    max-height: 56dvh;
+    width: 100% !important;
   }
 
   .ux-modal-actions {
