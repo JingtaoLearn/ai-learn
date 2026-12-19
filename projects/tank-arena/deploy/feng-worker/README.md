@@ -10,6 +10,10 @@ Stateless Node 22+ pull worker (Node 24 recommended) for offloading heavy Tank A
   - If `feng-learn` is powered off or goes offline mid-tournament, `ailearn` automatically runs or resumes the remaining unplayed matches locally without losing already-saved matches.
   - A heartbeat confirms presence, not progress. An expired progress deadline also triggers local fallback.
   - On shutdown the worker reports in-flight matches and returns the remaining games to the server.
+- **Sparring**: Each of the worker's `WORKER_SPARRING_SLOTS` (default 2; 0 disables) waits in a long-poll claim. A sparring request goes to an idle slot, otherwise it runs on `ailearn`, so overflow and an offline worker cost nothing.
+  - The worker runs the request within the caller's remaining 35 s budget and pings every 2 s. After 6 s without a ping, or on a worker error, `ailearn` reruns the request locally within the same budget.
+  - A caller that disconnects is passed to the worker on its next ping, which starts no further games.
+  - Upgrade the server before the worker. A worker on an older server logs that the server has no sparring relay and serves tournaments only.
 
 Leave `LOCAL_TOURNAMENT_CONCURRENCY` empty for automatic scheduling. Set it on the server to override the number of local slots; `WORKER_CONCURRENCY` is the corresponding worker setting.
 
