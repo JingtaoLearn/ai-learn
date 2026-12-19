@@ -412,6 +412,8 @@ export async function startLlmProxy({
     blockedAuthRequests: 0,
     blockedPathRequests: 0,
     blockedModelRequests: 0,
+    // What a CLI asked for when it was refused, so a harness's hidden calls can be diagnosed.
+    blocked: [],
     upstreamErrors: 0,
     usage: createEmptyUsage(),
     cost: {
@@ -428,6 +430,13 @@ export async function startLlmProxy({
     // Status of the most recently completed inference; the trace above is capped.
     lastStatus: null,
   };
+
+  const MAX_BLOCKED_ENTRIES = 20;
+  function recordBlocked(entry) {
+    if (metrics.blocked.length < MAX_BLOCKED_ENTRIES) {
+      metrics.blocked.push({ ...entry, path: String(entry.path).slice(0, 200) });
+    }
+  }
 
   let incompleteCost = false;
   let closing = false;
@@ -488,6 +497,8 @@ export async function startLlmProxy({
         latencyMs: Date.now() - startMs,
         usage: tapped?.usage ?? createEmptyUsage(),
         costBreakdown, costSource,
+        // Which event ended a stream that never reported usage, to tell a provider error from a lost bill.
+        terminalEvent: costSource === 'unavailable' ? tapped?.terminalEvent ?? null : undefined,
       });
       done.resolve();
       if (onInferenceCost) void notifyCost(costBreakdown?.totalUsd ?? null);
@@ -536,6 +547,7 @@ export async function startLlmProxy({
     usage,
     costBreakdown,
     costSource,
+    terminalEvent,
   }) {
     const modelKey = responseModel || requestedModel || 'unknown';
     modelsUsedSet.add(modelKey);
@@ -601,6 +613,7 @@ export async function startLlmProxy({
         },
         costUsd: costSource === 'unavailable' ? null : roundUsd(totalUsd),
         costSource: costSource || 'unavailable',
+        ...(terminalEvent !== undefined ? { terminalEvent } : {}),
       });
     }
   }
@@ -718,6 +731,7 @@ export async function startLlmProxy({
     const requestedModel = geminiInfo.model;
     if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
+      recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });
       sendJson(res, 403, {
         error: {
           type: 'permission_error',
@@ -896,6 +910,7 @@ export async function startLlmProxy({
 
     if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
+      recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });
       sendJson(res, 403, {
         error: {
           type: 'permission_error',
@@ -1111,6 +1126,7 @@ export async function startLlmProxy({
     // Reject path traversal attempts immediately
     if (pathname.includes('..') || decodeURIComponent(pathname).includes('..')) {
       metrics.blockedPathRequests += 1;
+      recordBlocked({ reason: 'path', method: req.method, path: pathname });
       sendJson(res, 403, { error: { type: 'permission_error', message: 'Path not allowed.' } });
       return;
     }
@@ -1119,6 +1135,7 @@ export async function startLlmProxy({
     const token = extractClientToken(req.headers, parsedUrl);
     if (!timingSafeEqualStr(token, sessionToken)) {
       metrics.blockedAuthRequests += 1;
+      recordBlocked({ reason: 'auth', method: req.method, path: pathname, tokenPresent: Boolean(token) });
       sendJson(res, 401, {
         error: { type: 'authentication_error', message: 'Invalid or missing sandbox session token.' },
       });
@@ -1144,6 +1161,7 @@ export async function startLlmProxy({
     }
 
     metrics.blockedPathRequests += 1;
+    recordBlocked({ reason: 'path', method: req.method, path: pathname });
     sendJson(res, 403, {
       error: {
         type: 'permission_error',

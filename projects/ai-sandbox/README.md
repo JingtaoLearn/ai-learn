@@ -1,6 +1,6 @@
 # AI Sandbox
 
-General-purpose Docker sandbox environment for running autonomous AI coding CLIs (**Claude Code**, **OpenAI Codex**, **GitHub Copilot**, **Pi**, and **Google Antigravity**) against a **LiteLLM** gateway with zero-key-in-container secret isolation, strict model allowlisting, and a single uniform interface.
+General-purpose Docker sandbox environment for running autonomous AI coding CLIs (**Claude Code**, **OpenAI Codex**, **GitHub Copilot**, **Pi**, **Google Antigravity**, and **xAI Grok Build**) against a **LiteLLM** gateway with zero-key-in-container secret isolation, strict model allowlisting, and a single uniform interface.
 
 Built to be general-purpose for any autonomous coding workflow, with first-class support for AI competition platforms such as [Tank Arena](../tank-arena/).
 
@@ -13,10 +13,12 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - `ai-sandbox-copilot` — `@github/copilot` (runs in `COPILOT_OFFLINE=true` BYOK mode — no GitHub login required)
   - `ai-sandbox-pi` — `@earendil-works/pi-coding-agent`
   - `ai-sandbox-antigravity` — Google Antigravity CLI (`agy` native Go binary, API-key mode via `GOOGLE_GEMINI_BASE_URL` + host Gemini-to-LiteLLM bridge)
-- **Uniform parameters across all 4 CLIs**: `--cli`, `--model`, `--allowed-models`, `--reasoning-effort`, `--allow-all`, `--read-only`, `--workspace`, `--state-dir`, `--prompt`, `--network`, `--timeout`, `--summary-out`, `--quiet`.
+  - `ai-sandbox-grok` — xAI Grok Build CLI (`grok` native binary, generated `~/.grok/config.toml` pointing at the host proxy)
+- **Uniform parameters across all CLIs**: `--cli`, `--model`, `--allowed-models`, `--reasoning-effort`, `--allow-all`, `--read-only`, `--workspace`, `--state-dir`, `--prompt`, `--network`, `--timeout`, `--summary-out`, `--quiet`.
 - **Full Streaming & Non-Streaming Telemetry**:
   - Automatically queries LiteLLM `/model/info` on proxy startup and taps SSE/JSON responses across `/v1/responses`, `/v1/chat/completions` (auto-injecting `stream_options.include_usage: true`), and `/v1/messages`.
   - Records exact `modelsUsed`, `effortsObserved` (requested & response-confirmed), `inputTokens`, `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheHitRate`, `outputTokens`, `reasoningTokens`, per-request trace, and exact USD cost (`cost.totalUsd`) in `summary.json`, `runSandbox()` return value, and the post-run stderr banner.
+  - A request that ended without billable usage carries `terminalEvent` (the last stream event) in the trace, and refused requests are listed in `proxy.blocked` with their reason, path and requested model (never a credential).
 - **Zero-key-in-container secret security**:
   - Real `LITELLM_API_KEY` / `S_LITELLM_API_KEY` stays strictly in the host launcher process and **never enters the container** (absent from container `env`, mounted files, and `docker inspect`).
   - Each run starts an ephemeral host-side credential-injecting reverse proxy authenticated with a 256-bit per-session random token (`sbx_<hex>`).
@@ -89,7 +91,7 @@ node ./bin/ai-sandbox.mjs run \
   -p "Read https://tank.ai.jingtao.fun/llms.txt and build a strategy."
 ```
 
-Switch `--cli` to `codex`, `copilot`, or `pi` with the **exact same flags**. Omit `-p` for an interactive TTY session.
+Switch `--cli` to `codex`, `copilot`, `pi`, `antigravity` or `grok` with the **exact same flags**. Omit `-p` for an interactive TTY session.
 
 ### 4. Network & State Modes
 
@@ -99,11 +101,11 @@ Switch `--cli` to `codex`, `copilot`, or `pi` with the **exact same flags**. Omi
 
 ## Permission Mapping Across CLIs
 
-| Flag | Claude Code | Codex CLI | GitHub Copilot CLI | Pi CLI |
-|---|---|---|---|---|
-| Default (`--allow-all=false`) | `--permission-mode default` | `--sandbox workspace-write` | Workspace-scoped | `--tools read,edit,write,grep,find,ls` (no `bash`) |
-| `--allow-all` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--allow-all` | `--tools read,bash,edit,write,grep,find,ls` |
-| `--read-only` (`:ro` mount) | `--permission-mode plan --allowedTools Read,Glob,Grep` | `--sandbox read-only` | `--deny-tool write --deny-tool shell` | `--tools read,grep,find,ls` |
+| Flag | Claude Code | Codex CLI | GitHub Copilot CLI | Pi CLI | Grok Build CLI |
+|---|---|---|---|---|---|
+| Default (`--allow-all=false`) | `--permission-mode default` | `--sandbox workspace-write` | Workspace-scoped | `--tools read,edit,write,grep,find,ls` (no `bash`) | `--permission-mode acceptEdits` |
+| `--allow-all` | `--dangerously-skip-permissions` | `--dangerously-bypass-approvals-and-sandbox` | `--allow-all` | `--tools read,bash,edit,write,grep,find,ls` | `--always-approve` |
+| `--read-only` (`:ro` mount) | `--permission-mode plan --allowedTools Read,Glob,Grep` | `--sandbox read-only` | `--deny-tool write --deny-tool shell` | `--tools read,grep,find,ls` | `--permission-mode plan` |
 
 ## Programmatic Usage (e.g., Tank Arena Orchestrator)
 
@@ -111,7 +113,7 @@ Switch `--cli` to `codex`, `copilot`, or `pi` with the **exact same flags**. Omi
 import { runSandbox } from '../ai-sandbox/src/index.mjs';
 
 const result = await runSandbox({
-  cli: 'codex', // 'claude' | 'codex' | 'copilot' | 'pi'
+  cli: 'codex', // 'claude' | 'codex' | 'copilot' | 'pi' | 'antigravity' | 'grok'
   model: 'gpt-6.1-sol',
   allowedModels: ['gpt-6.1-sol'],
   allowAll: true,
@@ -130,6 +132,7 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Codex CLI** speaks OpenAI `/v1/responses` (`web_search = "disabled"` is set in generated `config.toml` so non-OpenAI LiteLLM models also work cleanly).
 - **Copilot CLI** and **Pi CLI** auto-select `responses` vs `completions` (`*-chat` models default to `completions`; override with `--wire-api completions|responses`).
 - **Pi CLI** gets each model's `contextWindow` / `maxTokens` from LiteLLM `/model/info` (`max_input_tokens` / `max_output_tokens`). A limit LiteLLM does not advertise falls back to 1,000,000 / 65,536 (output capped at the context), is logged to stderr, and is listed in `summary.modelLimits[<model>].fallback`.
+- **Grok Build CLI (`grok`)** speaks OpenAI `/v1/responses` (or `/v1/chat/completions` for `*-chat` models), with the model's context window and output limit from LiteLLM. It may send auxiliary calls at a lower effort or for other models; refused ones are listed in `summary.proxy.blocked`.
 - **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry).
 
 ## Testing

@@ -291,6 +291,14 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     assert.ok(metrics.blockedModelRequests >= 1);
     assert.ok(metrics.blockedPathRequests >= 1);
     assert.ok(metrics.blockedAuthRequests >= 2);
+    // The refused model and path are kept for diagnosis; no credential is.
+    assert.ok(metrics.blocked.some((b) => b.reason === 'model' && b.model === 'forbidden-expensive-model'));
+    assert.ok(metrics.blocked.some((b) => b.reason === 'auth' && b.tokenPresent === true));
+    assert.ok(metrics.blocked.some((b) => b.reason === 'path' && b.path === '/key/generate'));
+    const blockedJson = JSON.stringify(metrics.blocked);
+    assert.ok(!blockedJson.includes(FAKE_UPSTREAM_KEY));
+    assert.ok(!blockedJson.includes(proxy.sessionToken));
+    assert.ok(!blockedJson.includes('wrong-token'));
   });
 
   it('auto-injects stream_options.include_usage on streaming chat/completions and computes streaming SSE cost from /model/info', async () => {
