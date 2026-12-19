@@ -569,6 +569,10 @@ export interface EvalCompetitorRoundState {
   totalRequests?: number;
   /** The task was coding at interruption, possibly before its start time was published. */
   costPending?: boolean;
+  /** Host receipt for an attempt in progress. Observed charges are already in the experiment subtotal. */
+  pendingBill?: { id: string; attempt: number; observedUsd: number; priorIncomplete: boolean };
+  /** The CLI finished successfully before registration; reconcile or validate its draft without relaunching. */
+  fallbackPending?: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens?: number | null;
@@ -590,6 +594,7 @@ export interface EvalRoundSummary {
   status: "pending" | "coding" | "paused" | "awaiting_budget" | "awaiting_provider" | "tournament" | "completed" | "failed" | "cancelled";
   tournamentId: string | null;
   tournamentKey?: string;
+  tournamentRetried?: boolean;
   tournamentName: string | null;
   startedAt: string | null;
   finishedAt: string | null;

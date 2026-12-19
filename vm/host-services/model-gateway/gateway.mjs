@@ -170,13 +170,16 @@ function inferenceBody(body) {
   return result;
 }
 
+function forwardCosts(res, response) {
+  for (const name of ['x-litellm-response-cost', 'x-litellm-response-cost-input', 'x-litellm-response-cost-output']) {
+    const value = response.headers[name];
+    if (value?.trim() && Number.isFinite(Number(value)) && Number(value) >= 0) res.setHeader(name, value);
+  }
+}
+
 async function relay(res, response, path, body, translate, extra) {
   const type = response.headers['content-type']?.split(';')[0].trim().toLowerCase();
   if (extra) res.setHeader('x-model-status', 'guarded');
-  for (const name of ['x-litellm-response-cost', 'x-litellm-response-cost-input', 'x-litellm-response-cost-output']) {
-    const value = response.headers[name];
-    if (value && Number.isFinite(Number(value)) && Number(value) >= 0) res.setHeader(name, value);
-  }
   if (type === 'application/json') {
     const result = await readJson(response);
     return send(res, 200, translate ? fromMessage(result, path, body.model) : result);
@@ -247,8 +250,10 @@ export function createGateway(env) {
       const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(600_000)]);
       response = await open(target.source, translate ? '/v1/messages' : path, signal, body, forwardHeaders(req, secondary));
       const status = response.statusCode;
+      forwardCosts(res, response);
       if (status !== 200) {
-        if (status === 404 && !(await target.models(true))?.has(model)) {
+        if (status === 408 || status >= 500) res.setHeader('x-inference-uncertain', '1');
+        if ((status === 404 || (!secondary && status >= 500)) && !(await target.models(true))?.has(model)) {
           return reject(res, 503, 'provider_offline');
         }
         if (secondary && [401, 403, 502, 503, 504].includes(status)) return reject(res, 503, 'provider_offline');
@@ -258,7 +263,8 @@ export function createGateway(env) {
     } catch {
       if (!res.destroyed) {
         if (!res.headersSent) res.setHeader('x-inference-uncertain', '1');
-        reject(res, secondary ? 503 : 502, secondary ? 'provider_offline' : 'upstream_error');
+        const offline = secondary || (!res.headersSent && !(await target.models(true))?.has(model));
+        reject(res, offline ? 503 : 502, offline ? 'provider_offline' : 'upstream_error');
       }
     } finally {
       response?.destroy();
@@ -272,7 +278,8 @@ export function createGateway(env) {
     if (!authorized(req, auth)) return reject(res, 401, 'unauthorized');
     if (req.method === 'GET' && req.url === '/v1/models') {
       const lists = await Promise.all(catalogs.map(c => c.models(true)));
-      if (lists.every(list => !list)) return reject(res, 503, 'provider_offline');
+      // An optional-only list would falsely revoke every primary model on the next poll.
+      if (!lists[0]) return reject(res, 503, 'catalog_unavailable');
       const data = lists.flatMap(list => Array.from(list ?? [], id => ({ id, object: 'model' })));
       return send(res, 200, { object: 'list', data });
     }

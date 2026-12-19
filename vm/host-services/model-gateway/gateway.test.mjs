@@ -43,7 +43,7 @@ async function fixture(t, handle, extraModel = 'secondary') {
     calls.push({ secondary, path, body });
     res.setHeader('content-type', 'application/json');
     res.setHeader('set-cookie', 'not-for-clients');
-    if (secondary && !state.online) {
+    if ((secondary && !state.online) || (!secondary && state.primaryOffline)) {
       res.writeHead(503);
       return res.end(JSON.stringify({ error: credential }));
     }
@@ -219,6 +219,11 @@ test('streams Responses tool calls with terminal usage through the sandbox', asy
   assert.match(sse, /response.function_call_arguments.delta/);
   assert.match(sse, /response.completed/);
   assert.match(sse, /"call_id":"call1"/);
+  const events = sse.split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+  const deltas = events.filter(event => event.type === 'response.function_call_arguments.delta');
+  assert.equal(deltas.map(e => e.delta).join(''), '{"x":1}');
+  assert.equal(events.find(e => e.type === 'response.function_call_arguments.done').arguments, '{"x":1}');
+  assert.equal(events.find(e => e.type === 'response.completed').response.output[0].arguments, '{"x":1}');
   const metrics = proxy.getMetrics();
   assert.equal(metrics.providerOffline, false);
   assert.equal(metrics.usage.inputTokens, 7);
@@ -294,12 +299,58 @@ test('a disconnect after dispatch is an outage with unknown cost, not a free ret
   assert.equal(proxy.getMetrics().cost.source, 'unavailable');
 });
 
-test('a failed catalog probe interrupts a live secondary stream but not the primary', async t => {
+test('a primary discovery failure is inconclusive, but a failed inference confirms loss of the cached route', async t => {
+  const { request, state } = await fixture(t, ({ res }) => {
+    state.primaryOffline = true;
+    res.destroy();
+  });
+
+  assert.equal((await request('/v1/models')).status, 200);
+  state.primaryOffline = true;
+  assert.equal((await request('/v1/models')).status, 503);
+  state.primaryOffline = false;
+  assert.equal((await request('/v1/models')).status, 200);
+  const lost = await request('/v1/responses', { model: 'ordinary', input: 'fixture' });
+  assert.equal(lost.status, 503);
+  assert.equal(lost.headers.get('x-model-status'), 'provider_offline');
+  assert.equal(lost.headers.get('x-inference-uncertain'), '1');
+  assert.equal((await request('/v1/models')).status, 503);
+});
+
+test('a dispatched timeout keeps a confirmed bill, otherwise marks the amount unknown', async t => {
+  const { url, env } = await fixture(t, ({ res, body }) => {
+    if (body.max_tokens === 10) res.setHeader('x-litellm-response-cost', '0.15');
+    res.writeHead(504);
+    res.end('{}');
+  });
+  for (const max_tokens of [10, 20]) {
+    const proxy = await startLlmProxy({
+      litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary'],
+    });
+    t.after(() => proxy.close());
+    const result = await fetch(`${proxy.listenUrl}/v1/messages`, {
+      method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+      body: JSON.stringify({ model: 'secondary', max_tokens }),
+    });
+    assert.equal((await result.json()).error.code, 'provider_offline');
+    const { cost } = proxy.getMetrics();
+    if (max_tokens === 10) assert.equal(cost.totalUsd, 0.15);
+    else assert.equal(cost.source, 'unavailable');
+  }
+});
+
+test('a failed catalog probe interrupts a live secondary stream but not the primary', { timeout: 5000 }, async t => {
+  let primary;
   const { request, state } = await fixture(t, ({ res, secondary }) => {
-    if (!secondary) return res.end(JSON.stringify({ model: 'ordinary' }));
     res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (!secondary) {
+      primary = res;
+      res.write('data: {"type":"response.created"}\n\n');
+      return;
+    }
     res.write('data: {"type":"message_start","message":{"id":"fixture"}}\n\n');
   });
+  const ordinary = await request('/v1/responses', { model: 'ordinary', input: 'hello', stream: true });
   const live = await request('/v1/responses', { model: 'secondary', input: 'hello', stream: true });
   const reader = live.body.getReader();
   const first = await reader.read();
@@ -307,6 +358,6 @@ test('a failed catalog probe interrupts a live secondary stream but not the prim
   state.online = false;
   await request('/v1/models');
   await assert.rejects(async () => { while (!(await reader.read()).done) { /* drain buffered events */ } });
-  const result = await request('/v1/responses', { model: 'ordinary', input: 'hello' });
-  assert.deepEqual(await result.json(), { model: 'ordinary' });
+  primary.end('data: {"type":"response.completed"}\n\n');
+  assert.match(await ordinary.text(), /response.completed/);
 });

@@ -46,6 +46,22 @@ function sumKnown(costs) {
   return Number(costs.reduce((a, b) => a + b, 0).toFixed(8));
 }
 
+function settleAttempt(task, billing, summary) {
+  const settled = billing.finish(summary);
+  task.costUsd = sumKnown([task.costUsd ?? 0, settled.usd]);
+  if (settled.incomplete) task.costIncomplete = true;
+  for (const k of ["unmeteredRequests", "totalRequests"]) {
+    if (settled[k]) task[k] = (task[k] ?? 0) + settled[k];
+  }
+  const usage = mergeUsage(task.attempts > 1 ? { usage: task, effortsObserved: task.effortsObserved } : null, summary);
+  if (usage) {
+    for (const k of USAGE_FIELDS) task[k] = usage.usage?.[k] ?? null;
+    task.cacheHitRate = usage.usage?.cacheHitRate ?? null;
+    task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
+  }
+  delete task.pendingBill;
+}
+
 // Registry fields the assigned task fixes; anything else is not this task's submission.
 function receiptMismatch(record, expected) {
   for (const [field, want] of Object.entries(expected)) {
@@ -300,6 +316,13 @@ async function executeExperiment(exp, runner) {
   const budget = createExperimentBudget(exp);
   let interruptedDuringRun = false;
   const observe = (experiment) => {
+    if (experiment?.claimLost) {
+      terminal = true;
+      exp.status = "failed";
+      exp.errorMessage = experiment.errorMessage;
+      pause.abort();
+      return;
+    }
     if (experiment?.status === "pausing" || experiment?.status === "paused") pause.abort();
     if (isTerminal(experiment?.status)) {
       if (experiment.status === "failed" && exp.rounds.some(r => r.tasks.some(t => t.status === "coding"))) {
@@ -340,6 +363,42 @@ async function executeExperiment(exp, runner) {
   const envApi = `/api/env/${exp.envId}`;
   const expRoot = path.join(workspaceRoot, exp.id);
   fs.mkdirSync(expRoot, { recursive: true });
+  // The only directory mounted into a sandbox is its workDir. Receipts must stay outside it.
+  const bills = path.join(workspaceRoot, ".metering");
+  fs.mkdirSync(bills, { recursive: true, mode: 0o700 });
+  const receiptPath = id => path.join(bills, `${id}.json`);
+  const readBill = id => {
+    if (!/^[0-9a-f-]{36}$/.test(id) || !fs.existsSync(receiptPath(id))) return null;
+    try {
+      return JSON.parse(fs.readFileSync(receiptPath(id), "utf8"));
+    } catch (err) {
+      logger.error("[eval-runner] Incomplete host billing receipt:", err.message);
+      return null;
+    }
+  };
+  // Settle every interrupted attempt before running the budget gate, even for already accepted strategies.
+  const tasks = exp.rounds.flatMap(round => round.tasks);
+  const pending = tasks.filter(task => task.retryPending && task.pendingBill);
+  for (const task of pending) {
+    const bill = task.pendingBill;
+    let summary = readBill(bill.id);
+    const journal = `${receiptPath(bill.id)}.charges`;
+    if (!summary && /^[0-9a-f-]{36}$/.test(bill.id) && fs.existsSync(journal)) {
+      // Discard a partial final line after a crash. The subtotal may already include a peer snapshot.
+      const charges = fs.readFileSync(journal, "utf8").split("\n").slice(0, -1).map(Number);
+      const known = charges.filter(n => Number.isFinite(n) && n >= 0);
+      summary = { cost: { source: "unavailable", totalUsd: sumKnown(known), totalRequests: known.length } };
+    }
+    if (summary?.exitCode === 0 && !summary.proxy?.providerOffline) task.fallbackPending = true;
+    task.attempts = bill.attempt;
+    task.costIncomplete = bill.priorIncomplete || !summary;
+    settleAttempt(task, budget.startTask(bill.observedUsd), summary);
+    if (summary) delete task.costPending;
+  }
+  if (pending.length) {
+    exp.costIncomplete = tasks.some(task => task.costIncomplete || task.costPending);
+    await pushState();
+  }
 
   // The server pins guides at creation; experiments created before pinning fall back to the active guide.
   let guides = exp.promptVersions;
@@ -492,7 +551,8 @@ async function executeExperiment(exp, runner) {
         return { rejected };
       };
       let found = retrying ? await reconcile() : {};
-      if (terminal || (!found.receipt && (pause.signal.aborted || unavailable.size || budget.exhausted()))) return;
+      if (terminal || (!found.receipt && (pause.signal.aborted || unavailable.size ||
+          (!task.fallbackPending && budget.exhausted())))) return;
 
       const promptText = buildHeadlessPrompt({
         serverUrl,
@@ -511,31 +571,16 @@ async function executeExperiment(exp, runner) {
       const retryPrompt = `Your previous attempt was interrupted before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
 
       task.status = "coding";
-      await pushState();
-      if (terminal) {
-        task.costUsd ??= 0;
-        return;
-      }
-
-      const costs = retrying ? [task.costUsd ?? 0] : [];
-      let usage = retrying
-        ? {
-            usage: {
-              ...Object.fromEntries(USAGE_FIELDS.map((k) => [k, task[k] ?? 0])),
-              cacheHitRate: task.cacheHitRate ?? null
-            },
-            effortsObserved: task.effortsObserved
-          }
-        : null;
       const priorSec = retrying ? task.durationSec ?? 0 : 0;
       let t0 = null;
       let last = { runResult: null, thrown: null };
-      while (!found.receipt) {
+      while (!found.receipt && !task.fallbackPending) {
         if (terminal) {
           if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
           return;
         }
         const requeue = async () => {
+          delete task.pendingBill;
           task.status = "queued";
           if (task.attempts) {
             task.retryPending = true;
@@ -551,13 +596,22 @@ async function executeExperiment(exp, runner) {
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
         if (pause.signal.aborted || unavailable.size || budget.exhausted()) return requeue();
         const attempt = (task.attempts ?? 0) + 1;
+        const pendingBill = task.pendingBill = {
+          id: crypto.randomUUID(), attempt, observedUsd: 0, priorIncomplete: Boolean(task.costIncomplete)
+        };
+        await pushState();
+        if (terminal) {
+          task.costUsd ??= 0;
+          return;
+        }
+        if (pause.signal.aborted || unavailable.size || budget.exhausted()) return requeue();
         task.attempts = attempt;
         if (task.retryPending) task.summary = "";
         delete task.retryPending;
         task.startedAt ??= timestamp();
         t0 ??= now();
         const billing = budget.startTask();
-        const summaryOut = path.join(workDir, `sandbox-summary-${attempt}.json`);
+        const summaryOut = receiptPath(pendingBill.id);
         let runResult = null;
         let thrown = null;
         try {
@@ -571,7 +625,13 @@ async function executeExperiment(exp, runner) {
               if (cpus !== (exp.sandboxCpus ?? 2)) void applyCpuLimit();
               return () => cpuControls.delete(update);
             },
-            onInferenceCost: billing.onInferenceCost,
+            onInferenceCost(usd) {
+              billing.onInferenceCost(usd);
+              if (Number.isFinite(usd) && usd >= 0) {
+                pendingBill.observedUsd += usd;
+                fs.appendFileSync(`${summaryOut}.charges`, `${usd}\n`, { mode: 0o600, flush: true });
+              }
+            },
             onProviderOffline: () => pauseProvider(task.model),
             signal: AbortSignal.any([pause.signal, signals.get(task.model).signal]),
             cli: task.cli,
@@ -599,8 +659,7 @@ async function executeExperiment(exp, runner) {
           }
           if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
             // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
-            costs.push(billing.finish(null).usd);
-            task.costUsd = sumKnown(costs);
+            settleAttempt(task, billing, null);
             if (attempt === 1) delete task.startedAt;
             if (attempt > 1) task.attempts = attempt - 1;
             else delete task.attempts;
@@ -616,31 +675,10 @@ async function executeExperiment(exp, runner) {
           else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
         }
 
-        let sum = runResult;
-        if (!sum && fs.existsSync(summaryOut)) {
-          try {
-            sum = JSON.parse(fs.readFileSync(summaryOut, "utf8"));
-          } catch (err) {
-            logger.error(`[eval-runner] Cannot read summary for ${task.strategyName}:`, err.message);
-          }
-        }
+        const sum = runResult ?? readBill(pendingBill.id);
         // Settle this attempt exactly once before any retry admission decision.
-        const settled = billing.finish(sum);
-        costs.push(settled.usd);
-        if (settled.incomplete) task.costIncomplete = true;
-        if (settled.unmeteredRequests > 0) {
-          task.unmeteredRequests = (task.unmeteredRequests ?? 0) + settled.unmeteredRequests;
-        }
-        if (settled.totalRequests > 0) {
-          task.totalRequests = (task.totalRequests ?? 0) + settled.totalRequests;
-        }
-        task.costUsd = sumKnown(costs);
-        usage = mergeUsage(usage, sum);
-        if (usage) {
-          for (const k of USAGE_FIELDS) task[k] = usage.usage?.[k] ?? null;
-          task.cacheHitRate = usage.usage?.cacheHitRate ?? null;
-          task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
-        }
+        settleAttempt(task, billing, sum);
+        if (runResult?.exitCode === 0 && !pause.signal.aborted && !sum?.proxy?.providerOffline) task.fallbackPending = true;
         task.durationSec = priorSec + Math.round((now() - t0) / 1000);
         last = { runResult, thrown };
         if (sum?.proxy?.providerOffline) pauseProvider(task.model);
@@ -658,6 +696,7 @@ async function executeExperiment(exp, runner) {
         if (!budget.exhausted()) await sleep(5000);
       }
 
+      delete task.fallbackPending;
       task.finishedAt = timestamp();
       const { runResult, thrown } = last;
       let receipt = found.receipt ?? null;
@@ -791,7 +830,7 @@ async function executeExperiment(exp, runner) {
     // server restart) reruns once: tournaments cost CPU, not AI spend.
     let finishedTour = null;
     let experimentEnded = false;
-    for (let tourAttempt = 1; tourAttempt <= 2; tourAttempt++) {
+    while (true) {
       if (!roundObj.tournamentId) {
         // The claim-scoped route admits only this experiment's submissions, so agents cannot use it.
         const tourRes = await apiJson(`/api/eval/runner/${exp.id}/tournaments`, {
@@ -822,11 +861,12 @@ async function executeExperiment(exp, runner) {
         break;
       }
       finishedTour = waited.tournament;
-      if (finishedTour.status === "completed" || tourAttempt === 2) break;
+      if (finishedTour.status === "completed" || roundObj.tournamentRetried) break;
       logger.error(
         `[eval-runner] Round ${round} tournament ${finishedTour.id} failed (${finishedTour.errorMessage || "unknown"}); rerunning it once.`
       );
       roundObj.tournamentId = null;
+      roundObj.tournamentRetried = true;
       roundObj.tournamentKey = crypto.randomUUID();
       await pushState();
       if (terminal || pause.signal.aborted) break;

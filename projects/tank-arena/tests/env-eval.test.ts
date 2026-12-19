@@ -265,6 +265,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const launches: string[] = [];
     const ready = Promise.withResolvers<void>();
     const drained = Promise.withResolvers<void>();
+    const updating = Promise.withResolvers<void>();
+    const cpuFailure = Promise.withResolvers<void>();
     let resumed = false;
     const makeRunner = () => new Runner({
       workspaceRoot: root, runnerId: "fixture", serverUrl: "http://localhost", token: workerSecret,
@@ -287,7 +289,13 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
           if (!resumed && model !== "A") {
             writeFileSync(file, `// incomplete\n${code}`);
             signals.push(signal);
-            const remove = onCpuControl?.(async value => { updates.push([model, value]); });
+            const remove = onCpuControl?.(async value => {
+              if (value === 0.75 && model === "C") {
+                updating.resolve();
+                return cpuFailure.promise;
+              }
+              updates.push([model, value]);
+            });
             if (signals.length === 2) ready.resolve();
             await drained.promise;
             remove?.();
@@ -312,11 +320,18 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const view = () => arena.inject(`/api/env/${experiment.envId}/eval`).then(r => r.json());
       const run = runner.pollOnce();
       await Promise.race([ready.promise, run]);
-      const change = (sandboxCpus: number) => arena.inject({
-        method: "POST", url: `${path}/cpu`, payload: { sandboxCpus, expectedRevision: 0 }
+      const change = (sandboxCpus: number, expectedRevision = 0) => arena.inject({
+        method: "POST", url: `${path}/cpu`, payload: { sandboxCpus, expectedRevision }
       });
       const invalid = await change(0);
-      const desired = await change(0.5);
+      await change(0.75);
+      const updatingBeat = runner.sendHeartbeat();
+      await updating.promise;
+      const whileUpdating = await view();
+      cpuFailure.reject(new Error("Docker unavailable"));
+      await updatingBeat;
+      const failedUpdate = await view();
+      const desired = await change(0.5, 1);
       const stale = await change(1.5);
       await runner.sendHeartbeat();
       const live = await view();
@@ -328,7 +343,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(invalid.statusCode).toBe(400);
       expect(stale.statusCode).toBe(409);
       expect(desired.json().experiment.cpuStatus).toBe("pending");
-      expect(updates.sort()).toEqual([["B", 0.5], ["C", 0.5]]);
+      expect(whileUpdating.experiment.cpuStatus).toBe("pending");
+      expect(failedUpdate.experiment.cpuStatus).toBe("failed");
+      expect(updates.sort()).toEqual([["B", 0.5], ["B", 0.75], ["C", 0.5]]);
       expect(live.experiment).toMatchObject({ status: "running", sandboxCpus: 0.5, cpuStatus: "applied" });
       expect(requested?.status).toBe("pausing");
       expect(stopping).toEqual([true, true]);
@@ -711,6 +728,25 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(view.rounds[0].tasks[0]).toMatchObject({ status: "queued", retryPending: true, costIncomplete: true });
       const ended = await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
       expect(ended.json().experiment.status).toBe("cancelled");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a replacement claim starts with the pending CPU target already in effect", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const post = (url: string, payload: object) => arena.inject({ method: "POST", url, headers: worker, payload });
+    await post(`${portal}/experiments`, { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) });
+    const claim = async () => (await post("/api/eval/runner/claim", { runnerId: "same" })).json().experiment;
+    const first = await claim();
+    const edit = await post(`${portal}/env/${first.envId}/cpu`, { sandboxCpus: 0.5, expectedRevision: 0 });
+    expect(edit.json().experiment.cpuStatus).toBe("pending");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 120_000);
+      await post("/api/eval/runner/recover", {});
+      expect(await claim()).toMatchObject({ id: first.id, cpuRevision: 1, sandboxCpus: 0.5, cpuStatus: "applied" });
     } finally {
       vi.useRealTimers();
     }

@@ -32,6 +32,7 @@ test('a live CPU adjustment keeps the job running and pause waits for the named 
   assert.equal(finished, false);
   pause.abort();
   await stopped.promise;
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal(finished, false);
   child.emit('close', 143);
   assert.equal((await run).timedOut, false);

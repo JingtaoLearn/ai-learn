@@ -1373,7 +1373,7 @@ export class ArenaDatabase {
     if (result) return { id, ...result };
     const exp = this.getEvalExperiment(id);
     if (!exp || exp.runnerId !== runnerId || (exp.claimGeneration ?? 0) !== generation) {
-      return { id, status: "failed", errorMessage: "Inactive claim." };
+      return { id, status: "failed", claimLost: true, errorMessage: "Inactive claim." };
     }
     return { id, status: exp.status, errorMessage: exp.errorMessage };
   }
@@ -1451,7 +1451,7 @@ export class ArenaDatabase {
     const now = new Date().toISOString();
     const row = this.db.prepare(`
       UPDATE eval_experiments SET status = 'running', claim_key = ?, updated_at = ?,
-        state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?,
+        state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?, '$.cpuStatus', 'applied',
           '$.claimGeneration', coalesce(json_extract(state_json, '$.claimGeneration'), -1) + 1)
       WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1)
       RETURNING state_json
