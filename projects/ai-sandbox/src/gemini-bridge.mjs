@@ -70,6 +70,43 @@ function extractTextParts(parts) {
     .join('\n');
 }
 
+function extractThoughtText(parts) {
+  if (!Array.isArray(parts)) return '';
+  return parts
+    .filter((p) => p && p.thought === true && typeof p.text === 'string' && p.text.length > 0)
+    .map((p) => p.text)
+    .join('\n');
+}
+
+function extractThoughtSignature(parts) {
+  if (!Array.isArray(parts)) return '';
+  for (const p of parts) {
+    if (!p || typeof p !== 'object') continue;
+    const sig = p.thoughtSignature ?? p.thought_signature;
+    if (typeof sig === 'string' && sig.length > 0) return sig;
+  }
+  return '';
+}
+
+function extractOpenAIReasoning(obj) {
+  if (!obj || typeof obj !== 'object') return { text: '', opaque: '' };
+  const psf =
+    obj.provider_specific_fields && typeof obj.provider_specific_fields === 'object'
+      ? obj.provider_specific_fields
+      : null;
+  const text =
+    (typeof obj.reasoning_text === 'string' && obj.reasoning_text) ||
+    (typeof obj.reasoning_content === 'string' && obj.reasoning_content) ||
+    (typeof psf?.reasoning_text === 'string' && psf.reasoning_text) ||
+    (typeof psf?.reasoning_content === 'string' && psf.reasoning_content) ||
+    '';
+  const opaque =
+    (typeof obj.reasoning_opaque === 'string' && obj.reasoning_opaque) ||
+    (typeof psf?.reasoning_opaque === 'string' && psf.reasoning_opaque) ||
+    '';
+  return { text, opaque };
+}
+
 /**
  * Convert a Gemini native generateContent / streamGenerateContent JSON body
  * into an OpenAI Chat Completions JSON body for LiteLLM.
@@ -119,10 +156,18 @@ export function geminiRequestToOpenAIChat(geminiBody, model, { stream = false } 
     }
 
     if (turn.role === 'model' || turn.role === 'assistant') {
+      const thoughtText = extractThoughtText(parts);
+      const thoughtSignature = extractThoughtSignature(parts);
       const msg = {
         role: 'assistant',
         content: textContent || null,
       };
+      if (thoughtText) {
+        msg.reasoning_text = thoughtText;
+      }
+      if (thoughtSignature) {
+        msg.reasoning_opaque = thoughtSignature;
+      }
       if (fnCalls.length > 0) {
         msg.tool_calls = fnCalls.map((part) => {
           const fc = part.functionCall;
@@ -230,12 +275,20 @@ function openAIUsageToGeminiMetadata(usage) {
 export function openAIChatToGeminiResponse(openaiResp) {
   const choice = openaiResp?.choices?.[0];
   const msg = choice?.message || {};
+  const reasoning = extractOpenAIReasoning(msg);
   const parts = [];
 
-  if (typeof msg.content === 'string' && msg.content.length > 0) {
-    parts.push({ text: msg.content });
+  if (reasoning.text) {
+    parts.push({ text: reasoning.text, thought: true });
   }
 
+  let lastVisibleTextPart = null;
+  if (typeof msg.content === 'string' && msg.content.length > 0) {
+    lastVisibleTextPart = { text: msg.content };
+    parts.push(lastVisibleTextPart);
+  }
+
+  let firstFnCallPart = null;
   for (const tc of msg.tool_calls || []) {
     let args = {};
     try {
@@ -243,13 +296,27 @@ export function openAIChatToGeminiResponse(openaiResp) {
     } catch {
       args = {};
     }
-    parts.push({
+    const fnPart = {
       functionCall: {
         ...(tc.id ? { id: tc.id } : {}),
         name: tc.function?.name || 'tool',
         args,
       },
-    });
+    };
+    if (!firstFnCallPart) firstFnCallPart = fnPart;
+    parts.push(fnPart);
+  }
+
+  if (reasoning.opaque) {
+    if (firstFnCallPart) {
+      firstFnCallPart.thoughtSignature = reasoning.opaque;
+    } else if (lastVisibleTextPart) {
+      lastVisibleTextPart.thoughtSignature = reasoning.opaque;
+    } else if (parts.length > 0) {
+      parts[parts.length - 1].thoughtSignature = reasoning.opaque;
+    } else {
+      parts.push({ text: '', thoughtSignature: reasoning.opaque });
+    }
   }
 
   const usageMetadata = openAIUsageToGeminiMetadata(openaiResp?.usage);
@@ -279,6 +346,7 @@ export function createOpenAISseToGeminiSseTranslator() {
   let finishReason = null;
   let modelVersion = null;
   let lastUsage = null;
+  let reasoningOpaque = '';
   const toolCalls = new Map(); // index -> { id, name, argsStr }
 
   function emitSse(obj) {
@@ -313,6 +381,27 @@ export function createOpenAISseToGeminiSseTranslator() {
     }
 
     const delta = choice.delta || {};
+    const reasoning = extractOpenAIReasoning(delta);
+    if (reasoning.text) {
+      outChunks.push(
+        emitSse({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ text: reasoning.text, thought: true }],
+              },
+              index: 0,
+            },
+          ],
+          ...(modelVersion ? { modelVersion } : {}),
+        })
+      );
+    }
+    if (reasoning.opaque && reasoning.opaque !== reasoningOpaque) {
+      reasoningOpaque += reasoning.opaque;
+    }
+
     if (typeof delta.content === 'string' && delta.content.length > 0) {
       outChunks.push(
         emitSse({
@@ -385,6 +474,14 @@ export function createOpenAISseToGeminiSseTranslator() {
             args,
           },
         });
+      }
+
+      if (reasoningOpaque) {
+        if (finalParts.length > 0) {
+          finalParts[0].thoughtSignature = reasoningOpaque;
+        } else {
+          finalParts.push({ text: '', thoughtSignature: reasoningOpaque });
+        }
       }
 
       const usageMetadata = openAIUsageToGeminiMetadata(lastUsage);

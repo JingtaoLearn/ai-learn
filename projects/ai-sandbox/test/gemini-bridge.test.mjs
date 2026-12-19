@@ -120,4 +120,83 @@ describe('Gemini native <-> OpenAI Chat Completions bridge (Antigravity CLI)', (
     assert.equal(norm.outputTokens, 50);
     assert.equal(norm.reasoningTokens, 30);
   });
+
+  it('preserves Gemini thought summaries and thoughtSignature bidirectionally across streaming and multi-turn requests', () => {
+    const sig = 'ZmFrZS10aG91Z2h0LXNpZy0x';
+    // 1. Streaming OpenAI delta (reasoning_text + reasoning_opaque + tool_calls) -> Gemini SSE
+    const translator = createOpenAISseToGeminiSseTranslator();
+    const c1 = translator.push(
+      Buffer.from(
+        'data: {"model":"gemini-4-neon","choices":[{"index":0,"delta":{"reasoning_text":"Planning step 1"}}]}\n\n' +
+          `data: {"model":"gemini-4-neon","choices":[{"index":0,"delta":{"reasoning_opaque":"${sig}","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"run_command","arguments":"{\\"cmd\\":\\"ls\\"}"}}]}}]}\n\n` +
+          'data: {"model":"gemini-4-neon","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n' +
+          'data: [DONE]\n\n'
+      )
+    );
+    const c2 = translator.finish();
+    const events = (c1 + c2)
+      .split('\n\n')
+      .filter((chunk) => chunk.startsWith('data: '))
+      .map((chunk) => JSON.parse(chunk.slice(6)));
+
+    assert.equal(events[0].candidates[0].content.parts[0].text, 'Planning step 1');
+    assert.equal(events[0].candidates[0].content.parts[0].thought, true);
+    const finalPart = events[events.length - 1].candidates[0].content.parts[0];
+    assert.equal(finalPart.functionCall.name, 'run_command');
+    assert.equal(finalPart.thoughtSignature, sig);
+
+    // 2. Multi-turn Gemini request carrying thought + thoughtSignature back -> OpenAI Chat Completions
+    const out = geminiRequestToOpenAIChat(
+      {
+        contents: [
+          { role: 'user', parts: [{ text: 'List workspace' }] },
+          {
+            role: 'model',
+            parts: [
+              { text: 'Planning step 1', thought: true },
+              {
+                functionCall: { id: 'c1', name: 'run_command', args: { cmd: 'ls' } },
+                thoughtSignature: sig,
+              },
+            ],
+          },
+          {
+            role: 'model',
+            parts: [{ functionResponse: { id: 'c1', name: 'run_command', response: { stdout: 'a.js' } } }],
+          },
+        ],
+      },
+      'gemini-4-neon',
+      { stream: true }
+    );
+
+    assert.equal(out.messages[1].role, 'assistant');
+    assert.equal(out.messages[1].reasoning_text, 'Planning step 1');
+    assert.equal(out.messages[1].reasoning_opaque, sig);
+    assert.equal(out.messages[1].tool_calls[0].id, 'c1');
+    assert.equal(out.messages[2].role, 'tool');
+
+    // 3. Non-streaming OpenAI Chat response with provider_specific_fields -> Gemini parts
+    const nonStream = openAIChatToGeminiResponse({
+      model: 'gemini-4-neon',
+      choices: [
+        {
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [{ id: 'c2', type: 'function', function: { name: 'get_val', arguments: '{"k":"v"}' } }],
+            provider_specific_fields: {
+              reasoning_text: 'Checking k',
+              reasoning_opaque: sig,
+            },
+          },
+          finish_reason: 'tool_calls',
+        },
+      ],
+    });
+    assert.deepEqual(nonStream.candidates[0].content.parts, [
+      { text: 'Checking k', thought: true },
+      { functionCall: { id: 'c2', name: 'get_val', args: { k: 'v' } }, thoughtSignature: sig },
+    ]);
+  });
 });
