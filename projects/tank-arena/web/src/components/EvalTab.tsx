@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import type {
   EvalCli,
+  EvalCompetitorRoundState,
   EvalCompetitorSpec,
   EvalExperimentRecord,
   GameVariant,
@@ -196,6 +197,32 @@ export const CostDisplay: React.FC<{
   return <>—</>;
 };
 
+// The Runner's clock sets runningSince; clamp so a skewed browser clock never shows a negative time.
+export const TaskDuration: React.FC<{
+  task: Pick<EvalCompetitorRoundState, "status" | "durationSec" | "runningSince">;
+  nowMs?: number;
+}> = ({ task, nowMs }) => {
+  const since = task.status === "coding" && nowMs !== undefined && task.runningSince ? Date.parse(task.runningSince) : NaN;
+  const live = Number.isFinite(since);
+  const sec = live ? Math.max(0, Math.floor((nowMs! - since) / 1000)) : task.durationSec;
+  if (sec === null) return <>—</>;
+  return live
+    ? <span className="eval-duration-live" title="Running: elapsed so far">{`${sec}s`}</span>
+    : <>{`${sec}s`}</>;
+};
+
+// Ticks once per second only while enabled, so idle pages do not re-render.
+function useNowWhile(enabled: boolean): number | undefined {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!enabled) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [enabled]);
+  return enabled ? nowMs : undefined;
+}
+
 export const EvalBudget: React.FC<{
   experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> & { concurrency?: number };
   amount: string;
@@ -294,6 +321,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
+  const liveNowMs = useNowWhile(Boolean(
+    (experiment?.status === "running" || experiment?.status === "pausing") &&
+    experiment.rounds.some((r) => r.tasks.some((t) => t.status === "coding"))
+  ));
 
   useEffect(() => {
     if (!isConsoleMode) {
@@ -779,7 +810,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                             {t.status}
                           </span>
                         </td>
-                        <td className="mono">{t.durationSec !== null ? `${t.durationSec}s` : "—"}</td>
+                        <td className="mono"><TaskDuration task={t} nowMs={liveNowMs} /></td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
                             ? `${Math.round(t.inputTokens / 1000)}k in / ${Math.round((t.outputTokens || 0) / 1000)}k out${
@@ -837,7 +868,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                       <span>· effort: {t.effortsObserved.length > 0 ? t.effortsObserved.join(",") : t.reasoningEffort}</span>
                     </div>
                     <div className="eval-mobile-task-stats mono">
-                      <span>⏱ {t.durationSec !== null ? `${t.durationSec}s` : "—"}</span>
+                      <span>⏱ <TaskDuration task={t} nowMs={liveNowMs} /></span>
                       <span>
                         💰{" "}
                         <CostDisplay

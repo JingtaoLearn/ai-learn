@@ -1972,6 +1972,15 @@ tr:last-child td {
   }
 }
 
+.eval-duration-live {
+  color: var(--amber);
+  font-style: italic;
+}
+
+.eval-duration-live::after {
+  content: " …";
+}
+
 .cost-partial {
   color: var(--amber);
   font-weight: 600;
