@@ -34,6 +34,24 @@ export function shortStrategyName(name: string, maxLen = 18): string {
 }
 
 /**
+ * Formats a duration in seconds into compact adaptive `XhYmZs` form:
+ * 45 -> "45s", 1686 -> "28m6s", 3665 -> "1h1m5s", 3600 -> "1h".
+ */
+export function formatDurationSec(seconds: number | null | undefined): string {
+  if (seconds === null || seconds === undefined || !Number.isFinite(seconds)) return "—";
+  const total = Math.max(0, Math.round(seconds));
+  if (total < 60) return `${total}s`;
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const parts: string[] = [];
+  if (h > 0) parts.push(`${h}h`);
+  if (m > 0) parts.push(`${m}m`);
+  if (s > 0 || parts.length === 0) parts.push(`${s}s`);
+  return parts.join("");
+}
+
+/**
  * Truncates text cleanly to fit inside a given canvas pixel width using `ctx.measureText`.
  */
 export function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {

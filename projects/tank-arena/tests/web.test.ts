@@ -7,6 +7,7 @@ import { api, type ApiSpec } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
 import { CostDisplay, EvalBudget } from "../web/src/components/EvalTab";
+import { formatDurationSec } from "../web/src/format";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
@@ -441,4 +442,14 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
   const unpricedCost = renderToStaticMarkup(createElement(CostDisplay, { costUsd: 0, costIncomplete: true }));
   expect(unpricedCost).toContain("Unpriced");
   expect(unpricedCost).not.toContain("$0.0000+");
+
+  // Adaptive duration formatting
+  expect(formatDurationSec(null)).toBe("—");
+  expect(formatDurationSec(0)).toBe("0s");
+  expect(formatDurationSec(45)).toBe("45s");
+  expect(formatDurationSec(60)).toBe("1m");
+  expect(formatDurationSec(1686)).toBe("28m6s");
+  expect(formatDurationSec(3600)).toBe("1h");
+  expect(formatDurationSec(3665)).toBe("1h1m5s");
+  expect(formatDurationSec(7205)).toBe("2h5s");
 });

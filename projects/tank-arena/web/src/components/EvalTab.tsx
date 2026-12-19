@@ -7,9 +7,10 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
+import { evalRoundMatches, evalTopUp, isEvalModelCompatible, MAX_EVAL_BUDGET_USD, maxEvalCompetitors } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
+import { formatDurationSec } from "../format";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
@@ -345,7 +346,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const launchIssue = !runnerReady ? "The host runner must be online."
     : activeClis.length === 0 ? "The runner has no compatible models available."
     : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
-    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Start threshold must be between $1 and $100."
+    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > MAX_EVAL_BUDGET_USD
+      ? `Start threshold must be between $1 and $${MAX_EVAL_BUDGET_USD}.`
     : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
       ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
@@ -684,7 +686,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                             {t.status}
                           </span>
                         </td>
-                        <td className="mono">{t.durationSec !== null ? `${t.durationSec}s` : "—"}</td>
+                        <td className="mono" title={t.durationSec !== null ? `${t.durationSec}s` : undefined}>
+                          {formatDurationSec(t.durationSec)}
+                        </td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
                             ? `${Math.round(t.inputTokens / 1000)}k in / ${Math.round((t.outputTokens || 0) / 1000)}k out${
@@ -742,7 +746,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                       <span>· effort: {t.effortsObserved.length > 0 ? t.effortsObserved.join(",") : t.reasoningEffort}</span>
                     </div>
                     <div className="eval-mobile-task-stats mono">
-                      <span>⏱ {t.durationSec !== null ? `${t.durationSec}s` : "—"}</span>
+                      <span title={t.durationSec !== null ? `${t.durationSec}s` : undefined}>
+                        ⏱ {formatDurationSec(t.durationSec)}
+                      </span>
                       <span>
                         💰{" "}
                         <CostDisplay
