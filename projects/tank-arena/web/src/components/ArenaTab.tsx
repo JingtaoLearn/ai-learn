@@ -1,10 +1,16 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import type { GameVariant, MatchReplay, MatchSummary, StrategyRecord } from "../../../src/shared/types";
 import { getGameVariantMeta } from "../../../src/shared/variants";
 import { api } from "../api";
 import { gamePath, navigateTo } from "../router";
 import { stripVersionSuffix } from "../format";
-import { applyMatchFilters, EMPTY_MATCH_FILTER, hasActiveMatchFilters, type MatchFilterState } from "../matchFilters";
+import {
+  applyMatchFilters,
+  EMPTY_MATCH_FILTER,
+  hasActiveMatchFilters,
+  REPLAY_PAGE_SIZE,
+  type MatchFilterState
+} from "../matchFilters";
 import { ArenaCanvas } from "./ArenaCanvas";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 import { TacticalCanvas } from "./TacticalCanvas";
@@ -21,6 +27,7 @@ interface Props {
   onRetryReplay: () => void;
   onSelectReplay: (summary: MatchSummary, replay: MatchReplay) => void;
   onMatchCreated: () => void;
+  onLoadOlder: (before: { createdAt: string; id: string }) => Promise<MatchSummary[]>;
 }
 
 export const ArenaTab: React.FC<Props> = ({
@@ -34,7 +41,8 @@ export const ArenaTab: React.FC<Props> = ({
   replayError,
   onRetryReplay,
   onSelectReplay,
-  onMatchCreated
+  onMatchCreated,
+  onLoadOlder
 }) => {
   const meta = getGameVariantMeta(variant);
   const isTactical = variant === "tactical-fog";
@@ -47,7 +55,23 @@ export const ArenaTab: React.FC<Props> = ({
   const [matchFilter, setMatchFilter] = useState<MatchFilterState>(EMPTY_MATCH_FILTER);
   const [visibleLimit, setVisibleLimit] = useState(20);
 
-  const filteredMatches = applyMatchFilters(matches, matchFilter);
+  const [older, setOlder] = useState<MatchSummary[]>([]);
+  const [olderState, setOlderState] = useState<"idle" | "loading" | "done">("idle");
+  // The live list refreshes in place; once older pages are loaded, matches it drops stay loaded too.
+  const previousLive = useRef(matches);
+  useEffect(() => {
+    const liveNow = new Set(matches.map((m) => m.id));
+    const dropped = previousLive.current.filter((m) => !liveNow.has(m.id));
+    previousLive.current = matches;
+    if (dropped.length) setOlder((prev) => (prev.length ? [...dropped, ...prev] : prev));
+  }, [matches]);
+  const liveIds = new Set(matches.map((m) => m.id));
+  const seen = new Set<string>();
+  const loadedMatches = [...matches, ...older.filter((m) => !liveIds.has(m.id))]
+    .filter((m) => !seen.has(m.id) && seen.add(m.id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+  const canLoadOlder = matches.length >= REPLAY_PAGE_SIZE && olderState !== "done";
+  const filteredMatches = applyMatchFilters(loadedMatches, matchFilter);
   const shownMatches = filteredMatches.slice(0, visibleLimit);
 
   const effectiveSeats = meta.supportsFfa ? seatCount : 2;
@@ -85,6 +109,22 @@ export const ArenaTab: React.FC<Props> = ({
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
+    }
+  };
+
+  const handleLoadOlder = async () => {
+    const last = loadedMatches.at(-1);
+    if (!last) return;
+    const oldest = { createdAt: last.createdAt, id: last.id };
+    setOlderState("loading");
+    try {
+      const page = await onLoadOlder(oldest);
+      if (!isCurrent()) return;
+      setOlder((prev) => [...prev, ...page]);
+      setOlderState(page.length < REPLAY_PAGE_SIZE ? "done" : "idle");
+    } catch (err) {
+      setOlderState("idle");
+      setError(err instanceof Error ? err.message : String(err));
     }
   };
 
@@ -213,7 +253,7 @@ export const ArenaTab: React.FC<Props> = ({
         <div className="card-title">
           <span>Recent Matches</span>
           <span className="badge badge-neutral">
-            {hasActiveMatchFilters(matchFilter) ? `${filteredMatches.length} / ${matches.length}` : matches.length}
+            {hasActiveMatchFilters(matchFilter) ? `${filteredMatches.length} / ${loadedMatches.length}` : loadedMatches.length}
           </span>
         </div>
         {matches.length === 0 ? (
@@ -224,7 +264,7 @@ export const ArenaTab: React.FC<Props> = ({
           <>
             <MatchFilterBar
               variant={variant}
-              matches={matches}
+              matches={loadedMatches}
               filteredCount={filteredMatches.length}
               filter={matchFilter}
               onChange={(next) => {
@@ -347,6 +387,14 @@ export const ArenaTab: React.FC<Props> = ({
                   </div>
                 )}
               </>
+            )}
+            {canLoadOlder && (
+              <div className="match-older" style={{ marginTop: 10, textAlign: "center", fontSize: 12, color: "var(--ink-muted)" }}>
+                <span>Filters search the {loadedMatches.length} newest replays loaded so far. </span>
+                <button type="button" className="btn btn-sm" disabled={olderState === "loading"} onClick={handleLoadOlder}>
+                  {olderState === "loading" ? "Loading…" : `Load ${REPLAY_PAGE_SIZE} older replays`}
+                </button>
+              </div>
             )}
           </>
         )}

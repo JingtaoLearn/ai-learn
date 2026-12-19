@@ -26,6 +26,7 @@ import { ErrorBoundary } from "./components/ErrorBoundary";
 import { HomeHub } from "./components/HomeHub";
 import { AutoEvalIcon, GameVariantIcon } from "./components/Icons";
 import { ArenaTab } from "./components/ArenaTab";
+import { REPLAY_PAGE_SIZE } from "./matchFilters";
 import { SubmitTab } from "./components/SubmitTab";
 import { TournamentTab } from "./components/TournamentTab";
 import { LeaderboardTab } from "./components/LeaderboardTab";
@@ -114,7 +115,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
       api.getSpec(variant, signal, envId),
       api.listPrompts(variant, undefined, signal, envId),
       api.listStrategies({ envId, variant }, signal),
-      api.listMatches(120, variant, signal, envId),
+      api.listMatches(REPLAY_PAGE_SIZE, variant, signal, envId),
       api.listTournaments(variant, signal, envId),
       api.getLeaderboard(variant, route.promptVersion, route.round, signal, envId),
       api.getComputeStatus(signal)
@@ -400,6 +401,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
 
         {route.tab === "arena" && (
           <ArenaTab
+            key={`${envId}:${variant}`}
             variant={variant}
             isCurrent={isCurrent}
             strategies={strategies}
@@ -411,6 +413,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
             onRetryReplay={() => setReplayRetryNonce((n) => n + 1)}
             onSelectReplay={selectReplay}
             onMatchCreated={refreshAll}
+            onLoadOlder={(before) => api.listMatches(REPLAY_PAGE_SIZE, variant, undefined, envId, before).then((r) => r.matches)}
           />
         )}
 

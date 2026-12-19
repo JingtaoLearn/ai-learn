@@ -92,6 +92,30 @@ describe('Protocol telemetry extraction (SSE & JSON)', () => {
     assert.equal(computeCacheHitRate(out.usage), 70);
   });
 
+  it('bills a failed Responses stream that reports usage and names the event that ended a stream without it', () => {
+    const failed = createResponseTelemetryTap({
+      pathname: '/v1/responses',
+      contentType: 'text/event-stream',
+      requireCompleteUsage: true,
+    });
+    failed.push(Buffer.from(
+      'data: {"type":"response.failed","response":{"model":"gpt-6.1-sol","usage":{"input_tokens":400,"output_tokens":12,"total_tokens":412}}}\n\n'
+    ));
+    assert.equal(failed.hasFinalUsage, true);
+    assert.equal(failed.finish().hasUsage, true);
+
+    const cut = createResponseTelemetryTap({
+      pathname: '/v1/responses',
+      contentType: 'text/event-stream',
+      requireCompleteUsage: true,
+    });
+    cut.push(Buffer.from('data: {"type":"response.created","response":{"model":"gpt-6.1-sol"}}\n\n'));
+    cut.push(Buffer.from('data: {"type":"error","code":"server_error","message":"upstream reset"}\n\n'));
+    const out = cut.finish();
+    assert.equal(out.hasUsage, false);
+    assert.equal(out.terminalEvent, 'error');
+  });
+
   it('taps streaming Anthropic /v1/messages SSE combining message_start and message_delta', () => {
     const tap = createResponseTelemetryTap({
       pathname: '/v1/messages',

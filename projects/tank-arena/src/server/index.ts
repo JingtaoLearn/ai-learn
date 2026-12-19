@@ -33,9 +33,11 @@ import { validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
-import { runSparring } from "../sandbox/sparring.js";
+import { runSparring, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { createAnalysisReader } from "./analysis.js";
+import { startHighlightBackfill } from "./highlightBackfill.js";
+import { sanitizeHighlights } from "../engine/matchHighlights.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
 
@@ -63,6 +65,13 @@ function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: u
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/** A replay-list cursor from the last match of the previous page; ignored when malformed. */
+function parseBefore(createdAt: string | undefined, id: string | undefined): { createdAt: string; id: string } | undefined {
+  if (!createdAt || !id || id.length > 200 || !Number.isFinite(Date.parse(createdAt))) return undefined;
+  // Stored createdAt values are ISO strings and are compared as text.
+  return { createdAt: new Date(createdAt).toISOString(), id };
+}
 const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = process.env.DB_PATH || path.resolve(process.cwd(), "data/tank-arena.db");
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
@@ -94,6 +103,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
   const analyze = createAnalysisReader(db, dbPath);
+  const highlightBackfill = startHighlightBackfill(db, dbPath);
+  db.onHighlightsMissing = highlightBackfill.kick;
+  highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
 
@@ -598,6 +610,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     });
 
     app.post(`${prefix}/strategies/sparring`, async (req, reply) => {
+      const deadlineMs = Date.now() + SPARRING_TIME_BUDGET_MS;
+      const clientGone = new AbortController();
+      reply.raw.once("close", () => {
+        if (!reply.raw.writableFinished) clientGone.abort();
+      });
       const envId = getEnv(req, reply);
       if (!envId) return;
       const body = (req.body || {}) as {
@@ -717,13 +734,20 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         variant,
         seeds: Array.isArray(body.seeds) ? body.seeds : undefined,
         swapSeats: body.swapSeats,
-        maxTicks: body.maxTicks
+        maxTicks: body.maxTicks,
+        signal: clientGone.signal,
+        deadlineMs
       });
 
       if (!res.ok) {
         return reply.code(422).send({
           error: "Strategy failed validation before sparring.",
           report: res.validation
+        });
+      }
+      if (res.report.totalGames === 0) {
+        return reply.code(503).send({
+          error: `The server is busy: no sparring game finished within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry with fewer seeds or opponents.`
         });
       }
 
@@ -943,18 +967,18 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const variant = (req.params as { variant: string }).variant;
       if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
-      const q = req.query as { limit?: string };
+      const q = req.query as { limit?: string; before?: string; beforeId?: string };
       const limit = Math.min(200, Math.max(1, Number(q.limit) || 30));
-      return { matches: db.listMatches(limit, variant, envId) };
+      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before, q.beforeId)) };
     });
 
     app.get(`${prefix}/matches`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const q = req.query as { limit?: string; variant?: string };
+      const q = req.query as { limit?: string; variant?: string; before?: string; beforeId?: string };
       const limit = Math.min(100, Math.max(1, Number(q.limit) || 30));
       const variant = q.variant ? parseVariant(q.variant) : undefined;
-      return { matches: db.listMatches(limit, variant, envId) };
+      return { matches: db.listMatches(limit, variant, envId, parseBefore(q.before, q.beforeId)) };
     });
 
     app.get(`${prefix}/matches/:id`, async (req, reply) => {
@@ -1477,6 +1501,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       mode?: string;
       replay?: MatchReplay;
       durationMs?: number;
+      highlights?: unknown;
     };
   }>("/api/compute/jobs/:id/match", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
@@ -1489,7 +1514,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       planIndex: req.body.planIndex,
       mode: req.body.mode || "1v1",
       replay: req.body.replay,
-      durationMs: Number(req.body.durationMs || 0)
+      durationMs: Number(req.body.durationMs || 0),
+      highlights: sanitizeHighlights(req.body.highlights, req.body.replay.variant)
     });
     if (!res.ok) return reply.code(404).send({ error: res.error });
     return res;
@@ -1524,6 +1550,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.addHook("onClose", async () => {
     clearInterval(evalRecovery);
+    db.onHighlightsMissing = null;
+    await highlightBackfill.stop();
     coordinator.close();
     await shutdownSharedMatchPool();
     db.close();

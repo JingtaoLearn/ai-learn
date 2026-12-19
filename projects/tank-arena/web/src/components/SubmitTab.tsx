@@ -173,7 +173,7 @@ export const SubmitTab: React.FC<Props> = ({
       setSparring(res.report);
       setStatusMsg({
         kind: "ok",
-        text: `Sparring complete (${res.report.totalGames} ephemeral games, not saved to leaderboard): Win Rate ${res.report.winRate}%, Self-Kills ${res.report.selfKills}, Ricochet Kills ${res.report.ricochetKills}.`
+        text: `Sparring complete (${res.report.truncated ? `${res.report.totalGames} of ${res.report.requestedGames} games before the time limit` : `${res.report.totalGames} games`}, ephemeral, not saved to leaderboard): Win Rate ${res.report.winRate}%, Self-Kills ${res.report.selfKills}, Ricochet Kills ${res.report.ricochetKills}.`
       });
     } catch (err) {
       if (!isCurrent()) return;

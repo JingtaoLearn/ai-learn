@@ -211,6 +211,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
   let hasInput = false;
   let hasOutput = false;
   let hasFinalUsage = false;
+  let lastEventType = null;
   const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
 
   function inspectOpenAIUsage(raw) {
@@ -223,6 +224,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
 
   function inspectEventPayload(ev) {
     if (!ev || typeof ev !== 'object') return;
+    if (typeof ev.type === 'string') lastEventType = ev.type;
 
     // 1. OpenAI Responses API events: response.created / response.completed / response.incomplete
     if (ev.response && typeof ev.response === 'object') {
@@ -234,7 +236,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
       }
       if (ev.response.usage) {
         inspectOpenAIUsage(ev.response.usage);
-        if (ev.type === 'response.completed' || ev.type === 'response.incomplete') {
+        // A failed response that still reports usage was billed for it.
+        if (ev.type === 'response.completed' || ev.type === 'response.incomplete' || ev.type === 'response.failed') {
           hasFinalUsage = hasInput && hasOutput;
         }
       }
@@ -384,6 +387,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
       return {
         responseModel,
         responseEffort,
+        terminalEvent: lastEventType,
         usage: usage || createEmptyUsage(),
         // Normalization fills missing fields with zero for display, not for billing.
         hasUsage: Boolean(usage) && (!requireCompleteUsage || (hasInput && hasOutput && usage.totalTokens > 0)),

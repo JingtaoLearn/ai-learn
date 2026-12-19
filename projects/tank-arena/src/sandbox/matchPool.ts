@@ -15,6 +15,10 @@ export function matchHardTimeoutMs(maxTicks = DEFAULT_RULES.maxTicks): number {
   return Math.max(30_000, maxTicks * 45);
 }
 
+export function matchAbortedError(): Error {
+  return new DOMException("Match was cancelled before it started.", "AbortError");
+}
+
 interface QueuedTask {
   id: number;
   strategies: StrategyRecord[];
@@ -22,6 +26,8 @@ interface QueuedTask {
   maxTicks: number;
   resolve: (res: { replay: MatchReplay; durationMs: number }) => void;
   reject: (err: Error) => void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
 }
 
 interface WorkerSlot {
@@ -49,19 +55,26 @@ export class MatchWorkerPool {
     this.useWorkerThreads = fs.existsSync(WORKER_JS_PATH);
   }
 
+  /** An aborted signal cancels the match only while it is still queued; a started match runs to the end. */
   runMatch(
     strategies: StrategyRecord[],
     seed: number,
-    maxTicks = DEFAULT_RULES.maxTicks
+    maxTicks = DEFAULT_RULES.maxTicks,
+    signal?: AbortSignal
   ): Promise<{ replay: MatchReplay; durationMs: number }> {
     if (this.closed) {
       return Promise.reject(new Error("MatchWorkerPool has been shut down."));
     }
+    if (signal?.aborted) return Promise.reject(matchAbortedError());
 
     // Fallback for uncompiled Vitest `.ts` runs (identical deterministic VM sandbox)
     if (!this.useWorkerThreads) {
       return new Promise((resolve, reject) => {
         setImmediate(() => {
+          if (signal?.aborted) {
+            reject(matchAbortedError());
+            return;
+          }
           try {
             const isTactical = strategies[0]?.gameVariant === "tactical-fog";
             resolve(
@@ -83,8 +96,18 @@ export class MatchWorkerPool {
         seed,
         maxTicks,
         resolve,
-        reject
+        reject,
+        signal
       };
+      if (signal) {
+        task.onAbort = () => {
+          const idx = this.queue.indexOf(task);
+          if (idx === -1) return;
+          this.queue.splice(idx, 1);
+          reject(matchAbortedError());
+        };
+        signal.addEventListener("abort", task.onAbort, { once: true });
+      }
       this.queue.push(task);
       this.dispatch();
     });
@@ -101,6 +124,7 @@ export class MatchWorkerPool {
     if (!slot) return;
 
     const task = this.queue.shift()!;
+    if (task.onAbort) task.signal?.removeEventListener("abort", task.onAbort);
     slot.busy = true;
     slot.currentTask = task;
 

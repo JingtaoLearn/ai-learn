@@ -8,7 +8,8 @@ import { getSharedMatchPool } from "./matchPool.js";
 export async function runMatch(
   strategies: StrategyRecord[],
   seed: number,
-  maxTicks = DEFAULT_RULES.maxTicks
+  maxTicks = DEFAULT_RULES.maxTicks,
+  signal?: AbortSignal
 ): Promise<{ replay: MatchReplay; durationMs: number }> {
-  return getSharedMatchPool().runMatch(strategies, seed, maxTicks);
+  return getSharedMatchPool().runMatch(strategies, seed, maxTicks, signal);
 }

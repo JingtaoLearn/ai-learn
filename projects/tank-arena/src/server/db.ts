@@ -9,6 +9,7 @@ import type {
   EvalRoundSummary,
   GameVariant,
   MatchParticipant,
+  MatchHighlights,
   MatchReplay,
   MatchSummary,
   PromptKind,
@@ -47,6 +48,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261218-230003": [
+    "c6cdbfc439f3b0619912e622253e490cecb7148cfd0e23a6849eb6c9d42beab5",
+    "84794050cfd7c2506ab172c17fb2a68233eb463529341c7b747d97bf1c40c555"
+  ],
+  "20261218-230002": [
+    "666da204baa6b02ef42b19fb648bd95f378c4cfa884320143718d9fc2a32935f",
+    "bbb629080ad5157c985b1d3f3499ee877ff3b06ae3fe82c98165d738c1fff906"
+  ],
+  "20261218-230001": [
+    "fb788b81478c7c4d26d3a2385acad068d87db3060874d8f70bcddb2f50258e97",
+    "7c8c8f08fcddd09b6ccb526c2df3dd8d95f96b6c6b9d6f34475f233a0b6cee55"
+  ],
+  "20261218-230000": [
+    "4eab33400e936b62e30fb4e99add3e31e42472da2c4a81623568131755950953",
+    "080a9d37daf2d8d23f9f6f7d5ee11bc1f88aa9bb266b4d8fde0e3a45928f2ac5"
+  ],
   "20261218-120003": [
     "003df13cc049da164f3ade2cb6f5a7399b7ae6e374aeae35dd6be1e39180a02d",
     "9dc4379dec364835bd9a6f59c66318123d6407bb2e2d36137e379a5daf25a3cd"
@@ -140,9 +157,12 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
 // Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
 // A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
 const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
-  "20261218-230000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
-  "20261218-230001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
+  "20261219-150000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261219-150001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
+
+/** Restarts an experiment survives by requeueing; after that it fails instead of looping. */
+export const MAX_EVAL_AUTO_RESUMES = 2;
 
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
@@ -152,6 +172,8 @@ const STRATEGY_SELECT = `
 
 export class ArenaDatabase {
   private db: DatabaseSync;
+  /** Called after a match is stored without highlights, so the backfill can pick it up. */
+  onHighlightsMissing: (() => void) | null = null;
 
   constructor(dbPath: string, options: { readOnly?: boolean } = {}) {
     if (options.readOnly) {
@@ -280,6 +302,10 @@ export class ArenaDatabase {
     if (!matchCols.some((column) => column.name === "highlights_json")) {
       this.db.exec("ALTER TABLE matches ADD COLUMN highlights_json TEXT;");
     }
+    // highlights_json follows the large replay column, so finding missing rows needs this index.
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_matches_missing_highlights ON matches(created_at) WHERE highlights_json IS NULL;"
+    );
 
     // Ensure 'public' environment always exists
     this.db
@@ -925,6 +951,8 @@ export class ArenaDatabase {
     mode: string;
     replay: MatchReplay;
     durationMs: number;
+    /** Computed by the producer from the full replay; a compact replay without them is backfilled later. */
+    highlights?: MatchHighlights | null;
   }): MatchSummary {
     const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant =
@@ -937,13 +965,12 @@ export class ArenaDatabase {
       input.replay.winnerSeat !== null ? input.replay.participants[input.replay.winnerSeat] : null;
     const winnerLabel = winnerParticipant ? `${winnerParticipant.name} (${winnerParticipant.version})` : null;
 
-    const hydratedForHighlights =
+    const compact =
       (gameVariant === "tactical-fog"
         ? (input.replay.tacticalFrames?.length ?? 0) === 0
-        : (input.replay.frames?.length ?? 0) === 0) && input.replay.actionTape
-        ? hydrateMatchReplay(input.replay)
-        : input.replay;
-    const highlights = extractMatchHighlights(hydratedForHighlights);
+        : (input.replay.frames?.length ?? 0) === 0) && Boolean(input.replay.actionTape);
+    // Hydrating here would re-simulate the match on the request thread.
+    const highlights = input.highlights ?? (compact ? null : extractMatchHighlights(input.replay));
 
     const storedReplay = compactReplayForStorage(input.replay);
     this.db
@@ -964,11 +991,12 @@ export class ArenaDatabase {
         input.replay.outcome,
         input.replay.totalTicks,
         input.durationMs,
-        JSON.stringify(highlights),
+        highlights ? JSON.stringify(highlights) : null,
         JSON.stringify(storedReplay),
         createdAt
       );
 
+    if (!highlights) this.onHighlightsMissing?.();
     return {
       id,
       envId: cleanEnv,
@@ -982,27 +1010,62 @@ export class ArenaDatabase {
       outcome: input.replay.outcome,
       totalTicks: input.replay.totalTicks,
       durationMs: input.durationMs,
-      highlights,
+      ...(highlights ? { highlights } : {}),
       createdAt
     };
   }
 
-  listMatches(limit = 50, variant?: GameVariant, envId: string = ENV_ID_PUBLIC): MatchSummary[] {
-    const cleanEnv = normalizeEnvId(envId);
-    const rows = variant
-      ? (this.db
-          .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
-             FROM matches WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(cleanEnv, variant, limit) as Array<Record<string, unknown>>)
-      : (this.db
-          .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
-             FROM matches WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(cleanEnv, limit) as Array<Record<string, unknown>>);
+  /** Newest first; `before` (the last match of the previous page) pages back through older matches. */
+  listMatches(
+    limit = 50,
+    variant?: GameVariant,
+    envId: string = ENV_ID_PUBLIC,
+    before?: { createdAt: string; id: string }
+  ): MatchSummary[] {
+    // Separate statements keep idx_matches_env_var usable; id breaks createdAt ties so no row is skipped.
+    const where = ["env_id = ?"];
+    const args: Array<string | number> = [normalizeEnvId(envId)];
+    if (variant) {
+      where.push("game_variant = ?");
+      args.push(variant);
+    }
+    if (before) {
+      where.push("(created_at < ? OR (created_at = ? AND id < ?))");
+      args.push(before.createdAt, before.createdAt, before.id);
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
+         FROM matches WHERE ${where.join(" AND ")} ORDER BY created_at DESC, id DESC LIMIT ?`
+      )
+      .all(...args, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMatchSummary(r));
+  }
+
+  listMatchIdsMissingHighlights(limit: number): string[] {
+    return (this.db
+      .prepare("SELECT id FROM matches WHERE highlights_json IS NULL ORDER BY created_at DESC LIMIT ?")
+      .all(limit) as Array<{ id: string }>).map((r) => r.id);
+  }
+
+  /** Re-simulates a stored replay; null when it cannot be hydrated, so the backfill does not retry it. */
+  computeMatchHighlights(id: string): MatchHighlights | null {
+    const row = this.db.prepare("SELECT replay_json FROM matches WHERE id = ?").get(id) as
+      | { replay_json: string }
+      | undefined;
+    if (!row) return null;
+    try {
+      return extractMatchHighlights(hydrateMatchReplay(JSON.parse(row.replay_json) as MatchReplay));
+    } catch {
+      return null;
+    }
+  }
+
+  /** Stores JSON null for a replay that could not be hydrated, which leaves the summary without highlights. */
+  setMatchHighlights(id: string, highlights: MatchHighlights | null): void {
+    this.db
+      .prepare("UPDATE matches SET highlights_json = ? WHERE id = ? AND highlights_json IS NULL")
+      .run(JSON.stringify(highlights), id);
   }
 
   listMatchesByTournament(tournamentId: string, envId?: string): MatchSummary[] {
@@ -1070,7 +1133,7 @@ export class ArenaDatabase {
   getMatch(id: string, envId?: string): { summary: MatchSummary; replay: MatchReplay } | null {
     const row = this.db
       .prepare(
-        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, replay_json, created_at
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, replay_json, created_at
          FROM matches WHERE id = ?`
       )
       .get(id) as Record<string, unknown> | undefined;
@@ -1305,6 +1368,7 @@ export class ArenaDatabase {
     return { id, status: exp.status, errorMessage: exp.errorMessage };
   }
 
+  /** Requeue experiments whose runner stopped heartbeating; interrupted tasks rerun once in their kept workspaces. */
   recoverInterruptedEvalExperiments(staleMs: number): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
@@ -1313,12 +1377,22 @@ export class ArenaDatabase {
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
-      exp.status = "failed";
-      exp.errorMessage = "Interrupted by eval-runner or server restart before completion.";
+      const resumes = exp.autoResumes ?? 0;
+      const resume = resumes < MAX_EVAL_AUTO_RESUMES;
       for (const rd of exp.rounds) {
-        if (rd.status === "coding" || rd.status === "tournament") rd.status = "failed";
+        if (rd.status === "coding") rd.status = resume ? "pending" : "failed";
+        else if (rd.status === "tournament" && !resume) rd.status = "failed";
         for (const t of rd.tasks) {
-          if (t.status === "coding") {
+          if (t.status !== "coding") continue;
+          if (resume) {
+            // A requeued claim accepts no late report, so the killed attempt's spend stays unknown.
+            t.costPending = true;
+            t.costIncomplete = true;
+            exp.costIncomplete = true;
+            t.status = "queued";
+            t.retryPending = true;
+            t.summary = `Interrupted by a runner or server restart on attempt ${t.attempts ?? 1}; resumes in its kept workspace.`;
+          } else {
             if (t.costUsd == null) {
               t.costPending = true;
               exp.costIncomplete = true;
@@ -1328,6 +1402,22 @@ export class ArenaDatabase {
           }
         }
       }
+      if (resume) {
+        exp.status = "queued";
+        exp.runnerId = null;
+        exp.autoResumes = resumes + 1;
+        exp.errorMessage = null;
+        exp.updatedAt = new Date().toISOString();
+        const result = this.db
+          .prepare(
+            "UPDATE eval_experiments SET status = 'queued', claim_key = NULL, state_json = ?, updated_at = ? WHERE id = ? AND status = 'running'"
+          )
+          .run(JSON.stringify(exp), exp.updatedAt, exp.id);
+        if (result.changes) recovered++;
+        continue;
+      }
+      exp.status = "failed";
+      exp.errorMessage = `Interrupted by eval-runner or server restart before completion (after ${resumes} automatic resumes).`;
       this.saveEvalExperiment(exp);
       recovered++;
     }
@@ -1397,6 +1487,8 @@ export class ArenaDatabase {
         if (!peer || peer.costUsd == null || peer.costUsd < (task.costUsd ?? 0)) continue;
         delete task.costPending;
         task.costUsd = peer.costUsd;
+        if (peer.costIncomplete) task.costIncomplete = true;
+        else delete task.costIncomplete;
         task.inputTokens = peer.inputTokens;
         task.outputTokens = peer.outputTokens;
         task.cacheHitRate = peer.cacheHitRate;
@@ -1404,7 +1496,7 @@ export class ArenaDatabase {
     }
     existing.totalCostUsd = report.totalCostUsd;
     existing.costIncomplete = report.costIncomplete || existing.rounds.some(round =>
-      round.tasks.some(task => (task.costPending || task.startedAt) && task.costUsd == null)
+      round.tasks.some(task => task.costIncomplete || ((task.costPending || task.startedAt) && task.costUsd == null))
     );
     this.saveEvalExperiment(existing);
   }

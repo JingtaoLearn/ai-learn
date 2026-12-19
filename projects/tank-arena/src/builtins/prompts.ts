@@ -5,6 +5,7 @@ import {
   INIT_TIMEOUT_MS,
   TACTICAL_THINKING_CONFIG
 } from "../sandbox/genericDriver.js";
+import { MAX_SPARRING_SEEDS, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
 import { MAX_STRATEGY_BYTES } from "../sandbox/validator.js";
 import type { GameVariant, PromptKind } from "../shared/types.js";
 import { ENV_ID_PUBLIC, getGameVariantMeta } from "../shared/variants.js";
@@ -16,25 +17,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261218-230000";
+export const DEFAULT_PROMPT_VERSION = "20261219-150000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "State the goal (rating against other agents, draws half) and that built-ins are only a floor; spar against self-written rivals and fresh seeds.";
+  "State the 35 s sparring budget, partial reports and one request at a time; headless runs use only their environment's API.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261218-230001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261219-150001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "State the goal (beat the field, not just the parent), forbid rival sparring (replays only: all in public, previous round in eval), spar self-written rivals on fresh seeds.";
+  "Spar against a model of the strongest rival seen in replays; state the sparring budget; prune obsolete code to stay under the size limit.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261218-230002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261219-150002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "State the goal and that built-ins are only a floor; clarify spotting range, smoke vs shells, turning while resupplying and the security scan.";
+  "State the 35 s sparring budget, partial reports and one request at a time; visibleEnemies has no alive field.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261218-230003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261219-150003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "State the goal (beat the field, not just the parent), forbid rival sparring (replays only: all in public, previous round in eval), clarify spotting and smoke.";
+  "Spar against a model of the strongest rival seen in replays; state the sparring budget; prune obsolete code to stay under the size limit.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -91,7 +92,7 @@ function tacticalGame(): string {
 Live state (shared by both allies):
 - \`team\`, \`allies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, alive, ammo, maxAmmo, activeShells, maxShells, cooldown, reloadingProgress, inBush, concealmentBroken }\`.
 - \`map { width, height, cols, rows, cellSize, safeZone: { minX, minY, maxX, maxY }, exploredCells, discoveredWalls, discoveredBushes, discoveredDepots }\`: a point-symmetric 12 x 8 maze (1080 x 720). Only initial discoveries are known at tick 0. Explored cell IDs (\`row * cols + col\`), wall segments (\`x1,y1,x2,y2\`), bushes and depots (\`id,x,y,radius\`, plus depot \`team\`) persist. Explored does not mean currently visible.
-- \`visibleEnemies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }\` lists living enemies within \`visionRadius\` and line of sight of a living ally. An enemy in a bush is spotted only at half that range; for \`muzzleRevealSeconds\` after firing it is spotted within \`muzzleRevealRadius\` instead, still requiring line of sight. No field reports how many enemies remain alive.
+- \`visibleEnemies[] { id, x, y, hullAngle, turretAngle, radius, hp, maxHp, inBush }\` lists living enemies (there is no \`alive\` field) within \`visionRadius\` and line of sight of a living ally. An enemy in a bush is spotted only at half that range; for \`muzzleRevealSeconds\` after firing it is spotted within \`muzzleRevealRadius\` instead, still requiring line of sight. No field reports how many enemies remain alive.
 - Sight lines are blocked by walls and by any wreck smoke disk they cross (\`wreckSmokeRadius\`, \`wreckSmokeDuration\`), including a cloud that contains the observer or the target, so smoke blocks both directions alike. Smoke blocks sight only; shells pass through it.
 - \`visibleSmokes[] { id, x, y, radius, ttl }\` lists every cloud any part of which is within a living ally's vision range and not behind walls; smoke never hides itself. Short-lived \`soundPings[] { x, y, tick, kind: "fire" | "ram" }\` from unseen events have up to 20 px jitter per axis.
 - \`visibleShells[] { id, ownerId, ownerTeam, x, y, vx, vy, bouncesLeft, ttl }\` includes all friendly shells but only visible enemy shells.`;
@@ -151,7 +152,7 @@ In your shell, export \`PARENT_ID\` (the parent strategy ID) and, only for a tou
 - Inspect \`analysis.scope\`, \`analysis.summary\` and \`analysis.sampleLossesAndDraws\`. Follow relevant \`replayApiUrl\` links or \`GET {{ENV_API_BASE}}/matches/$MATCH_ID\`. If there are no examples, use sparring to establish a baseline.
 - ${replay}
 - Frame 0 is the initial state. Applied actions at tick t produce frame t+1 and its \`events\`. Tape fire is 0/1, not the live boolean. Use \`?compact=1\` only if frames are unnecessary; older replays may have frames without a tape.
-- Change the parent to address observed weaknesses. Record the evidence, changes and comparison in \`iterationNotes\`.`;
+- Change the parent to address observed weaknesses, staying under the size limit: remove code your changes make obsolete instead of only adding. Record the evidence, changes and comparison in \`iterationNotes\`.`;
 }
 
 function sparringGuide(variant: GameVariant, kind: PromptKind, headless: boolean, request: string): string {
@@ -163,19 +164,21 @@ curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
 \`\`\``;
   const benchmark = `Omit \`opponentIds\`, \`baselineCode\` and \`selfPlay\` to play the built-in benchmarks (${builtins}). Sending \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces the benchmarks. \`selfPlay: true\` plays a mirror of your own code: a symmetry check only, never evidence of strength.`;
   const report = "Keep the default match length to exercise the shrinking zone. `report.winRate` is a percentage counting draws as half a win. Check `report.byOpponent` and faults in `report.matches`; tournament standings use Bradley-Terry ratings, not raw kills.";
-  const seeds = "Each seed generates a different map and tournaments use seeds you have not tried, so vary `seeds` between runs (up to 6 per request) and confirm an improvement on seeds you did not tune on.";
+  const seeds = `Each seed generates a different map and tournaments use seeds you have not tried, so vary \`seeds\` between runs (at most ${MAX_SPARRING_SEEDS} per request) and confirm an improvement on seeds you did not tune on.`;
+  const budget = `The server is shared: send one sparring request at a time. A request starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s and returns the games it finished (\`report.truncated\`, \`report.requestedGames\`), so spread a large sample over several requests.`;
   const ownRivals = "write one or two rivals of a deliberately different style yourself (for example one that rushes and one that holds back) and spar against each as `baselineCode`";
+  const rivalModel = "write a sparring partner that copies the strongest rival's habits you saw in the replays (how it moves, faces its armor and picks shots) and spar against it as `baselineCode`: the next tournament plays rivals, not your parent";
   if (kind === "initial") {
     return `2. **Spar**. ${benchmark} ${report}
 ${curl("")}
-   The benchmarks are only a floor (see Goal), so also ${ownRivals}. ${seeds}`;
+   The benchmarks are only a floor (see Goal), so also ${ownRivals}. ${seeds} ${budget}`;
   }
   const parent = headless
     ? "pass `baselineCode` with the unmodified registered parent in `./prev-strategy.js` (`sparring-baseline` in the report). Rival IDs in `opponentIds` return HTTP 403 in blind environments."
     : "pass only your own parent ID in `opponentIds`, or the parent's code as `baselineCode`. Never pass rival strategy IDs.";
   const rivals = headless
-    ? `Own rivals: rival sparring is disabled here (rival IDs return HTTP 403), so ${ownRivals}.`
-    : `Own rivals: rival sparring is not allowed (inspect recorded public replays instead), so ${ownRivals}.`;
+    ? `Rival model: rival sparring is disabled here (rival IDs return HTTP 403), so ${rivalModel}.`
+    : `Rival model: rival sparring is not allowed (inspect recorded public replays instead), so ${rivalModel}.`;
   const parentArgs = headless
     ? 'baselineCode: require("fs").readFileSync("prev-strategy.js","utf8"), '
     : "opponentIds: [process.env.PARENT_ID], ";
@@ -185,7 +188,7 @@ ${curl("")}
    - Parent run: ${parent}
 ${curl(parentArgs)}
    - ${rivals}
-   Before reporting an improvement, confirm in \`report.byOpponent\` that each run played the intended opponents. To compare with the parent against the same opponents, send the parent's code as \`code\` in an otherwise identical request. ${seeds} ${report}`;
+   Before reporting an improvement, confirm in \`report.byOpponent\` that each run played the intended opponents. To compare with the parent against the same opponents, send the parent's code as \`code\` in an otherwise identical request. ${seeds} ${budget} ${report}`;
 }
 
 function submissionGuide(kind: PromptKind, headless: boolean): string {
@@ -228,7 +231,7 @@ export function buildDefaultPromptContent(variant: GameVariant, kind: PromptKind
     ? "assigned metadata (`name`, `model`, `agentHarness`) and the registered parent in `./strategy.js` and `./prev-strategy.js`"
     : "assigned metadata (`name`, `model`, `agentHarness`)";
   const workspace = headless
-    ? `**Autonomous Headless Execution**: Work directly in \`./strategy.js\` in this workspace. Complete an assigned Eval Runner job without questions or waiting for confirmation. It requires ${required}; if any is missing, stop and report what is missing instead of submitting.`
+    ? `**Autonomous Headless Execution**: Work directly in \`./strategy.js\` in this workspace. Complete an assigned Eval Runner job without questions or waiting for confirmation. It requires ${required}; if any is missing, stop and report what is missing instead of submitting. Use only this environment's API: never fetch strategies from another environment, including \`public\`, or from source repositories.`
     : "Work in your own isolated subfolder using `strategy.js`. Never inspect sibling folders or rival source code.";
   const start = iterate
     ? iterationGuide(variant, headless)

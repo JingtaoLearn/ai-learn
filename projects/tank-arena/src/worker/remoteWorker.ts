@@ -5,6 +5,7 @@ import type { StrategyRecord, TournamentPlanItem } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { compactReplayForStorage } from "../engine/hydrateReplay.js";
+import { extractMatchHighlights } from "../engine/matchHighlights.js";
 import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "../server/scheduler.js";
 
 export interface RemoteWorkerConfig {
@@ -106,6 +107,8 @@ export class RemoteComputeWorker {
             planIndex: item.index,
             mode: item.mode,
             replay: compactReplayForStorage(replay),
+            // The full replay is only here; the server would have to re-simulate the compact one.
+            highlights: extractMatchHighlights(replay),
             durationMs
           },
           this.token

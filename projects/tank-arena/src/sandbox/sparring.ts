@@ -2,6 +2,7 @@ import os from "node:os";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import type {
   GameVariant,
+  MatchReplay,
   SparringMatchDiagnostic,
   SparringReport,
   StrategyRecord,
@@ -11,12 +12,20 @@ import { runMatch } from "./runner.js";
 import { validateStrategyCode } from "./validator.js";
 import { validateTacticalStrategyCode } from "./tacticalRunner.js";
 
+/** No sparring game starts after this; nginx and some agent shells give up on a request at 60 s. */
+export const SPARRING_TIME_BUDGET_MS = 35_000;
+export const MAX_SPARRING_SEEDS = 6;
+
 export interface SparringOptions {
   variant?: GameVariant;
   seeds?: number[];
   swapSeats?: boolean;
   maxTicks?: number;
   concurrency?: number;
+  /** The caller went away: start no further games. */
+  signal?: AbortSignal;
+  /** Epoch ms after which no game starts; games already running still finish. */
+  deadlineMs?: number;
 }
 
 interface SparringTask {
@@ -39,7 +48,7 @@ export async function runSparring(
 
   const seeds =
     options.seeds && options.seeds.length > 0
-      ? options.seeds.slice(0, 6).map((s) => Math.floor(Math.abs(s)) % 1000000)
+      ? options.seeds.slice(0, MAX_SPARRING_SEEDS).map((s) => Math.floor(Math.abs(s)) % 1000000)
       : [101, 202];
   const swapSeats = options.swapSeats !== false;
   const defaultMaxTicks = (variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES).maxTicks;
@@ -89,13 +98,37 @@ export async function runSparring(
   const matchDiagnostics = new Array<SparringMatchDiagnostic>(tasks.length);
   let cursor = 0;
 
+  const stop = new AbortController();
+  let stopReason: SparringReport["stopReason"];
+  const halt = (reason: NonNullable<SparringReport["stopReason"]>) => {
+    stopReason ??= reason;
+    stop.abort();
+  };
+  const onClientClosed = () => halt("client_closed");
+  if (options.signal?.aborted) onClientClosed();
+  else options.signal?.addEventListener("abort", onClientClosed, { once: true });
+  const deadlineTimer = options.deadlineMs === undefined
+    ? null
+    : setTimeout(() => halt("time_budget"), Math.max(0, options.deadlineMs - Date.now()));
+
   const workerFn = async () => {
-    while (true) {
+    while (!stop.signal.aborted) {
+      if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
+        halt("time_budget");
+        break;
+      }
       const idx = cursor++;
       if (idx >= tasks.length) break;
       const { opp, seed, candidateSeat } = tasks[idx];
       const pair = candidateSeat === 0 ? [candidateRecord, opp] : [opp, candidateRecord];
-      const { replay } = await runMatch(pair, seed, maxTicks);
+      let replay: MatchReplay;
+      try {
+        ({ replay } = await runMatch(pair, seed, maxTicks, stop.signal));
+      } catch (err) {
+        // Only a game cancelled while still queued is skipped; any other failure is a real error.
+        if (stop.signal.aborted && err instanceof Error && err.name === "AbortError") break;
+        throw err;
+      }
       const candPart = replay.participants[candidateSeat];
 
       let outcome: "win" | "loss" | "draw" = "draw";
@@ -183,7 +216,14 @@ export async function runSparring(
     }
   };
 
-  await Promise.all(Array.from({ length: concurrency }, () => workerFn()));
+  try {
+    await Promise.all(Array.from({ length: concurrency }, () => workerFn()));
+  } finally {
+    if (deadlineTimer) clearTimeout(deadlineTimer);
+    options.signal?.removeEventListener("abort", onClientClosed);
+  }
+  // Keep plan order; a stopped request leaves unplayed slots empty.
+  const played = matchDiagnostics.filter(Boolean);
 
   const oppMap = new Map<
     string,
@@ -208,7 +248,7 @@ export async function runSparring(
   let totalAvgMs = 0;
   let peakMs = 0;
 
-  for (const diag of matchDiagnostics) {
+  for (const diag of played) {
     const oppStat = oppMap.get(diag.opponentId)!;
     oppStat.games++;
     if (diag.outcome === "win") {
@@ -227,7 +267,7 @@ export async function runSparring(
     if (diag.maxTickMs > peakMs) peakMs = diag.maxTickMs;
   }
 
-  const totalGames = matchDiagnostics.length;
+  const totalGames = played.length;
   const byOpponent = Array.from(oppMap.values()).map((o) => ({
     ...o,
     winRate: o.games > 0 ? Number((((o.wins + o.draws * 0.5) / o.games) * 100).toFixed(1)) : 0
@@ -238,6 +278,9 @@ export async function runSparring(
     report: {
       validation,
       totalGames,
+      requestedGames: tasks.length,
+      truncated: totalGames < tasks.length,
+      ...(totalGames < tasks.length && stopReason ? { stopReason } : {}),
       wins,
       draws,
       losses,
@@ -247,7 +290,7 @@ export async function runSparring(
       avgTickMs: totalGames > 0 ? Number((totalAvgMs / totalGames).toFixed(3)) : validation.metrics.avgTickMs,
       maxTickMs: Number(Math.max(peakMs, validation.metrics.maxTickMs).toFixed(3)),
       byOpponent,
-      matches: matchDiagnostics
+      matches: played
     }
   };
 }

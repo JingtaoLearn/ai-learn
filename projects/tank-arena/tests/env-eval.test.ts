@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
+import { MAX_EVAL_AUTO_RESUMES } from "../src/server/db.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -368,6 +369,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const [first, second] = experiment.rounds[0].tasks;
     // The last acknowledged snapshot precedes the local process start timestamps.
     first.status = second.status = "coding";
+    // Out of automatic resumes, an expired lease fails the experiment and late bills still settle.
+    experiment.autoResumes = MAX_EVAL_AUTO_RESUMES;
     await report();
     if (status === "cancelled") {
       await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
@@ -386,6 +389,53 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(await report()).toMatchObject({ status, costIncomplete: false, totalCostUsd: 0.37 });
   });
 
+  it("requeues an interrupted experiment so its tasks resume, until the automatic resumes run out", async () => {
+    await app.inject({
+      method: "POST", url: "/api/eval/experiments",
+      payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
+    });
+    const claim = async (runnerId: string) => (await app.inject({
+      method: "POST", url: "/api/eval/runner/claim", payload: { runnerId }
+    })).json().experiment;
+    // The owner stopped heartbeating; any runner's sweep finds the expired lease.
+    const sweep = async () => {
+      vi.setSystemTime(Date.now() + 120_000);
+      return app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
+    };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => vi.useRealTimers());
+
+    let experiment = await claim("restarting");
+    for (let resumes = 1; resumes <= MAX_EVAL_AUTO_RESUMES; resumes++) {
+      const [first, second] = experiment.rounds[0].tasks;
+      experiment.rounds[0].status = "coding";
+      first.status = "submitted";
+      first.strategyId = "s-1";
+      first.costUsd = 0.2;
+      second.status = "coding";
+      second.attempts = resumes;
+      second.costUsd = resumes > 1 ? 0.1 : null;
+      await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
+      // A live owner keeps its lease: only the expired one is requeued.
+      expect((await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } })).json().recovered).toBe(0);
+      expect((await sweep()).json().recovered).toBe(1);
+      const view = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
+      expect(view).toMatchObject({ status: "queued", runnerId: null, autoResumes: resumes, costIncomplete: true, errorMessage: null });
+      expect(view.rounds[0].status).toBe("pending");
+      expect(view.rounds[0].tasks[0]).toMatchObject({ status: "submitted", strategyId: "s-1", costUsd: 0.2 });
+      expect(view.rounds[0].tasks[1]).toMatchObject({ status: "queued", retryPending: true, costPending: true, costIncomplete: true });
+      experiment = await claim("restarting");
+      expect(experiment).toMatchObject({ id: view.id, status: "running", runnerId: "restarting" });
+    }
+    experiment.rounds[0].tasks[1].status = "coding";
+    await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
+    await sweep();
+    const final = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
+    expect(final.status).toBe("failed");
+    expect(final.errorMessage).toContain(`after ${MAX_EVAL_AUTO_RESUMES} automatic resumes`);
+    expect(final.rounds[0].tasks[1]).toMatchObject({ status: "failed", error: "Interrupted by runner restart." });
+  });
+
   it("records a late provider bill after lease expiry without reviving the experiment", async () => {
     const runner = { runnerId: "delayed" };
     await app.inject({
@@ -400,6 +450,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     });
     const task = experiment.rounds[0].tasks[0];
     task.status = "coding";
+    experiment.autoResumes = MAX_EVAL_AUTO_RESUMES;
     await state();
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
