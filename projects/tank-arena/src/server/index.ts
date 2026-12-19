@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import fastifyStatic from "@fastify/static";
@@ -27,19 +26,20 @@ import {
   DEFAULT_SANDBOX_CPUS, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
   MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES, SANDBOX_CPU_OPTIONS
 } from "../shared/evaluation.js";
-import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
+import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
 import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
-import { validateStrategyCode } from "../sandbox/validator.js";
+import { validateStrategyCode, ValidationCancelledError } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
-import { runSparring, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
+import { runSparring, SPARRING_TIME_BUDGET_MS, sparringValidationSignal } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { createAnalysisReader } from "./analysis.js";
 import { startHighlightBackfill } from "./highlightBackfill.js";
+import { createFullReplayRenderer, renderJson, type RenderedJson } from "./replayRender.js";
 import { sanitizeHighlights } from "../engine/matchHighlights.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { computeRatings } from "./rating.js";
@@ -53,18 +53,34 @@ function requestKey(req: FastifyRequest): string | undefined {
   return typeof key === "string" ? key.trim() || undefined : undefined;
 }
 
-function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
-  const jsonStr = JSON.stringify(payload);
-  const acceptEncoding = String(req.headers["accept-encoding"] || "");
-  if (jsonStr.length >= 16384 && acceptEncoding.includes("gzip")) {
-    const gz = zlib.gzipSync(jsonStr, { level: 6 });
+function acceptsGzip(req: FastifyRequest): boolean {
+  return String(req.headers["accept-encoding"] || "").includes("gzip");
+}
+
+function sendRenderedJson(reply: FastifyReply, rendered: RenderedJson) {
+  if (rendered.gzip) {
+    const { body } = rendered;
     return reply
       .header("Content-Type", "application/json; charset=utf-8")
       .header("Content-Encoding", "gzip")
       .header("Vary", "Accept-Encoding")
-      .send(gz);
+      .send(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
   }
-  return reply.type("application/json; charset=utf-8").send(jsonStr);
+  return reply.type("application/json; charset=utf-8").send(rendered.body);
+}
+
+/** Resolves a validation the request cancelled (deadline or departed client) to null. */
+async function unlessCancelled<T>(validation: Promise<T>): Promise<T | null> {
+  try {
+    return await validation;
+  } catch (err) {
+    if (err instanceof ValidationCancelledError) return null;
+    throw err;
+  }
+}
+
+function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
+  return sendRenderedJson(reply, renderJson(payload, acceptsGzip(req)));
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -107,6 +123,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
   const analyze = createAnalysisReader(db, dbPath);
+  const renderFullReplay = createFullReplayRenderer();
   const highlightBackfill = startHighlightBackfill(db, dbPath);
   db.onHighlightsMissing = highlightBackfill.kick;
   highlightBackfill.kick();
@@ -625,6 +642,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       reply.raw.once("close", () => {
         if (!reply.raw.writableFinished) clientGone.abort();
       });
+      const validation = { signal: sparringValidationSignal(clientGone.signal, deadlineMs) };
+      const validationCancelled = () => reply.code(503).send({
+        error: `The server is busy: validation did not finish within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry later.`
+      });
       const envId = getEnv(req, reply);
       if (!envId) return;
       const body = (req.body || {}) as {
@@ -669,10 +690,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
 
       if (baselineCode) {
-        const baseVal =
+        const baseVal = await unlessCancelled(
           variant === "tactical-fog"
-            ? await validateTacticalStrategyCode(baselineCode)
-            : await validateStrategyCode(baselineCode);
+            ? validateTacticalStrategyCode(baselineCode, validation)
+            : validateStrategyCode(baselineCode, validation)
+        );
+        if (!baseVal) return validationCancelled();
         if (!baseVal.valid) {
           return reply.code(422).send({
             error: "baselineCode failed validation before sparring.",
@@ -703,10 +726,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
 
       if (selfPlay) {
-        const selfVal =
+        const selfVal = await unlessCancelled(
           variant === "tactical-fog"
-            ? await validateTacticalStrategyCode(code)
-            : await validateStrategyCode(code);
+            ? validateTacticalStrategyCode(code, validation)
+            : validateStrategyCode(code, validation)
+        );
+        if (!selfVal) return validationCancelled();
         if (!selfVal.valid) {
           return reply.code(422).send({
             error: "Strategy failed validation before sparring.",
@@ -1001,8 +1026,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const found = db.getMatch(id, envId);
       if (!found) return reply.code(404).send({ error: "Match not found." });
       const wantCompact = q.compact === "1" || q.compact === "true";
-      const replay = wantCompact ? found.replay : hydrateMatchReplay(found.replay);
-      return sendJsonCompressed(req, reply, { summary: found.summary, replay });
+      if (wantCompact) return sendJsonCompressed(req, reply, { summary: found.summary, replay: found.replay });
+      return sendRenderedJson(reply, await renderFullReplay({ summary: found.summary, replay: found.replay, acceptsGzip: acceptsGzip(req) }));
     });
 
     // Tournaments
