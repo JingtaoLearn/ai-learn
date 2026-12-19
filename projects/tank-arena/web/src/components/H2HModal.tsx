@@ -1,6 +1,6 @@
 import React, { useEffect } from "react";
 import type { GameVariant, MatchSummary, TournamentSummary } from "../../../src/shared/types";
-import { stripVersionSuffix } from "../format";
+import { formatDurationSec, stripVersionSuffix } from "../format";
 import { computeH2HBreakdown } from "../matchFilters";
 import { MatchTraitBadges } from "./MatchFilterBar";
 
@@ -132,7 +132,7 @@ export const H2HModal: React.FC<Props> = ({
             </div>
             <div className="h2h-stat-pill">
               <span className="h2h-stat-lbl">Avg Length</span>
-              <strong>{h2h.avgTicks}t ({(h2h.avgTicks * 0.05).toFixed(1)}s)</strong>
+              <strong>{h2h.avgTicks}t ({formatDurationSec(h2h.avgTicks * 0.05)})</strong>
             </div>
             <div className="h2h-stat-pill">
               <span className="h2h-stat-lbl">Total Stalls</span>
@@ -168,7 +168,7 @@ export const H2HModal: React.FC<Props> = ({
                               <strong>{seat1?.name}</strong>
                             </div>
                             <div className="match-meta-line mono">
-                              <span>{m.totalTicks}t ({(m.totalTicks * 0.05).toFixed(1)}s)</span>
+                              <span>{m.totalTicks}t ({formatDurationSec(m.totalTicks * 0.05)})</span>
                               {m.outcome === "win" ? (
                                 <span className={`badge ${rowWon ? "badge-green" : colWon ? "badge-red" : "badge-neutral"}`}>
                                   Won by {cleanWin}
