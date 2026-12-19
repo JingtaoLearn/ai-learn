@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import nodeFs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createExperimentBudget } from "./eval-budget.mjs";
 
@@ -129,7 +130,9 @@ function delay(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-const TRANSIENT_HTTP = new Set([429, 502, 503, 504]);
+const TRANSIENT_HTTP = new Set([429, 500, 502, 503, 504]);
+// About a minute of backoff, well inside the server's 90 s lease, so a server restart is not an experiment failure.
+const RETRY_WAITS_MS = [600, 1200, 2400, 4800, 9600, 15_000, 15_000, 15_000];
 const TRANSIENT_NETWORK = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH",
   "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"
@@ -147,7 +150,7 @@ async function requestJson({ fetch, serverUrl, token, sleep }, urlPath, { method
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (keyed) headers["Idempotency-Key"] = typeof keyed === "string" ? keyed : crypto.randomUUID();
 
-  const maxAttempts = method === "GET" || keyed || replayable ? 4 : 1;
+  const maxAttempts = method === "GET" || keyed || replayable ? RETRY_WAITS_MS.length + 1 : 1;
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
@@ -157,9 +160,10 @@ async function requestJson({ fetch, serverUrl, token, sleep }, urlPath, { method
       throw new Error(data?.error || `HTTP ${res.status} on ${urlPath}`);
     } catch (err) {
       const transient = res && !res.ok ? TRANSIENT_HTTP.has(res.status) : transientTransportError(err);
+      if (transient) err.transient = true;
       if (!transient || attempt >= maxAttempts) throw err;
     }
-    await sleep(600 * 2 ** (attempt - 1));
+    await sleep(RETRY_WAITS_MS[attempt - 1]);
   }
 }
 
@@ -282,9 +286,13 @@ function isTerminal(status) {
 
 class StateWriteError extends Error {}
 
-async function waitForTournament(apiJson, sleep, envId, tournamentId) {
+// Keys name workspace folders: "." or ".." would mount the experiment root into one sandbox.
+const COMPETITOR_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+async function waitForTournament(apiJson, sleep, envId, tournamentId, halted) {
   while (true) {
     await sleep(3000);
+    if (halted()) return {};
     const { tournament } = await apiJson(`/api/env/${envId}/tournaments/${tournamentId}`);
     const { experiment } = await apiJson(`/api/env/${envId}/eval`);
     if (isTerminal(experiment.status) || experiment.status === "pausing" || experiment.status === "paused") {
@@ -296,9 +304,12 @@ async function waitForTournament(apiJson, sleep, envId, tournamentId) {
 
 async function executeExperiment(exp, runner) {
   const { sandbox: sandboxMod, apiJson, serverUrl, workspaceRoot, fs, sleep, now, logger } = runner;
-  const timestamp = () => new Date(now()).toISOString();
+  const timestamp = (ms = now()) => new Date(ms).toISOString();
   let terminal = false;
   const pause = new AbortController();
+  const shutdown = runner.shutdown.signal;
+  // A runner shutdown interrupts like a pause, but leaves the claim to expire so the server requeues it.
+  const halted = () => pause.signal.aborted || shutdown.aborted;
   const cpuControls = new Set();
   let cpuUpdates = Promise.resolve();
   const applyCpuLimit = () => {
@@ -325,6 +336,8 @@ async function executeExperiment(exp, runner) {
     }
     if (experiment?.status === "pausing" || experiment?.status === "paused") pause.abort();
     if (isTerminal(experiment?.status)) {
+      // Stop live agents too: a cancelled experiment must not keep spending. Bills still settle below.
+      pause.abort();
       if (experiment.status === "failed" && exp.rounds.some(r => r.tasks.some(t => t.status === "coding"))) {
         interruptedDuringRun = true;
       }
@@ -454,18 +467,25 @@ async function executeExperiment(exp, runner) {
         }
       }
     };
-    if (queued.length && !pause.signal.aborted) {
+    if (queued.length && !halted()) {
       await runner.refreshCapabilities();
       for (const task of queued) {
         if (!runner.catalogAt || !runner.clis.includes(task.cli)) pauseProvider(task.model);
       }
     }
     await runPool(queued, exp.concurrency, async (task) => {
-      if (terminal || pause.signal.aborted || unavailable.size) return;
+      if (terminal || halted() || unavailable.size) return;
       if (!runner.catalogAt) {
         await runner.refreshModels();
         if (!runner.catalogAt) return pauseProvider(task.model);
-        if (terminal || pause.signal.aborted || unavailable.size) return;
+        if (terminal || halted() || unavailable.size) return;
+      }
+      if (!COMPETITOR_KEY_RE.test(task.competitorKey)) {
+        task.status = "failed";
+        task.error = `Invalid competitor key ${JSON.stringify(task.competitorKey)}: not a plain folder name.`;
+        task.costUsd = 0;
+        await pushState();
+        return;
       }
 
       // A champion seat alone isn't an iteration: require this competitor's last round submission.
@@ -507,6 +527,8 @@ async function executeExperiment(exp, runner) {
           writeReadOnly(fs, path.join(workDir, "prev-strategy.js"), code);
           parentCode = code;
         } catch (err) {
+          // A server outage is not a missing parent: leave the lease to expire and rerun on the requeued claim.
+          if (err.transient) throw err;
           delete task.retryPending;
           task.status = "failed";
           task.costUsd ??= 0;
@@ -516,7 +538,8 @@ async function executeExperiment(exp, runner) {
           return;
         }
       }
-      const logOutPath = path.join(workDir, "agent.log");
+      // Host-only, like the bills: the agent could plant a symlink at any path inside its workspace.
+      const logOutPath = path.join(workspaceRoot, ".agent-logs", exp.id, `round-${round}`, `${task.competitorKey}.log`);
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
 
       const beforeList = await apiJson(listPath);
@@ -551,7 +574,7 @@ async function executeExperiment(exp, runner) {
         return { rejected };
       };
       let found = retrying ? await reconcile() : {};
-      if (terminal || (!found.receipt && (pause.signal.aborted || unavailable.size ||
+      if (terminal || (!found.receipt && (halted() || unavailable.size ||
           (!task.fallbackPending && budget.exhausted())))) return;
 
       const promptText = buildHeadlessPrompt({
@@ -571,6 +594,7 @@ async function executeExperiment(exp, runner) {
       const retryPrompt = `Your previous attempt was interrupted before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
 
       task.status = "coding";
+      delete task.runningSince;
       const priorSec = retrying ? task.durationSec ?? 0 : 0;
       let t0 = null;
       let last = { runResult: null, thrown: null };
@@ -581,12 +605,15 @@ async function executeExperiment(exp, runner) {
         }
         const requeue = async () => {
           delete task.pendingBill;
+          delete task.runningSince;
           task.status = "queued";
           if (task.attempts) {
             task.retryPending = true;
             task.summary = pause.signal.aborted
               ? "Paused by operator. Workspace kept for resume."
-              : unavailable.size
+              : shutdown.aborted
+                ? "Interrupted by a runner shutdown. Workspace kept for resume."
+                : unavailable.size
                 ? "Provider unavailable. Workspace kept for manual resume."
                 : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
           }
@@ -594,22 +621,24 @@ async function executeExperiment(exp, runner) {
           if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
         };
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
-        if (pause.signal.aborted || unavailable.size || budget.exhausted()) return requeue();
+        if (halted() || unavailable.size || budget.exhausted()) return requeue();
         const attempt = (task.attempts ?? 0) + 1;
         const pendingBill = task.pendingBill = {
           id: crypto.randomUUID(), attempt, observedUsd: 0, priorIncomplete: Boolean(task.costIncomplete)
         };
+        t0 ??= now();
+        // Lets the UI tick a live duration; earlier attempts count, as in durationSec.
+        task.runningSince = timestamp(t0 - priorSec * 1000);
         await pushState();
         if (terminal) {
           task.costUsd ??= 0;
           return;
         }
-        if (pause.signal.aborted || unavailable.size || budget.exhausted()) return requeue();
+        if (halted() || unavailable.size || budget.exhausted()) return requeue();
         task.attempts = attempt;
         if (task.retryPending) task.summary = "";
         delete task.retryPending;
         task.startedAt ??= timestamp();
-        t0 ??= now();
         const billing = budget.startTask();
         const summaryOut = receiptPath(pendingBill.id);
         let runResult = null;
@@ -633,7 +662,7 @@ async function executeExperiment(exp, runner) {
               }
             },
             onProviderOffline: () => pauseProvider(task.model),
-            signal: AbortSignal.any([pause.signal, signals.get(task.model).signal]),
+            signal: AbortSignal.any([pause.signal, shutdown, signals.get(task.model).signal]),
             cli: task.cli,
             model: task.model,
             allowedModels: [task.model],
@@ -650,7 +679,7 @@ async function executeExperiment(exp, runner) {
             quiet: true,
             prompt: attempt === 1 ? promptText : retryPrompt,
             // Final gate after async proxy setup, immediately before the container starts.
-            shouldLaunch: () => !terminal && !pause.signal.aborted && !unavailable.size && !budget.exhausted()
+            shouldLaunch: () => !terminal && !halted() && !unavailable.size && !budget.exhausted()
           });
         } catch (err) {
           if (err?.code === "SANDBOX_IMAGE_MISSING") {
@@ -671,6 +700,7 @@ async function executeExperiment(exp, runner) {
         }
         if (runResult && (runResult.stdout || runResult.stderr)) {
           const entry = `=== attempt=${attempt} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
+          fs.mkdirSync(path.dirname(logOutPath), { recursive: true, mode: 0o700 });
           if (attempt === 1) fs.writeFileSync(logOutPath, entry, "utf8");
           else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
         }
@@ -678,7 +708,7 @@ async function executeExperiment(exp, runner) {
         const sum = runResult ?? readBill(pendingBill.id);
         // Settle this attempt exactly once before any retry admission decision.
         settleAttempt(task, billing, sum);
-        if (runResult?.exitCode === 0 && !pause.signal.aborted && !sum?.proxy?.providerOffline) task.fallbackPending = true;
+        if (runResult?.exitCode === 0 && !halted() && !sum?.proxy?.providerOffline) task.fallbackPending = true;
         task.durationSec = priorSec + Math.round((now() - t0) / 1000);
         last = { runResult, thrown };
         if (sum?.proxy?.providerOffline) pauseProvider(task.model);
@@ -688,7 +718,7 @@ async function executeExperiment(exp, runner) {
         if (terminal) return;
         found = await reconcile();
         if (terminal) return;
-        if (!found.receipt && (pause.signal.aborted || unavailable.has(task.model))) return requeue();
+        if (!found.receipt && (halted() || unavailable.has(task.model))) return requeue();
         if (found.receipt || attempt > 1 || thrown || !isTransientSandboxCrash(runResult)) break;
         logger.error(
           `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
@@ -697,6 +727,7 @@ async function executeExperiment(exp, runner) {
       }
 
       delete task.fallbackPending;
+      delete task.runningSince;
       task.finishedAt = timestamp();
       const { runResult, thrown } = last;
       let receipt = found.receipt ?? null;
@@ -792,7 +823,7 @@ async function executeExperiment(exp, runner) {
       roundObj.finishedAt = timestamp();
       throw failure;
     }
-    if (terminal || pause.signal.aborted) break;
+    if (terminal || halted()) break;
 
     // Pause only after draining every started process. The checkpoint contains
     // the submitted IDs, and no other runner can claim it until the user resumes.
@@ -824,7 +855,7 @@ async function executeExperiment(exp, runner) {
     // Persist the receipt key before enqueueing, including across a lost response and restart.
     if (!roundObj.tournamentId) roundObj.tournamentKey ??= crypto.randomUUID();
     await pushState();
-    if (terminal || pause.signal.aborted) break;
+    if (terminal || halted()) break;
 
     // A resumed round waits for its existing tournament. A failed one (for example cut short by a
     // server restart) reruns once: tournaments cost CPU, not AI spend.
@@ -852,9 +883,10 @@ async function executeExperiment(exp, runner) {
         }
         roundObj.tournamentId = tourRes.tournament.id;
         await pushState();
-        if (terminal || pause.signal.aborted) break;
+        if (terminal || halted()) break;
       }
-      const waited = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId);
+      const waited = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId, halted);
+      if (!waited.tournament && !waited.experiment) break;
       if (waited.experiment) {
         observe(waited.experiment);
         experimentEnded = true;
@@ -869,9 +901,9 @@ async function executeExperiment(exp, runner) {
       roundObj.tournamentRetried = true;
       roundObj.tournamentKey = crypto.randomUUID();
       await pushState();
-      if (terminal || pause.signal.aborted) break;
+      if (terminal || halted()) break;
     }
-    if (terminal || pause.signal.aborted || experimentEnded) break;
+    if (terminal || halted() || experimentEnded) break;
     if (finishedTour.status !== "completed") {
       roundObj.status = "failed";
       roundObj.finishedAt = timestamp();
@@ -911,7 +943,7 @@ async function executeExperiment(exp, runner) {
       // Leave an accepted tournament attached. Compute may finish while the experiment is parked.
       current.status = "paused";
       exp.status = "paused";
-    } else {
+    } else if (!shutdown.aborted) {
       exp.status = "completed";
     }
     await pushState();
@@ -942,6 +974,14 @@ export class Runner {
     this.activeEvalId = null;
     this.modelClis = {};
     this.clis = [];
+    this.shutdown = new AbortController();
+  }
+
+  // Returns false when already stopping, so a second signal can force an exit.
+  stop() {
+    if (this.shutdown.signal.aborted) return false;
+    this.shutdown.abort();
+    return true;
   }
 
   refreshModels() {
@@ -1030,6 +1070,7 @@ export class Runner {
   }
 
   async pollOnce() {
+    if (this.shutdown.signal.aborted) return null;
     const { experiment: exp } = await this.apiJson("/api/eval/runner/claim", {
       method: "POST",
       keyed: true,
@@ -1043,10 +1084,12 @@ export class Runner {
     this.logger.log(`[eval-runner:${this.runnerId}] Claimed experiment ${exp.id} (${exp.name})`);
     try {
       await executeExperiment(exp, this);
-      this.logger.log(`[eval-runner:${this.runnerId}] Finished experiment ${exp.id} status=${exp.status} cost=$${exp.totalCostUsd}`);
+      const outcome = this.shutdown.signal.aborted && exp.status === "running" ? "Interrupted" : "Finished";
+      this.logger.log(`[eval-runner:${this.runnerId}] ${outcome} experiment ${exp.id} status=${exp.status} cost=$${exp.totalCostUsd}`);
     } catch (err) {
       this.logger.error(`[eval-runner:${this.runnerId}] Experiment ${exp.id} crashed:`, err);
-      if (exp.status !== "running" || err instanceof StateWriteError) throw err;
+      // Like a lost state write, a server outage leaves the lease to expire; the server then requeues the work.
+      if (exp.status !== "running" || err instanceof StateWriteError || err.transient) throw err;
       exp.status = "failed";
       exp.errorMessage = err instanceof Error ? err.message : String(err);
       const { experiment } = await this.apiJson(`/api/eval/runner/${exp.id}/state`, {
@@ -1077,19 +1120,28 @@ async function main() {
   });
   const pollMs = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));
   const heartbeatMs = Math.max(5000, Number(process.env.EVAL_HEARTBEAT_MS || 10000));
+  // Each live sandbox also stops its container on these signals; the runner then requeues it as interrupted.
+  for (const sig of ["SIGTERM", "SIGINT"]) {
+    process.on(sig, () => {
+      if (runner.stop()) console.log(`[eval-runner] ${sig}: interrupting live sandboxes, then exiting. Repeat to force.`);
+      else process.exit(128 + os.constants.signals[sig]);
+    });
+  }
   await runner.start();
   setInterval(() => runner.sendHeartbeat(), heartbeatMs);
   setInterval(() => runner.refreshModels(), 10_000);
   setInterval(() => runner.refreshCapabilities(), 300_000);
 
-  while (true) {
+  const stopping = runner.shutdown.signal;
+  while (!stopping.aborted) {
     try {
       if (await runner.pollOnce()) continue;
     } catch (err) {
       console.error("[eval-runner] poll error:", err.message);
     }
-    await delay(pollMs);
+    await wait(pollMs, undefined, { signal: stopping }).catch(() => {});
   }
+  process.exit(0);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -24,7 +24,7 @@ import {
   parseGameVariant
 } from "../shared/variants.js";
 import {
-  DEFAULT_SANDBOX_CPUS, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
+  DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
   MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES, SANDBOX_CPU_OPTIONS
 } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
@@ -1471,6 +1471,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (!EVAL_COMPETITOR_KEY_RE.test(baseKey)) {
+        return reply.code(400).send({ error: "Each competitor key must start with a letter or digit." });
+      }
       let key = baseKey;
       let n = 2;
       while (seenKeys.has(key)) key = `${baseKey}_${n++}`;

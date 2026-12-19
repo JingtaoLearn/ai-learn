@@ -56,6 +56,19 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     }
   });
 
+  it("rejects competitor keys that are not a plain folder name", async () => {
+    const create = (key: string) => app.inject({
+      method: "POST",
+      url: "/api/eval/experiments",
+      payload: { competitors: [{ key, cli: "pi", model: "A" }, { key: "b", cli: "pi", model: "B" }] }
+    });
+    for (const key of [".", "..", "../x", "-x", "_x"]) expect((await create(key)).statusCode, key).toBe(400);
+    const reply = await create("pi a/b");
+    expect(reply.statusCode).toBe(201);
+    expect(reply.json().experiment.competitors.map((c: { key: string }) => c.key)).toEqual(["pi_a_b", "b"]);
+    await app.inject({ method: "POST", url: `/api/env/${reply.json().experiment.envId}/eval/cancel` });
+  });
+
   it("isolates strategies, prompts, matches, and tournaments across environments and enforces blindMode", async () => {
     // 1. Create a 64-hex blind private environment
     const envRes = await app.inject({

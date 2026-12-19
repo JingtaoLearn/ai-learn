@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import path from "node:path";
 import { test } from "node:test";
 import fsReal from "node:fs";
@@ -763,7 +764,7 @@ test("a failed server read drains concurrent sandboxes and publishes the late bi
     },
     intercept({ path }, current) {
       if (path.endsWith("/strategies") && current.totalCostUsd > 0) {
-        return Response.json({ error: "No strategy list" }, { status: 500 });
+        return Response.json({ error: "No strategy list" }, { status: 400 });
       }
     }
   });
@@ -1474,4 +1475,216 @@ test("workspace seeding replaces a planted symlink instead of writing through it
   assert.equal(fsReal.lstatSync(planted).isSymbolicLink(), false);
   assert.equal(fsReal.readFileSync(planted, "utf8"), "parent code");
   fsReal.chmodSync(planted, 0o644);
+});
+
+test("a graceful shutdown requeues interrupted sandboxes, launches nothing new and resumes after the lease expires", async () => {
+  // Mirrors ai-sandbox: every live sandbox also stops its container on the process signal.
+  const processSignals = new EventEmitter();
+  const started = Promise.withResolvers();
+  let interrupted = false;
+  let requeue = false;
+  const host = jobHost({
+    async run({ name, options, submit, files, root }) {
+      if (name === "a-R1" && !interrupted) {
+        interrupted = true;
+        files.set(root, "draft a-R1");
+        options.onInferenceCost(0.2);
+        const stopped = new Promise((resolve) => {
+          processSignals.once("SIGTERM", resolve);
+          options.signal.addEventListener("abort", resolve, { once: true });
+        });
+        started.resolve();
+        await stopped;
+        return { exitCode: 143, timedOut: false, stdout: "stopped", cost: { source: "header", totalUsd: 0.2 } };
+      }
+      submit(name, `final ${name}`);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    },
+    intercept({ path: url }, current) {
+      if (requeue && url.endsWith("/claim")) {
+        requeue = false;
+        return { experiment: { ...current, claimGeneration: 1 } };
+      }
+    }
+  });
+  const run = host.runner.pollOnce();
+  await started.promise;
+  host.runner.stop?.();
+  processSignals.emit("SIGTERM");
+  await run;
+  assert.deepEqual(host.runs.map((r) => r.name), ["a-R1"]);
+  assert.ok(!host.states().some((s) => s.status === "failed"));
+  const [a, b] = host.states().at(-1).rounds[0].tasks;
+  assert.deepEqual([a.status, a.retryPending, a.attempts, a.costUsd, a.error ?? null], ["queued", true, 1, 0.2, null]);
+  assert.match(a.summary, /shutdown/i);
+  assert.deepEqual([b.status, b.attempts], ["queued", undefined]);
+  assert.equal(host.requests.some((r) => r.method === "POST" && r.path === `${jobApi}/strategies`), false);
+  const claims = host.requests.filter((r) => r.path.endsWith("/claim")).length;
+  assert.equal(await host.runner.pollOnce(), null);
+  assert.equal(host.requests.filter((r) => r.path.endsWith("/claim")).length, claims);
+
+  requeue = true;
+  const restarted = new Runner({ ...host.runner });
+  restarted.apiJson = host.runner.apiJson;
+  const done = await restarted.pollOnce();
+  assert.equal(done.status, "completed");
+  assert.deepEqual(host.runs.slice(1), [{ name: "a-R1", parent: "draft a-R1" }, { name: "b-R1", parent: undefined }]);
+  assert.equal(done.rounds[0].tasks[0].costUsd, 0.3);
+});
+
+test("a container that exits 143 without a shutdown is still recorded as a crash", async () => {
+  const { runner } = jobHost({
+    run({ name, submit }) {
+      if (name === "a-R1") return { exitCode: 143, timedOut: false, cost: { source: "header", totalUsd: 0 } };
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.match(result.rounds[0].tasks[0].error, /Agent crashed .*143/);
+});
+
+test("an operator cancel or a server-side failure interrupts live sandboxes and still settles their bills", async () => {
+  for (const status of ["cancelled", "failed"]) {
+    let coding = false;
+    let aborted;
+    const host = jobHost({
+      intercept({ path: url, body }) {
+        if (coding && url.endsWith("/heartbeat") && body.activeEvalId) {
+          return { ok: true, activeExperiment: { id: body.activeEvalId, status } };
+        }
+      },
+      async run({ options }) {
+        coding = true;
+        options.onInferenceCost(0.2);
+        await host.runner.sendHeartbeat();
+        await Promise.race([
+          new Promise((resolve) => options.signal.addEventListener("abort", resolve, { once: true })),
+          new Promise((resolve) => setTimeout(resolve, 100))
+        ]);
+        aborted = options.signal.aborted;
+        return { exitCode: 143, cost: { source: "header", totalUsd: 0.2 } };
+      }
+    });
+    await host.runner.pollOnce();
+    assert.equal(aborted, true, status);
+    assert.equal(host.runs.length, 1, status);
+    const last = host.states().at(-1);
+    assert.deepEqual([last.status, last.totalCostUsd, last.rounds[0].tasks[0].costUsd], [status, 0.2, 0.2], status);
+  }
+});
+
+test("a short server outage on reads after a paid run, a tournament poll or a parent fetch is retried", async () => {
+  const outages = new Map();
+  const host = jobHost({
+    rounds: 2,
+    intercept({ path: url, method }, current) {
+      const kind = url.endsWith("/code") ? "parent"
+        : url.includes("/tournaments/") ? "tournament"
+          : method === "GET" && url.endsWith("/strategies") && current.totalCostUsd > 0 ? "list" : null;
+      if (!kind) return;
+      const left = outages.get(kind) ?? 5;
+      if (!left) return;
+      outages.set(kind, left - 1);
+      if (left % 2) return new Response("Internal Server Error", { status: 500 });
+      throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } });
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.equal(host.runs.length, 4);
+  assert.deepEqual([...outages.values()], [0, 0, 0]);
+});
+
+for (const failing of ["list", "parent"]) {
+  test(`a long server outage (${failing}) leaves the lease to expire and keeps submitted work for the requeued claim`, async () => {
+    let down = false;
+    let healed = false;
+    const host = jobHost({
+      rounds: failing === "parent" ? 2 : 1,
+      run({ name, submit }) {
+        submit(name, `final ${name}`).createdAt = "2026-01-01T00:00:01.000Z";
+        if (name === "b-R1" && failing === "list") down = true;
+        return { cost: { source: "header", totalUsd: 0.25 } };
+      },
+      intercept({ path: url, method }, current) {
+        if (!healed && (failing === "list" ? down && method === "GET" : url.endsWith("/code"))) {
+          return new Response("unavailable", { status: 503 });
+        }
+        if (down && !healed && url.endsWith("/claim")) {
+          healed = true;
+          // Emulates the server requeueing an expired lease.
+          for (const task of current.rounds.flatMap((r) => r.tasks)) {
+            if (task.status === "coding") Object.assign(task, { status: "queued", retryPending: true });
+          }
+          return { experiment: { ...current, claimGeneration: 1 } };
+        }
+      }
+    });
+    await assert.rejects(host.runner.pollOnce(), /HTTP 503/);
+    assert.ok(!host.states().some((s) => s.status === "failed" || s.rounds.some((r) => r.tasks.some((t) => t.status === "failed"))));
+    down = true;
+    const done = await host.runner.pollOnce();
+    assert.equal(done.status, "completed");
+    assert.equal(host.runs.length, failing === "parent" ? 4 : 2);
+    assert.ok(done.rounds.every((r) => r.tasks.every((t) => t.status === "submitted")));
+  });
+}
+
+test("a competitor key that is not a plain folder name never gets a workspace", async () => {
+  const workspaces = [];
+  const host = jobHost({
+    setup({ experiment }) {
+      const tasks = experiment.rounds[0].tasks;
+      tasks.push({ ...tasks[0], competitorKey: "..", strategyName: "dots-R1" });
+    },
+    run({ name, options, submit }) {
+      workspaces.push(options.workspace);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.deepEqual(host.runs.map((r) => r.name), ["a-R1", "b-R1"]);
+  assert.ok(workspaces.every((w) => w.startsWith(path.join("memory", "eval-1", "round-1") + path.sep)));
+  assert.match(result.rounds[0].tasks[2].error, /competitor key/i);
+  assert.equal(result.rounds[0].tasks[2].status, "failed");
+});
+
+test("the agent log is written outside the agent-writable workspace tree", async () => {
+  let files;
+  const host = jobHost({
+    run({ name, submit, files: store }) {
+      files = store;
+      submit(name, name);
+      return { exitCode: 0, stdout: `agent output ${name}`, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  await host.runner.pollOnce();
+  const logs = [...files.keys()].filter((f) => String(files.get(f)).includes("agent output"));
+  assert.equal(logs.length, 2);
+  for (const log of logs) {
+    assert.ok(path.relative(path.join("memory", "eval-1"), log).startsWith(".."), log);
+  }
+});
+
+test("a running task publishes when its live duration started, counting earlier attempts", async () => {
+  const seen = [];
+  const host = jobHost({
+    setup({ experiment }) {
+      Object.assign(experiment.rounds[0].tasks[1], {
+        retryPending: true, attempts: 1, durationSec: 30, costUsd: 0, startedAt: "2025-12-31T22:00:00.000Z",
+        promptVersion: GUIDES.classic.initial
+      });
+    },
+    run({ name, submit }) {
+      const task = host.states().at(-1).rounds[0].tasks.find((t) => t.strategyName === name);
+      seen.push([task.status, task.runningSince]);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.deepEqual(seen, [["coding", "2026-01-01T00:00:00.000Z"], ["coding", "2025-12-31T23:59:30.000Z"]]);
+  assert.deepEqual(result.rounds[0].tasks.map((t) => [t.durationSec, t.runningSince]), [[0, undefined], [30, undefined]]);
 });

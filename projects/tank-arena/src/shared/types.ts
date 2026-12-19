@@ -561,6 +561,8 @@ export interface EvalCompetitorRoundState {
   startedAt: string | null;
   finishedAt: string | null;
   durationSec: number | null;
+  /** While coding: the live duration's origin, i.e. this run's start minus earlier attempts' durationSec. */
+  runningSince?: string;
   /** Known spend; with costIncomplete it is only a subtotal. */
   costUsd: number | null;
   /** Some of this task's spend was never reported, so costUsd is a lower bound. */
