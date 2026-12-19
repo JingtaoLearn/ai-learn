@@ -1,3 +1,5 @@
+import { StringDecoder } from 'node:string_decoder';
+
 /**
  * Protocol-aware telemetry extractor for LiteLLM inference requests and responses.
  * Supports OpenAI Responses (/v1/responses), OpenAI Chat Completions (/v1/chat/completions),
@@ -193,6 +195,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
   const isSse = contentType.toLowerCase().includes('text/event-stream');
 
   let sseBuffer = '';
+  const decoder = new StringDecoder('utf8');
   const jsonChunks = [];
   let jsonBytes = 0;
   const MAX_JSON_TAP_BYTES = 4 * 1024 * 1024; // 4 MB cap for non-streaming JSON inspection
@@ -343,7 +346,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
     push(chunk) {
       if (!chunk || chunk.length === 0) return;
       if (isSse) {
-        sseBuffer += chunk.toString('utf8');
+        sseBuffer += decoder.write(chunk);
         let idx;
         while ((idx = sseBuffer.indexOf('\n')) !== -1) {
           const line = sseBuffer.slice(0, idx);
@@ -358,6 +361,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
 
     finish() {
       if (isSse) {
+        sseBuffer += decoder.end();
         if (sseBuffer.trim()) {
           processSseLine(sseBuffer);
           sseBuffer = '';

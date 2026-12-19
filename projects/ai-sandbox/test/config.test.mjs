@@ -93,7 +93,9 @@ describe('Sandbox config & Docker hardening', () => {
     assert.ok(joined.includes('--rm'));
     assert.ok(joined.includes('--init'));
     assert.ok(joined.includes('SANDBOX_ALLOW_ALL=true'));
-    assert.ok(joined.includes('LLM_SESSION_TOKEN=sbx_ephemeral_token'));
+    // The token is passed by name; its value never enters argv.
+    assert.ok(args.includes('LLM_SESSION_TOKEN'));
+    assert.ok(!joined.includes('sbx_ephemeral_token'));
     assert.ok(!joined.includes('LITELLM_API_KEY'));
     assert.ok(!joined.includes('S_LITELLM_API_KEY'));
   });
