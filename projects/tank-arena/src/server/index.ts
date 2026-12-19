@@ -23,7 +23,7 @@ import {
   isValidEnvId,
   parseGameVariant
 } from "../shared/variants.js";
-import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
+import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -1351,8 +1351,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         ? 0
         : Math.min(7200, Math.max(180, Math.floor(rawTimeout)));
     const maxTotalCostUsd = body.maxTotalCostUsd === undefined ? 20 : body.maxTotalCostUsd;
-    if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > 100) {
-      return reply.code(400).send({ error: "Cost cap must be between $1 and $100." });
+    if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > MAX_EVAL_BUDGET_USD) {
+      return reply.code(400).send({ error: `Cost cap must be between $1 and $${MAX_EVAL_BUDGET_USD}.` });
     }
 
     const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity", "grok"]);
