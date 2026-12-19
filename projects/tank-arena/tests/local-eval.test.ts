@@ -60,6 +60,9 @@ it("routes whole experiments to independent catalogs and never lets Cloud drain 
   }, local);
   const view = (await arena.inject(`/api/env/${desk.envId}/eval`)).json();
   expect(view.runnerStatus).toEqual({ online: true, busy: false, providersReady: true });
+  expect(view.canManage).toBe(false);
+  const headers = { "x-eval-console-token": "b".repeat(64) };
+  expect((await arena.inject({ url: `/api/env/${desk.envId}/eval`, headers })).json().canManage).toBe(true);
   expect((await post(`/api/env/${desk.envId}/eval/cancel`, {}, cloud)).statusCode).toBe(403);
   const vm = (await create("cloud", "cloud-model")).json().experiment;
   expect((await claim(cloud, "vm")).json().experiment.id).toBe(vm.id);
@@ -104,13 +107,19 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   const root = mkdtempSync(join(tmpdir(), "arena-desk-"));
   onTestFinished(async () => { await arena.close(); rmSync(root, { recursive: true, force: true }); });
   const launches: string[] = [];
-  const faults = { dropSubmission: false, loseTournament: false, loseParent: false, normalizeName: false };
+  const faults = {
+    refuseTimeoutDraft: false, dropSubmission: false, loseTelemetry: false,
+    loseTournament: false, loseParent: false, normalizeName: false
+  };
   const runner = new Runner({
     runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
+    now: () => Date.now() + 30_000,
     sleep: () => new Promise(resolve => setTimeout(resolve, 20)),
     fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
       const path = new URL(url).pathname;
       if (!path.startsWith("/api/eval/runner/")) expect(init.headers.Authorization).toBeUndefined();
+      if ((faults.refuseTimeoutDraft && path.endsWith("/strategies") && init.method === "POST") ||
+          (faults.loseTelemetry && path.endsWith("/telemetry"))) return new Response("", { status: 502 });
       if (faults.normalizeName && path.endsWith("/strategies") && init.method === "POST" && init.body) {
         const submission = JSON.parse(init.body);
         init.body = JSON.stringify({ ...submission, name: submission.name.toLowerCase() });
@@ -134,6 +143,7 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
         }
         writeFileSync(join(workspace, "strategy.js"),
           `// ${launches.length}\nfunction decide(){return {drive:0,turn:0,fire:false}}`);
+        if (faults.refuseTimeoutDraft) return { exitCode: 143, timedOut: true, cost: { source: "header", totalUsd: 0.1 } };
         return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
       }
     }
@@ -150,16 +160,16 @@ it("parks on lost Local receipts and parent reads; fresh approvals reconcile wit
       executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1,
       competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
     })).json().experiment;
-    for (const fault of ["dropSubmission", "loseTournament", "loseParent"] as const) {
+    for (const fault of ["refuseTimeoutDraft", "dropSubmission", "loseTelemetry", "loseTournament", "loseParent"] as const) {
       faults[fault] = true;
       const parked = await runner.pollOnce(exp.id);
       faults[fault] = false;
       const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
-      const beforeTournament = fault === "dropSubmission";
+      const beforeTournament = fault !== "loseTournament" && fault !== "loseParent";
       expect(parked.status).toBe("paused");
       expect(view.experiment).toMatchObject({ status: "paused", totalCostUsd: beforeTournament ? 0.1 : 0.2 });
       expect(view.tournaments).toHaveLength(beforeTournament ? 0 : 1);
-      expect(view.strategies.filter(s => !s.isBuiltin)).toHaveLength(beforeTournament ? 1 : 2);
+      expect(view.strategies.filter(s => !s.isBuiltin)).toHaveLength(fault === "refuseTimeoutDraft" ? 0 : beforeTournament ? 1 : 2);
       await runner.refreshCapabilities();
       await runner.sendHeartbeat();
       const resume = await post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: view.experiment.updatedAt });
@@ -213,7 +223,7 @@ it("only runs the locally approved ID, including parent retrieval, telemetry and
   }
 });
 
-it("rejects a Local lease renewal past 90 seconds even before the recovery timer fires", async ({ onTestFinished }) => {
+it.for(["heartbeat", "console"])("rejects an expired Local lease before the recovery sweep: %s", async (source, { onTestFinished }) => {
   const { arena, heartbeat, create, post, claim } = await fixture();
   onTestFinished(() => arena.close());
   await heartbeat(local, "desk", "desk-model");
@@ -222,6 +232,10 @@ it("rejects a Local lease renewal past 90 seconds even before the recovery timer
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
     vi.setSystemTime(Date.now() + 95_000);
+    if (source === "console") {
+      const pause = await post(`${portal}/env/${exp.envId}/pause`, {});
+      expect(pause.json().experiment.status).toBe("paused");
+    }
     const late = await post("/api/eval/runner/heartbeat", {
       runnerId: "desk", activeEvalId: exp.id, claimGeneration: first.claimGeneration, busy: true
     }, local);

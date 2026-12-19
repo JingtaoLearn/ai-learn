@@ -402,7 +402,7 @@ async function executeExperiment(exp, runner) {
       const known = charges.filter(n => Number.isFinite(n) && n >= 0);
       summary = { cost: { source: "unavailable", totalUsd: sumKnown(known), totalRequests: known.length } };
     }
-    if (summary?.exitCode === 0 && !exp.unavailableModels?.includes(task.model)) task.fallbackPending = true;
+    if ((summary?.exitCode === 0 || summary?.timedOut) && !exp.unavailableModels?.includes(task.model)) task.fallbackPending = true;
     task.attempts = bill.attempt;
     task.costIncomplete = bill.priorIncomplete || !summary;
     settleAttempt(task, budget.startTask(bill.observedUsd), summary);
@@ -542,6 +542,8 @@ async function executeExperiment(exp, runner) {
       const beforeIds = new Set(
         beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
       );
+      // A confirmed receipt is stronger than a timestamp comparison across two machines.
+      if (retrying && task.strategyId) beforeIds.delete(task.strategyId);
       const expected = {
         envId: exp.envId,
         gameVariant: exp.gameVariant,
@@ -694,7 +696,9 @@ async function executeExperiment(exp, runner) {
         const sum = runResult ?? readBill(pendingBill.id);
         // Settle this attempt exactly once before any retry admission decision.
         settleAttempt(task, billing, sum);
-        if (runResult?.exitCode === 0 && !pause.signal.aborted && !unavailable.has(task.model)) task.fallbackPending = true;
+        if ((runResult?.exitCode === 0 || runResult?.timedOut) && !pause.signal.aborted && !unavailable.has(task.model)) {
+          task.fallbackPending = true;
+        }
         task.durationSec = priorSec + Math.round((now() - t0) / 1000);
         last = { runResult, thrown };
 

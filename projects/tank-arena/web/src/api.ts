@@ -412,6 +412,7 @@ export const api = {
     request<{
       experiment: EvalExperimentRecord;
       runnerStatus: EvalExperimentRunnerStatus;
+      canManage: boolean;
       tournaments: TournamentSummary[];
       strategies: StrategyRecord[];
     }>(`/api/env/${encodeURIComponent(envId)}/eval`, { signal }),

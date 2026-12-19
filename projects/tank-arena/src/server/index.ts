@@ -1248,6 +1248,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!verifyConsoleToken(req.params.token)) return reply.code(404).send({ error: "Not found." });
     const envId = resolveEnvOr404(req.params.envId, reply);
     if (!envId) return;
+    db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS, true);
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
     if (experiment.status === "queued" || experiment.status === "running") {
@@ -1604,7 +1605,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       providersReady: evalProvidersReady(experiment.competitors, runner,
         ["paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status) ? experiment.updatedAt : undefined)
     };
-    return { experiment, tournaments, strategies, runnerStatus };
+    const canManage = verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""));
+    return { experiment, tournaments, strategies, runnerStatus, canManage };
   });
 
   app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/cancel", async (req, reply) => {

@@ -17,6 +17,7 @@ import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type Eval
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
+  clearRememberedConsoleToken,
   getRememberedConsoleToken,
   loadRecentLinks,
   saveRecentLink,
@@ -325,6 +326,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const isConsoleMode = Boolean(consoleToken);
 
   const [runnerStatus, setRunnerStatus] = useState<EvalExperimentRunnerStatus>();
+  const [canManage, setCanManage] = useState(false);
   const [consoleStatus, setConsoleStatus] = useState<EvalConsoleStatus | null>(null);
   const [executionTarget, setExecutionTarget] = useState<EvalTarget>("cloud");
   const [consoleDenied, setConsoleDenied] = useState(false);
@@ -347,12 +349,6 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
 
   const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
 
-  // Remember valid console token locally once verified by the server
-  useEffect(() => {
-    if (!consoleToken) return;
-    saveRememberedConsoleToken(consoleToken);
-  }, [consoleToken]);
-
   // Poll runner status & server-side experiment list when inside Private Console (`/console/:token`)
   useEffect(() => {
     if (!consoleToken) return;
@@ -364,6 +360,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
       try {
         const res = await api.getConsoleStatus(consoleToken, ac.signal);
         if (ac.signal.aborted || !isCurrent()) return;
+        saveRememberedConsoleToken(consoleToken);
         setConsoleDenied(false);
         setRunnerError(null);
         setRunnerSyncedAt(Date.now());
@@ -372,6 +369,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
         if (ac.signal.aborted || !isCurrent()) return;
         const status = (err as { status?: number })?.status;
         if (status === 401 || status === 403 || status === 404) {
+          if (getRememberedConsoleToken() === consoleToken) clearRememberedConsoleToken();
           setConsoleDenied(true);
         } else {
           setRunnerError(`Cannot reach runner (${err instanceof Error ? err.message : String(err)}). Retrying…`);
@@ -392,6 +390,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   useEffect(() => {
     if (!isPrivateEnv) {
       setExperiment(null);
+      setCanManage(false);
       setRunnerStatus(undefined);
       setTournaments([]);
       setStrategies([]);
@@ -414,6 +413,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           if (ac.signal.aborted || !isCurrent()) return;
           setExperiment(res.experiment);
           setRunnerStatus(res.runnerStatus);
+          setCanManage(res.canManage);
           if (res.experiment.status !== "awaiting_budget") setAdditionalBudget("");
           onExperimentVariant?.(res.experiment.gameVariant);
           setTournaments(res.tournaments);
@@ -466,7 +466,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   };
 
   const handleAction = async (action: EvalAction) => {
-    if (!experiment || !rememberedConsoleToken || actionPending || !isCurrent()) return;
+    if (!experiment || !canManage || !rememberedConsoleToken || actionPending || !isCurrent()) return;
     if (typeof action === "object" && "concurrency" in action &&
         localResumeIssue(experiment, runnerStatus?.online && runnerStatus.providersReady)) return;
     setActionPending(true);
@@ -638,7 +638,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
             runnerStatus={runnerStatus}
             amount={additionalBudget}
             onAmountChange={setAdditionalBudget}
-            onAction={rememberedConsoleToken ? handleAction : undefined}
+            onAction={canManage && rememberedConsoleToken ? handleAction : undefined}
             pending={actionPending}
           />
           <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>

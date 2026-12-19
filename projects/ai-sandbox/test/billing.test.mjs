@@ -5,6 +5,7 @@ import { PassThrough, Readable } from 'node:stream';
 import { test } from 'node:test';
 import { parseLiteLLMModelInfo } from '../src/pricing.mjs';
 import { startLlmProxy } from '../src/proxy.mjs';
+import { resolveAllowedModels } from '../src/config.mjs';
 
 const modelInfo = {
   input_cost_per_token: 0.001,
@@ -105,18 +106,19 @@ async function localProxy(t, { onInferenceCost, replies = [], pricing = modelInf
 }
 
 test('a Gemini slug selects the assigned LiteLLM ID, not a cheaper base model', async (t) => {
+  const model = 'vendor/region/gemini-demo';
   const { post, forwarded, proxy } = await localProxy(t, {
     options: {
-      cli: 'antigravity', allowedModels: ['vendor/gemini-demo', 'gemini-demo'],
+      cli: 'antigravity', ...resolveAllowedModels(model, [], 'antigravity'),
       pricingMap: parseLiteLLMModelInfo({ data: [
-        { model_name: 'vendor/gemini-demo', model_info: modelInfo },
+        { model_name: model, model_info: modelInfo },
         { model_name: 'gemini-demo', model_info: { input_cost_per_token: 0.0001, output_cost_per_token: 0.001 } },
       ] }),
     },
     replies: [{ json: { model: 'gemini-demo', usage: { prompt_tokens: 20, completion_tokens: 3 } } }],
   });
   assert.equal(await post('/v1beta/models/gemini-demo:generateContent', { contents: [] }), 200);
-  assert.equal(forwarded[0].model, 'vendor/gemini-demo');
+  assert.equal(forwarded[0].model, model);
   assert.equal(proxy.getMetrics().cost.totalUsd, 0.05);
   assert.equal(await post('/v1/chat/completions', { model: 'gemini-demo' }), 403);
 });

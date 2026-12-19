@@ -201,7 +201,7 @@ function selectedValues(html: string) {
 }
 
 function buttonDisabled(html: string, label: RegExp) {
-  const button = [...html.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].find(m => label.test(m[2]));
+  const button = [...html.matchAll(/<button\b([^>]*)>(.*?)<\/button>/gs)].find(m => label.test(m[2].replace(/<[^>]*>/g, "")));
   if (!button) throw new Error(`Missing button: ${label}`);
   return /\bdisabled\b/.test(button[1]);
 }

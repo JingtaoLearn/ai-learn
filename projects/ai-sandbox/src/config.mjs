@@ -86,7 +86,7 @@ export function resolveAllowedModels(model, allowedModels, cli = '') {
   if (cli === 'antigravity') {
     // Antigravity CLI strips provider prefix (e.g. github-copilot/gemini-4-neon -> gemini-4-neon) on wire paths
     for (const item of Array.from(set)) {
-      const slash = item.indexOf('/');
+      const slash = item.lastIndexOf('/');
       if (slash !== -1 && slash < item.length - 1) {
         set.add(item.slice(slash + 1));
       }
