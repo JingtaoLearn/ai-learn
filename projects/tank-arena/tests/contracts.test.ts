@@ -117,7 +117,7 @@ describe("published limits and guides", () => {
         maxThinkingTicks: cfg.maxStallTicks,
         maxConsecutiveFaults: cfg.maxConsecutiveFaults,
         initTimeoutMs: INIT_TIMEOUT_MS,
-        matchDecisionBudgetMs: actorDecisionBudgetMs((variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES).maxTicks, cfg),
+        matchDecisionCpuBudgetMs: actorDecisionBudgetMs((variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES).maxTicks, cfg),
         validationDecisionBudgetMs: VALIDATION_DECISION_BUDGET_MS,
         avgTickMs: cfg.unitCpuMs,
         maxStrikes: cfg.maxConsecutiveFaults
@@ -138,7 +138,7 @@ describe("published limits and guides", () => {
       expect(num(/Hard cap (\d+) ms/), label).toBe(cfg.hardTimeoutMs);
       expect(num(/(\d+) consecutive faults disqualify/), label).toBe(cfg.maxConsecutiveFaults);
       expect(num(/Init timeout (\d+) ms/), label).toBe(INIT_TIMEOUT_MS);
-      expect(num(/Match time budget ([\d.]+) s/), label).toBe(actorDecisionBudgetMs(rules.maxTicks, cfg) / 1000);
+      expect(num(/Match CPU budget ([\d.]+) s/), label).toBe(actorDecisionBudgetMs(rules.maxTicks, cfg) / 1000);
       expect(num(/more than ([\d.]+) s in total/), label).toBe(VALIDATION_DECISION_BUDGET_MS / 1000);
       expect(num(/From tick (\d+)/), label).toBe(rules.shrinkStartTick);
       expect(num(/lasts up to (\d+) ticks/), label).toBe(rules.maxTicks);

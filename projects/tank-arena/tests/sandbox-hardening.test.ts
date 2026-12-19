@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
@@ -117,13 +118,28 @@ describe("strategy faults stay inside the faulting seat", () => {
     expect(replay.participants[1].disqualifiedReason).toBeUndefined();
   });
 
-  it("disqualifies a strategy that blocks past its match decision time budget", () => {
-    // Atomics.wait burns no CPU, so thinking latency never slows these calls down.
-    const hostile = turnsHostile("sleeper", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);");
-    const { replay, durationMs } = executeMatchInProcess([hostile, idle], 101, 60);
-    expect(replay.participants[0].disqualifiedReason).toMatch(/decision time budget/);
-    expect(replay.participants[1].disqualifiedReason).toBeUndefined();
-    // 60 ticks x 8 ms x 2 per actor, plus the decision that crossed it.
-    expect(durationMs).toBeLessThan(2_000);
+  it("gives strategies no way to block without burning CPU", () => {
+    const code = `function decide() {
+      const blocking = typeof Atomics.wait + typeof Atomics.waitAsync;
+      return { drive: blocking === "undefinedundefined" ? 1 : -1, turn: 0, fire: false };
+    }`;
+    const { replay } = executeMatchInProcess([strat("no-wait", code), idle], 101, 10);
+    expect(replay.actionTape?.ticks[3]?.[0]?.[0]).toBe(1);
+    const sleeper = turnsHostile("sleeper", "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 40);");
+    expect(executeMatchInProcess([sleeper, idle], 101, 60).replay.participants[0].disqualifiedReason).toMatch(/not a function/);
+  });
+
+  it("disqualifies a strategy whose timed-out decisions use up its match CPU budget", () => {
+    // Two timeouts then one valid decision never reaches three consecutive faults.
+    const hostile = turnsHostile("cpu-burner", "if (calls % 3 !== 0) for (;;) {}");
+    setCpuNormalizationScaleForTest(1);
+    try {
+      const { replay } = executeMatchInProcess([hostile, idle], 101, 60);
+      // 60 ticks get the 1 s floor, crossed on the third 400 ms timeout.
+      expect(replay.participants[0].disqualifiedReason).toMatch(/CPU budget/);
+      expect(replay.participants[1].disqualifiedReason).toBeUndefined();
+    } finally {
+      setCpuNormalizationScaleForTest(null);
+    }
   });
 });

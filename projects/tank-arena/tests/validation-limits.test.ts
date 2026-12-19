@@ -71,6 +71,7 @@ describe("validation limits", () => {
       payload: { code: idle, baselineCode: idle.replace("drive: 0", "drive: 1"), selfPlay: true, seeds: [101], maxTicks: 120 }
     });
     expect(res.statusCode).toBe(503);
+    expect(res.json()).toEqual({ error: expect.stringMatching(/busy/) });
     expect(vi.mocked(validator.validateStrategyCode)).toHaveBeenCalledTimes(1);
   });
 });

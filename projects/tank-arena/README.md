@@ -75,8 +75,10 @@ For Tactical Fog use `decideSquad(state, memory)` and return actions keyed by al
 Untrusted strategy limits, also published in the spec's `limits`:
 
 - At most two validations run at once; others wait. Validation fails once the smoke test's decisions have taken 15 s in total (wall-clock, `validationDecisionBudgetMs`).
-- In a match, a strategy is disqualified once its decisions have taken twice the thinking-unit allowance in wall-clock time (`maxTicks x unit x 2`, at least 1 s: 38.4 s for Classic, 57.6 s for Tactical Fog at 2400 ticks; `matchDecisionBudgetMs`). The pool's hard timeout per match exceeds all seats' budgets combined, so it only fires for a hung worker; the remote lease timeout follows the largest one (about 3.5 min).
-- If a match worker dies or hangs while one seat's code runs (for example out of memory), that seat forfeits and the match reruns without it, so the tournament continues. A crash outside strategy code still fails the match.
+- In a match, a strategy is disqualified once its decisions have used twice the thinking-unit allowance in normalized thread CPU, the same time thinking latency charges (`maxTicks x unit x 2`, at least 1 s: 38.4 s for Classic, 57.6 s for Tactical Fog at 2400 ticks; `matchDecisionCpuBudgetMs`). Preemption on a busy host does not count, and thinking latency alone charges at most half; only repeated slow faults reach it. Where thread CPU is unavailable, wall-clock is charged instead.
+- Strategies cannot block without CPU: `Atomics.wait`, `Atomics.waitAsync` and `FinalizationRegistry` are removed from the sandbox, in validation too.
+- The pool's hard timeout per match covers every seat's budget as raw CPU on a host half as fast as the calibration reference: about 3 min for a Classic 1v1, 4.3 min for Tactical Fog and 5.6 min for a four-tank free-for-all. The remote lease timeout follows the largest (about 6 min).
+- If a match worker dies while one seat's code runs (for example out of memory), that seat forfeits and the match reruns without it, so the tournament continues. A crash outside strategy code, or the hard timeout, still fails the match.
 
 ## Development
 

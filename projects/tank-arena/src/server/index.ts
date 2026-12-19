@@ -31,7 +31,7 @@ import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
 import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
-import { validateStrategyCode } from "../sandbox/validator.js";
+import { validateStrategyCode, ValidationCancelledError } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
@@ -68,6 +68,16 @@ function sendRenderedJson(reply: FastifyReply, rendered: RenderedJson) {
       .send(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
   }
   return reply.type("application/json; charset=utf-8").send(rendered.body);
+}
+
+/** Resolves a validation the request cancelled (deadline or departed client) to null. */
+async function unlessCancelled<T>(validation: Promise<T>): Promise<T | null> {
+  try {
+    return await validation;
+  } catch (err) {
+    if (err instanceof ValidationCancelledError) return null;
+    throw err;
+  }
 }
 
 function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
@@ -634,8 +644,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       reply.raw.once("close", () => {
         if (!reply.raw.writableFinished) clientGone.abort();
       });
-      // A validation cancelled by the deadline or a departed client rejects with a 503.
       const validation = { signal: sparringValidationSignal(clientGone.signal, deadlineMs) };
+      const validationCancelled = () => reply.code(503).send({
+        error: `The server is busy: validation did not finish within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry later.`
+      });
       const envId = getEnv(req, reply);
       if (!envId) return;
       const body = (req.body || {}) as {
@@ -680,10 +692,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
 
       if (baselineCode) {
-        const baseVal =
+        const baseVal = await unlessCancelled(
           variant === "tactical-fog"
-            ? await validateTacticalStrategyCode(baselineCode, validation)
-            : await validateStrategyCode(baselineCode, validation);
+            ? validateTacticalStrategyCode(baselineCode, validation)
+            : validateStrategyCode(baselineCode, validation)
+        );
+        if (!baseVal) return validationCancelled();
         if (!baseVal.valid) {
           return reply.code(422).send({
             error: "baselineCode failed validation before sparring.",
@@ -714,10 +728,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
 
       if (selfPlay) {
-        const selfVal =
+        const selfVal = await unlessCancelled(
           variant === "tactical-fog"
-            ? await validateTacticalStrategyCode(code, validation)
-            : await validateStrategyCode(code, validation);
+            ? validateTacticalStrategyCode(code, validation)
+            : validateStrategyCode(code, validation)
+        );
+        if (!selfVal) return validationCancelled();
         if (!selfVal.valid) {
           return reply.code(422).send({
             error: "Strategy failed validation before sparring.",
