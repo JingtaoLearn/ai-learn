@@ -1943,3 +1943,17 @@ tr:last-child td {
     opacity: 0.25;
   }
 }
+
+.cost-partial {
+  color: var(--amber);
+  font-weight: 600;
+  text-decoration: underline dotted rgba(161, 98, 7, 0.55);
+  text-underline-offset: 2px;
+  cursor: help;
+}
+
+.cost-unpriced {
+  color: var(--ink-subtle);
+  font-size: 11.5px;
+  cursor: help;
+}

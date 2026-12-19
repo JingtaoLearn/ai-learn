@@ -42,8 +42,25 @@ function mergeUsage(first, second) {
   };
 }
 
-function sumCosts(costs) {
-  return costs.some((c) => c == null) ? null : Number(costs.reduce((a, b) => a + b, 0).toFixed(8));
+function mergeCostSettlements(settlements) {
+  let knownUsd = 0;
+  let hasKnown = false;
+  let incomplete = false;
+  let unmeteredRequests = 0;
+  let totalRequests = 0;
+  for (const s of settlements) {
+    if (!s) continue;
+    if (typeof s.costUsd === "number" && Number.isFinite(s.costUsd)) {
+      knownUsd += s.costUsd;
+      hasKnown = true;
+    }
+    if (s.incomplete || s.costUsd == null) incomplete = true;
+    unmeteredRequests += Number.isFinite(s.unmeteredRequests) ? s.unmeteredRequests : 0;
+    totalRequests += Number.isFinite(s.totalRequests) ? s.totalRequests : 0;
+  }
+  const rounded = Number(knownUsd.toFixed(8));
+  const costUsd = incomplete && (!hasKnown || rounded === 0) ? null : rounded;
+  return { costUsd, costIncomplete: incomplete, unmeteredRequests, totalRequests };
 }
 
 // Registry fields the assigned task fixes; anything else is not this task's submission.
@@ -437,7 +454,16 @@ async function executeExperiment(exp, runner) {
         return;
       }
 
-      const costs = retrying ? [task.costUsd] : [];
+      const settlements = retrying
+        ? [
+            {
+              costUsd: task.costUsd,
+              incomplete: Boolean(task.costIncomplete || task.costUsd == null),
+              unmeteredRequests: task.unmeteredRequests ?? 0,
+              totalRequests: task.totalRequests ?? 0
+            }
+          ]
+        : [];
       let usage = retrying
         ? {
             usage: {
@@ -499,8 +525,12 @@ async function executeExperiment(exp, runner) {
         } catch (err) {
           if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
             // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
-            costs.push(billing.finish(null));
-            task.costUsd = sumCosts(costs);
+            settlements.push(billing.settle(null));
+            const merged = mergeCostSettlements(settlements);
+            task.costUsd = merged.costUsd;
+            task.costIncomplete = merged.costIncomplete;
+            task.unmeteredRequests = merged.unmeteredRequests;
+            task.totalRequests = merged.totalRequests;
             if (attempt === 1) delete task.startedAt;
             if (attempt > 1) task.attempts = attempt - 1;
             else delete task.attempts;
@@ -525,8 +555,12 @@ async function executeExperiment(exp, runner) {
           }
         }
         // Settle this attempt exactly once before any retry admission decision.
-        costs.push(billing.finish(sum));
-        task.costUsd = sumCosts(costs);
+        settlements.push(billing.settle(sum));
+        const mergedCost = mergeCostSettlements(settlements);
+        task.costUsd = mergedCost.costUsd;
+        task.costIncomplete = mergedCost.costIncomplete;
+        task.unmeteredRequests = mergedCost.unmeteredRequests;
+        task.totalRequests = mergedCost.totalRequests;
         usage = mergeUsage(usage, sum);
         if (usage) {
           for (const k of USAGE_FIELDS) task[k] = usage.usage?.[k] ?? null;
@@ -607,6 +641,9 @@ async function executeExperiment(exp, runner) {
           body: JSON.stringify({
             telemetry: {
               costUsd: task.costUsd,
+              costIncomplete: Boolean(task.costIncomplete),
+              unmeteredRequests: task.unmeteredRequests ?? 0,
+              totalRequests: task.totalRequests ?? 0,
               inputTokens: task.inputTokens,
               outputTokens: task.outputTokens,
               cacheReadTokens: task.cacheReadTokens ?? null,

@@ -506,6 +506,9 @@ export interface EnvironmentRecord {
 
 export interface StrategyTelemetry {
   costUsd?: number | null;
+  costIncomplete?: boolean;
+  unmeteredRequests?: number;
+  totalRequests?: number;
   inputTokens?: number | null;
   outputTokens?: number | null;
   cacheReadTokens?: number | null;
@@ -555,6 +558,9 @@ export interface EvalCompetitorRoundState {
   finishedAt: string | null;
   durationSec: number | null;
   costUsd: number | null;
+  costIncomplete?: boolean;
+  unmeteredRequests?: number;
+  totalRequests?: number;
   /** The task was coding at interruption, possibly before its start time was published. */
   costPending?: boolean;
   inputTokens: number | null;

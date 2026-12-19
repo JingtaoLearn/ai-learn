@@ -15,10 +15,19 @@ test("only actual spend affects launch decisions; known zero and unknown cost ar
   const task = budget.startTask();
   task.onInferenceCost(0.4);
   task.onInferenceCost(null);
-  assert.equal(task.finish({ cost: { source: "unavailable", totalUsd: 0.4 } }), null);
+  const partial = task.settle({ cost: { source: "unavailable", totalUsd: 0.4, incomplete: true, unmeteredRequests: 1, totalRequests: 2 } });
+  assert.deepEqual(partial, { costUsd: 0.4, incomplete: true, unmeteredRequests: 1, totalRequests: 2 });
   assert.equal(exp.costIncomplete, true);
   assert.equal(exp.totalCostUsd, 0.4);
   assert.equal(budget.exhausted(), false);
+
+  // Completely unpriced task (0 known spend + incomplete) keeps costUsd: null while flagging incomplete
+  const unpriced = budget.startTask();
+  unpriced.onInferenceCost(null);
+  assert.deepEqual(
+    unpriced.settle({ cost: { source: "unavailable", totalUsd: 0, incomplete: true, unmeteredRequests: 1, totalRequests: 1 } }),
+    { costUsd: null, incomplete: true, unmeteredRequests: 1, totalRequests: 1 }
+  );
 });
 
 test("rounding individual calls never leaves room for an extra process at the threshold", () => {
@@ -496,13 +505,52 @@ test("missing charges leave a known subtotal and do not stop sibling processes o
     await runner.pollOnce();
     const last = states().at(-1);
     assert.equal(last.rounds[0].tasks[1].costUsd, null);
+    assert.equal(last.rounds[0].tasks[1].costIncomplete, true);
     assert.equal(last.costIncomplete, true);
     assert.equal(last.totalCostUsd, 0.3);
     assert.equal(runs.length, 4);
     assert.equal(last.status, "completed");
     const telemetry = requests.find((r) => r.path.endsWith("/s-b-R1/telemetry"));
     assert.equal(telemetry.body.telemetry.costUsd, null);
+    assert.equal(telemetry.body.telemetry.costIncomplete, true);
   }
+});
+
+test("partially metered tasks preserve known spend alongside costIncomplete and request counts so task sum matches experiment total", async () => {
+  const { runner, requests, states } = jobHost({
+    rounds: 1,
+    run({ name, options, submit }) {
+      submit(name, name);
+      if (name === "a-R1") {
+        options.onInferenceCost(1.25);
+        options.onInferenceCost(0.75);
+        return { cost: { source: "litellm_model_info", totalUsd: 2.0, incomplete: false, unmeteredRequests: 0, totalRequests: 2 } };
+      }
+      // b-R1 has 45 priced calls ($4.45) and 2 interrupted streams (null)
+      options.onInferenceCost(4.45);
+      options.onInferenceCost(null);
+      options.onInferenceCost(null);
+      return { cost: { source: "unavailable", totalUsd: 4.45, incomplete: true, unmeteredRequests: 2, totalRequests: 47 } };
+    }
+  });
+  await runner.pollOnce();
+  const last = states().at(-1);
+  const [taskA, taskB] = last.rounds[0].tasks;
+  assert.equal(taskA.costUsd, 2.0);
+  assert.equal(taskA.costIncomplete, false);
+  assert.equal(taskB.costUsd, 4.45);
+  assert.equal(taskB.costIncomplete, true);
+  assert.equal(taskB.unmeteredRequests, 2);
+  assert.equal(taskB.totalRequests, 47);
+  // Accounting invariant: sum of task known spend equals experiment totalCostUsd
+  assert.equal(Number(((taskA.costUsd ?? 0) + (taskB.costUsd ?? 0)).toFixed(8)), last.totalCostUsd);
+  assert.equal(last.totalCostUsd, 6.45);
+  assert.equal(last.costIncomplete, true);
+  const telB = requests.find((r) => r.path.endsWith("/s-b-R1/telemetry"));
+  assert.equal(telB.body.telemetry.costUsd, 4.45);
+  assert.equal(telB.body.telemetry.costIncomplete, true);
+  assert.equal(telB.body.telemetry.unmeteredRequests, 2);
+  assert.equal(telB.body.telemetry.totalRequests, 47);
 });
 
 test("running processes finish beyond the budget and the final tournament still runs", async () => {

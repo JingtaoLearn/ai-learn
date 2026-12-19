@@ -243,5 +243,9 @@ test('a model listed only for its limits never turns unknown usage into a known 
   });
   assert.equal(await post('/chat/completions', { model: 'text' }), 200);
   assert.deepEqual(bills, [null]);
-  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+  const metrics = proxy.getMetrics();
+  assert.equal(metrics.cost.source, 'unavailable');
+  assert.equal(metrics.cost.incomplete, true);
+  assert.equal(metrics.cost.unmeteredRequests, 1);
+  assert.equal(metrics.cost.totalRequests, 1);
 });
