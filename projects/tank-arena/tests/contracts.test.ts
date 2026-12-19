@@ -135,9 +135,13 @@ describe("published limits and guides", () => {
       expect(text, label).toMatch(/up to 6 per request/);
       expect(text.includes("public leaderboard"), label).toBe(!headless);
       expect(text.includes("previous round's champion"), label).toBe(headless && kind === "iterate");
-      expect(text.includes("Rival runs: in this public environment"), label).toBe(!headless && kind === "iterate");
-      if (kind === "initial") expect(text, label).toMatch(/as `baselineCode`/);
-      if (kind === "iterate") expect(text, label).toMatch(/Beating your parent is evidence, not the goal/);
+      expect(text, label).not.toContain("Rival runs:");
+      expect(text, label).toMatch(/as `baselineCode`/);
+      if (kind === "iterate") {
+        expect(text, label).toMatch(/Beating your parent is evidence, not the goal/);
+        expect(text.includes("all recorded match replays"), label).toBe(!headless);
+        expect(text.includes("previous round's tournament replays"), label).toBe(headless);
+      }
     }
   });
 

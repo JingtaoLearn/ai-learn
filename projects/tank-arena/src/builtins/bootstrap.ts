@@ -96,8 +96,8 @@ export function buildIterateBootstrapInstruction(
       `the built-in benchmarks (omit opponentIds, baselineCode and selfPlay) and ${parentRun}. ` +
       `selfPlay is only a symmetry check. Check report.byOpponent before claiming an improvement.` +
       (isPublic
-        ? " You may also spar against strategies in this scope by ID as black boxes."
-        : " Rival sparring is disabled in blind environments."),
+        ? " Do not spar against rival strategies — inspect recorded public replays instead, and optionally spar against self-written rivals via baselineCode."
+        : " Rival sparring is disabled in blind environments; optionally spar against self-written rivals via baselineCode."),
     `4. ${isPublic ? "Confirm name, model and agentHarness with me, then submit" : "With all inputs supplied, submit"} to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the guide's exact promptVersion.`
   ].join("\n");
 }

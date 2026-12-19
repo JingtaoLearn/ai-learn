@@ -24,7 +24,7 @@ export const DEFAULT_PROMPT_CHANGELOG =
 export const DEFAULT_ITERATE_PROMPT_VERSION = "20261218-230001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "State the goal (beat the field, not just the parent), allow black-box sparring against the public scope's rivals, use fresh seeds.";
+  "State the goal (beat the field, not just the parent), forbid rival sparring (replays only: all in public, previous round in eval), spar self-written rivals on fresh seeds.";
 
 export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261218-230002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
@@ -34,7 +34,7 @@ export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261218-230003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "State the goal (beat the field, not just the parent), allow black-box sparring against the public scope's rivals, clarify spotting and smoke.";
+  "State the goal (beat the field, not just the parent), forbid rival sparring (replays only: all in public, previous round in eval), clarify spotting and smoke.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -142,10 +142,10 @@ function iterationGuide(variant: GameVariant, headless: boolean): string {
     ? "Use `replay.tacticalArena`, `replay.tacticalRules` and `replay.tacticalFrames`, not the Classic placeholders. The full map and both teams' positions are for offline diagnosis only. Check what was observable in live squad state. `replay.actionTape.ticks[t][tankId]` is `[drive, turn, turretTurn, fire]` or null for IDs 0-3."
     : "Use `replay.arena`, `replay.rules` and `replay.frames`. Distinguish zone eliminations (`cause: \"zone\"`) from self-hits and other hits. `replay.actionTape.ticks[t][seat]` is `[drive, turn, fire]` or null.";
   const source = headless
-    ? "This blind environment hides the source of every non-built-in strategy, including your parent in analysis. Improve the registered parent the Runner placed in `./strategy.js`; `./prev-strategy.js` is the same code and must stay unmodified."
-    : "Public analysis and strategy endpoints can return source code. Start with `analysis.code` of your selected parent in your isolated folder; do not read rival source.";
+    ? "This blind environment hides the source of every non-built-in strategy, including your parent in analysis. Improve the registered parent the Runner placed in `./strategy.js`; `./prev-strategy.js` is the same code and must stay unmodified. Diagnose rivals only from the previous round's tournament replays and analysis; do not spar against rival strategies."
+    : "Public analysis and strategy endpoints can return source code. Start with `analysis.code` of your selected parent in your isolated folder; do not read rival source or spar against rival strategies. You may inspect all recorded match replays in this public environment to diagnose rivals and field trends.";
   return `## Diagnose before editing
-${source} Treat rivals as black boxes and diagnose them from replays. Use only the assigned match scope.
+${source} Treat rivals as black boxes and diagnose them from replays only. Use only the assigned match scope.
 In your shell, export \`PARENT_ID\` (the parent strategy ID) and, only for a tournament scope, \`TOURNAMENT_ID\`.
 - Parent: \`GET {{ENV_API_BASE}}/strategies/$PARENT_ID/analysis\`. For a tournament scope, append \`?tournamentId=$TOURNAMENT_ID\` and read \`GET {{ENV_API_BASE}}/tournaments/$TOURNAMENT_ID\` for \`tournament.standings\`, \`tournament.matrix\` and \`matches\`. For all recorded matches, omit the query parameter.
 - Inspect \`analysis.scope\`, \`analysis.summary\` and \`analysis.sampleLossesAndDraws\`. Follow relevant \`replayApiUrl\` links or \`GET {{ENV_API_BASE}}/matches/$MATCH_ID\`. If there are no examples, use sparring to establish a baseline.
@@ -172,10 +172,10 @@ ${curl("")}
   }
   const parent = headless
     ? "pass `baselineCode` with the unmodified registered parent in `./prev-strategy.js` (`sparring-baseline` in the report). Rival IDs in `opponentIds` return HTTP 403 in blind environments."
-    : "pass the parent ID in `opponentIds`, or the parent's code as `baselineCode`.";
+    : "pass only your own parent ID in `opponentIds`, or the parent's code as `baselineCode`. Never pass rival strategy IDs.";
   const rivals = headless
-    ? `Own rivals: rival IDs are blocked here, so ${ownRivals}.`
-    : "Rival runs: in this public environment you may put up to 4 strategy IDs from your assigned scope in `opponentIds` and play them as black boxes, without reading their code. They are the closest preview of the next tournament.";
+    ? `Own rivals: rival sparring is disabled here (rival IDs return HTTP 403), so ${ownRivals}.`
+    : `Own rivals: rival sparring is not allowed (inspect recorded public replays instead), so ${ownRivals}.`;
   const parentArgs = headless
     ? 'baselineCode: require("fs").readFileSync("prev-strategy.js","utf8"), '
     : "opponentIds: [process.env.PARENT_ID], ";
