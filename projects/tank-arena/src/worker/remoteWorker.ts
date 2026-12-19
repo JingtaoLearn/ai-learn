@@ -60,7 +60,7 @@ export class RemoteComputeWorker {
   private readonly sparringSlots: number;
   private activeJobId: string | null = null;
   private running = true;
-  private readonly halt = new AbortController();
+  private halt = new AbortController();
 
   constructor(config: RemoteWorkerConfig) {
     this.baseUrl = config.serverUrl.replace(/\/+$/, "");
@@ -165,6 +165,15 @@ export class RemoteComputeWorker {
 
     const jobUrl = `${this.baseUrl}/api/compute/sparring/${encodeURIComponent(job.id)}`;
     const stop = new AbortController();
+    const send = (body: { outcome?: unknown; error?: string }) =>
+      postJson(`${jobUrl}/result`, { workerId: this.workerId, ...body }, this.token);
+    // A stopping worker hands the request back at once; in-flight games would otherwise delay the server's rerun.
+    let handedBack: Promise<unknown> | null = null;
+    const onHalt = () => {
+      stop.abort();
+      handedBack = send({ error: "Worker stopping." }).catch(() => {});
+    };
+    this.halt.signal.addEventListener("abort", onHalt, { once: true });
     const ping = () =>
       postJson<{ cancel: boolean }>(`${jobUrl}/ping`, { workerId: this.workerId }, this.token)
         .then((res) => { if (res.cancel) stop.abort(); })
@@ -185,11 +194,30 @@ export class RemoteComputeWorker {
     } catch (err) {
       result = { error: errorText(err) };
     } finally {
+      this.halt.signal.removeEventListener("abort", onHalt);
+    }
+    if (handedBack) {
+      clearInterval(pinger);
+      await handedBack;
+      return true;
+    }
+    try {
+      // Keep pinging while the result is delivered so a slow or retried upload is not mistaken for a lost worker.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await send(result);
+          break;
+        } catch (err) {
+          if ((err instanceof HttpError && err.status === 404) || attempt >= 3) {
+            console.warn(`[worker:${this.workerId}] Sparring result for ${job.id} not accepted: ${errorText(err)}`);
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+      }
+    } finally {
       clearInterval(pinger);
     }
-    await postJson(`${jobUrl}/result`, { workerId: this.workerId, ...result }, this.token).catch((err) => {
-      console.warn(`[worker:${this.workerId}] Sparring result for ${job.id} not accepted: ${errorText(err)}`);
-    });
     return true;
   }
 
@@ -199,18 +227,30 @@ export class RemoteComputeWorker {
         await this.serveSparringOnce();
       } catch (err) {
         if (!this.running) break;
-        if (err instanceof HttpError && err.status === 404) {
-          console.warn(`[worker:${this.workerId}] Server has no sparring relay; serving tournaments only.`);
-          break;
-        }
-        console.warn(`[worker:${this.workerId}] Sparring claim error: ${errorText(err)}`);
-        await new Promise((r) => setTimeout(r, retryMs));
+        // An older server or one without a worker token has no relay; check again later rather than for good.
+        const noRelay = err instanceof HttpError && err.status === 404;
+        console.warn(`[worker:${this.workerId}] ${noRelay ? "Server has no sparring relay; retrying in 5 min" : `Sparring claim error: ${errorText(err)}`}`);
+        await this.pause(noRelay ? 5 * 60_000 : retryMs);
       }
     }
   }
 
+  /** Sleeps until the delay passes or stop() is called. */
+  private pause(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        this.halt.signal.removeEventListener("abort", done);
+        resolve();
+      };
+      const timer = setTimeout(done, ms);
+      this.halt.signal.addEventListener("abort", done, { once: true });
+    });
+  }
+
   async startLoop(pollIntervalMs = 3000, heartbeatIntervalMs = 10_000): Promise<void> {
     this.running = true;
+    if (this.halt.signal.aborted) this.halt = new AbortController();
     console.log(
       `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, sparringSlots=${this.sparringSlots}, mode=dynamic-warm-pool)`
     );

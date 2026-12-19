@@ -243,6 +243,14 @@ export class TournamentCoordinator {
     };
   }
 
+  /** True while the worker holds a tournament, so sparring sent to it would queue behind those games. */
+  isRunningRemoteJob(workerId: string): boolean {
+    for (const rt of this.jobs.values()) {
+      if (rt.claimedBy === workerId && !rt.localRunning) return true;
+    }
+    return false;
+  }
+
   hasOnlineRemoteWorker(): boolean {
     const now = Date.now();
     for (const w of this.workers.values()) {
