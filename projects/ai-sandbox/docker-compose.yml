@@ -54,3 +54,12 @@ services:
       args:
         BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
     profiles: ["build"]
+
+  grok:
+    image: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-grok:${AI_SANDBOX_IMAGE_TAG:-latest}
+    build:
+      context: .
+      dockerfile: images/grok/Dockerfile
+      args:
+        BASE_IMAGE: ${AI_SANDBOX_IMAGE_PREFIX:+${AI_SANDBOX_IMAGE_PREFIX}/}ai-sandbox-base:${AI_SANDBOX_IMAGE_TAG:-latest}
+    profiles: ["build"]

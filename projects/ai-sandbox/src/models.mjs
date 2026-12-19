@@ -13,20 +13,20 @@ export function classifyModel(id) {
   if (id.endsWith('-chat')) {
     return {
       kind: 'chat',
-      clis: ['copilot', 'pi', 'claude'],
+      clis: ['copilot', 'pi', 'claude', 'grok'],
       wireApi: 'completions',
     };
   }
   if (id.includes('gemini')) {
     return {
       kind: 'universal',
-      clis: ['claude', 'codex', 'copilot', 'pi', 'antigravity'],
+      clis: ['claude', 'codex', 'copilot', 'pi', 'antigravity', 'grok'],
       wireApi: 'responses',
     };
   }
   return {
     kind: 'responses',
-    clis: ['claude', 'codex', 'copilot', 'pi'],
+    clis: ['claude', 'codex', 'copilot', 'pi', 'grok'],
     wireApi: 'responses',
   };
 }

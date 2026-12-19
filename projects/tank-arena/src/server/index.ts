@@ -1210,7 +1210,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       hostname: (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
       modelClis: req.body?.modelClis,
-      clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity"],
+      clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
       lastSeenMs: Date.now()
@@ -1331,7 +1331,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.code(400).send({ error: "Cost cap must be between $1 and $100." });
     }
 
-    const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity"]);
+    const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity", "grok"]);
     const rawCompetitors = Array.isArray(body.competitors) ? body.competitors : [];
     const limit = maxEvalCompetitors(totalRounds);
     if (rawCompetitors.length > limit) {

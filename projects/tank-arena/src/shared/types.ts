@@ -516,7 +516,7 @@ export interface StrategyTelemetry {
   buildDurationSec?: number | null;
 }
 
-export type EvalCli = "claude" | "codex" | "copilot" | "pi" | "antigravity";
+export type EvalCli = "claude" | "codex" | "copilot" | "pi" | "antigravity" | "grok";
 
 export interface EvalCompetitorSpec {
   key: string;

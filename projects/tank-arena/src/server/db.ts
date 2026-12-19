@@ -1514,6 +1514,8 @@ function formatHarnessTag(cli: string): string {
       return "Pi";
     case "antigravity":
       return "Antigravity";
+    case "grok":
+      return "Grok";
     default:
       return cli;
   }
