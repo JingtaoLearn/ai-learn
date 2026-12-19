@@ -13,7 +13,7 @@ import {
   maxEvalCompetitors, MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
-import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus } from "../api";
+import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type EvalLaunchInput } from "../api";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
@@ -267,8 +267,9 @@ export const EvalBudget: React.FC<{
   );
 };
 
-function PinnedRunner({ target = "cloud" }: { target?: EvalTarget }) {
-  return <span className="badge badge-blue">Execution Runner: {target === "local" ? "Local" : "Cloud"}</span>;
+function PinnedRunner({ experiment }: { experiment: EvalExperimentRecord }) {
+  const label = experiment.executionTarget === "local" ? `Local · ${experiment.targetRunnerId}` : "Cloud";
+  return <span className="badge badge-blue name-wrap">Execution Runner: {label}</span>;
 }
 
 export const EvalExperimentControls: React.FC<{
@@ -284,7 +285,7 @@ export const EvalExperimentControls: React.FC<{
   return (
     <>
       <div className="row" role="status" style={{ marginTop: 12 }}>
-        <PinnedRunner target={experiment.executionTarget} />
+        <PinnedRunner experiment={experiment} />
         <small>
           {!runnerStatus ? "Runner status unavailable" : !runnerStatus.online ? "Offline · Waiting for runner heartbeat"
             : `Online · ${runnerStatus.busy ? "Busy" : "Idle"} · ${providersReady ? "Providers ready" : "Waiting for providers"}`}
@@ -454,7 +455,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     };
   }, [envId, isPrivateEnv, onExperimentVariant, isCurrent, actionPending]);
 
-  const handleCreate = async (input: Parameters<typeof api.createConsoleExperiment>[1]) => {
+  const handleCreate = async (input: EvalLaunchInput) => {
     if (!consoleToken || !isCurrent()) return;
     const { experiment } = await api.createConsoleExperiment(consoleToken, input);
     if (!isCurrent()) return;
@@ -949,7 +950,7 @@ export const EvalConsole: React.FC<{
   status: EvalConsoleStatus | null;
   executionTarget: EvalTarget;
   onTargetChange: (target: EvalTarget) => void;
-  onLaunch: (input: Parameters<typeof api.createConsoleExperiment>[1]) => Promise<void>;
+  onLaunch: (input: EvalLaunchInput) => Promise<void>;
   runnerError?: string | null;
   runnerSyncedAt?: number | null;
   recentCount?: number;
@@ -1331,7 +1332,7 @@ export const EvalConsole: React.FC<{
                   <div className="matchup-stack" style={{ flex: 1 }}>
                     <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
                       <strong className="name-wrap">{exp.name}</strong>
-                      <PinnedRunner target={exp.executionTarget} />
+                      <PinnedRunner experiment={exp} />
                       <span className={`badge ${badge} mono`}>{statusLabel(exp.status)}</span>
                     </div>
                     <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>

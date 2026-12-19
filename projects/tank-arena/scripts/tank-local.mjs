@@ -5,11 +5,10 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
-import { Runner } from "./eval-runner.mjs";
+import { LOCAL_EXPERIMENT_ID, Runner } from "./eval-runner.mjs";
 import * as sandbox from "../../ai-sandbox/src/index.mjs";
 
 const home = os.homedir();
-const experimentId = /^eval-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 function socketPath() {
   if (!process.env.XDG_RUNTIME_DIR) throw new Error("Run inside your Linux user session.");
@@ -17,7 +16,7 @@ function socketPath() {
 }
 
 async function approve(id) {
-  if (!experimentId.test(id)) throw new Error("Supply the experiment ID from the Console, not the environment URL.");
+  if (!LOCAL_EXPERIMENT_ID.test(id)) throw new Error("Supply the experiment ID from the Console, not the environment URL.");
   const req = http.request({ socketPath: socketPath(), method: "POST", path: `/${id}`, agent: false });
   req.end();
   const [res] = await once(req, "response");
@@ -74,7 +73,7 @@ async function serve() {
   let active;
   const control = http.createServer((req, res) => {
     const id = req.url.slice(1);
-    if (req.method !== "POST" || !experimentId.test(id)) return res.writeHead(400).end();
+    if (req.method !== "POST" || !LOCAL_EXPERIMENT_ID.test(id)) return res.writeHead(400).end();
     if (active || runner.stopping) return res.writeHead(409).end();
     active = runner.pollOnce(id, () => res.writeHead(202).end())
       .then(() => { if (!res.headersSent) res.writeHead(409).end(); })

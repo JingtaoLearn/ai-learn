@@ -96,6 +96,20 @@ export interface EvalExperimentRunnerStatus {
   providersReady: boolean;
 }
 
+export interface EvalLaunchInput {
+  executionTarget: EvalTarget;
+  name?: string;
+  gameVariant: GameVariant;
+  totalRounds: number;
+  seedCount: number;
+  swapSeats: boolean;
+  concurrency: number;
+  sandboxCpus?: number;
+  timeoutSec: number;
+  maxTotalCostUsd: number;
+  competitors: EvalCompetitorSpec[];
+}
+
 function currentEnv(explicit?: string): string {
   if (explicit) return explicit;
   if (typeof window !== "undefined") {
@@ -341,22 +355,7 @@ export const api = {
     request<EvalRunnerStatus>("/api/eval/runner/status", { signal }),
   getConsoleStatus: (consoleToken: string, signal?: AbortSignal) =>
     request<EvalConsoleStatus>(`/api/console/${encodeURIComponent(consoleToken)}/status`, { signal }),
-  createConsoleExperiment: (
-    consoleToken: string,
-    input: {
-      executionTarget: EvalTarget;
-      name?: string;
-      gameVariant: GameVariant;
-      totalRounds: number;
-      seedCount: number;
-      swapSeats: boolean;
-      concurrency: number;
-      sandboxCpus?: number;
-      timeoutSec: number;
-      maxTotalCostUsd: number;
-      competitors: EvalCompetitorSpec[];
-    }
-  ) =>
+  createConsoleExperiment: (consoleToken: string, input: EvalLaunchInput) =>
     request<{
       experiment: EvalExperimentRecord;
       urls: { evalDashboard: string; arena: string; leaderboard: string };
@@ -394,18 +393,7 @@ export const api = {
       }
     ),
   createEvalExperiment: async (
-    input: {
-      name?: string;
-      gameVariant: GameVariant;
-      totalRounds: number;
-      seedCount: number;
-      swapSeats: boolean;
-      concurrency: number;
-      sandboxCpus?: number;
-      timeoutSec: number;
-      maxTotalCostUsd: number;
-      competitors: EvalCompetitorSpec[];
-    },
+    input: Omit<EvalLaunchInput, "executionTarget">,
     passcode?: string
   ) => {
     if ("executionTarget" in input && input.executionTarget !== "cloud") {

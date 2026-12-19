@@ -41,6 +41,7 @@ it("routes whole experiments to independent catalogs and never lets Cloud drain 
   onTestFinished(() => arena.close());
   expect((await create("local", "desk-model")).statusCode).toBe(409);
   expect((await heartbeat(local, "desk", "desk-model")).statusCode).toBe(200);
+  expect((await arena.inject("/api/health")).json().evalRunnerOnline).toBe(false);
   expect((await heartbeat(cloud, "vm", "cloud-model")).statusCode).toBe(200);
   const status = (await arena.inject(`${portal}/status`)).json();
   expect(status.runners.local.runner.models).toEqual(["desk-model"]);
@@ -93,7 +94,7 @@ it("rejects wrong assignments and unsafe workspaces before touching local files"
     }
   });
   await expect(runner.pollOnce(`eval-${crypto.randomUUID()}`)).rejects.toThrow(/approval/);
-  exp.rounds[0].tasks[0].competitorKey = "..";
+  exp.rounds[0].tasks[0].competitorKey = exp.competitors[0].key = "..";
   await expect(runner.pollOnce(exp.id)).rejects.toThrow(/workspace/);
   expect(readdirSync(root)).toEqual([]);
 });
@@ -103,13 +104,23 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   const root = mkdtempSync(join(tmpdir(), "arena-desk-"));
   onTestFinished(async () => { await arena.close(); rmSync(root, { recursive: true, force: true }); });
   const launches: string[] = [];
+  const faults = { dropSubmission: false, loseTournament: false, loseParent: false, normalizeName: false };
   const runner = new Runner({
     runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
     sleep: () => new Promise(resolve => setTimeout(resolve, 20)),
     fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
       const path = new URL(url).pathname;
       if (!path.startsWith("/api/eval/runner/")) expect(init.headers.Authorization).toBeUndefined();
+      if (faults.normalizeName && path.endsWith("/strategies") && init.method === "POST" && init.body) {
+        const submission = JSON.parse(init.body);
+        init.body = JSON.stringify({ ...submission, name: submission.name.toLowerCase() });
+      }
       const r = await arena.inject({ url: path, method: init.method, headers: init.headers, payload: init.body });
+      if (faults.dropSubmission && path.endsWith("/strategies") && init.method === "POST" && r.statusCode === 201) {
+        throw new TypeError("fetch failed");
+      }
+      if ((faults.loseTournament && path.endsWith("/tournaments") && init.method === "POST") ||
+          (faults.loseParent && path.endsWith("/code"))) return new Response("", { status: 502 });
       return new Response(r.body, { status: r.statusCode });
     },
     sandbox: {
@@ -129,8 +140,37 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   });
 
   await runner.start();
-  return { arena, post, create, runner, launches };
+  return { arena, post, create, runner, launches, faults };
 }
+
+it("parks on lost Local receipts and parent reads; fresh approvals reconcile without extra launches or tournaments",
+  async ({ onTestFinished }) => {
+    const { arena, post, runner, launches, faults } = await runnerFixture(onTestFinished);
+    const exp = (await post(`${portal}/experiments`, {
+      executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1,
+      competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
+    })).json().experiment;
+    for (const fault of ["dropSubmission", "loseTournament", "loseParent"] as const) {
+      faults[fault] = true;
+      const parked = await runner.pollOnce(exp.id);
+      faults[fault] = false;
+      const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
+      const beforeTournament = fault === "dropSubmission";
+      expect(parked.status).toBe("paused");
+      expect(view.experiment).toMatchObject({ status: "paused", totalCostUsd: beforeTournament ? 0.1 : 0.2 });
+      expect(view.tournaments).toHaveLength(beforeTournament ? 0 : 1);
+      expect(view.strategies.filter(s => !s.isBuiltin)).toHaveLength(beforeTournament ? 1 : 2);
+      await runner.refreshCapabilities();
+      await runner.sendHeartbeat();
+      const resume = await post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: view.experiment.updatedAt });
+      expect(resume.statusCode).toBe(200);
+    }
+    expect(await runner.pollOnce(exp.id)).toMatchObject({ status: "completed", totalCostUsd: 0.4 });
+    expect(launches).toHaveLength(4);
+    const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
+    expect(view.tournaments).toHaveLength(2);
+    expect(view.strategies.filter(s => !s.isBuiltin)).toHaveLength(4);
+  });
 
 it("a manual Local stop interrupts active work and checkpoints its spend without dispatching the next seat", async ({ onTestFinished }) => {
   let interrupted = false;
@@ -148,7 +188,8 @@ it("a manual Local stop interrupts active work and checkpoints its spend without
 });
 
 it("only runs the locally approved ID, including parent retrieval, telemetry and both tournaments", async ({ onTestFinished }) => {
-  const { arena, post, create, runner, launches } = await runnerFixture(onTestFinished);
+  const { arena, post, create, runner, launches, faults } = await runnerFixture(onTestFinished);
+  faults.normalizeName = true;
   const waiting = (await create("local", "desk-model")).json().experiment;
   const selected = (await post(`${portal}/experiments`, {
     executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1,
@@ -167,7 +208,27 @@ it("only runs the locally approved ID, including parent retrieval, telemetry and
   expect((await arena.inject(`/api/env/${waiting.envId}/eval`)).json().experiment.status).toBe("queued");
   const url = `/api/eval/runner/strategies/${result.rounds[0].tasks[0].strategyId}/code`;
   for (const token of [cloud, local]) {
-    expect((await arena.inject({ url, headers: { authorization: `Bearer ${token}` } })).statusCode).toBe(403);
+    const headers = { authorization: `Bearer ${token}`, "x-eval-claim": `${selected.id}:${result.claimGeneration}` };
+    expect((await arena.inject({ url, headers })).statusCode).toBe(403);
+  }
+});
+
+it("rejects a Local lease renewal past 90 seconds even before the recovery timer fires", async ({ onTestFinished }) => {
+  const { arena, heartbeat, create, post, claim } = await fixture();
+  onTestFinished(() => arena.close());
+  await heartbeat(local, "desk", "desk-model");
+  const exp = (await create("local", "desk-model")).json().experiment;
+  const first = (await claim(local, "desk", exp.id)).json().experiment;
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    vi.setSystemTime(Date.now() + 95_000);
+    const late = await post("/api/eval/runner/heartbeat", {
+      runnerId: "desk", activeEvalId: exp.id, claimGeneration: first.claimGeneration, busy: true
+    }, local);
+    expect(late.json().activeExperiment.status).toBe("paused");
+    expect((await post(`/api/eval/runner/${exp.id}/state`, { experiment: first }, local)).json().experiment.status).toBe("paused");
+  } finally {
+    vi.useRealTimers();
   }
 });
 

@@ -1384,11 +1384,12 @@ export class ArenaDatabase {
   }
 
   /** Only Cloud may auto-resume; a lost Local claim always needs a new operator decision. */
-  recoverInterruptedEvalExperiments(staleMs: number): number {
+  recoverInterruptedEvalExperiments(staleMs: number, localOnly = false): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status IN ('running', 'pausing') AND updated_at <= ?")
-      .all(cutoff) as Array<{ state_json: string }>;
+      .prepare(`SELECT state_json FROM eval_experiments WHERE status IN ('running', 'pausing') AND updated_at <= ?
+        AND (? = 0 OR json_extract(state_json, '$.executionTarget') = 'local')`)
+      .all(cutoff, Number(localOnly)) as Array<{ state_json: string }>;
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;

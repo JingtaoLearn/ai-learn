@@ -57,7 +57,7 @@ test('Gemini client disconnect still drains usage from the translated stream', a
 });
 
 // Use the public proxy with in-memory HTTP streams at both ends. No ports or connections.
-async function localProxy(t, { onInferenceCost, replies = [], pricing = modelInfo }) {
+async function localProxy(t, { onInferenceCost, replies = [], pricing = modelInfo, options = {} }) {
   const forwarded = [];
   t.mock.method(http.Server.prototype, 'listen', function (...args) {
     args.at(-1)();
@@ -85,6 +85,7 @@ async function localProxy(t, { onInferenceCost, replies = [], pricing = modelInf
     allowedModels: ['text'],
     pricingMap: parseLiteLLMModelInfo({ data: [{ model_name: 'text', model_info: pricing }] }),
     onInferenceCost,
+    ...options,
   });
   t.after(() => proxy.close());
   async function post(url, body) {
@@ -102,6 +103,23 @@ async function localProxy(t, { onInferenceCost, replies = [], pricing = modelInf
   }
   return { post, forwarded, proxy };
 }
+
+test('a Gemini slug selects the assigned LiteLLM ID, not a cheaper base model', async (t) => {
+  const { post, forwarded, proxy } = await localProxy(t, {
+    options: {
+      cli: 'antigravity', allowedModels: ['vendor/gemini-demo', 'gemini-demo'],
+      pricingMap: parseLiteLLMModelInfo({ data: [
+        { model_name: 'vendor/gemini-demo', model_info: modelInfo },
+        { model_name: 'gemini-demo', model_info: { input_cost_per_token: 0.0001, output_cost_per_token: 0.001 } },
+      ] }),
+    },
+    replies: [{ json: { model: 'gemini-demo', usage: { prompt_tokens: 20, completion_tokens: 3 } } }],
+  });
+  assert.equal(await post('/v1beta/models/gemini-demo:generateContent', { contents: [] }), 200);
+  assert.equal(forwarded[0].model, 'vendor/gemini-demo');
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.05);
+  assert.equal(await post('/v1/chat/completions', { model: 'gemini-demo' }), 403);
+});
 
 test('missing pricing never blocks inference or hides later charges on either protocol', async (t) => {
   const bills = [];

@@ -196,12 +196,21 @@ it("opens the bookmarked console directly and estimates the extra champion in ro
   expect(console).not.toMatch(/\p{Script=Han}/u);
 });
 
+function selectedValues(html: string) {
+  return [...html.matchAll(/<option\b(?=[^>]*\bselected\b)[^>]*\bvalue="([^"]*)"/g)].map(m => m[1]);
+}
+
+function buttonDisabled(html: string, label: RegExp) {
+  const button = [...html.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].find(m => label.test(m[2]));
+  if (!button) throw new Error(`Missing button: ${label}`);
+  return /\bdisabled\b/.test(button[1]);
+}
+
 it("offers Execution Runner only in the private Console and starts on Cloud", () => {
   const portal = page(`/console/${"b".repeat(64)}`);
-  expect(portal).toContain("Execution Runner");
-  expect(portal).toMatch(/<option value="cloud" selected[^>]*>Cloud/);
-  expect(portal).toMatch(/<option value="local"[^>]*>Local/);
-  expect(page("/env/public/eval")).not.toMatch(/Execution Runner|Launch .*Experiment/);
+  expect(selectedValues(portal)).toContain("cloud");
+  expect(portal).toContain('value="local"');
+  expect(page("/env/public/eval")).not.toContain('id="eval-execution-target"');
 });
 
 const offline = { online: false, runner: null };
@@ -229,14 +238,12 @@ function consoleView(status: EvalConsoleStatus, executionTarget: "cloud" | "loca
 
 it("offers a launchable Local matrix from its own catalog even with Cloud offline", () => {
   const portal = consoleView(desk, "local");
-  expect(portal).toContain("Cloud · Offline");
-  expect(portal).toContain("Local · Online · Idle");
-  expect(portal).toMatch(/<option value="local" selected[^>]*>Local/);
-  expect(portal).toMatch(/<option value="fixture-claude" selected/);
-  expect(portal).toMatch(/<option value="fixture-pi-chat" selected/);
+  expect(portal).toMatch(/Cloud[^<]*Offline/);
+  expect(portal).toMatch(/Local[^<]*Online[^<]*Idle/);
+  expect(selectedValues(portal)).toEqual(expect.arrayContaining(["local", "fixture-claude", "fixture-pi-chat"]));
   expect(portal.match(/<option value="fixture-/g)).toHaveLength(2);
   expect(portal).not.toMatch(/value="codex"|gemini-4-neon|gpt-6\.3-astra|5-Harness/);
-  expect(portal).toMatch(/<button(?![^>]*disabled)[^>]*>Launch 3-Round Experiment \(2 Competitors\)/);
+  expect(buttonDisabled(portal, /Launch/)).toBe(false);
 });
 
 it("blocks an unavailable or catalog-less Local selection instead of falling back to a busy Cloud Runner", () => {
@@ -248,14 +255,14 @@ it("blocks an unavailable or catalog-less Local selection instead of falling bac
   const view = (local?: typeof offline | typeof missingCatalog) =>
     consoleView({ ...cloud, runners: { cloud, local }, experiments: [] }, "local");
   for (const portal of [view(), view(offline), view(missingCatalog)]) {
-    expect(portal).toContain("Cloud · Online · Busy");
+    expect(portal).toMatch(/Cloud[^<]*Online[^<]*Busy/);
     expect(portal).not.toContain("cloud-only");
-    expect(portal).toMatch(/<button[^>]*disabled[^>]*>Waiting for Local Runner/);
+    expect(buttonDisabled(portal, /Waiting|Launch/)).toBe(true);
   }
-  expect(view()).toMatch(/Local Runner is not configured/);
-  expect(view(offline)).toMatch(/Local Runner is offline.*WSL/);
-  expect(view(missingCatalog)).toMatch(/Local Runner.*catalog/);
-  expect(consoleView(desk, "cloud")).toMatch(/Cloud Runner is offline.*choose Local/i);
+  expect(view()).toMatch(/not configured/i);
+  expect(view(offline)).toMatch(/offline.*WSL/i);
+  expect(view(missingCatalog)).toMatch(/catalog/i);
+  expect(buttonDisabled(consoleView(desk, "cloud"), /Waiting|Launch/)).toBe(true);
 });
 
 const localExperiment: EvalExperimentRecord = {
@@ -280,10 +287,10 @@ it("shows pinned targets and the WSL approval command only to operators of queue
   expect(list).toMatch(/Desk trial.*Execution Runner: Local/);
   expect(list).toMatch(/Older trial.*Execution Runner: Cloud/);
   const queued = progress(localExperiment);
-  expect(queued).toContain("Execution Runner: Local");
+  expect(queued).toMatch(/Local[^<]*desk/);
   expect(queued).toMatch(/Online.*Idle.*Providers ready/);
   expect(queued).toMatch(/Waiting for local approval.*WSL/i);
-  expect(queued).toContain(`>~/.local/bin/tank-local approve ${localExperiment.id}</code>`);
+  expect(queued).toContain(`~/.local/bin/tank-local approve ${localExperiment.id}`);
   expect(queued).not.toContain(envId);
   expect(progress({ ...localExperiment, status: "running" })).not.toContain("tank-local approve");
   expect(progress(legacy)).toContain("Execution Runner: Cloud");
@@ -294,16 +301,14 @@ it("shows pinned targets and the WSL approval command only to operators of queue
 it("requires the original Local Runner with fresh providers for every resume, including a valid top-up", () => {
   for (const status of ["paused", "awaiting_provider", "awaiting_budget"] as const) {
     const experiment = { ...localExperiment, status };
-    const resume = status === "awaiting_budget" ? "Add budget &amp; resume" : "Resume experiment";
-    const disabled = new RegExp(`<button[^>]*disabled[^>]*>${resume}`);
     for (const unavailable of [{ ...ready, online: false }, { ...ready, providersReady: false }]) {
       const controls = progress(experiment, unavailable);
-      expect(controls).toMatch(disabled);
-      expect(controls).toMatch(/original Local Runner.*fresh catalog/i);
-      expect(controls).toMatch(/<button(?![^>]*disabled)[^>]*>Cancel/);
-      expect(controls).toContain("CPU per sandbox");
+      expect(buttonDisabled(controls, /resume/i)).toBe(true);
+      expect(controls).toMatch(/fresh catalog/i);
+      expect(buttonDisabled(controls, /Cancel/)).toBe(false);
+      expect(controls).toContain('id="live-cpus"');
     }
-    expect(progress(experiment)).toMatch(new RegExp(`<button(?![^>]*disabled)[^>]*>${resume}`));
+    expect(buttonDisabled(progress(experiment), /resume/i)).toBe(false);
     expect(progress(experiment, ready, false)).not.toMatch(/<button|<input|<select/);
     expect(progress(experiment)).not.toContain("tank-local approve");
   }

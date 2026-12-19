@@ -381,7 +381,18 @@ export async function startLlmProxy({
   onInferenceCost,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
-  const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
+  const allowedSet = new Set(allowedModels);
+  // Antigravity sends only the final slug. It is not a second, independently allowed LiteLLM model.
+  const geminiAliases = new Map();
+  if (cli === 'antigravity') {
+    for (const id of allowedSet) {
+      if (!id.includes('/')) continue;
+      const slug = id.slice(id.lastIndexOf('/') + 1);
+      if (geminiAliases.has(slug)) throw new Error('Ambiguous Gemini model slug.');
+      geminiAliases.set(slug, id);
+      allowedSet.delete(slug);
+    }
+  }
   const litellmTags = Array.from(new Set(['ai-sandbox', `cli:${cli}`, ...tags])).join(',');
   const spendMetadata = JSON.stringify({
     sandbox: 'ai-sandbox',
@@ -466,7 +477,9 @@ export async function startLlmProxy({
       const headers = response?.headers ?? {};
       const rawCost = headers['x-litellm-response-cost'];
       const headerCost = String(rawCost ?? '').trim() ? Number(rawCost) : NaN;
-      const pricing = lookupModelPricing(livePricing, tapped?.responseModel, requestedModel);
+      const pricing = requestedModel.includes('/')
+        ? livePricing.get(requestedModel)
+        : lookupModelPricing(livePricing, requestedModel, tapped?.responseModel);
       const calculated = tapped?.hasUsage && pricing ? calculateTokenCost(tapped.usage, pricing) : null;
       let costBreakdown = null;
       let costSource = 'unavailable';
@@ -730,7 +743,7 @@ export async function startLlmProxy({
       return;
     }
 
-    const requestedModel = geminiInfo.model;
+    const requestedModel = geminiAliases.get(geminiInfo.model) ?? geminiInfo.model;
     if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
       recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });

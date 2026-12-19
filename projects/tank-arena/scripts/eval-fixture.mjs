@@ -100,9 +100,7 @@ export async function createFixture() {
     SUPPORTED_CLIS: [...models.values()],
     runDoctor: () => sandbox.runDoctor({ ...config, imagesOnly: true }),
     listModels: async () => (await sandbox.listModels(config)).map(({ id }) => ({ id, clis: [models.get(id)] })),
-    runSandbox: options => sandbox.runSandbox({
-      ...options, ...config, network: "llm-only", timeoutSec: Math.min(options.timeoutSec || 90, 90)
-    }),
+    runSandbox: options => sandbox.runSandbox({ ...options, ...config, network: "llm-only" }),
     close: () => new Promise(resolve => server.close(resolve))
   };
 }

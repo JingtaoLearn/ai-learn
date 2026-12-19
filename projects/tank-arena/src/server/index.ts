@@ -169,14 +169,28 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       ? verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""))
       : verifyEvalTriggerAuth(req);
 
-  const runnerTarget = (req: FastifyRequest): EvalTarget | null => {
-    if (localToken && timingSafeEq(req.headers.authorization || "", `Bearer ${localToken}`)) return "local";
-    return verifyWorkerAuth(req) ? "cloud" : null;
+  const RUNNER_TTL_MS = 30_000;
+  const authorizeRunner = (req: FastifyRequest, reply: FastifyReply, runnerId?: string): EvalTarget | null => {
+    const isLocal = localToken && timingSafeEq(req.headers.authorization || "", `Bearer ${localToken}`);
+    if (!isLocal && !verifyWorkerAuth(req)) {
+      reply.code(401).send({ error: "Unauthorized runner token." });
+      return null;
+    }
+    if (evalRunnerConfigIssue) {
+      reply.code(409).send({ error: evalRunnerConfigIssue });
+      return null;
+    }
+    if (localToken && runnerId !== undefined && isLocal !== (runnerId === localId)) {
+      reply.code(403).send({ error: "Runner identity does not match its credentials." });
+      return null;
+    }
+    // Expire synchronously before reading or renewing a Local claim, even between timer sweeps.
+    if (isLocal) db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS, true);
+    return isLocal ? "local" : "cloud";
   };
   const assigned = (exp: EvalExperimentRecord, target: EvalTarget) =>
     (exp.executionTarget ?? "cloud") === target && (target === "cloud" || exp.targetRunnerId === localId);
   const runners: Partial<Record<EvalTarget, EvalRunnerHeartbeat>> = {};
-  const RUNNER_TTL_MS = 30_000;
   function liveRunnerFor(target: EvalTarget) {
     const state = runners[target];
     return state && Date.now() - state.lastSeenMs <= RUNNER_TTL_MS ? state : null;
@@ -200,7 +214,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
     return owner.rounds.some(r => r.tasks.some(t =>
       req.method === "GET" ? t.strategyId === strategy.id :
-        t.strategyName === strategy.name && t.cli === strategy.agentHarness && t.model === strategy.model
+        t.strategyName.toLowerCase() === strategy.name.toLowerCase() &&
+          t.cli === strategy.agentHarness && t.model === strategy.model
     ));
   }
   const evalRecovery = setInterval(() => db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS), RUNNER_TTL_MS);
@@ -238,7 +253,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const compute = coordinator.getComputeStatus();
     const classicCount = db.listStrategies({ envId: ENV_ID_PUBLIC, gameVariant: "classic" }).length;
     const tacticalCount = db.listStrategies({ envId: ENV_ID_PUBLIC, gameVariant: "tactical-fog" }).length;
-    const evalRunnerOnline = Boolean(liveRunnerFor("cloud") || liveRunnerFor("local"));
+    const evalRunnerOnline = Boolean(liveRunnerFor("cloud"));
     return {
       status: "ok",
       strategies: classicCount,
@@ -1316,13 +1331,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       catalogAt?: number;
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
-    const target = runnerTarget(req);
-    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
-    if (localToken && (target === "local") !== (runnerId === localId)) {
-      return reply.code(403).send({ error: "Runner identity does not match its credentials." });
-    }
+    const target = authorizeRunner(req, reply, runnerId);
+    if (!target) return;
     const state: EvalRunnerHeartbeat = {
       runnerId,
       hostname: target === "local" ? "Local" : (req.body?.hostname || "ailearn").trim(),
@@ -1355,9 +1366,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   });
 
   app.get<{ Params: { id: string } }>("/api/eval/runner/strategies/:id/code", async (req, reply) => {
-    const target = runnerTarget(req);
-    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
     const strat = db.getStrategy(req.params.id);
     if (!strat) return reply.code(404).send({ error: "Strategy not found." });
     if (!canUseStrategy(req, target, strat)) return reply.code(403).send({ error: "Strategy outside active claim." });
@@ -1365,15 +1375,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   });
 
   app.post<{ Body: { runnerId?: string; experimentId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
-    const target = runnerTarget(req);
-    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
-    if (localToken && (target === "local") !== (runnerId === localId)) {
-      return reply.code(403).send({ error: "Runner identity does not match its credentials." });
-    }
+    const target = authorizeRunner(req, reply, runnerId);
+    if (!target) return;
     const localExperiment = target === "local" ? req.body?.experimentId : undefined;
-    if (target === "local" && (typeof localExperiment !== "string" || !/^eval-[0-9a-f-]{36}$/.test(localExperiment))) {
+    if (target === "local" && (typeof localExperiment !== "string" || !/^eval-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(localExperiment))) {
       return reply.code(400).send({ error: "Local claims require one approved experiment ID." });
     }
     const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req), localExperiment);
@@ -1384,9 +1390,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { experiment?: EvalExperimentRecord };
   }>("/api/eval/runner/:id/state", async (req, reply) => {
-    const target = runnerTarget(req);
-    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
     const existing = db.getEvalExperiment(req.params.id);
     if (!existing) return reply.code(404).send({ error: "Experiment not found." });
     if (!assigned(existing, target)) return reply.code(403).send({ error: "Experiment belongs to a different runner." });
@@ -1427,9 +1432,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { runnerId?: string; claimGeneration?: number; strategyIds?: string[] };
   }>("/api/eval/runner/:id/tournaments", async (req, reply) => {
-    const target = runnerTarget(req);
-    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
     const exp = db.getEvalExperiment(req.params.id);
     if (!exp) return reply.code(404).send({ error: "Experiment not found." });
     if (!assigned(exp, target)) return reply.code(403).send({ error: "Experiment belongs to a different runner." });
@@ -1449,9 +1453,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { telemetry?: StrategyTelemetry };
   }>("/api/eval/runner/strategies/:id/telemetry", async (req, reply) => {
-    const target = runnerTarget(req);
-    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
     if (!req.body?.telemetry) return reply.code(400).send({ error: "Missing telemetry payload." });
     const strategy = db.getStrategy(req.params.id);
     if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
@@ -1598,7 +1601,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const runnerStatus = {
       online: Boolean(runner),
       busy: Boolean(runner?.busy),
-      providersReady: evalProvidersReady(experiment.competitors, runner, experiment.updatedAt)
+      providersReady: evalProvidersReady(experiment.competitors, runner,
+        ["paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status) ? experiment.updatedAt : undefined)
     };
     return { experiment, tournaments, strategies, runnerStatus };
   });
