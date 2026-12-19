@@ -8,11 +8,14 @@ import {
   applyMatchFilters,
   EMPTY_MATCH_FILTER,
   hasActiveMatchFilters,
+  parseFilterFromSearch,
   REPLAY_PAGE_SIZE,
+  syncFilterToUrl,
   type MatchFilterState
 } from "../matchFilters";
 import { ArenaCanvas } from "./ArenaCanvas";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
+import { ReplayModal } from "./ReplayModal";
 import { TacticalCanvas } from "./TacticalCanvas";
 
 interface Props {
@@ -52,8 +55,17 @@ export const ArenaTab: React.FC<Props> = ({
   const [running, setRunning] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [matchFilter, setMatchFilter] = useState<MatchFilterState>(EMPTY_MATCH_FILTER);
+  const [matchFilter, setMatchFilter] = useState<MatchFilterState>(() =>
+    typeof window !== "undefined" ? parseFilterFromSearch(window.location.search) : EMPTY_MATCH_FILTER
+  );
   const [visibleLimit, setVisibleLimit] = useState(20);
+  const [modalMatchId, setModalMatchId] = useState<string | null>(null);
+
+  const updateMatchFilter = (next: MatchFilterState) => {
+    setMatchFilter(next);
+    setVisibleLimit(20);
+    syncFilterToUrl(next);
+  };
 
   const [older, setOlder] = useState<MatchSummary[]>([]);
   const [olderState, setOlderState] = useState<"idle" | "loading" | "done">("idle");
@@ -267,10 +279,7 @@ export const ArenaTab: React.FC<Props> = ({
               matches={loadedMatches}
               filteredCount={filteredMatches.length}
               filter={matchFilter}
-              onChange={(next) => {
-                setMatchFilter(next);
-                setVisibleLimit(20);
-              }}
+              onChange={updateMatchFilter}
               compact
             />
             {filteredMatches.length === 0 ? (
@@ -279,7 +288,7 @@ export const ArenaTab: React.FC<Props> = ({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  onClick={() => setMatchFilter({ ...EMPTY_MATCH_FILTER })}
+                  onClick={() => updateMatchFilter({ ...EMPTY_MATCH_FILTER })}
                 >
                   Clear filters
                 </button>
@@ -298,7 +307,7 @@ export const ArenaTab: React.FC<Props> = ({
                     <tbody>
                       {shownMatches.map((m) => {
                         const cleanWinner = stripVersionSuffix(m.winnerName);
-                        const isActiveRow = m.id === activeMatchId;
+                        const isActiveRow = m.id === activeMatchId || m.id === modalMatchId;
                         return (
                           <tr key={m.id} className={isActiveRow ? "match-row-active" : undefined}>
                             <td>
@@ -319,29 +328,33 @@ export const ArenaTab: React.FC<Props> = ({
                                     type="button"
                                     className="match-meta-link"
                                     title="Filter matches on this map seed"
-                                    onClick={() => setMatchFilter((prev) => ({ ...prev, seed: String(m.seed) }))}
+                                    onClick={() => updateMatchFilter({ ...matchFilter, seed: String(m.seed) })}
                                   >
                                     #{m.seed}
                                   </button>
                                   <span>· {m.totalTicks}t</span>
                                   {Array.from(new Set(m.participants.map((p) => (p.model || "unknown").trim()))).map(
-                                    (model) => (
-                                      <button
-                                        key={model}
-                                        type="button"
-                                        className={`match-model-tag ${matchFilter.model === model ? "active" : ""}`}
-                                        title={`Filter matches containing model ${model}`}
-                                        onClick={() =>
-                                          setMatchFilter((prev) => ({
-                                            ...prev,
-                                            model: prev.model === model ? "" : model,
-                                            strategy: ""
-                                          }))
-                                        }
-                                      >
-                                        {model}
-                                      </button>
-                                    )
+                                    (model) => {
+                                      const selected = matchFilter.models.includes(model);
+                                      return (
+                                        <button
+                                          key={model}
+                                          type="button"
+                                          className={`match-model-tag ${selected ? "active" : ""}`}
+                                          title={`Toggle model filter ${model}`}
+                                          onClick={() =>
+                                            updateMatchFilter({
+                                              ...matchFilter,
+                                              models: selected
+                                                ? matchFilter.models.filter((x) => x !== model)
+                                                : [...matchFilter.models, model]
+                                            })
+                                          }
+                                        >
+                                          {model}
+                                        </button>
+                                      );
+                                    }
                                   )}
                                 </div>
                                 <MatchTraitBadges match={m} />
@@ -363,7 +376,7 @@ export const ArenaTab: React.FC<Props> = ({
                                 onClick={(e) => {
                                   if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                                   e.preventDefault();
-                                  navigateTo(gamePath(m.gameVariant, `matches/${m.id}`));
+                                  setModalMatchId(m.id);
                                 }}
                               >
                                 Watch
@@ -399,6 +412,15 @@ export const ArenaTab: React.FC<Props> = ({
           </>
         )}
       </div>
+
+      <ReplayModal
+        envId={matches[0]?.envId}
+        matches={filteredMatches}
+        activeMatchId={modalMatchId}
+        gamePath={gamePath}
+        onSelectMatch={setModalMatchId}
+        onClose={() => setModalMatchId(null)}
+      />
     </div>
   );
 };

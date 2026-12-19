@@ -11,9 +11,18 @@ import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
 import { shortStrategyName, stripVersionSuffix } from "../format";
-import { applyMatchFilters, EMPTY_MATCH_FILTER, hasActiveMatchFilters, type MatchFilterState } from "../matchFilters";
+import {
+  applyMatchFilters,
+  EMPTY_MATCH_FILTER,
+  hasActiveMatchFilters,
+  parseFilterFromSearch,
+  syncFilterToUrl,
+  type MatchFilterState
+} from "../matchFilters";
+import { H2HModal } from "./H2HModal";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
+import { ReplayModal } from "./ReplayModal";
 
 interface Props {
   isCurrent: () => boolean;
@@ -50,12 +59,26 @@ export const TournamentTab: React.FC<Props> = ({
   const [detailRetry, setDetailRetry] = useState(0);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
   const [showBaselines, setShowBuiltins] = useState<boolean | null>(null);
-  const [matchFilter, setMatchFilter] = useState<MatchFilterState>(EMPTY_MATCH_FILTER);
+  const [matchFilter, setMatchFilter] = useState<MatchFilterState>(() =>
+    typeof window !== "undefined" ? parseFilterFromSearch(window.location.search) : EMPTY_MATCH_FILTER
+  );
   const [pollError, setPollError] = useState(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<number | null>(null);
+  const [h2hPair, setH2hPair] = useState<{ rowId: string; colId: string } | null>(null);
+  const [modalReplay, setModalReplay] = useState<{
+    matchId: string;
+    matches: MatchSummary[];
+    fromH2H?: boolean;
+  } | null>(null);
+
+  const updateMatchFilter = (next: MatchFilterState) => {
+    setMatchFilter(next);
+    syncFilterToUrl(next);
+  };
 
   useEffect(() => {
-    setMatchFilter(EMPTY_MATCH_FILTER);
+    setH2hPair(null);
+    setModalReplay(null);
   }, [initialTournamentId, variant]);
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
@@ -574,8 +597,13 @@ export const TournamentTab: React.FC<Props> = ({
 
             {activeTour.standings.length >= 2 && (
               <div style={{ marginTop: 18 }}>
-                <div style={{ fontWeight: 700, fontSize: 14, marginBottom: 8 }}>
-                  Head-to-Head Matrix (Row Wins-Draws-Losses vs Column)
+                <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
+                  <div style={{ fontWeight: 700, fontSize: 14 }}>
+                    Head-to-Head Matrix (Row W-D-L vs Column)
+                  </div>
+                  <span style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
+                    Click any cell for pair ratings &amp; replays
+                  </span>
                 </div>
                 <div className="table-wrap">
                   <table className="matrix-table">
@@ -604,9 +632,22 @@ export const TournamentTab: React.FC<Props> = ({
                               );
                             }
                             const cell = activeTour.matrix[row.strategyId]?.[col.strategyId];
+                            const w = cell?.wins ?? 0;
+                            const d = cell?.draws ?? 0;
+                            const l = cell?.losses ?? 0;
+                            const total = w + d + l;
+                            const tone =
+                              total === 0 ? "neutral" : w > l ? "win" : l > w ? "loss" : "even";
                             return (
                               <td key={col.strategyId} className="mono matrix-cell">
-                                {cell ? `${cell.wins}-${cell.draws}-${cell.losses}` : "0-0-0"}
+                                <button
+                                  type="button"
+                                  className={`matrix-cell-btn matrix-tone-${tone}`}
+                                  title={`${row.name} vs ${col.name}: ${w}W-${d}D-${l}L — click to inspect`}
+                                  onClick={() => setH2hPair({ rowId: row.strategyId, colId: col.strategyId })}
+                                >
+                                  {w}-{d}-{l}
+                                </button>
                               </td>
                             );
                           })}
@@ -638,7 +679,7 @@ export const TournamentTab: React.FC<Props> = ({
                     matches={activeMatches}
                     filteredCount={filteredTourMatches.length}
                     filter={matchFilter}
-                    onChange={setMatchFilter}
+                    onChange={updateMatchFilter}
                     compact
                   />
                   {filteredTourMatches.length === 0 ? (
@@ -647,13 +688,13 @@ export const TournamentTab: React.FC<Props> = ({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        onClick={() => setMatchFilter({ ...EMPTY_MATCH_FILTER })}
+                        onClick={() => updateMatchFilter({ ...EMPTY_MATCH_FILTER })}
                       >
                         Clear filters
                       </button>
                     </div>
                   ) : (
-                    <div className="event-feed" style={{ maxHeight: 340 }}>
+                    <div className="event-feed" style={{ maxHeight: 360 }}>
                       {filteredTourMatches.map((m) => {
                         const cleanWin = stripVersionSuffix(m.winnerName);
                         return (
@@ -676,29 +717,33 @@ export const TournamentTab: React.FC<Props> = ({
                                   type="button"
                                   className="match-meta-link"
                                   title="Filter tournament replays on this map seed"
-                                  onClick={() => setMatchFilter((prev) => ({ ...prev, seed: String(m.seed) }))}
+                                  onClick={() => updateMatchFilter({ ...matchFilter, seed: String(m.seed) })}
                                 >
                                   #{m.seed}
                                 </button>
                                 <span>· {m.totalTicks}t · {m.outcome === "win" ? `Won by ${cleanWin}` : "Draw"}</span>
                                 {Array.from(new Set(m.participants.map((p) => (p.model || "unknown").trim()))).map(
-                                  (model) => (
-                                    <button
-                                      key={model}
-                                      type="button"
-                                      className={`match-model-tag ${matchFilter.model === model ? "active" : ""}`}
-                                      title={`Filter matches containing model ${model}`}
-                                      onClick={() =>
-                                        setMatchFilter((prev) => ({
-                                          ...prev,
-                                          model: prev.model === model ? "" : model,
-                                          strategy: ""
-                                        }))
-                                      }
-                                    >
-                                      {model}
-                                    </button>
-                                  )
+                                  (model) => {
+                                    const selected = matchFilter.models.includes(model);
+                                    return (
+                                      <button
+                                        key={model}
+                                        type="button"
+                                        className={`match-model-tag ${selected ? "active" : ""}`}
+                                        title={`Toggle model filter ${model}`}
+                                        onClick={() =>
+                                          updateMatchFilter({
+                                            ...matchFilter,
+                                            models: selected
+                                              ? matchFilter.models.filter((x) => x !== model)
+                                              : [...matchFilter.models, model]
+                                          })
+                                        }
+                                      >
+                                        {model}
+                                      </button>
+                                    );
+                                  }
                                 )}
                               </div>
                               <MatchTraitBadges match={m} />
@@ -710,7 +755,7 @@ export const TournamentTab: React.FC<Props> = ({
                               onClick={(e) => {
                                 if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
                                 e.preventDefault();
-                                navigateTo(gamePath(m.gameVariant || variant, `matches/${m.id}`));
+                                setModalReplay({ matchId: m.id, matches: filteredTourMatches });
                               }}
                             >
                               Replay
@@ -758,6 +803,38 @@ export const TournamentTab: React.FC<Props> = ({
           </div>
         </div>
       )}
+
+      {activeTour && h2hPair && !modalReplay && (() => {
+        const row = activeTour.standings.find((s) => s.strategyId === h2hPair.rowId);
+        const col = activeTour.standings.find((s) => s.strategyId === h2hPair.colId);
+        if (!row || !col) return null;
+        return (
+          <H2HModal
+            variant={activeTour.gameVariant || variant}
+            row={row}
+            col={col}
+            matches={activeMatches}
+            gamePath={gamePath}
+            onWatchMatch={(matchId, pairMatches) =>
+              setModalReplay({ matchId, matches: pairMatches, fromH2H: true })
+            }
+            onClose={() => setH2hPair(null)}
+          />
+        );
+      })()}
+
+      <ReplayModal
+        envId={activeTour?.envId || activeMatches[0]?.envId}
+        matches={modalReplay?.matches ?? []}
+        activeMatchId={modalReplay?.matchId ?? null}
+        gamePath={gamePath}
+        onSelectMatch={(matchId) =>
+          setModalReplay((prev) => (prev ? { ...prev, matchId } : null))
+        }
+        onClose={() => setModalReplay(null)}
+        backLabel={modalReplay?.fromH2H ? "Back to H2H" : undefined}
+        onBack={modalReplay?.fromH2H ? () => setModalReplay(null) : undefined}
+      />
     </div>
   );
 };
