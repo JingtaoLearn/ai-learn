@@ -13,11 +13,11 @@ const workerSecret = "test-worker-secret";
 const portal = `/api/console/${portalToken}`;
 const worker = { authorization: `Bearer ${workerSecret}` };
 
-async function createPortalServer(withWorker = true) {
+async function createPortalServer(withWorker = true, dbPath = ":memory:") {
   vi.stubEnv("EVAL_CONSOLE_TOKEN", portalToken);
   vi.stubEnv("COMPUTE_WORKER_TOKEN", withWorker ? workerSecret : "");
   try {
-    return await createServer(":memory:");
+    return await createServer(dbPath);
   } finally {
     vi.unstubAllEnvs();
   }
@@ -216,6 +216,153 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(cancelRes.json().experiment.status).toBe("cancelled");
   });
 
+  it("lets only the operator park a queued experiment and resume it once at lower concurrency", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { concurrency: 4, competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
+    })).json();
+    const path = `${portal}/env/${experiment.envId}`;
+    const pause = () => arena.inject({ method: "POST", url: `${path}/pause` });
+    const claim = async () => (await arena.inject({
+      method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "fixture" }
+    })).json().experiment;
+    const denied = await arena.inject({
+      method: "POST", url: `/api/console/invalid/env/${experiment.envId}/pause`, headers: worker
+    });
+    expect(denied.statusCode).toBe(404);
+    const paused = (await pause()).json().experiment;
+    expect(paused).toMatchObject({ status: "paused", runnerId: null });
+    expect((await pause()).json().experiment.updatedAt).toBe(paused.updatedAt);
+    expect(await claim()).toBeNull();
+    const resume = (concurrency: number, expectedUpdatedAt = paused.updatedAt) => arena.inject({
+      method: "POST", url: `${path}/resume`, payload: { expectedUpdatedAt, concurrency }
+    });
+    expect((await resume(1, "stale")).statusCode).toBe(409);
+    expect((await resume(5)).statusCode).toBe(400);
+    expect((await resume(1)).json().experiment.status).toBe("queued");
+    expect((await resume(2)).statusCode).toBe(409);
+    const running = await claim();
+    expect(running).toMatchObject({
+      id: experiment.id, status: "running", concurrency: 1, maxTotalCostUsd: experiment.maxTotalCostUsd,
+      competitors: experiment.competitors, promptVersions: experiment.promptVersions
+    });
+    const unrequested = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${running.id}/state`, headers: worker,
+      payload: { experiment: { ...running, status: "pausing" } }
+    });
+    expect(unrequested.statusCode).toBe(409);
+  });
+
+  it("interrupts live sandboxes, checkpoints bills and resumes only unfinished seats after a restart", async () => {
+    const root = mkdtempSync(join(tmpdir(), "arena-pause-"));
+    const dbPath = join(root, "arena.db");
+    let arena = await createPortalServer(true, dbPath);
+    const signals: AbortSignal[] = [];
+    const allocations: Array<[string, number]> = [];
+    const updates: Array<[string, number]> = [];
+    const launches: string[] = [];
+    const ready = Promise.withResolvers<void>();
+    const drained = Promise.withResolvers<void>();
+    let resumed = false;
+    const makeRunner = () => new Runner({
+      workspaceRoot: root, runnerId: "fixture", serverUrl: "http://localhost", token: workerSecret,
+      sleep: () => new Promise(resolve => setTimeout(resolve, 30)),
+      fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
+        const result = await arena.inject({
+          url: new URL(url).pathname, method: init.method, headers: init.headers, payload: init.body
+        });
+        return new Response(result.body, { status: result.statusCode });
+      },
+      sandbox: {
+        SUPPORTED_CLIS: ["pi"],
+        listModels: async () => ["A", "B", "C"].map(id => ({ id, clis: ["pi"] })),
+        runDoctor: async () => ({ images: { pi: { present: true } } }),
+        async runSandbox({ model, signal, workspace, onInferenceCost, cpus, onCpuControl }) {
+          allocations.push([model, cpus]);
+          const file = join(workspace, "strategy.js");
+          const code = `// ${model}\nfunction decide(){return {drive:0,turn:0,fire:false}}`;
+          launches.push(model);
+          if (!resumed && model !== "A") {
+            writeFileSync(file, `// incomplete\n${code}`);
+            signals.push(signal);
+            const remove = onCpuControl?.(async value => { updates.push([model, value]); });
+            if (signals.length === 2) ready.resolve();
+            await drained.promise;
+            remove?.();
+            onInferenceCost(0.1);
+            return { exitCode: 143, cost: { source: "header", totalUsd: 0.1 }, usage: { inputTokens: 12 } };
+          }
+          if (resumed && !readFileSync(file, "utf8").includes("incomplete")) throw new Error("Lost workspace");
+          writeFileSync(file, code);
+          return { exitCode: 0, cost: { source: "header", totalUsd: 0.2 }, usage: { inputTokens: 8 } };
+        }
+      }
+    });
+    try {
+      const runner = makeRunner();
+      await runner.start();
+      const { experiment } = (await arena.inject({
+        method: "POST", url: `${portal}/experiments`,
+        payload: { totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 2,
+          competitors: ["A", "B", "C"].map(model => ({ cli: "pi", model })) }
+      })).json();
+      const path = `${portal}/env/${experiment.envId}`;
+      const view = () => arena.inject(`/api/env/${experiment.envId}/eval`).then(r => r.json());
+      const run = runner.pollOnce();
+      await Promise.race([ready.promise, run]);
+      const change = (sandboxCpus: number) => arena.inject({
+        method: "POST", url: `${path}/cpu`, payload: { sandboxCpus, expectedRevision: 0 }
+      });
+      const invalid = await change(0);
+      const desired = await change(0.5);
+      const stale = await change(1.5);
+      await runner.sendHeartbeat();
+      const live = await view();
+      const requested = (await arena.inject({ method: "POST", url: `${path}/pause` })).json().experiment;
+      await runner.sendHeartbeat();
+      const stopping = signals.map(signal => signal.aborted);
+      drained.resolve();
+      await run;
+      expect(invalid.statusCode).toBe(400);
+      expect(stale.statusCode).toBe(409);
+      expect(desired.json().experiment.cpuStatus).toBe("pending");
+      expect(updates.sort()).toEqual([["B", 0.5], ["C", 0.5]]);
+      expect(live.experiment).toMatchObject({ status: "running", sandboxCpus: 0.5, cpuStatus: "applied" });
+      expect(requested?.status).toBe("pausing");
+      expect(stopping).toEqual([true, true]);
+      const { experiment: paused, tournaments, strategies } = await view();
+      expect(paused).toMatchObject({ status: "paused", totalCostUsd: 0.4 });
+      expect(paused.rounds[0].tasks.map(t => t.status)).toEqual(["submitted", "queued", "queued"]);
+      expect(strategies.filter(s => !s.isBuiltin)).toHaveLength(1);
+      expect(tournaments).toHaveLength(0);
+      await arena.close();
+      arena = await createPortalServer(true, dbPath);
+      const next = makeRunner();
+      await next.start();
+      expect(await next.pollOnce()).toBeNull();
+      resumed = true;
+      const response = await arena.inject({
+        method: "POST", url: `${path}/resume`, payload: { expectedUpdatedAt: paused.updatedAt, concurrency: 1 }
+      });
+      expect(response.statusCode).toBe(200);
+      await next.pollOnce();
+      const finished = await view();
+      expect(finished.experiment).toMatchObject({ id: experiment.id, concurrency: 1, status: "completed", totalCostUsd: 0.8 });
+      expect(launches.sort()).toEqual(["A", "B", "B", "C", "C"]);
+      expect(allocations.map(([, cpu]) => cpu)).toEqual([1, 1, 1, 0.5, 0.5]);
+      const [a, b, c] = finished.experiment.rounds[0].tasks;
+      expect(a.strategyId).toBe(paused.rounds[0].tasks[0].strategyId);
+      for (const task of [b, c]) expect(task).toMatchObject({ attempts: 2, inputTokens: 20, costUsd: 0.3 });
+      expect(finished.tournaments).toHaveLength(1);
+    } finally {
+      drained.resolve();
+      await arena.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it("resumes only unstarted work across a budget pause, lost claim and lost tournament response", async () => {
     const arena = await createPortalServer(true);
     const workspaceRoot = mkdtempSync(join(tmpdir(), "arena-rounds-"));
@@ -300,6 +447,36 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     } finally {
       await arena.close();
       rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("requires a fresh catalog for every outage, applies concurrency and fences the previous claim", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const post = (url: string, payload: object) => arena.inject({ method: "POST", url, headers: worker, payload });
+    const owner = { runnerId: "fixture" };
+    const catalog = { ...owner, models: ["A", "B"], clis: ["pi"], modelClis: { A: ["pi"], B: ["pi"] } };
+    await post("/api/eval/runner/heartbeat", { ...catalog, catalogAt: Date.now() - 1000 });
+    const { experiment } = (await post(`${portal}/experiments`, {
+      concurrency: 4, competitors: catalog.models.map(model => ({ model, cli: "pi" }))
+    })).json();
+    const path = `${portal}/env/${experiment.envId}`;
+    const claim = async () => (await post("/api/eval/runner/claim", owner)).json().experiment;
+    let current = await claim();
+    for (const status of ["awaiting_provider", "paused"]) {
+      if (status === "paused") await post(`${path}/pause`, {});
+      const report = () => post(`/api/eval/runner/${experiment.id}/state`, {
+        experiment: { ...current, status, unavailableModels: ["B"] }
+      });
+      const paused = (await report()).json().experiment;
+      const resume = () => post(`${path}/resume`, { expectedUpdatedAt: paused.updatedAt, concurrency: 1 });
+      await post("/api/eval/runner/heartbeat", { ...catalog, catalogAt: Date.parse(paused.updatedAt) - 1 });
+      expect((await resume()).statusCode).toBe(409);
+      await post("/api/eval/runner/heartbeat", { ...catalog, catalogAt: Date.now() });
+      expect((await resume()).json().experiment.concurrency).toBe(1);
+      const next = await claim();
+      expect((await report()).statusCode).toBe(409);
+      current = next;
     }
   });
 
@@ -454,6 +631,63 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(await report()).toMatchObject({ status, costIncomplete: true, totalCostUsd: 0.37 });
     second.costUsd = 0;
     expect(await report()).toMatchObject({ status, costIncomplete: false, totalCostUsd: 0.37 });
+  });
+
+  it("keeps the lease while a runner is stopping and still signals the pause", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const post = (url: string, payload: object) => arena.inject({ method: "POST", url, headers: worker, payload });
+    await post(`${portal}/experiments`, { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) });
+    const owner = { runnerId: "fixture" };
+    const { experiment } = (await post("/api/eval/runner/claim", owner)).json();
+    await post(`${portal}/env/${experiment.envId}/pause`, {});
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      for (let i = 0; i < 3; i++) {
+        vi.setSystemTime(Date.now() + 50_000);
+        const beat = await post("/api/eval/runner/heartbeat", { ...owner, busy: true, activeEvalId: experiment.id });
+        expect(beat.json().activeExperiment.status).toBe("pausing");
+        expect((await post("/api/eval/runner/recover", owner)).json().recovered).toBe(0);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the manual pause on lease expiry and rejects stale writes after the same runner reclaims", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
+    })).json();
+    const path = `${portal}/env/${experiment.envId}`;
+    const post = (url: string, payload: object) => arena.inject({ method: "POST", url, headers: worker, payload });
+    const owner = { runnerId: "same-host" };
+    const claim = async () => (await post("/api/eval/runner/claim", owner)).json().experiment;
+    const state = await claim();
+    state.rounds[0].status = state.rounds[0].tasks[0].status = "coding";
+    const report = () => post(`/api/eval/runner/${state.id}/state`, { experiment: state });
+    await report();
+    const { experiment: stopping } = (await post(`${path}/pause`, {})).json();
+    expect((await report()).json().experiment.status).toBe("pausing");
+    expect((await post(`${path}/resume`, { expectedUpdatedAt: stopping.updatedAt })).statusCode).toBe(409);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 120_000);
+      await post("/api/eval/runner/recover", owner);
+      expect(await claim()).toBeNull();
+      const paused = (await arena.inject(`/api/env/${state.envId}/eval`)).json().experiment;
+      expect(paused.status).toBe("paused");
+      expect(paused.rounds[0].tasks[0]).toMatchObject({ status: "queued", retryPending: true, costIncomplete: true });
+      expect((await post(`${path}/resume`, { expectedUpdatedAt: paused.updatedAt })).statusCode).toBe(200);
+      expect((await claim()).id).toBe(state.id);
+      expect((await report()).statusCode).toBe(409);
+      expect((await post(`${path}/pause`, {})).json().experiment.status).toBe("pausing");
+      expect((await post(`${path}/cancel`, {})).json().experiment.status).toBe("cancelled");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("never auto-resumes if the runner restarts while draining a provider outage", async () => {

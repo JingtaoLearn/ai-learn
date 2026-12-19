@@ -31,12 +31,10 @@ From this directory in a reviewed release, using a host with `/usr/bin/node`
 at version 22 or later:
 
 ```sh
-install -d -m 700 ~/.config/model-gateway ~/.local/lib/model-gateway ~/.config/systemd/user
-install -m 600 gateway.mjs messages.mjs ~/.local/lib/model-gateway/
-install -m 600 model-gateway.service ~/.config/systemd/user/
-test -e ~/.config/model-gateway/.env || install -m 600 .env.example ~/.config/model-gateway/.env
+bash ../../scripts/06-install-model-gateway.sh
 ```
 
+The installer preserves `~/.config/model-gateway/.env` and does not start the unit.
 Provision the private file separately, then run `systemctl --user daemon-reload`
 and `systemctl --user enable --now model-gateway`. Restart the unit after
 changing its configuration. No public listener, DNS entry or ingress rule is needed.

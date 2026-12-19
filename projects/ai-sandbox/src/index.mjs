@@ -46,9 +46,9 @@ export async function runSandbox(rawOptions = {}) {
   const containerName = `ai-sandbox-${opts.cli}-${runId.slice(0, 8)}`;
 
   if (!dockerImageExists(opts.image)) {
-    throw new Error(
+    throw Object.assign(new Error(
       `Docker image "${opts.image}" not found locally. Build it first with: ai-sandbox build ${opts.cli}`
-    );
+    ), { code: 'SANDBOX_IMAGE_MISSING' });
   }
 
   let dockerNetwork = 'bridge';
@@ -114,6 +114,8 @@ export async function runSandbox(rawOptions = {}) {
       containerName,
       workspace: opts.workspace,
       stateDir: opts.stateDir,
+      historyDir: opts.historyDir,
+      resumeHistory: opts.resumeHistory,
       readOnly: opts.readOnly,
       allowAll: opts.allowAll,
       model: opts.model,
@@ -145,6 +147,7 @@ export async function runSandbox(rawOptions = {}) {
     const execResult = await executeDockerRun(dockerArgs, {
       containerName,
       signal: rawOptions.signal,
+      onCpuControl: rawOptions.onCpuControl,
       interactive: opts.interactive,
       timeoutMs: opts.timeoutMs,
       captureOutput: opts.captureOutput,
@@ -248,6 +251,7 @@ export async function runDoctor(options = {}) {
     };
   }
 
+  if (options.imagesOnly) return report;
   try {
     const cfg = resolveLiteLLMConfig(options);
     report.litellm.baseUrl = cfg.baseUrl;

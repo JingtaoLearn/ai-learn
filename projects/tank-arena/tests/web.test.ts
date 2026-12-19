@@ -6,7 +6,7 @@ import { App } from "../web/src/App";
 import { api, type ApiSpec } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
-import { CostDisplay, EvalBudget } from "../web/src/components/EvalTab";
+import { CostDisplay, EvalBudget, EvalRunControls } from "../web/src/components/EvalTab";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
@@ -244,11 +244,50 @@ it("lets only operators resume queued AI work above known spend, even with unkno
   expect(budget("2.26", false)).not.toMatch(/<button|<input/);
 });
 
-it("requires operator action and available models for a provider resume, without a top-up", async () => {
-  const pause = (providersReady: boolean, operator = true) => renderToStaticMarkup(createElement(EvalBudget, {
-    experiment: { status: "awaiting_provider", maxTotalCostUsd: 5, totalCostUsd: 2, unavailableModels: ["B"] },
-    amount: "", onAmountChange: () => {}, onAction: operator ? () => {} : undefined, pending: false, providersReady
+it("offers pause and adjustable resume to operators only, never resume while stopping", async () => {
+  const controls = (status: "queued" | "running" | "pausing" | "paused", operator = true) =>
+    renderToStaticMarkup(createElement(EvalRunControls, {
+      experiment: { status, concurrency: 4 }, pending: false, onAction: operator ? () => {} : undefined
+    }));
+  expect(controls("queued")).toContain("Pause experiment");
+  expect(controls("running")).toContain("Pause experiment");
+  expect(controls("pausing")).toContain("Stopping");
+  expect(controls("pausing")).not.toContain("Resume experiment");
+  expect(controls("paused")).toContain("Resume experiment");
+  expect(controls("paused")).toMatch(/<option value="4" selected/);
+  expect(controls("paused", false)).not.toMatch(/<button|<select/);
+  expect(controls("running", false)).not.toMatch(/<button|<select/);
+  expect(controls("running")).toContain("CPU per sandbox");
+  const pending = renderToStaticMarkup(createElement(EvalRunControls, {
+    experiment: { status: "running", concurrency: 2, sandboxCpus: 0.5, cpuStatus: "pending" },
+    onAction: () => {}, pending: false
   }));
+  expect(pending).toContain("Waiting for Runner");
+  expect(pending).toContain("1 vCPU total");
+
+  const requests: Array<[string, string | undefined, unknown]> = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    requests.push([url, init.method, init.body ? JSON.parse(String(init.body)) : null]);
+    return Response.json({ ok: true, experiment: { envId } });
+  });
+  const token = "b".repeat(64);
+  await api.updateConsoleCpu(token, envId, 0.5, 2);
+  await api.pauseConsoleExperiment(token, envId);
+  await api.resumeConsoleExperiment(token, { envId, maxTotalCostUsd: 5 }, { expectedUpdatedAt: "paused", concurrency: 1 });
+  const path = `/api/console/${token}/env/${envId}`;
+  expect(requests).toEqual([
+    [`${path}/cpu`, "POST", { sandboxCpus: 0.5, expectedRevision: 2 }],
+    [`${path}/pause`, "POST", null],
+    [`${path}/resume`, "POST", { expectedUpdatedAt: "paused", concurrency: 1 }]
+  ]);
+});
+
+it("requires operator action and available models for a provider resume, without a top-up", async () => {
+  const pause = (providersReady: boolean, operator = true) => renderToStaticMarkup(createElement(EvalRunControls, {
+    experiment: { status: "awaiting_provider", concurrency: 2, unavailableModels: ["B"] },
+    onAction: operator ? () => {} : undefined, pending: false, providersReady
+  }));
+  expect(pause(true)).toContain("Parallel sandboxes on resume");
   expect(pause(false)).toMatch(/<button[^>]*disabled[^>]*>Resume experiment/);
   expect(pause(true)).toMatch(/<button(?![^>]*disabled)[^>]*>Resume experiment/);
   expect(pause(true)).not.toContain("Additional budget");

@@ -934,7 +934,7 @@ export class ArenaDatabase {
     `).get(rec.envId, id);
     if (pending) return { deleted: false, reason: "This strategy is entered in an active tournament." };
     const experiment = this.getEvalExperimentByEnv(rec.envId);
-    if (experiment && ["queued", "running", "awaiting_budget", "awaiting_provider"].includes(experiment.status) &&
+    if (experiment && ["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status) &&
         experiment.rounds.some(round => round.tasks.some(task => task.strategyId === id))) {
       return { deleted: false, reason: "This strategy is needed by an active experiment." };
     }
@@ -1219,6 +1219,7 @@ export class ArenaDatabase {
     seedCount: number;
     swapSeats: boolean;
     concurrency: number;
+    sandboxCpus: number;
     timeoutSec: number;
     maxTotalCostUsd: number;
     competitors: EvalCompetitorSpec[];
@@ -1293,6 +1294,9 @@ export class ArenaDatabase {
       seedCount: input.seedCount,
       swapSeats: input.swapSeats,
       concurrency: input.concurrency,
+      sandboxCpus: input.sandboxCpus,
+      cpuRevision: 0,
+      cpuStatus: "applied",
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
       competitors: input.competitors,
@@ -1324,6 +1328,7 @@ export class ArenaDatabase {
           seedCount: record.seedCount,
           swapSeats: record.swapSeats,
           concurrency: record.concurrency,
+          sandboxCpus: record.sandboxCpus,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
           competitors: record.competitors
@@ -1357,14 +1362,19 @@ export class ArenaDatabase {
     return row ? (JSON.parse(row.state_json) as EvalExperimentRecord) : null;
   }
 
-  heartbeatEvalExperiment(id: string, runnerId: string) {
+  heartbeatEvalExperiment(id: string, runnerId: string, generation = 0) {
     const result = this.db.prepare(
-      `UPDATE eval_experiments SET updated_at = ? WHERE id = ? AND status = 'running'
-       AND json_extract(state_json, '$.runnerId') = ?`
-    ).run(new Date().toISOString(), id, runnerId);
-    if (result.changes) return { id, status: "running" };
+      `UPDATE eval_experiments SET updated_at = ? WHERE id = ? AND status IN ('running', 'pausing')
+       AND json_extract(state_json, '$.runnerId') = ?
+       AND coalesce(json_extract(state_json, '$.claimGeneration'), 0) = ?
+       RETURNING status, json_extract(state_json, '$.sandboxCpus') AS sandboxCpus,
+                 json_extract(state_json, '$.cpuRevision') AS cpuRevision`
+    ).get(new Date().toISOString(), id, runnerId, generation);
+    if (result) return { id, ...result };
     const exp = this.getEvalExperiment(id);
-    if (!exp || exp.runnerId !== runnerId) return { id, status: "failed", errorMessage: "Inactive claim." };
+    if (!exp || exp.runnerId !== runnerId || (exp.claimGeneration ?? 0) !== generation) {
+      return { id, status: "failed", errorMessage: "Inactive claim." };
+    }
     return { id, status: exp.status, errorMessage: exp.errorMessage };
   }
 
@@ -1372,16 +1382,16 @@ export class ArenaDatabase {
   recoverInterruptedEvalExperiments(staleMs: number): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status = 'running' AND updated_at <= ?")
+      .prepare("SELECT state_json FROM eval_experiments WHERE status IN ('running', 'pausing') AND updated_at <= ?")
       .all(cutoff) as Array<{ state_json: string }>;
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
-      const providerPause = Boolean(exp.unavailableModels?.length);
-      const resume = providerPause || resumes < MAX_EVAL_AUTO_RESUMES;
+      const park = exp.status === "pausing" ? "paused" : exp.unavailableModels?.length ? "awaiting_provider" : null;
+      const resume = park !== null || resumes < MAX_EVAL_AUTO_RESUMES;
       for (const rd of exp.rounds) {
-        if (rd.status === "coding") rd.status = providerPause ? "awaiting_provider" : resume ? "pending" : "failed";
+        if (rd.status === "coding") rd.status = park ?? (resume ? "pending" : "failed");
         else if (rd.status === "tournament" && !resume) rd.status = "failed";
         for (const t of rd.tasks) {
           if (t.status !== "coding") continue;
@@ -1403,8 +1413,8 @@ export class ArenaDatabase {
           }
         }
       }
-      if (providerPause) {
-        exp.status = "awaiting_provider";
+      if (park) {
+        exp.status = park;
         this.saveEvalExperiment(exp);
         recovered++;
         continue;
@@ -1441,20 +1451,35 @@ export class ArenaDatabase {
     const now = new Date().toISOString();
     const row = this.db.prepare(`
       UPDATE eval_experiments SET status = 'running', claim_key = ?, updated_at = ?,
-        state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?)
+        state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?,
+          '$.claimGeneration', coalesce(json_extract(state_json, '$.claimGeneration'), -1) + 1)
       WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1)
       RETURNING state_json
     `).get(claimKey, now, runnerId, now);
     return row ? JSON.parse(String(row.state_json)) : null;
   }
 
-  resumeEvalExperiment(exp: EvalExperimentRecord, newBudget: number): EvalExperimentRecord | null {
-    if (exp.status !== "awaiting_budget" && exp.status !== "awaiting_provider") return null;
-    if (exp.status === "awaiting_provider" && newBudget !== exp.maxTotalCostUsd) return null;
+  setEvalCpuLimit(exp: EvalExperimentRecord, cpus: number): void {
+    exp.sandboxCpus = cpus;
+    exp.cpuRevision = (exp.cpuRevision ?? 0) + 1;
+    exp.cpuStatus = exp.status === "running" ? "pending" : "applied";
+    exp.updatedAt = new Date().toISOString();
+    // A control edit isn't proof of a live worker. Don't extend the lease of a running claim.
+    this.db.prepare(`UPDATE eval_experiments SET state_json = ?,
+      config_json = json_set(config_json, '$.sandboxCpus', ?),
+      updated_at = CASE WHEN status = 'running' THEN updated_at ELSE ? END WHERE id = ?`)
+      .run(JSON.stringify(exp), cpus, exp.updatedAt, exp.id);
+  }
+
+  resumeEvalExperiment(exp: EvalExperimentRecord, newBudget: number, concurrency = exp.concurrency): EvalExperimentRecord | null {
+    if (exp.status !== "awaiting_budget" && exp.status !== "awaiting_provider" && exp.status !== "paused") return null;
+    if (exp.status !== "awaiting_budget" && newBudget !== exp.maxTotalCostUsd) return null;
     const now = new Date().toISOString();
     const resumed: EvalExperimentRecord = {
       ...exp,
       maxTotalCostUsd: newBudget,
+      concurrency,
+      cpuStatus: "applied",
       status: "queued",
       runnerId: null,
       updatedAt: now,
@@ -1464,9 +1489,9 @@ export class ArenaDatabase {
     // An old tab or a retried click cannot add the same money twice.
     const result = this.db.prepare(`
       UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,
-        config_json = json_set(config_json, '$.maxTotalCostUsd', ?)
+        config_json = json_set(config_json, '$.maxTotalCostUsd', ?, '$.concurrency', ?)
       WHERE id = ? AND status = ? AND updated_at = ? AND json_extract(state_json, '$.maxTotalCostUsd') = ?
-    `).run(JSON.stringify(resumed), now, newBudget, exp.id, exp.status, exp.updatedAt, exp.maxTotalCostUsd);
+    `).run(JSON.stringify(resumed), now, newBudget, concurrency, exp.id, exp.status, exp.updatedAt, exp.maxTotalCostUsd);
     return result.changes ? resumed : null;
   }
 

@@ -6,6 +6,7 @@ import https from 'node:https';
 import { test } from 'node:test';
 import { startLlmProxy } from '../../../projects/ai-sandbox/src/proxy.mjs';
 import { createGateway } from './gateway.mjs';
+import { fromMessage, translateStream } from './messages.mjs';
 
 const key = () => randomBytes(32).toString('hex');
 const primaryConfig = () => ({
@@ -22,10 +23,10 @@ async function listen(t, server) {
   return `http://127.0.0.1:${server.address().port}`;
 }
 
-async function fixture(t, handle) {
+async function fixture(t, handle, extraModel = 'secondary') {
   const env = {
     ...primaryConfig(), EXTRA_URL: 'https://127.0.0.1', EXTRA_KEY: key(),
-    EXTRA_MODELS: 'secondary', EXTRA_CA_FILE: new URL(import.meta.url),
+    EXTRA_MODELS: extraModel, EXTRA_CA_FILE: new URL(import.meta.url),
   };
   const calls = [];
   const state = { online: true };
@@ -47,13 +48,15 @@ async function fixture(t, handle) {
       return res.end(JSON.stringify({ error: credential }));
     }
     if (path === '/v1/models') {
-      const ids = secondary ? ['secondary', 'private'] : ['ordinary', 'secondary'];
+      const ids = secondary ? [extraModel, 'private'] : ['ordinary', 'secondary'];
       return res.end(JSON.stringify({ data: ids.map(id => ({ id, owner: credential })) }));
     }
     if (path === '/model/info') {
       const ids = secondary ? ['secondary', 'private'] : ['ordinary', 'secondary'];
       return res.end(JSON.stringify({ data: ids.map(model_name => ({
-        model_name, model_info: { max_input_tokens: 100, api_key: credential }, params: { url: 'private' },
+        model_name, model_info: { max_input_tokens: 100, api_key: credential,
+          ...(extraModel !== 'secondary' && !secondary && { input_cost_per_token: 0, output_cost_per_token: 0 })
+        }, params: { url: 'private' },
       })) }));
     }
     if (handle) handle({ res, body, path, secondary });
@@ -115,6 +118,28 @@ test('filters credentials and metadata; a disconnected reserved model can never 
   ]);
 });
 
+test('a stripped harness name still selects the qualified route and never inherits bare model pricing', async t => {
+  const model = 'optional/secondary';
+  const { url, env, calls } = await fixture(t, ({ res }) => res.end(JSON.stringify({
+    type: 'message', id: 'sample', content: [{ type: 'text', text: 'answer' }],
+    usage: { input_tokens: 10, output_tokens: 2 }, stop_reason: 'end_turn',
+  })), model);
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY,
+    cli: 'antigravity', allowedModels: [model, 'secondary'],
+  });
+  t.after(() => proxy.close());
+  const response = await fetch(`${proxy.listenUrl}/v1beta/models/secondary:generateContent`, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+    body: JSON.stringify({ contents: [{ role: 'user', parts: [{ text: 'hello' }] }] }),
+  });
+  await response.text();
+  assert.equal(calls.at(-1).body.model, model);
+  assert.equal(calls.at(-1).secondary, true);
+  assert.equal(response.status, 200);
+  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+});
+
 test('routes native Messages and converts multi-turn Chat tool calls without provider overrides', async t => {
   const { request, calls } = await fixture(t, ({ res }) => res.end(JSON.stringify({
     id: 'one', type: 'message', content: [{ type: 'text', text: 'result' }], stop_reason: 'end_turn',
@@ -138,6 +163,34 @@ test('routes native Messages and converts multi-turn Chat tool calls without pro
   assert.equal(calls.at(-1).body.system, 'rule');
   assert.equal(calls.at(-1).body.tools[0].name, 'inspect');
   assert.deepEqual(calls.at(-1).body.messages.map(m => m.content[0].type), ['text', 'tool_use', 'tool_result']);
+});
+
+test('translation distinguishes final usage, empty tool inputs and truncated arguments from outages', async () => {
+  const usage = { input_tokens: 3, output_tokens: 6, reasoning_tokens: 4 };
+  for (const path of ['/v1/responses', '/v1/chat/completions']) {
+    const chat = path.endsWith('completions');
+    const details = chat ? 'completion_tokens_details' : 'output_tokens_details';
+    const result = fromMessage({ id: 'fixture', content: [], usage }, path, 'test');
+    assert.equal(result.usage[details]?.reasoning_tokens, 4);
+    async function stream(args, stop, finalUsage) {
+      const events = [
+        { type: 'message_start', message: { id: 'fixture', usage: { input_tokens: 3, output_tokens: 1 } } },
+        { type: 'content_block_start', content_block: { type: 'tool_use', id: 't', name: 'tool', input: {} } },
+        { type: 'content_block_delta', delta: { partial_json: args } },
+        { type: 'content_block_stop' },
+        { type: 'message_delta', delta: { stop_reason: stop }, usage: finalUsage },
+        { type: 'message_stop' },
+      ];
+      const frames = events.map(ev => Buffer.from(`data: ${JSON.stringify(ev)}\n\n`));
+      return (await Array.fromAsync(translateStream(frames, path, 'test'))).join('');
+    }
+    const empty = await stream('', 'tool_use', undefined);
+    assert.match(empty, /"arguments":"\{\}"/);
+    assert.doesNotMatch(empty, /"(?:output|completion)_tokens":1/);
+    const limited = await stream('{"x":', 'max_tokens', usage);
+    assert.match(limited, chat ? /"finish_reason":"length"/ : /response\.incomplete/);
+    assert.match(limited, /"reasoning_tokens":4/);
+  }
 });
 
 test('streams Responses tool calls with terminal usage through the sandbox', async t => {
@@ -194,6 +247,34 @@ test('a broken stream is latched by the sandbox before a reconnect or CLI retry'
   assert.equal((await send()).status, 503);
   assert.equal(calls.filter(c => c.body).length, 1);
   assert.equal(outages, 1);
+});
+
+test('confirmed removal between catalog and inference blocks replay without masking policy or other models', async t => {
+  const { url, env, state, calls } = await fixture(t, ({ res, secondary }) => {
+    if (secondary) {
+      state.online = false;
+      res.writeHead(404);
+      return res.end('{}');
+    }
+    res.end(JSON.stringify({ model: 'ordinary', type: 'message', content: [] }));
+  });
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary', 'ordinary'],
+  });
+  t.after(() => proxy.close());
+  const send = (model, path = '/v1/messages') => fetch(proxy.listenUrl + path, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+    body: JSON.stringify({ model, max_tokens: 20 }),
+  });
+  assert.equal((await send('secondary')).status, 503);
+  state.online = true;
+  assert.equal((await send('secondary')).status, 503);
+  assert.equal((await send('private')).status, 403);
+  assert.equal((await send('secondary', '/admin')).status, 403);
+  assert.equal((await send('ordinary')).status, 200);
+  assert.equal(calls.filter(c => c.secondary && c.body).length, 1);
+  assert.equal(proxy.getMetrics().blockedModelRequests, 1);
+  assert.equal(proxy.getMetrics().blockedPathRequests, 1);
 });
 
 test('a disconnect after dispatch is an outage with unknown cost, not a free retry', async t => {

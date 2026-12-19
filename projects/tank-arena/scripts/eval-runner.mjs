@@ -129,7 +129,7 @@ async function requestJson({ fetch, serverUrl, token, sleep }, urlPath, { method
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";
-  if (keyed) headers["Idempotency-Key"] = crypto.randomUUID();
+  if (keyed) headers["Idempotency-Key"] = typeof keyed === "string" ? keyed : crypto.randomUUID();
 
   const maxAttempts = method === "GET" || keyed || replayable ? 4 : 1;
   for (let attempt = 1; ; attempt++) {
@@ -271,7 +271,9 @@ async function waitForTournament(apiJson, sleep, envId, tournamentId) {
     await sleep(3000);
     const { tournament } = await apiJson(`/api/env/${envId}/tournaments/${tournamentId}`);
     const { experiment } = await apiJson(`/api/env/${envId}/eval`);
-    if (isTerminal(experiment.status)) return { experiment };
+    if (isTerminal(experiment.status) || experiment.status === "pausing" || experiment.status === "paused") {
+      return { experiment };
+    }
     if (isTerminal(tournament.status)) return { tournament };
   }
 }
@@ -280,9 +282,25 @@ async function executeExperiment(exp, runner) {
   const { sandbox: sandboxMod, apiJson, serverUrl, workspaceRoot, fs, sleep, now, logger } = runner;
   const timestamp = () => new Date(now()).toISOString();
   let terminal = false;
+  const pause = new AbortController();
+  const cpuControls = new Set();
+  let cpuUpdates = Promise.resolve();
+  const applyCpuLimit = () => {
+    const { sandboxCpus, cpuRevision } = exp;
+    cpuUpdates = cpuUpdates.then(async () => {
+      if (terminal || pause.signal.aborted || cpuRevision !== exp.cpuRevision) return;
+      const results = await Promise.allSettled([...cpuControls].map(update => update(sandboxCpus)));
+      if (terminal || cpuRevision !== exp.cpuRevision || exp.status !== "running") return;
+      exp.cpuStatus = results.some(r => r.status === "rejected") ? "failed" : "applied";
+      if (exp.cpuStatus === "failed") logger.error("[eval-runner] Could not update all live CPU limits.");
+      await pushState();
+    }).catch(err => logger.error("[eval-runner] CPU update failed:", err.message));
+    return cpuUpdates;
+  };
   const budget = createExperimentBudget(exp);
   let interruptedDuringRun = false;
   const observe = (experiment) => {
+    if (experiment?.status === "pausing" || experiment?.status === "paused") pause.abort();
     if (isTerminal(experiment?.status)) {
       if (experiment.status === "failed" && exp.rounds.some(r => r.tasks.some(t => t.status === "coding"))) {
         interruptedDuringRun = true;
@@ -290,6 +308,11 @@ async function executeExperiment(exp, runner) {
       terminal = true;
       exp.status = experiment.status;
       exp.errorMessage = experiment.errorMessage ?? null;
+    } else if (experiment?.status === "running" && experiment.cpuRevision > (exp.cpuRevision ?? 0)) {
+      exp.cpuRevision = experiment.cpuRevision;
+      exp.sandboxCpus = experiment.sandboxCpus;
+      exp.cpuStatus = "pending";
+      return applyCpuLimit();
     }
   };
   runner.observeActive = observe;
@@ -372,9 +395,19 @@ async function executeExperiment(exp, runner) {
         }
       }
     };
-    if (queued.length) await runner.refreshModels();
+    if (queued.length && !pause.signal.aborted) {
+      await runner.refreshCapabilities();
+      for (const task of queued) {
+        if (!runner.catalogAt || !runner.clis.includes(task.cli)) pauseProvider(task.model);
+      }
+    }
     await runPool(queued, exp.concurrency, async (task) => {
-      if (terminal || unavailable.size) return;
+      if (terminal || pause.signal.aborted || unavailable.size) return;
+      if (!runner.catalogAt) {
+        await runner.refreshModels();
+        if (!runner.catalogAt) return pauseProvider(task.model);
+        if (terminal || pause.signal.aborted || unavailable.size) return;
+      }
 
       // A champion seat alone isn't an iteration: require this competitor's last round submission.
       const parent = exp.rounds[rIdx - 1]?.tasks.find((t) =>
@@ -397,6 +430,10 @@ async function executeExperiment(exp, runner) {
 
       const workDir = path.join(expRoot, `round-${round}`, task.competitorKey);
       fs.mkdirSync(workDir, { recursive: true });
+      const historyDir = runner.historyRoot && ["claude", "codex", "copilot", "pi"].includes(task.cli)
+        ? path.join(runner.historyRoot, crypto.createHash("sha256")
+            .update(JSON.stringify([exp.id, round, task.competitorKey, task.cli, task.model])).digest("hex"))
+        : "";
       const rootPath = path.join(workDir, "strategy.js");
       let parentCode = null;
       if (task.parentStrategyId) {
@@ -425,8 +462,8 @@ async function executeExperiment(exp, runner) {
 
       const beforeList = await apiJson(listPath);
       if (terminal) return;
-      // A resumed task may have submitted before its restart, so its window starts at the first launch.
-      const since = retrying && task.startedAt ? Date.parse(task.startedAt) : NaN;
+      // A lost lease can leave a durable round start but no task timestamp. Still verify full provenance below.
+      const since = retrying ? Date.parse(task.startedAt ?? roundObj.startedAt) : NaN;
       const beforeIds = new Set(
         beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
       );
@@ -455,7 +492,7 @@ async function executeExperiment(exp, runner) {
         return { rejected };
       };
       let found = retrying ? await reconcile() : {};
-      if (terminal || (!found.receipt && (unavailable.size || budget.exhausted()))) return;
+      if (terminal || (!found.receipt && (pause.signal.aborted || unavailable.size || budget.exhausted()))) return;
 
       const promptText = buildHeadlessPrompt({
         serverUrl,
@@ -471,7 +508,7 @@ async function executeExperiment(exp, runner) {
         timeoutSec: exp.timeoutSec,
         parentBytes: parentCode == null ? null : Buffer.byteLength(parentCode, "utf8")
       });
-      const retryPrompt = `Your previous attempt was interrupted (an upstream API error or a runner restart) before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
+      const retryPrompt = `Your previous attempt was interrupted before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
 
       task.status = "coding";
       await pushState();
@@ -502,15 +539,17 @@ async function executeExperiment(exp, runner) {
           task.status = "queued";
           if (task.attempts) {
             task.retryPending = true;
-            task.summary = unavailable.size
-              ? "Provider unavailable. Workspace kept for manual resume."
-              : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
+            task.summary = pause.signal.aborted
+              ? "Paused by operator. Workspace kept for resume."
+              : unavailable.size
+                ? "Provider unavailable. Workspace kept for manual resume."
+                : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
           }
           await pushState();
           if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
         };
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
-        if (unavailable.size || budget.exhausted()) return requeue();
+        if (pause.signal.aborted || unavailable.size || budget.exhausted()) return requeue();
         const attempt = (task.attempts ?? 0) + 1;
         task.attempts = attempt;
         if (task.retryPending) task.summary = "";
@@ -523,10 +562,18 @@ async function executeExperiment(exp, runner) {
         let thrown = null;
         try {
           if (!signals.has(task.model)) signals.set(task.model, new AbortController());
+          const cpus = exp.sandboxCpus ?? 2;
           runResult = await sandboxMod.runSandbox({
+            cpus,
+            onCpuControl(update) {
+              cpuControls.add(update);
+              // An operator may have changed the limit during proxy initialization.
+              if (cpus !== (exp.sandboxCpus ?? 2)) void applyCpuLimit();
+              return () => cpuControls.delete(update);
+            },
             onInferenceCost: billing.onInferenceCost,
             onProviderOffline: () => pauseProvider(task.model),
-            signal: signals.get(task.model).signal,
+            signal: AbortSignal.any([pause.signal, signals.get(task.model).signal]),
             cli: task.cli,
             model: task.model,
             allowedModels: [task.model],
@@ -534,6 +581,8 @@ async function executeExperiment(exp, runner) {
             allowAll: true,
             network: "open",
             workspace: workDir,
+            historyDir,
+            resumeHistory: Boolean(historyDir && (retrying || attempt > 1)),
             tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
             summaryOut,
             timeoutSec: exp.timeoutSec,
@@ -541,9 +590,13 @@ async function executeExperiment(exp, runner) {
             quiet: true,
             prompt: attempt === 1 ? promptText : retryPrompt,
             // Final gate after async proxy setup, immediately before the container starts.
-            shouldLaunch: () => !terminal && !unavailable.size && !budget.exhausted()
+            shouldLaunch: () => !terminal && !pause.signal.aborted && !unavailable.size && !budget.exhausted()
           });
         } catch (err) {
+          if (err?.code === "SANDBOX_IMAGE_MISSING") {
+            runner.clis = runner.clis.filter(cli => cli !== task.cli);
+            pauseProvider(task.model);
+          }
           if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
             // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
             costs.push(billing.finish(null).usd);
@@ -597,7 +650,7 @@ async function executeExperiment(exp, runner) {
         if (terminal) return;
         found = await reconcile();
         if (terminal) return;
-        if (!found.receipt && unavailable.has(task.model)) return requeue();
+        if (!found.receipt && (pause.signal.aborted || unavailable.has(task.model))) return requeue();
         if (found.receipt || attempt > 1 || thrown || !isTransientSandboxCrash(runResult)) break;
         logger.error(
           `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
@@ -700,7 +753,7 @@ async function executeExperiment(exp, runner) {
       roundObj.finishedAt = timestamp();
       throw failure;
     }
-    if (terminal) break;
+    if (terminal || pause.signal.aborted) break;
 
     // Pause only after draining every started process. The checkpoint contains
     // the submitted IDs, and no other runner can claim it until the user resumes.
@@ -729,8 +782,10 @@ async function executeExperiment(exp, runner) {
 
     roundObj.status = "tournament";
     roundObj.tournamentName = `${exp.name} — Round ${round}`;
+    // Persist the receipt key before enqueueing, including across a lost response and restart.
+    if (!roundObj.tournamentId) roundObj.tournamentKey ??= crypto.randomUUID();
     await pushState();
-    if (terminal) break;
+    if (terminal || pause.signal.aborted) break;
 
     // A resumed round waits for its existing tournament. A failed one (for example cut short by a
     // server restart) reruns once: tournaments cost CPU, not AI spend.
@@ -741,9 +796,10 @@ async function executeExperiment(exp, runner) {
         // The claim-scoped route admits only this experiment's submissions, so agents cannot use it.
         const tourRes = await apiJson(`/api/eval/runner/${exp.id}/tournaments`, {
           method: "POST",
-          keyed: true,
+          keyed: roundObj.tournamentKey,
           body: JSON.stringify({
             runnerId: runner.runnerId,
+            claimGeneration: exp.claimGeneration,
             name: roundObj.tournamentName,
             strategyIds: roundStrategyIds,
             mode: "1v1",
@@ -751,9 +807,13 @@ async function executeExperiment(exp, runner) {
             swapSeats: exp.swapSeats
           })
         });
+        if (tourRes.experiment) {
+          observe(tourRes.experiment);
+          break;
+        }
         roundObj.tournamentId = tourRes.tournament.id;
         await pushState();
-        if (terminal) break;
+        if (terminal || pause.signal.aborted) break;
       }
       const waited = await waitForTournament(apiJson, sleep, exp.envId, roundObj.tournamentId);
       if (waited.experiment) {
@@ -767,8 +827,11 @@ async function executeExperiment(exp, runner) {
         `[eval-runner] Round ${round} tournament ${finishedTour.id} failed (${finishedTour.errorMessage || "unknown"}); rerunning it once.`
       );
       roundObj.tournamentId = null;
+      roundObj.tournamentKey = crypto.randomUUID();
+      await pushState();
+      if (terminal || pause.signal.aborted) break;
     }
-    if (terminal || experimentEnded) break;
+    if (terminal || pause.signal.aborted || experimentEnded) break;
     if (finishedTour.status !== "completed") {
       roundObj.status = "failed";
       roundObj.finishedAt = timestamp();
@@ -803,20 +866,34 @@ async function executeExperiment(exp, runner) {
   } else if (interruptedDuringRun) {
     await postState();
   } else if (!terminal) {
-    exp.status = "completed";
+    const current = exp.rounds.find(round => round.round === exp.currentRound);
+    if (pause.signal.aborted && current && current.status !== "completed") {
+      // Leave an accepted tournament attached. Compute may finish while the experiment is parked.
+      current.status = "paused";
+      exp.status = "paused";
+    } else {
+      exp.status = "completed";
+    }
     await pushState();
   }
 }
 
 export class Runner {
   constructor({
-    sandbox, runnerId, serverUrl, workspaceRoot, token = "",
+    sandbox, runnerId, serverUrl, workspaceRoot, historyRoot = "", token = "",
     fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console
   }) {
     this.sandbox = sandbox;
     this.runnerId = runnerId;
     this.serverUrl = serverUrl;
     this.workspaceRoot = workspaceRoot;
+    if (historyRoot) {
+      const rel = path.relative(workspaceRoot, historyRoot);
+      if (!path.isAbsolute(historyRoot) || !(path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`))) {
+        throw new Error("EVAL_SESSION_ROOT must be an absolute private path outside the workspace tree.");
+      }
+    }
+    this.historyRoot = historyRoot;
     this.fs = fs;
     this.now = now;
     this.logger = logger;
@@ -833,14 +910,19 @@ export class Runner {
   }
 
   async loadModels() {
+    const catalogAt = Date.now();
     try {
       const list = await this.sandbox.listModels();
       this.modelClis = Object.fromEntries(
         list.filter((m) => m.id && Array.isArray(m.clis) && m.clis.length).map((m) => [m.id, m.clis])
       );
+      this.catalogAt = catalogAt;
     } catch {
+      this.catalogAt = undefined;
       this.modelClis = {};
       this.logger.error("[eval-runner] Model catalog unavailable; clearing advertised models.");
+      // An inconclusive probe is not evidence that a healthy in-flight inference was revoked.
+      return;
     }
     this.observeModels?.(this.modelClis);
   }
@@ -848,7 +930,7 @@ export class Runner {
   async refreshCapabilities() {
     await this.refreshModels();
     try {
-      const doc = await this.sandbox.runDoctor();
+      const doc = await this.sandbox.runDoctor({ imagesOnly: true });
       this.clis = this.sandbox.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
     } catch (err) {
       this.clis = [];
@@ -875,13 +957,15 @@ export class Runner {
           hostname: os.hostname(),
           models: Object.keys(this.modelClis),
           modelClis: this.modelClis,
+          catalogAt: this.catalogAt,
           clis: this.clis,
           busy: Boolean(this.activeEvalId),
-          activeEvalId: this.activeEvalId
+          activeEvalId: this.activeEvalId,
+          claimGeneration: this.claimGeneration
         })
       });
       if (activeExperiment && activeExperiment.id === this.activeEvalId) {
-        this.observeActive?.(activeExperiment);
+        await this.observeActive?.(activeExperiment);
       }
     } catch (err) {
       this.logger.error("[eval-runner] heartbeat error:", err.message);
@@ -914,6 +998,7 @@ export class Runner {
     if (!exp || exp.status !== "running") return exp ?? null;
 
     this.activeEvalId = exp.id;
+    this.claimGeneration = exp.claimGeneration;
     await this.sendHeartbeat();
     this.logger.log(`[eval-runner:${this.runnerId}] Claimed experiment ${exp.id} (${exp.name})`);
     try {
@@ -934,6 +1019,7 @@ export class Runner {
       this.observeActive = null;
       this.observeModels = null;
       this.activeEvalId = null;
+      this.claimGeneration = undefined;
       await this.sendHeartbeat();
     }
     return exp;
@@ -946,6 +1032,7 @@ async function main() {
     serverUrl: (process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun").replace(/\/+$/, ""),
     token: (process.env.COMPUTE_WORKER_TOKEN || "").trim(),
     runnerId: (process.env.EVAL_RUNNER_ID || `eval-${os.hostname()}`).trim(),
+    historyRoot: process.env.EVAL_SESSION_ROOT?.trim(),
     workspaceRoot: process.env.EVAL_WORKSPACE_ROOT || path.join(os.homedir(), ".cache", "tank-arena-eval")
   });
   const pollMs = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));

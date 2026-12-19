@@ -85,17 +85,21 @@ function usage(raw, chat) {
   };
   const input = raw.input_tokens + details.cached_tokens + details.cache_write_tokens;
   const output = raw.output_tokens;
+  const reasoning = raw.reasoning_tokens ?? raw.output_tokens_details?.reasoning_tokens;
+  const outputDetails = Number.isSafeInteger(reasoning) ? { reasoning_tokens: reasoning } : undefined;
   const total_tokens = input + output;
   return chat
-    ? { prompt_tokens: input, prompt_tokens_details: details, completion_tokens: output, total_tokens }
-    : { input_tokens: input, input_tokens_details: details, output_tokens: output, total_tokens };
+    ? { prompt_tokens: input, prompt_tokens_details: details, completion_tokens: output,
+        completion_tokens_details: outputDetails, total_tokens }
+    : { input_tokens: input, input_tokens_details: details, output_tokens: output,
+        output_tokens_details: outputDetails, total_tokens };
 }
 
 function outputItem(block, id, index, status = 'completed') {
   if (block.type === 'tool_use') {
     return {
       type: 'function_call', id: `fc_${id}_${index}`, call_id: block.id, name: block.name, status,
-      arguments: status === 'completed' ? JSON.stringify(block.input) : '',
+      arguments: status === 'completed' ? (block.argumentText ?? JSON.stringify(block.input ?? {})) : '',
     };
   }
   return {
@@ -176,7 +180,8 @@ export async function* translateStream(source, path, model) {
   for await (const part of events(source)) {
     if (part.type === 'error') throw new Error('Provider stream failed');
     if (part.type === 'message_start') {
-      message = { ...part.message, content: [] };
+      // message_start includes a provisional output count, not a final bill.
+      message = { ...part.message, content: [], usage: { ...part.message.usage, output_tokens: undefined } };
       if (chat) yield chunk({ role: 'assistant' });
       else {
         const response = { ...fromMessage(message, path, model, created), status: 'in_progress', usage: null };
@@ -215,7 +220,11 @@ export async function* translateStream(source, path, model) {
       }
     } else if (part.type === 'content_block_stop' && current) {
       const { tool, block, ref, args, index } = current;
-      if (tool && args) block.input = JSON.parse(args);
+      if (tool) {
+        // Output limits can truncate JSON. Forward the original argument string; never execute or parse it.
+        block.argumentText = args || JSON.stringify(block.input ?? {});
+        if (chat && !args) yield chunk({ tool_calls: [{ index: toolIndex, function: { arguments: block.argumentText } }] });
+      }
       if (!chat) {
         const item = outputItem(block, message.id, index);
         if (tool) yield event('response.function_call_arguments.done', { ...ref, arguments: item.arguments });

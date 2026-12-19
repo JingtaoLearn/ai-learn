@@ -183,6 +183,16 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
   }
 
   const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
+  const historyDir = raw.historyDir ? path.resolve(raw.historyDir) : '';
+  if (historyDir) {
+    if (stateDir || !['claude', 'codex', 'copilot', 'pi'].includes(cli)) {
+      throw new Error('Session history requires a supported CLI and an ephemeral home.');
+    }
+    fs.mkdirSync(historyDir, { recursive: true, mode: 0o700 });
+    const stat = fs.lstatSync(historyDir);
+    if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid session directory.');
+    if (process.platform !== 'win32' && (stat.mode & 0o077)) throw new Error('Session directory must be private.');
+  }
   if (stateDir) {
     fs.mkdirSync(stateDir, { recursive: true });
     if (!fs.statSync(stateDir).isDirectory()) {
@@ -200,6 +210,8 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     network,
     workspace,
     stateDir,
+    historyDir,
+    resumeHistory: Boolean(historyDir && raw.resumeHistory),
     prompt: raw.prompt != null ? String(raw.prompt) : '',
     reasoningEffort: raw.reasoningEffort ? String(raw.reasoningEffort).trim() : '',
     extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],

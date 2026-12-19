@@ -172,6 +172,7 @@ function inferenceBody(body) {
 
 async function relay(res, response, path, body, translate, extra) {
   const type = response.headers['content-type']?.split(';')[0].trim().toLowerCase();
+  if (extra) res.setHeader('x-model-status', 'guarded');
   for (const name of ['x-litellm-response-cost', 'x-litellm-response-cost-input', 'x-litellm-response-cost-output']) {
     const value = response.headers[name];
     if (value && Number.isFinite(Number(value)) && Number(value) >= 0) res.setHeader(name, value);
@@ -181,7 +182,6 @@ async function relay(res, response, path, body, translate, extra) {
     return send(res, 200, translate ? fromMessage(result, path, body.model) : result);
   }
   if (type !== 'text/event-stream' || !body.stream) throw new Error('Unexpected response type');
-  if (extra) res.setHeader('x-model-status', 'guarded');
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   res.flushHeaders();
   const stream = translate ? translateStream(response, path, body.model) : extra ? nativeStream(response) : response;
@@ -248,6 +248,9 @@ export function createGateway(env) {
       response = await open(target.source, translate ? '/v1/messages' : path, signal, body, forwardHeaders(req, secondary));
       const status = response.statusCode;
       if (status !== 200) {
+        if (status === 404 && !(await target.models(true))?.has(model)) {
+          return reject(res, 503, 'provider_offline');
+        }
         if (secondary && [401, 403, 502, 503, 504].includes(status)) return reject(res, 503, 'provider_offline');
         return reject(res, status >= 400 ? status : 502, status === 429 ? 'rate_limit_error' : 'upstream_error');
       }

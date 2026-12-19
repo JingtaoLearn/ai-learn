@@ -265,6 +265,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
 
     // 3. Anthropic Messages API events: message_start, message_delta, or non-stream message
     if (isAnthropic) {
+      const reasoning = ev.usage?.reasoning_tokens ?? ev.usage?.output_tokens_details?.reasoning_tokens;
+      if (isCount(reasoning)) anthropicAccum.reasoning_tokens = reasoning;
       if (ev.type === 'message_start' && ev.message) {
         if (typeof ev.message.model === 'string' && ev.message.model) {
           responseModel = ev.message.model;

@@ -75,6 +75,7 @@ export interface EvalRunnerStatus {
     models: string[];
     clis: string[];
     modelClis?: Record<string, EvalCli[]>;
+    catalogAt?: number;
     busy: boolean;
     activeEvalId: string | null;
     lastSeenAt: string;
@@ -339,6 +340,7 @@ export const api = {
       seedCount: number;
       swapSeats: boolean;
       concurrency: number;
+      sandboxCpus?: number;
       timeoutSec: number;
       maxTotalCostUsd: number;
       competitors: EvalCompetitorSpec[];
@@ -351,6 +353,16 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input)
     }),
+  updateConsoleCpu: (consoleToken: string, envId: string, sandboxCpus: number, expectedRevision: number) =>
+    request<{ ok: true; experiment: EvalExperimentRecord }>(
+      `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(envId)}/cpu`,
+      { method: "POST", body: JSON.stringify({ sandboxCpus, expectedRevision }) }
+    ),
+  pauseConsoleExperiment: (consoleToken: string, envId: string) =>
+    request<{ ok: true; experiment: EvalExperimentRecord }>(
+      `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(envId)}/pause`,
+      { method: "POST" }
+    ),
   cancelConsoleExperiment: (consoleToken: string, envId: string) =>
     request<{ ok: boolean; experiment: EvalExperimentRecord }>(
       `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(envId)}/cancel`,
@@ -359,7 +371,7 @@ export const api = {
   resumeConsoleExperiment: (
     consoleToken: string,
     experiment: Pick<EvalExperimentRecord, "envId" | "maxTotalCostUsd">,
-    change: number | { expectedUpdatedAt: string }
+    change: number | { expectedUpdatedAt: string; concurrency?: number } | { additionalUsd: number; concurrency: number }
   ) =>
     request<{ ok: true; experiment: EvalExperimentRecord }>(
       `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(experiment.envId)}/resume`,
@@ -367,7 +379,7 @@ export const api = {
         method: "POST",
         body: JSON.stringify(typeof change === "number"
           ? { additionalUsd: change, expectedBudgetUsd: experiment.maxTotalCostUsd }
-          : change)
+          : "additionalUsd" in change ? { ...change, expectedBudgetUsd: experiment.maxTotalCostUsd } : change)
       }
     ),
   createEvalExperiment: (
@@ -378,6 +390,7 @@ export const api = {
       seedCount: number;
       swapSeats: boolean;
       concurrency: number;
+      sandboxCpus?: number;
       timeoutSec: number;
       maxTotalCostUsd: number;
       competitors: EvalCompetitorSpec[];

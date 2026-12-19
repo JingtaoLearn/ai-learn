@@ -533,6 +533,8 @@ export interface EvalCompetitorSpec {
 export type EvalRunStatus =
   | "queued"
   | "running"
+  | "pausing"
+  | "paused"
   | "awaiting_budget"
   | "awaiting_provider"
   | "completed"
@@ -585,8 +587,9 @@ export interface EvalCompetitorRoundState {
 
 export interface EvalRoundSummary {
   round: number;
-  status: "pending" | "coding" | "awaiting_budget" | "awaiting_provider" | "tournament" | "completed" | "failed" | "cancelled";
+  status: "pending" | "coding" | "paused" | "awaiting_budget" | "awaiting_provider" | "tournament" | "completed" | "failed" | "cancelled";
   tournamentId: string | null;
+  tournamentKey?: string;
   tournamentName: string | null;
   startedAt: string | null;
   finishedAt: string | null;
@@ -604,6 +607,10 @@ export interface EvalExperimentRecord {
   seedCount: number;
   swapSeats: boolean;
   concurrency: number;
+  /** Older records used the sandbox's two-CPU default. */
+  sandboxCpus?: number;
+  cpuRevision?: number;
+  cpuStatus?: "pending" | "applied" | "failed";
   timeoutSec: number;
   maxTotalCostUsd: number;
   competitors: EvalCompetitorSpec[];
@@ -616,6 +623,8 @@ export interface EvalExperimentRecord {
   runnerId: string | null;
   /** Times a runner or server restart requeued this experiment. */
   autoResumes?: number;
+  /** Every fresh claim fences late reports from an earlier one, even on the same runner. */
+  claimGeneration?: number;
   /** An outage is latched until an operator resumes the original matrix. */
   unavailableModels?: string[];
   errorMessage: string | null;

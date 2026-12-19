@@ -232,6 +232,7 @@ function jobHost({
     sleep,
     sandbox: {
       listModels: async () => experiment.rounds[0].tasks.map(({ model, cli }) => ({ id: model, clis: [cli] })),
+      runDoctor: async () => ({ images: { pi: { present: true } } }),
       async runSandbox(options) {
         const name = options.prompt.match(/- name: "([^"]+)"/)[1];
         const root = path.join(options.workspace, "strategy.js");
@@ -287,6 +288,33 @@ function jobHost({
   return { ...host, runs, states, strategies, active, topUp };
 }
 
+test("native history is opt-in, isolated by seat and round, and resumed only on retry", async () => {
+  const launches = [];
+  const host = jobHost({
+    rounds: 2,
+    run({ options, name, submit }) {
+      launches.push([name, options.historyDir, options.resumeHistory]);
+      if (launches.length === 1) return { exitCode: 1, proxy: { lastStatus: 502 } };
+      submit(name, name);
+      return { exitCode: 0, cost: { totalUsd: 0, source: "header" } };
+    }
+  });
+  host.runner.historyRoot = path.resolve("private-history");
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.ok(launches[0][1]?.startsWith(host.runner.historyRoot + path.sep));
+  assert.equal(launches[0][1], launches[1][1]);
+  assert.equal(new Set(launches.map(l => l[1])).size, 4);
+  assert.deepEqual(launches.map(l => l[2]), [false, true, false, false, false]);
+  const plain = jobHost({
+    run({ options, name, submit }) {
+      assert.ok(!options.historyDir && !options.resumeHistory);
+      submit(name, name);
+      return { exitCode: 0, cost: { totalUsd: 0, source: "header" } };
+    }
+  });
+  assert.equal((await plain.runner.pollOnce()).status, "completed");
+});
+
 test("a missing model at admission pauses the matrix without spending or dropping a seat", async () => {
   const host = jobHost();
   host.runner.sandbox.listModels = async () => [{ id: "a", clis: ["pi"] }];
@@ -297,6 +325,33 @@ test("a missing model at admission pauses the matrix without spending or droppin
   assert.equal(paused.totalCostUsd, 0);
   assert.equal((await host.runner.pollOnce()).status, "awaiting_provider");
   assert.deepEqual(host.runs, []);
+});
+
+test("admission needs an installed harness but a discovery timeout does not kill healthy live work", async () => {
+  const missing = jobHost();
+  missing.runner.sandbox.runDoctor = async () => ({ images: {} });
+  await missing.runner.start();
+  const unavailable = await missing.runner.pollOnce();
+  assert.equal(unavailable.status, "awaiting_provider");
+  assert.equal(missing.runs.length, 0);
+
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const active = jobHost({
+    concurrency: 2,
+    async run({ options, name, submit }) {
+      if (active.runs.length === 2) started.resolve();
+      await release.promise;
+      if (!options.signal.aborted) submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const run = active.runner.pollOnce();
+  await started.promise;
+  active.runner.sandbox.listModels = async () => { throw new Error("catalog timeout"); };
+  await active.runner.refreshModels();
+  release.resolve();
+  assert.equal((await run).status, "completed");
 });
 
 test("a lost provider stops new launches, settles a peer, and never submits an interrupted draft", async () => {
@@ -401,6 +456,51 @@ test("a terminal response to the tournament transition prevents creation and can
     assert.ok(transition >= 0);
     assert.deepEqual(sent.slice(transition + 1).map((s) => s.status), status === "cancelled" ? ["cancelled"] : []);
   }
+});
+
+test("pausing at a tournament boundary never duplicates the tournament or runs its competitors again", async () => {
+  for (const stage of ["before", "waiting"]) {
+    let requested = false;
+    const host = jobHost({
+      intercept({ path, body }, current) {
+        if (path.endsWith("/claim") && current.status === "paused") {
+          return { experiment: { ...current, status: "running", claimGeneration: 1 } };
+        }
+        if (requested) return;
+        const before = path.endsWith("/state") && body.experiment.rounds[0].status === "tournament";
+        if (stage === "before" ? before : path === `${jobApi}/eval`) {
+          requested = true;
+          return { experiment: { ...current, status: "pausing" } };
+        }
+      }
+    });
+    const paused = await host.runner.pollOnce();
+    assert.equal(paused.status, "paused", stage);
+    assert.equal(paused.rounds[0].tournamentId, stage === "before" ? null : "tour-1");
+    assert.equal(host.requests.filter(r => r.path.endsWith("/tournaments")).length, stage === "before" ? 0 : 1);
+    const finished = await host.runner.pollOnce();
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.totalCostUsd, 0.5);
+    assert.equal(host.runs.length, 2);
+    assert.equal(host.requests.filter(r => r.path.endsWith("/tournaments")).length, 1);
+  }
+});
+
+test("a lost tournament receipt reuses the same key across a runner restart", async () => {
+  const keys = [];
+  const host = jobHost({
+    intercept({ path, body, headers }) {
+      if (path.endsWith("/tournaments")) keys.push(headers["Idempotency-Key"]);
+      if (path.endsWith("/state") && keys.length === 1 && body.experiment.rounds[0].tournamentId) {
+        return new Response("unavailable", { status: 503 });
+      }
+    }
+  });
+  await assert.rejects(host.runner.pollOnce(), /State update failed/);
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.ok(keys[0]);
+  assert.deepEqual(keys, [keys[0], keys[0]]);
+  assert.equal(host.runs.length, 2);
 });
 
 test("a tournament result racing user cancellation never turns the experiment into a failure or success", async () => {
@@ -1114,6 +1214,25 @@ test("a task resumed after a restart reuses a submission made before the restart
   assert.equal(task.strategyId, "s-a-R1");
   assert.equal(task.retryPending, undefined);
   assert.equal(task.costUsd, 0.4);
+});
+
+test("manual resume recognizes a submission even if the runner lost its lease before reporting the launch", async () => {
+  const { runner, runs } = jobHost({
+    setup({ experiment, strategies }) {
+      experiment.claimGeneration = 1;
+      const round = experiment.rounds[0];
+      round.startedAt = "2025-12-31T23:00:00.000Z";
+      Object.assign(round.tasks[0], { retryPending: true, costPending: true, startedAt: null });
+      strategies.push({
+        id: "accepted", envId: jobEnv, gameVariant: "classic", name: "a-R1", isBuiltin: false,
+        model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
+        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+      });
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.rounds[0].tasks[0].strategyId, "accepted");
+  assert.deepEqual(runs.map(r => r.name), ["b-R1"]);
 });
 
 test("a resumed task reconciles its earlier submission even when the budget is used up", async () => {
