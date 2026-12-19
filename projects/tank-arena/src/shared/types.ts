@@ -534,6 +534,7 @@ export type EvalRunStatus =
   | "queued"
   | "running"
   | "awaiting_budget"
+  | "awaiting_provider"
   | "completed"
   | "failed"
   | "cancelled";
@@ -578,13 +579,13 @@ export interface EvalCompetitorRoundState {
   promptVersion?: string;
   /** Sandbox launches so far, including a transient-failure retry. */
   attempts?: number;
-  /** A queued task that reruns once in its kept workspace: after a transient failure that waits for budget, or after a restart. */
+  /** Reconcile prior submissions before continuing in the kept workspace. */
   retryPending?: boolean;
 }
 
 export interface EvalRoundSummary {
   round: number;
-  status: "pending" | "coding" | "awaiting_budget" | "tournament" | "completed" | "failed" | "cancelled";
+  status: "pending" | "coding" | "awaiting_budget" | "awaiting_provider" | "tournament" | "completed" | "failed" | "cancelled";
   tournamentId: string | null;
   tournamentName: string | null;
   startedAt: string | null;
@@ -615,6 +616,8 @@ export interface EvalExperimentRecord {
   runnerId: string | null;
   /** Times a runner or server restart requeued this experiment. */
   autoResumes?: number;
+  /** An outage is latched until an operator resumes the original matrix. */
+  unavailableModels?: string[];
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;

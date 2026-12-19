@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import http from 'node:http';
+import https from 'node:https';
+import { test } from 'node:test';
+import { startLlmProxy } from '../../../projects/ai-sandbox/src/proxy.mjs';
+import { createGateway } from './gateway.mjs';
+
+const key = () => randomBytes(32).toString('hex');
+const primaryConfig = () => ({
+  MODEL_GATEWAY_KEY: key(), PRIMARY_URL: 'https://primary.invalid', PRIMARY_KEY: key(),
+});
+
+async function listen(t, server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise(resolve => {
+    server.close(resolve);
+    server.closeAllConnections();
+  }));
+  return `http://127.0.0.1:${server.address().port}`;
+}
+
+async function fixture(t, handle) {
+  const env = {
+    ...primaryConfig(), EXTRA_URL: 'https://127.0.0.1', EXTRA_KEY: key(),
+    EXTRA_MODELS: 'secondary', EXTRA_CA_FILE: new URL(import.meta.url),
+  };
+  const calls = [];
+  const state = { online: true };
+  const upstream = await listen(t, http.createServer(async (req, res) => {
+    const secondary = req.url.startsWith('/secondary/');
+    const path = req.url.replace(/^\/(?:secondary|primary)/, '');
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks)) : null;
+    const credential = secondary ? env.EXTRA_KEY : env.PRIMARY_KEY;
+    assert.ok(req.headers.authorization === `Bearer ${credential}`);
+    if (secondary) assert.ok(req.headers['x-api-key'] === credential);
+    assert.ok(!req.headers.cookie);
+    calls.push({ secondary, path, body });
+    res.setHeader('content-type', 'application/json');
+    res.setHeader('set-cookie', 'not-for-clients');
+    if (secondary && !state.online) {
+      res.writeHead(503);
+      return res.end(JSON.stringify({ error: credential }));
+    }
+    if (path === '/v1/models') {
+      const ids = secondary ? ['secondary', 'private'] : ['ordinary', 'secondary'];
+      return res.end(JSON.stringify({ data: ids.map(id => ({ id, owner: credential })) }));
+    }
+    if (path === '/model/info') {
+      const ids = secondary ? ['secondary', 'private'] : ['ordinary', 'secondary'];
+      return res.end(JSON.stringify({ data: ids.map(model_name => ({
+        model_name, model_info: { max_input_tokens: 100, api_key: credential }, params: { url: 'private' },
+      })) }));
+    }
+    if (handle) handle({ res, body, path, secondary });
+    else res.end(JSON.stringify({ model: body.model }));
+  }));
+  // Exercise the production request construction, but send only to the local test double.
+  t.mock.method(https, 'request', (url, opts, callback) => {
+    assert.equal(opts.rejectUnauthorized, true);
+    const target = new URL(url);
+    const secondary = target.hostname === '127.0.0.1';
+    if (secondary) assert.ok(opts.ca.length > 0);
+    return http.request(`${upstream}/${secondary ? 'secondary' : 'primary'}${target.pathname}`, opts, callback);
+  });
+  const url = await listen(t, createGateway(env));
+  const headers = { authorization: `Bearer ${env.MODEL_GATEWAY_KEY}`, 'content-type': 'application/json' };
+  const request = (path, body, extraHeaders) => fetch(url + path, {
+    headers: { ...headers, ...extraHeaders }, method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined,
+  });
+  return { url, env, state, request, calls };
+}
+
+test('refuses partial configuration, shared credentials and non-private secondary endpoints', () => {
+  const defaults = primaryConfig();
+  const extra = { ...defaults, EXTRA_MODELS: 'secondary', EXTRA_KEY: key(), EXTRA_CA_FILE: new URL(import.meta.url) };
+  assert.throws(() => createGateway({ ...defaults, PRIMARY_KEY: defaults.MODEL_GATEWAY_KEY }));
+  assert.throws(() => createGateway({ ...defaults, EXTRA_KEY: key() }));
+  for (const EXTRA_URL of ['http://127.0.0.1', 'https://public.invalid', 'https://127.0.0.1/?route=default']) {
+    assert.throws(() => createGateway({ ...extra, EXTRA_URL }));
+  }
+  assert.doesNotThrow(() => createGateway({ ...defaults, EXTRA_MODELS: '' }));
+});
+
+test('filters credentials and metadata; a disconnected reserved model can never hit the primary', async t => {
+  const { request, calls, state } = await fixture(t);
+  assert.equal((await request('/v1/models', null, { authorization: '' })).status, 401);
+  assert.equal((await request('/v1/models', null, { origin: 'https://example.invalid' })).status, 401);
+  assert.equal((await request('/key/generate', {})).status, 403);
+  assert.equal(calls.length, 0);
+  assert.deepEqual((await (await request('/v1/models')).json()).data, [
+    { id: 'ordinary', object: 'model' }, { id: 'secondary', object: 'model' },
+  ]);
+  assert.deepEqual((await (await request('/model/info')).json()).data, [
+    { model_name: 'ordinary', model_info: { max_input_tokens: 100 } },
+    { model_name: 'secondary', model_info: { max_input_tokens: 100 } },
+  ]);
+  state.online = false;
+  const offline = await request('/v1/messages', { model: 'secondary', max_tokens: 20 });
+  assert.equal(offline.status, 503);
+  assert.equal((await offline.json()).error.code, 'provider_offline');
+  assert.deepEqual((await (await request('/v1/models')).json()).data.map(m => m.id), ['ordinary']);
+  assert.equal((await request('/v1/responses', { model: 'private' })).status, 403);
+  const primary = await request('/v1/responses', {
+    model: 'ordinary', input: 'hello', api_base: 'other', fallbacks: ['secondary'], extra_headers: { test: true },
+  }, { cookie: 'private' });
+  assert.equal(primary.status, 200);
+  assert.equal(primary.headers.get('set-cookie'), null);
+  assert.deepEqual(calls.filter(c => c.body), [
+    { secondary: false, path: '/v1/responses', body: { model: 'ordinary', input: 'hello' } },
+  ]);
+});
+
+test('routes native Messages and converts multi-turn Chat tool calls without provider overrides', async t => {
+  const { request, calls } = await fixture(t, ({ res }) => res.end(JSON.stringify({
+    id: 'one', type: 'message', content: [{ type: 'text', text: 'result' }], stop_reason: 'end_turn',
+    usage: { input_tokens: 3, cache_read_input_tokens: 7, output_tokens: 2 },
+  })));
+  const messages = [{ role: 'user', content: 'hello' }];
+  const native = await request('/v1/messages?beta=true', { model: 'secondary', max_tokens: 20, messages });
+  assert.equal((await native.json()).content[0].text, 'result');
+  const chat = await request('/v1/chat/completions', {
+    model: 'secondary', messages: [
+      { role: 'system', content: 'rule' }, ...messages,
+      { role: 'assistant', tool_calls: [{ id: 'one', type: 'function', function: { name: 'inspect', arguments: '{}' } }] },
+      { role: 'tool', tool_call_id: 'one', content: 'ok' },
+    ],
+    tools: [{ type: 'function', function: { name: 'inspect' } }],
+  });
+  const result = await chat.json();
+  assert.equal(result.choices[0].message.content, 'result');
+  assert.equal(result.usage.prompt_tokens, 10);
+  assert.equal(calls.at(-1).path, '/v1/messages');
+  assert.equal(calls.at(-1).body.system, 'rule');
+  assert.equal(calls.at(-1).body.tools[0].name, 'inspect');
+  assert.deepEqual(calls.at(-1).body.messages.map(m => m.content[0].type), ['text', 'tool_use', 'tool_result']);
+});
+
+test('streams Responses tool calls with terminal usage through the sandbox', async t => {
+  const { url, env } = await fixture(t, ({ res }) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const parts = [
+      { type: 'message_start', message: { id: 'one', usage: { input_tokens: 3, cache_read_input_tokens: 4 } } },
+      { type: 'content_block_start', content_block: { type: 'tool_use', name: 'inspect', id: 'call1', input: {} } },
+      { type: 'content_block_delta', delta: { partial_json: '{"x":' } },
+      { type: 'content_block_delta', delta: { partial_json: '1}' } },
+      { type: 'content_block_stop' },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 2 } },
+      { type: 'message_stop' },
+    ];
+    const data = parts.map(p => `event: ${p.type}\r\ndata: ${JSON.stringify(p)}\r\n\r\n`).join('');
+    res.write(data.slice(0, 17));
+    return res.end(data.slice(17));
+  });
+  const proxy = await startLlmProxy({ litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary'] });
+  t.after(() => proxy.close());
+  const response = await fetch(`${proxy.listenUrl}/v1/responses`, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+    body: JSON.stringify({ model: 'secondary', input: 'hello', stream: true }),
+  });
+  const sse = await response.text();
+  assert.match(sse, /response.function_call_arguments.delta/);
+  assert.match(sse, /response.completed/);
+  assert.match(sse, /"call_id":"call1"/);
+  const metrics = proxy.getMetrics();
+  assert.equal(metrics.providerOffline, false);
+  assert.equal(metrics.usage.inputTokens, 7);
+  assert.equal(metrics.usage.outputTokens, 2);
+  assert.equal(metrics.usage.cacheReadTokens, 4);
+});
+
+test('a broken stream is latched by the sandbox before a reconnect or CLI retry', async t => {
+  const { url, env, calls } = await fixture(t, ({ res }) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: message_start\ndata: {"type":"message_start","message":{"id":"one"}}\n\n');
+    setTimeout(() => res.end(), 50);
+  });
+  let outages = 0;
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary'],
+    onProviderOffline: () => { outages++; },
+  });
+  t.after(() => proxy.close());
+  const send = () => fetch(`${proxy.listenUrl}/v1/messages`, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+    body: JSON.stringify({ model: 'secondary', max_tokens: 10, stream: true }),
+  });
+  assert.doesNotMatch(await (await send()).text(), /message_stop/);
+  assert.equal(proxy.getMetrics().providerOffline, true);
+  assert.equal((await send()).status, 503);
+  assert.equal(calls.filter(c => c.body).length, 1);
+  assert.equal(outages, 1);
+});
+
+test('a disconnect after dispatch is an outage with unknown cost, not a free retry', async t => {
+  const { url, env } = await fixture(t, ({ res }) => res.destroy());
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary'],
+  });
+  t.after(() => proxy.close());
+  const response = await fetch(`${proxy.listenUrl}/v1/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+    body: JSON.stringify({ model: 'secondary', messages: [{ role: 'user', content: 'hello' }] }),
+  });
+  assert.equal(response.status, 503);
+  assert.equal((await response.json()).error.code, 'provider_offline');
+  assert.equal(response.headers.has('x-model-status'), false);
+  assert.equal(proxy.getMetrics().providerOffline, true);
+  assert.equal(proxy.getMetrics().cost.source, 'unavailable');
+});
+
+test('a failed catalog probe interrupts a live secondary stream but not the primary', async t => {
+  const { request, state } = await fixture(t, ({ res, secondary }) => {
+    if (!secondary) return res.end(JSON.stringify({ model: 'ordinary' }));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"type":"message_start","message":{"id":"fixture"}}\n\n');
+  });
+  const live = await request('/v1/responses', { model: 'secondary', input: 'hello', stream: true });
+  const reader = live.body.getReader();
+  const first = await reader.read();
+  assert.match(new TextDecoder().decode(first.value), /response.created/);
+  state.online = false;
+  await request('/v1/models');
+  await assert.rejects(async () => { while (!(await reader.read()).done) { /* drain buffered events */ } });
+  const result = await request('/v1/responses', { model: 'ordinary', input: 'hello' });
+  assert.deepEqual(await result.json(), { model: 'ordinary' });
+});

@@ -1,4 +1,4 @@
-import type { EvalCli } from "./types.js";
+import type { EvalCli, EvalCompetitorSpec } from "./types.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 10;
 export const MAX_EVAL_BUDGET_USD = 500;
@@ -30,4 +30,13 @@ export function isEvalModelCompatible(cli: EvalCli, model: string, modelClis?: R
   if (!modelClis) return true;
   const supported = modelClis[model];
   return Array.isArray(supported) && supported.includes(cli);
+}
+
+export function evalProvidersReady(
+  competitors: EvalCompetitorSpec[],
+  runner: { models: string[]; clis: string[]; modelClis?: Record<string, EvalCli[]> } | null
+): boolean {
+  return !!runner?.modelClis && competitors.every(({ model, cli }) =>
+    runner.models.includes(model) && runner.clis.includes(cli) && isEvalModelCompatible(cli, model, runner.modelClis)
+  );
 }

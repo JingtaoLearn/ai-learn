@@ -231,6 +231,7 @@ function jobHost({
     fs,
     sleep,
     sandbox: {
+      listModels: async () => experiment.rounds[0].tasks.map(({ model, cli }) => ({ id: model, clis: [cli] })),
       async runSandbox(options) {
         const name = options.prompt.match(/- name: "([^"]+)"/)[1];
         const root = path.join(options.workspace, "strategy.js");
@@ -285,6 +286,55 @@ function jobHost({
   };
   return { ...host, runs, states, strategies, active, topUp };
 }
+
+test("a missing model at admission pauses the matrix without spending or dropping a seat", async () => {
+  const host = jobHost();
+  host.runner.sandbox.listModels = async () => [{ id: "a", clis: ["pi"] }];
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_provider");
+  assert.deepEqual(paused.unavailableModels, ["b"]);
+  assert.equal(paused.rounds[0].status, "awaiting_provider");
+  assert.equal(paused.totalCostUsd, 0);
+  assert.equal((await host.runner.pollOnce()).status, "awaiting_provider");
+  assert.deepEqual(host.runs, []);
+});
+
+test("a lost provider stops new launches, settles a peer, and never submits an interrupted draft", async () => {
+  const started = Promise.withResolvers();
+  const interrupted = Promise.withResolvers();
+  const host = jobHost({
+    concurrency: 2,
+    setup({ experiment }) {
+      const tasks = experiment.rounds[0].tasks;
+      tasks.push({ ...tasks[0], model: "c", competitorKey: "c", strategyName: "c-R1" });
+    },
+    async run({ name, options, submit, root, files }) {
+      if (name === "a-R1") {
+        started.resolve();
+        await interrupted.promise;
+        assert.equal(options.signal.aborted, false);
+        submit(name, "completed");
+        return { cost: { totalUsd: 0.5, source: "header" } };
+      }
+      await started.promise;
+      files.set(root, "draft");
+      options.onProviderOffline();
+      interrupted.resolve();
+      assert.equal(options.signal.aborted, true);
+      return { exitCode: 1, proxy: { providerOffline: true, lastStatus: 503 }, cost: { source: "unavailable" } };
+    }
+  });
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_provider");
+  assert.deepEqual(paused.rounds[0].tasks.map(t => t.status), ["submitted", "queued", "queued"]);
+  assert.equal(paused.rounds[0].tasks[1].retryPending, true);
+  assert.equal(paused.costIncomplete, true);
+  assert.equal(paused.totalCostUsd, 0.5);
+  assert.equal(host.strategies.length, 1);
+  assert.equal(host.runs.length, 2);
+  assert.ok(!host.requests.some(r => r.path.endsWith("/tournaments")));
+  assert.ok(!host.waits.includes(5000));
+});
 
 test("each sandbox receives its assigned guide revision and the right replay for its game", async () => {
   for (const [gameVariant, initial, iterate, frames] of [

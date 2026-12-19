@@ -244,6 +244,22 @@ it("lets only operators resume queued AI work above known spend, even with unkno
   expect(budget("2.26", false)).not.toMatch(/<button|<input/);
 });
 
+it("requires operator action and available models for a provider resume, without a top-up", async () => {
+  const pause = (providersReady: boolean, operator = true) => renderToStaticMarkup(createElement(EvalBudget, {
+    experiment: { status: "awaiting_provider", maxTotalCostUsd: 5, totalCostUsd: 2, unavailableModels: ["B"] },
+    amount: "", onAmountChange: () => {}, onAction: operator ? () => {} : undefined, pending: false, providersReady
+  }));
+  expect(pause(false)).toMatch(/<button[^>]*disabled[^>]*>Resume experiment/);
+  expect(pause(true)).toMatch(/<button(?![^>]*disabled)[^>]*>Resume experiment/);
+  expect(pause(true)).not.toContain("Additional budget");
+  expect(pause(true, false)).not.toContain("<button");
+  vi.stubGlobal("fetch", async (_url: string, request: RequestInit) => {
+    expect(JSON.parse(String(request.body))).toEqual({ expectedUpdatedAt: "pause-1" });
+    return Response.json({ ok: true, experiment: { envId, status: "queued" } });
+  });
+  await api.resumeConsoleExperiment("b".repeat(64), { envId, maxTotalCostUsd: 5 }, { expectedUpdatedAt: "pause-1" });
+});
+
 it("shows English replay controls and attributes a zone elimination to the zone, not a player", () => {
   const replay = {
     seed: 7, totalTicks: 1600, participants: [{ seat: 0, name: "A" }], rules: { dt: 0.05 },

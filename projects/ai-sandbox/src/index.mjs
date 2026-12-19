@@ -76,6 +76,7 @@ export async function runSandbox(rawOptions = {}) {
         tags: opts.tags,
         runId,
         onInferenceCost: rawOptions.onInferenceCost,
+        onProviderOffline: rawOptions.onProviderOffline,
         socketPath,
       });
       fs.chmodSync(socketPath, 0o666);
@@ -92,6 +93,7 @@ export async function runSandbox(rawOptions = {}) {
         tags: opts.tags,
         runId,
         onInferenceCost: rawOptions.onInferenceCost,
+        onProviderOffline: rawOptions.onProviderOffline,
         bindHost: binding.bindHost,
       });
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
@@ -136,12 +138,13 @@ export async function runSandbox(rawOptions = {}) {
     });
 
     // Host-side admission gate after async setup (pricing load), right before any model can run.
-    if (rawOptions.shouldLaunch && !rawOptions.shouldLaunch()) {
+    if (rawOptions.signal?.aborted || (rawOptions.shouldLaunch && !rawOptions.shouldLaunch())) {
       throw Object.assign(new Error('Sandbox launch declined by shouldLaunch()'), { code: 'SANDBOX_LAUNCH_DECLINED' });
     }
 
     const execResult = await executeDockerRun(dockerArgs, {
       containerName,
+      signal: rawOptions.signal,
       interactive: opts.interactive,
       timeoutMs: opts.timeoutMs,
       captureOutput: opts.captureOutput,

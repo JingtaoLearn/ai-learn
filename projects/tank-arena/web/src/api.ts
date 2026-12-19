@@ -359,13 +359,15 @@ export const api = {
   resumeConsoleExperiment: (
     consoleToken: string,
     experiment: Pick<EvalExperimentRecord, "envId" | "maxTotalCostUsd">,
-    additionalUsd: number
+    change: number | { expectedUpdatedAt: string }
   ) =>
     request<{ ok: true; experiment: EvalExperimentRecord }>(
       `/api/console/${encodeURIComponent(consoleToken)}/env/${encodeURIComponent(experiment.envId)}/resume`,
       {
         method: "POST",
-        body: JSON.stringify({ additionalUsd, expectedBudgetUsd: experiment.maxTotalCostUsd })
+        body: JSON.stringify(typeof change === "number"
+          ? { additionalUsd: change, expectedBudgetUsd: experiment.maxTotalCostUsd }
+          : change)
       }
     ),
   createEvalExperiment: (

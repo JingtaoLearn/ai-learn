@@ -169,7 +169,7 @@ export function buildDockerRunArgs({
 /**
  * Spawn docker run and wait for completion (with optional timeout & output capture).
  */
-export function executeDockerRun(dockerArgs, { containerName, interactive = false, timeoutMs = 0, captureOutput = false } = {}) {
+export function executeDockerRun(dockerArgs, { containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal } = {}) {
   return new Promise((resolve, reject) => {
     const stdio = interactive && !captureOutput
       ? 'inherit'
@@ -210,6 +210,7 @@ export function executeDockerRun(dockerArgs, { containerName, interactive = fals
     const onSigTerm = () => forwardSignal('SIGTERM');
     process.once('SIGINT', onSigInt);
     process.once('SIGTERM', onSigTerm);
+    signal?.addEventListener('abort', onSigTerm, { once: true });
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
@@ -218,17 +219,19 @@ export function executeDockerRun(dockerArgs, { containerName, interactive = fals
       }, timeoutMs);
     }
 
-    child.on('error', (err) => {
+    const cleanup = () => {
       if (timer) clearTimeout(timer);
       process.removeListener('SIGINT', onSigInt);
       process.removeListener('SIGTERM', onSigTerm);
+      signal?.removeEventListener('abort', onSigTerm);
+    };
+    child.on('error', (err) => {
+      cleanup();
       reject(err);
     });
 
     child.on('close', (code, signal) => {
-      if (timer) clearTimeout(timer);
-      process.removeListener('SIGINT', onSigInt);
-      process.removeListener('SIGTERM', onSigTerm);
+      cleanup();
       resolve({
         exitCode: timedOut ? 124 : code ?? (signal ? 1 : 0),
         signal: signal || null,

@@ -7,7 +7,7 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
+import { evalProvidersReady, evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
@@ -78,10 +78,11 @@ const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompe
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
 
 function statusLabel(status: string): string {
+  if (status === "awaiting_provider") return "Paused: provider interruption";
   return status === "awaiting_budget" ? "Paused: awaiting budget" : status;
 }
 
-type EvalAction = "cancel" | { additionalUsd: number };
+type EvalAction = "cancel" | "resume_provider" | { additionalUsd: number };
 
 export const CostDisplay: React.FC<{
   costUsd?: number | null;
@@ -120,16 +121,18 @@ export const CostDisplay: React.FC<{
 };
 
 export const EvalBudget: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete">;
+  experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete" | "unavailableModels">;
+  providersReady?: boolean;
   amount: string;
   onAmountChange: (amount: string) => void;
   onAction?: (action: EvalAction) => void;
   pending: boolean;
-}> = ({ experiment, amount, onAmountChange, onAction, pending }) => {
+}> = ({ experiment, amount, onAmountChange, onAction, pending, providersReady }) => {
   const { maxTotalCostUsd, totalCostUsd, costIncomplete } = experiment;
   const paused = experiment.status === "awaiting_budget";
+  const offline = experiment.status === "awaiting_provider";
   const overage = Math.max(0, totalCostUsd - maxTotalCostUsd);
-  if (!paused && !costIncomplete && !overage) return null;
+  if (!paused && !offline && !costIncomplete && !overage) return null;
 
   const additionalUsd = Number(amount);
   const { maximum, nextThreshold, issue } = evalTopUp(maxTotalCostUsd, totalCostUsd, additionalUsd);
@@ -137,6 +140,21 @@ export const EvalBudget: React.FC<{
   return (
     <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
       {costIncomplete && <div>Some costs are unknown. Only the known subtotal counts toward the start threshold.</div>}
+      {offline && (
+        <>
+          <div>Provider interruption: {experiment.unavailableModels?.join(", ")}. Submitted strategies are saved.</div>
+          <div>{providersReady ? "Original models are available. Manual resume required." :
+            "Waiting for all original harnesses and models. Reconnection will not resume this experiment automatically."}</div>
+          {onAction && (
+            <div className="row" style={{ marginTop: 8 }}>
+              <button className="btn btn-primary btn-sm" disabled={pending || !providersReady} onClick={() => onAction("resume_provider")}>
+                Resume experiment
+              </button>
+              <button className="btn btn-sm btn-danger" disabled={pending} onClick={() => onAction("cancel")}>Cancel</button>
+            </div>
+          )}
+        </>
+      )}
       {(paused || overage > 0) && (
         <div>
           <strong>Overage: {usd.format(overage)}</strong> · Running AI tasks finish even if they exceed the threshold.
@@ -418,7 +436,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     try {
       const res = action === "cancel"
         ? await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId)
-        : await api.resumeConsoleExperiment(rememberedConsoleToken, experiment, action.additionalUsd);
+        : await api.resumeConsoleExperiment(rememberedConsoleToken, experiment,
+          action === "resume_provider" ? { expectedUpdatedAt: experiment.updatedAt } : action.additionalUsd);
       if (!isCurrent()) return;
       setExperiment(res.experiment);
       setAdditionalBudget("");
@@ -573,6 +592,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
 
           <EvalBudget
             experiment={experiment}
+            providersReady={runnerReady && evalProvidersReady(experiment.competitors, runner)}
             amount={additionalBudget}
             onAmountChange={setAdditionalBudget}
             onAction={rememberedConsoleToken ? handleAction : undefined}

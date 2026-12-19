@@ -57,6 +57,8 @@ const STRIP_REQUEST_HEADERS = new Set([
 ]);
 
 const STRIP_RESPONSE_HEADERS = new Set([
+  'x-model-status',
+  'x-inference-uncertain',
   'connection',
   'keep-alive',
   'transfer-encoding',
@@ -379,6 +381,7 @@ export async function startLlmProxy({
   sseKeepaliveMs = 25_000,
   pricingMap = null,
   onInferenceCost,
+  onProviderOffline,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
   const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
@@ -429,7 +432,15 @@ export async function startLlmProxy({
     requests: [],
     // Status of the most recently completed inference; the trace above is capped.
     lastStatus: null,
+    providerOffline: false,
   };
+
+  // Trust only the configured upstream's control headers, never CLI text or model output.
+  function unavailable() {
+    if (metrics.providerOffline) return;
+    metrics.providerOffline = true;
+    onProviderOffline?.();
+  }
 
   const MAX_BLOCKED_ENTRIES = 20;
   function recordBlocked(entry) {
@@ -479,7 +490,7 @@ export async function startLlmProxy({
           cacheWriteUsd: calculated?.cacheWriteUsd || 0,
           outputUsd: Number(headers['x-litellm-response-cost-output']) || calculated?.outputUsd || 0,
         };
-      } else if (response?.statusCode >= 400) {
+      } else if (response?.statusCode >= 400 && headers['x-inference-uncertain'] !== '1') {
         // Only an actual provider error is uncharged, not a local transport failure.
         costSource = 'no_charge';
         costBreakdown = { totalUsd: 0 };
@@ -512,6 +523,11 @@ export async function startLlmProxy({
       interrupt,
       observe(upstream, client) {
         response = upstream;
+        if (response.headers['x-model-status'] === 'provider_offline' && response.statusCode === 503) unavailable();
+        if (response.headers['x-model-status'] === 'guarded') {
+          // Closing a fully metered stream ourselves is not a provider outage.
+          response.once('aborted', () => { if (pendingBills.has(done.promise)) unavailable(); });
+        }
         tap = createResponseTelemetryTap({
           pathname: usagePath,
           contentType: String(response.headers['content-type'] || ''),
@@ -1008,6 +1024,9 @@ export async function startLlmProxy({
         { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
         (upstreamRes) => {
           meter?.observe(upstreamRes, res);
+          if (!meter && upstreamRes.statusCode === 503 && upstreamRes.headers['x-model-status'] === 'provider_offline') {
+            unavailable();
+          }
           upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
 
@@ -1141,6 +1160,11 @@ export async function startLlmProxy({
       sendJson(res, 401, {
         error: { type: 'authentication_error', message: 'Invalid or missing sandbox session token.' },
       });
+      return;
+    }
+
+    if (metrics.providerOffline && onProviderOffline && req.method === 'POST') {
+      sendJson(res, 503, { error: { code: 'provider_offline', message: 'Model unavailable.' } });
       return;
     }
 

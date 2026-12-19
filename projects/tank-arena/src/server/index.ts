@@ -23,7 +23,7 @@ import {
   isValidEnvId,
   parseGameVariant
 } from "../shared/variants.js";
-import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
+import { evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -1189,7 +1189,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
-    if (["queued", "running", "awaiting_budget"].includes(experiment.status)) {
+    if (["queued", "running", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };
@@ -1197,7 +1197,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Params: { token: string; envId: string };
-    Body: { additionalUsd: number; expectedBudgetUsd: number };
+    Body: { additionalUsd: number; expectedBudgetUsd: number } | { expectedUpdatedAt: string };
   }>("/api/console/:token/env/:envId/resume", async (req, reply) => {
     if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
@@ -1206,7 +1206,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const exp = db.getEvalExperimentByEnv(envId);
     if (!exp) return reply.code(404).send({ error: "No experiment found." });
-    if (exp.status !== "awaiting_budget" || req.body?.expectedBudgetUsd !== exp.maxTotalCostUsd) {
+    if (!req.body || typeof req.body !== "object") return reply.code(400).send({ error: "Missing resume parameters." });
+    if (exp.status === "awaiting_provider") {
+      if (!("expectedUpdatedAt" in req.body) || req.body.expectedUpdatedAt !== exp.updatedAt || "additionalUsd" in req.body) {
+        return reply.code(409).send({ error: "Provider pause changed. Refresh before resuming." });
+      }
+      const live = evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS ? evalRunnerState : null;
+      if (!evalProvidersReady(exp.competitors, live)) {
+        return reply.code(409).send({ error: "The runner must advertise every original harness and model before resuming." });
+      }
+      const experiment = db.resumeEvalExperiment(exp, exp.maxTotalCostUsd);
+      if (!experiment) return reply.code(409).send({ error: "The experiment is no longer waiting for a provider." });
+      return { ok: true, experiment };
+    }
+    if (exp.status !== "awaiting_budget" || !("expectedBudgetUsd" in req.body) ||
+        req.body.expectedBudgetUsd !== exp.maxTotalCostUsd) {
       return reply.code(409).send({ error: "Budget or experiment status changed. Refresh before resuming." });
     }
     const { nextThreshold, issue } = evalTopUp(exp.maxTotalCostUsd, exp.totalCostUsd, req.body.additionalUsd);
@@ -1449,7 +1463,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
-    if (["queued", "running", "awaiting_budget"].includes(experiment.status)) {
+    if (["queued", "running", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };

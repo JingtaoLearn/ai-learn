@@ -934,7 +934,7 @@ export class ArenaDatabase {
     `).get(rec.envId, id);
     if (pending) return { deleted: false, reason: "This strategy is entered in an active tournament." };
     const experiment = this.getEvalExperimentByEnv(rec.envId);
-    if (experiment && ["queued", "running", "awaiting_budget"].includes(experiment.status) &&
+    if (experiment && ["queued", "running", "awaiting_budget", "awaiting_provider"].includes(experiment.status) &&
         experiment.rounds.some(round => round.tasks.some(task => task.strategyId === id))) {
       return { deleted: false, reason: "This strategy is needed by an active experiment." };
     }
@@ -1378,9 +1378,10 @@ export class ArenaDatabase {
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
-      const resume = resumes < MAX_EVAL_AUTO_RESUMES;
+      const providerPause = Boolean(exp.unavailableModels?.length);
+      const resume = providerPause || resumes < MAX_EVAL_AUTO_RESUMES;
       for (const rd of exp.rounds) {
-        if (rd.status === "coding") rd.status = resume ? "pending" : "failed";
+        if (rd.status === "coding") rd.status = providerPause ? "awaiting_provider" : resume ? "pending" : "failed";
         else if (rd.status === "tournament" && !resume) rd.status = "failed";
         for (const t of rd.tasks) {
           if (t.status !== "coding") continue;
@@ -1401,6 +1402,12 @@ export class ArenaDatabase {
             t.error = "Interrupted by runner restart.";
           }
         }
+      }
+      if (providerPause) {
+        exp.status = "awaiting_provider";
+        this.saveEvalExperiment(exp);
+        recovered++;
+        continue;
       }
       if (resume) {
         exp.status = "queued";
@@ -1442,6 +1449,8 @@ export class ArenaDatabase {
   }
 
   resumeEvalExperiment(exp: EvalExperimentRecord, newBudget: number): EvalExperimentRecord | null {
+    if (exp.status !== "awaiting_budget" && exp.status !== "awaiting_provider") return null;
+    if (exp.status === "awaiting_provider" && newBudget !== exp.maxTotalCostUsd) return null;
     const now = new Date().toISOString();
     const resumed: EvalExperimentRecord = {
       ...exp,
@@ -1449,14 +1458,15 @@ export class ArenaDatabase {
       status: "queued",
       runnerId: null,
       updatedAt: now,
-      rounds: exp.rounds.map(round => round.status === "awaiting_budget" ? { ...round, status: "pending" } : round)
+      rounds: exp.rounds.map(round => round.status === exp.status ? { ...round, status: "pending" } : round)
     };
+    delete resumed.unavailableModels;
     // An old tab or a retried click cannot add the same money twice.
     const result = this.db.prepare(`
       UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,
         config_json = json_set(config_json, '$.maxTotalCostUsd', ?)
-      WHERE id = ? AND status = 'awaiting_budget' AND json_extract(state_json, '$.maxTotalCostUsd') = ?
-    `).run(JSON.stringify(resumed), now, newBudget, exp.id, exp.maxTotalCostUsd);
+      WHERE id = ? AND status = ? AND updated_at = ? AND json_extract(state_json, '$.maxTotalCostUsd') = ?
+    `).run(JSON.stringify(resumed), now, newBudget, exp.id, exp.status, exp.updatedAt, exp.maxTotalCostUsd);
     return result.changes ? resumed : null;
   }
 
