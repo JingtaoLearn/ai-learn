@@ -231,6 +231,8 @@ function jobHost({
     fs,
     sleep,
     sandbox: {
+      listModels: async () => experiment.rounds[0].tasks.map(({ model, cli }) => ({ id: model, clis: [cli] })),
+      runDoctor: async () => ({ images: { pi: { present: true } } }),
       async runSandbox(options) {
         const name = options.prompt.match(/- name: "([^"]+)"/)[1];
         const root = path.join(options.workspace, "strategy.js");
@@ -248,7 +250,7 @@ function jobHost({
       if (response !== undefined) return response;
       if (url === "/api/eval/runner/claim" || url === `${jobApi}/eval`) return { experiment: current };
       if (url === "/api/eval/runner/heartbeat" || url.endsWith("/telemetry")) return { ok: true };
-      if (url === "/api/eval/runner/eval-1/state") {
+      if (url === `/api/eval/runner/${experiment.id}/state`) {
         current = body.experiment;
         return { experiment: current };
       }
@@ -262,7 +264,7 @@ function jobHost({
       if (url === `${jobApi}/strategies` && method === "POST") {
         return { strategy: { ...register(body), code: "" } };
       }
-      if (url === "/api/eval/runner/eval-1/tournaments" && method === "POST") {
+      if (url === `/api/eval/runner/${experiment.id}/tournaments` && method === "POST") {
         tournament = {
           ...body, id: `tour-${current.currentRound}`, status: "queued",
           standings: body.strategyIds.map((strategyId) => ({ strategyId }))
@@ -285,6 +287,121 @@ function jobHost({
   };
   return { ...host, runs, states, strategies, active, topUp };
 }
+
+test("native history is opt-in, isolated by seat and round, and resumed only on retry", async () => {
+  const launches = [];
+  const host = jobHost({
+    rounds: 2,
+    run({ options, name, submit }) {
+      launches.push([name, options.historyDir, options.resumeHistory]);
+      if (launches.length === 1) return { exitCode: 1, proxy: { lastStatus: 502 } };
+      submit(name, name);
+      return { exitCode: 0, cost: { totalUsd: 0, source: "header" } };
+    }
+  });
+  host.runner.historyRoot = path.resolve("private-history");
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.ok(launches[0][1]?.startsWith(host.runner.historyRoot + path.sep));
+  assert.equal(launches[0][1], launches[1][1]);
+  assert.equal(new Set(launches.map(l => l[1])).size, 4);
+  assert.deepEqual(launches.map(l => l[2]), [false, true, false, false, false]);
+  const otherDirs = [];
+  const other = jobHost({
+    setup({ experiment }) { experiment.id = "eval-2"; },
+    run({ options, name, submit }) {
+      otherDirs.push(options.historyDir);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  other.runner.historyRoot = host.runner.historyRoot;
+  assert.equal((await other.runner.pollOnce()).status, "completed");
+  assert.ok(otherDirs.every(dir => dir && !launches.some(l => l[1] === dir)));
+  const plain = jobHost({
+    run({ options, name, submit }) {
+      assert.ok(!options.historyDir && !options.resumeHistory);
+      submit(name, name);
+      return { exitCode: 0, cost: { totalUsd: 0, source: "header" } };
+    }
+  });
+  assert.equal((await plain.runner.pollOnce()).status, "completed");
+});
+
+test("a missing model at admission pauses the matrix without spending or dropping a seat", async () => {
+  const host = jobHost();
+  host.runner.sandbox.listModels = async () => [{ id: "a", clis: ["pi"] }];
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_provider");
+  assert.deepEqual(paused.unavailableModels, ["b"]);
+  assert.equal(paused.rounds[0].status, "awaiting_provider");
+  assert.equal(paused.totalCostUsd, 0);
+  assert.equal((await host.runner.pollOnce()).status, "awaiting_provider");
+  assert.deepEqual(host.runs, []);
+});
+
+test("admission needs an installed harness but a discovery timeout does not kill healthy live work", async () => {
+  const missing = jobHost();
+  missing.runner.sandbox.runDoctor = async () => ({ images: {} });
+  await missing.runner.start();
+  const unavailable = await missing.runner.pollOnce();
+  assert.equal(unavailable.status, "awaiting_provider");
+  assert.equal(missing.runs.length, 0);
+
+  const started = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const active = jobHost({
+    concurrency: 2,
+    async run({ options, name, submit }) {
+      if (active.runs.length === 2) started.resolve();
+      await release.promise;
+      if (!options.signal.aborted) submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const run = active.runner.pollOnce();
+  await started.promise;
+  active.runner.sandbox.listModels = async () => { throw new Error("catalog timeout"); };
+  await active.runner.refreshModels();
+  release.resolve();
+  assert.equal((await run).status, "completed");
+});
+
+test("a lost provider stops new launches, settles a peer, and never submits an interrupted draft", async () => {
+  const started = Promise.withResolvers();
+  const interrupted = Promise.withResolvers();
+  const host = jobHost({
+    concurrency: 2,
+    setup({ experiment }) {
+      const tasks = experiment.rounds[0].tasks;
+      tasks.push({ ...tasks[0], model: "c", competitorKey: "c", strategyName: "c-R1" });
+    },
+    async run({ name, options, submit, root, files }) {
+      if (name === "a-R1") {
+        started.resolve();
+        await interrupted.promise;
+        assert.equal(options.signal.aborted, false);
+        submit(name, "completed");
+        return { cost: { totalUsd: 0.5, source: "header" } };
+      }
+      await started.promise;
+      files.set(root, "draft");
+      options.onProviderOffline();
+      interrupted.resolve();
+      assert.equal(options.signal.aborted, true);
+      return { exitCode: 1, proxy: { providerOffline: true, lastStatus: 503 }, cost: { source: "unavailable" } };
+    }
+  });
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_provider");
+  assert.deepEqual(paused.rounds[0].tasks.map(t => t.status), ["submitted", "queued", "queued"]);
+  assert.equal(paused.rounds[0].tasks[1].retryPending, true);
+  assert.equal(paused.costIncomplete, true);
+  assert.equal(paused.totalCostUsd, 0.5);
+  assert.equal(host.strategies.length, 1);
+  assert.equal(host.runs.length, 2);
+  assert.ok(!host.requests.some(r => r.path.endsWith("/tournaments")));
+  assert.ok(!host.waits.includes(5000));
+});
 
 test("each sandbox receives its assigned guide revision and the right replay for its game", async () => {
   for (const [gameVariant, initial, iterate, frames] of [
@@ -351,6 +468,91 @@ test("a terminal response to the tournament transition prevents creation and can
     assert.ok(transition >= 0);
     assert.deepEqual(sent.slice(transition + 1).map((s) => s.status), status === "cancelled" ? ["cancelled"] : []);
   }
+});
+
+test("pausing at a tournament boundary never duplicates the tournament or runs its competitors again", async () => {
+  for (const stage of ["before", "waiting"]) {
+    let requested = false;
+    const host = jobHost({
+      intercept({ path, body }, current) {
+        if (path.endsWith("/claim") && current.status === "paused") {
+          return { experiment: { ...current, status: "running", claimGeneration: 1 } };
+        }
+        if (requested) return;
+        const before = path.endsWith("/state") && body.experiment.rounds[0].status === "tournament";
+        if (stage === "before" ? before : path === `${jobApi}/eval`) {
+          requested = true;
+          return { experiment: { ...current, status: "pausing" } };
+        }
+      }
+    });
+    const paused = await host.runner.pollOnce();
+    assert.equal(paused.status, "paused", stage);
+    assert.equal(paused.rounds[0].tournamentId, stage === "before" ? null : "tour-1");
+    assert.equal(host.requests.filter(r => r.path.endsWith("/tournaments")).length, stage === "before" ? 0 : 1);
+    const finished = await host.runner.pollOnce();
+    assert.equal(finished.status, "completed");
+    assert.equal(finished.totalCostUsd, 0.5);
+    assert.equal(host.runs.length, 2);
+    assert.equal(host.requests.filter(r => r.path.endsWith("/tournaments")).length, 1);
+  }
+});
+
+test("a lost tournament receipt reuses the same key across a runner restart", async () => {
+  const keys = [];
+  const accepted = new Map();
+  const host = jobHost({
+    intercept({ path, body, headers }, current) {
+      if (path.endsWith("/claim") && keys.length) {
+        return { experiment: { ...current, runnerId: "restarted", claimGeneration: 1 } };
+      }
+      if (path.endsWith("/tournaments")) {
+        const key = headers["Idempotency-Key"];
+        keys.push(key);
+        if (!accepted.has(key)) accepted.set(key, { id: `accepted-${accepted.size}`, status: "completed" });
+        return { tournament: accepted.get(key) };
+      }
+      if (path.includes("/tournaments/accepted-")) {
+        return { tournament: [...accepted.values()].find(t => path.endsWith(t.id)) };
+      }
+      if (path.endsWith("/state") && keys.length === 1 && body.experiment.rounds[0].tournamentId) {
+        return new Response("unavailable", { status: 503 });
+      }
+    }
+  });
+  await assert.rejects(host.runner.pollOnce(), /State update failed/);
+  const restarted = new Runner({ ...host.runner, runnerId: "restarted" });
+  restarted.apiJson = host.runner.apiJson;
+  const result = await restarted.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds[0].tournamentId, "accepted-0");
+  assert.equal(accepted.size, 1);
+  assert.ok(keys[0]);
+  assert.deepEqual(keys, [keys[0], keys[0]]);
+  assert.equal(host.runs.length, 2);
+});
+
+test("pausing during a replacement tournament does not grant a third attempt", async () => {
+  let creates = 0;
+  let suspended = false;
+  const host = jobHost({
+    intercept({ path }, current) {
+      if (path.endsWith("/claim") && current.status === "paused") {
+        return { experiment: { ...current, status: "running", claimGeneration: 1 } };
+      }
+      if (path.endsWith("/tournaments")) return { tournament: { id: `cup-${++creates}` } };
+      if (path.includes("/tournaments/cup-")) {
+        return { tournament: { status: "failed", errorMessage: "compute stopped" } };
+      }
+      if (path === `${jobApi}/eval` && creates === 2 && !suspended) {
+        suspended = true;
+        return { experiment: { ...current, status: "pausing" } };
+      }
+    }
+  });
+  assert.equal((await host.runner.pollOnce()).status, "paused");
+  assert.equal((await host.runner.pollOnce()).status, "failed");
+  assert.equal(creates, 2);
 });
 
 test("a tournament result racing user cancellation never turns the experiment into a failure or success", async () => {
@@ -642,6 +844,30 @@ test("a rejected claim owner stops without trying to replace server state with f
   await assert.rejects(runner.pollOnce(), /Claim mismatch/);
   assert.deepEqual(states().map((s) => s.status), ["running"]);
   assert.deepEqual(runs, []);
+});
+
+test("a superseded Runner stops the live sandbox and does not submit or overwrite the new claim", async () => {
+  let live = false;
+  let stopped = false;
+  const host = jobHost({
+    intercept({ path, body }) {
+      if (live && path.endsWith("/heartbeat") && body.activeEvalId) {
+        return { activeExperiment: { id: body.activeEvalId, status: "failed", claimLost: true, errorMessage: "Inactive claim." } };
+      }
+    },
+    async run({ options }) {
+      live = true;
+      await host.runner.sendHeartbeat();
+      stopped = options.signal.aborted;
+      return { exitCode: 143, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "failed");
+  assert.ok(stopped);
+  assert.equal(host.runs.length, 1);
+  const lost = host.requests.findLastIndex(r => r.path.endsWith("/heartbeat") && r.body.activeEvalId);
+  assert.ok(!host.requests.slice(lost + 1).some(r => r.method === "POST" && !r.path.endsWith("/heartbeat")));
 });
 
 test("a cancellation received by heartbeat stops new processes but records the active process's final bill", async () => {
@@ -1043,6 +1269,74 @@ test("prompts state the time budget, the deadline fallback and the environment s
   }
 });
 
+test("a recovered submission settles a durable host bill before admitting more tasks", async () => {
+  let lost = false;
+  let outside = false;
+  const host = jobHost({
+    budget: 1,
+    run({ options, name, submit, files }) {
+      const receipt = submit(name, name);
+      receipt.createdAt = "2026-01-01T00:00:01.000Z";
+      outside = path.relative(options.workspace, options.summaryOut).startsWith("..");
+      const summary = { cost: { source: "header", totalUsd: 1 }, usage: { inputTokens: 15, outputTokens: 3 } };
+      files.set(options.summaryOut, JSON.stringify(summary));
+      lost = true;
+      return summary;
+    },
+    intercept({ path: url }, current) {
+      if (lost && url.endsWith("/state")) return new Response("", { status: 503 });
+      if (lost && url.endsWith("/claim")) {
+        lost = false;
+        const task = current.rounds[0].tasks[0];
+        Object.assign(task, { status: "queued", costPending: true, costIncomplete: true, retryPending: true });
+        current.claimGeneration = 1;
+        current.costIncomplete = true;
+        return { experiment: current };
+      }
+    }
+  });
+  await assert.rejects(host.runner.pollOnce(), /State update failed/);
+  assert.ok(outside, "billing evidence must not live in the agent's writable workspace");
+  const paused = await host.runner.pollOnce();
+  assert.equal(paused.status, "awaiting_budget");
+  assert.equal(paused.totalCostUsd, 1);
+  assert.equal(paused.rounds[0].tasks[0].costUsd, 1);
+  assert.equal(paused.rounds[0].tasks[0].inputTokens, 15);
+  assert.equal(paused.rounds[0].tasks[0].status, "submitted");
+  assert.deepEqual(host.runs.map(r => r.name), ["a-R1"]);
+});
+
+for (const finished of [false, true]) {
+  test(`reclaim preserves a live charge before the final state write (finished=${finished})`, async () => {
+    let lost = false;
+    const host = jobHost({
+      budget: 1,
+      run({ name, options, root, files }) {
+        options.onInferenceCost(1);
+        const summary = { exitCode: 0, cost: { source: "header", totalUsd: 1 } };
+        files.set(root, `valid strategy ${name}`);
+        if (finished) files.set(options.summaryOut, JSON.stringify(summary));
+        lost = true;
+        return summary;
+      },
+      intercept({ path: url }, current) {
+        if (lost && url.endsWith("/state")) return new Response("", { status: 503 });
+        if (lost && url.endsWith("/claim")) {
+          lost = false;
+          Object.assign(current.rounds[0].tasks[0], { status: "queued", costPending: true, costIncomplete: true, retryPending: true });
+          return { experiment: current };
+        }
+      }
+    });
+    await assert.rejects(host.runner.pollOnce(), /State update failed/);
+    const parked = await host.runner.pollOnce();
+    assert.equal(parked.totalCostUsd, 1);
+    assert.equal(parked.status, "awaiting_budget");
+    assert.equal(parked.rounds[0].tasks[0].status, finished ? "submitted" : "queued");
+    assert.equal(host.runs.length, 1);
+  });
+}
+
 test("a task resumed after a restart reuses a submission made before the restart instead of rerunning the agent", async () => {
   const { runner, runs, states } = jobHost({
     setup({ experiment, strategies }) {
@@ -1064,6 +1358,25 @@ test("a task resumed after a restart reuses a submission made before the restart
   assert.equal(task.strategyId, "s-a-R1");
   assert.equal(task.retryPending, undefined);
   assert.equal(task.costUsd, 0.4);
+});
+
+test("manual resume recognizes a submission even if the runner lost its lease before reporting the launch", async () => {
+  const { runner, runs } = jobHost({
+    setup({ experiment, strategies }) {
+      experiment.claimGeneration = 1;
+      const round = experiment.rounds[0];
+      round.startedAt = "2025-12-31T23:00:00.000Z";
+      Object.assign(round.tasks[0], { retryPending: true, costPending: true, startedAt: null });
+      strategies.push({
+        id: "accepted", envId: jobEnv, gameVariant: "classic", name: "a-R1", isBuiltin: false,
+        model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
+        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+      });
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.rounds[0].tasks[0].strategyId, "accepted");
+  assert.deepEqual(runs.map(r => r.name), ["b-R1"]);
 });
 
 test("a resumed task reconciles its earlier submission even when the budget is used up", async () => {

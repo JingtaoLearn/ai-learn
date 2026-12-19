@@ -7,7 +7,10 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { evalRoundMatches, evalTopUp, isEvalModelCompatible, maxEvalCompetitors } from "../../../src/shared/evaluation";
+import {
+  DEFAULT_SANDBOX_CPUS, evalProvidersReady, evalRoundMatches, evalTopUp, isEvalModelCompatible,
+  maxEvalCompetitors, MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
+} from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
@@ -78,10 +81,84 @@ const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompe
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 8 });
 
 function statusLabel(status: string): string {
+  if (status === "awaiting_provider") return "Paused: provider interruption";
   return status === "awaiting_budget" ? "Paused: awaiting budget" : status;
 }
 
-type EvalAction = "cancel" | { additionalUsd: number };
+type EvalAction = "cancel" | "pause" | { sandboxCpus: number } | { concurrency: number; additionalUsd?: number };
+
+const PARALLEL_OPTIONS = [1, 2, 3, 4];
+
+function ResumeConcurrency({ value, onChange, pending }: {
+  value: number; onChange: (value: number) => void; pending: boolean;
+}) {
+  return (
+    <>
+      <label htmlFor="resume-concurrency">Parallel sandboxes on resume</label>
+      <select id="resume-concurrency" value={value} disabled={pending} onChange={e => onChange(Number(e.target.value))}>
+        {PARALLEL_OPTIONS.map(n => <option key={n} value={n}>{n}</option>)}
+      </select>
+    </>
+  );
+}
+
+export const EvalRunControls: React.FC<{
+  experiment: Pick<EvalExperimentRecord, "status" | "concurrency" | "sandboxCpus" | "cpuStatus" | "unavailableModels">;
+  providersReady?: boolean;
+  onAction?: (action: EvalAction) => void;
+  pending: boolean;
+}> = ({ experiment, onAction, pending, providersReady }) => {
+  const [concurrency, setConcurrency] = useState(experiment.concurrency);
+  const { status, cpuStatus, sandboxCpus = 2 } = experiment;
+  const [cpus, setCpus] = useState(sandboxCpus);
+  const canPause = status === "queued" || status === "running";
+  const paused = status === "paused" || status === "awaiting_provider";
+  const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length);
+  if (!paused && status !== "pausing" && !(onAction && (canPause || status === "awaiting_budget"))) return null;
+
+  return (
+    <section className="eval-controls" aria-label="Experiment controls">
+      {onAction && status !== "pausing" && (
+        <div className="eval-controls-row">
+          <div className="row">
+            <label htmlFor="live-cpus">CPU per sandbox</label>
+            <select id="live-cpus" value={cpus} disabled={pending} onChange={e => setCpus(Number(e.target.value))}>
+              {SANDBOX_CPU_OPTIONS.map(n => <option key={n} value={n}>{n} vCPU</option>)}
+            </select>
+            <button className="btn btn-sm" disabled={pending || (cpus === sandboxCpus && cpuStatus !== "failed")}
+              onClick={() => onAction({ sandboxCpus: cpus })}>
+              {cpuStatus === "failed" ? "Retry CPU limit" : "Apply CPU limit"}
+            </button>
+          </div>
+          <small role="status">
+            Target: {experiment.concurrency} parallel × {sandboxCpus} vCPU = {experiment.concurrency * sandboxCpus} vCPU total
+            {status === "running" && (cpuStatus === "pending" ? " · Waiting for Runner"
+              : cpuStatus === "failed" ? " · Not applied to all sandboxes" : " · Applied")}
+          </small>
+        </div>
+      )}
+      <div role="status">
+        {canPause && "CPU changes keep tasks running. Pausing stops AI tasks and saves their workspaces."}
+        {status === "pausing" && "Stopping AI tasks and saving submissions and costs. Wait for Paused before changing resources."}
+        {paused && "Progress saved. Only unfinished tasks restart, using their saved workspaces."}
+        {paused && outage && <div>Provider interruption: {experiment.unavailableModels?.join(", ")}. {providersReady
+          ? "Original models are available. Manual resume required."
+          : "Waiting for a fresh catalog with all original harnesses and models."}</div>}
+      </div>
+      {onAction && status !== "awaiting_budget" && (
+        <div className="row">
+          {canPause && <button className="btn btn-sm" disabled={pending} onClick={() => onAction("pause")}>Pause experiment</button>}
+          {paused && <>
+            <ResumeConcurrency value={concurrency} onChange={setConcurrency} pending={pending} />
+            <button className="btn btn-primary btn-sm" disabled={pending || (outage && !providersReady)}
+              onClick={() => onAction({ concurrency })}>Resume experiment</button>
+          </>}
+          <button className="btn btn-sm btn-danger" disabled={pending} onClick={() => onAction("cancel")}>Cancel</button>
+        </div>
+      )}
+    </section>
+  );
+};
 
 export const CostDisplay: React.FC<{
   costUsd?: number | null;
@@ -120,12 +197,13 @@ export const CostDisplay: React.FC<{
 };
 
 export const EvalBudget: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete">;
+  experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> & { concurrency?: number };
   amount: string;
   onAmountChange: (amount: string) => void;
   onAction?: (action: EvalAction) => void;
   pending: boolean;
 }> = ({ experiment, amount, onAmountChange, onAction, pending }) => {
+  const [concurrency, setConcurrency] = useState(experiment.concurrency ?? 2);
   const { maxTotalCostUsd, totalCostUsd, costIncomplete } = experiment;
   const paused = experiment.status === "awaiting_budget";
   const overage = Math.max(0, totalCostUsd - maxTotalCostUsd);
@@ -158,10 +236,11 @@ export const EvalBudget: React.FC<{
               disabled={pending}
               onChange={(e) => onAmountChange(e.target.value)}
             />
+            <ResumeConcurrency value={concurrency} onChange={setConcurrency} pending={pending} />
             <button
               className="btn btn-primary btn-sm"
               disabled={pending || !!issue}
-              onClick={() => onAction({ additionalUsd })}
+              onClick={() => onAction({ additionalUsd, concurrency })}
             >
               Add budget &amp; resume
             </button>
@@ -193,6 +272,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
+  const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
   const [timeoutSec, setTimeoutSec] = useState(0);
   const [costInput, setCostInput] = useState("20");
   const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(PRESET_MATRICES[0].competitors);
@@ -345,7 +425,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const launchIssue = !runnerReady ? "The host runner must be online."
     : activeClis.length === 0 ? "The runner has no compatible models available."
     : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
-    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > 100 ? "Start threshold must be between $1 and $100."
+    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > MAX_EVAL_BUDGET_USD
+      ? `Start threshold must be between $1 and $${MAX_EVAL_BUDGET_USD}.`
     : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
       ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
@@ -390,6 +471,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
         seedCount,
         swapSeats: true,
         concurrency,
+        sandboxCpus,
         timeoutSec,
         maxTotalCostUsd: maxCostUsd,
         competitors
@@ -416,14 +498,25 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     setActionPending(true);
     setActionError(null);
     try {
-      const res = action === "cancel"
-        ? await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId)
-        : await api.resumeConsoleExperiment(rememberedConsoleToken, experiment, action.additionalUsd);
+      let res;
+      if (action === "cancel") {
+        res = await api.cancelConsoleExperiment(rememberedConsoleToken, experiment.envId);
+      } else if (action === "pause") {
+        res = await api.pauseConsoleExperiment(rememberedConsoleToken, experiment.envId);
+      } else if ("sandboxCpus" in action) {
+        res = await api.updateConsoleCpu(rememberedConsoleToken, experiment.envId, action.sandboxCpus, experiment.cpuRevision ?? 0);
+      } else {
+        const change = action.additionalUsd === undefined
+          ? { expectedUpdatedAt: experiment.updatedAt, concurrency: action.concurrency }
+          : { additionalUsd: action.additionalUsd, concurrency: action.concurrency };
+        res = await api.resumeConsoleExperiment(rememberedConsoleToken, experiment, change);
+      }
       if (!isCurrent()) return;
       setExperiment(res.experiment);
-      setAdditionalBudget("");
+      if (typeof action !== "object" || !("sandboxCpus" in action)) setAdditionalBudget("");
     } catch (err) {
-      if (isCurrent()) setActionError(`${action === "cancel" ? "Cancel" : "Resume"} failed: ${err instanceof Error ? err.message : String(err)}`);
+      const label = action === "cancel" ? "Cancel" : action === "pause" ? "Pause" : "sandboxCpus" in action ? "CPU update" : "Resume";
+      if (isCurrent()) setActionError(`${label} failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setActionPending(false);
     }
@@ -541,12 +634,6 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               >
                 Watch Replays
               </a>
-              {rememberedConsoleToken &&
-                (experiment.status === "queued" || experiment.status === "running") && (
-                  <button className="btn btn-sm btn-danger" disabled={actionPending} onClick={() => handleAction("cancel")}>
-                    Cancel
-                  </button>
-                )}
             </div>
           </div>
 
@@ -571,7 +658,15 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
             </div>
           </div>
 
+          <EvalRunControls
+            key={`${experiment.id}:${experiment.status}:${experiment.cpuRevision}`}
+            experiment={experiment}
+            providersReady={runnerReady && evalProvidersReady(experiment.competitors, runner, experiment.updatedAt)}
+            onAction={rememberedConsoleToken ? handleAction : undefined}
+            pending={actionPending}
+          />
           <EvalBudget
+            key={`${experiment.id}:${experiment.status}`}
             experiment={experiment}
             amount={additionalBudget}
             onAmountChange={setAdditionalBudget}
@@ -952,13 +1047,19 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Parallel Sandboxes</label>
-            <select value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))}>
-              {[1, 2, 3, 4].map((n) => (
+            <label htmlFor="eval-parallel">Parallel Sandboxes</label>
+            <select id="eval-parallel" value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))}>
+              {PARALLEL_OPTIONS.map((n) => (
                 <option key={n} value={n}>
                   {n} parallel
                 </option>
               ))}
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="eval-cpus">CPU per sandbox</label>
+            <select id="eval-cpus" value={sandboxCpus} onChange={e => setSandboxCpus(Number(e.target.value))}>
+              {SANDBOX_CPU_OPTIONS.map(n => <option key={n} value={n}>{n} vCPU</option>)}
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
@@ -976,7 +1077,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               id="eval-threshold"
               type="number"
               min={1}
-              max={500}
+              max={MAX_EVAL_BUDGET_USD}
               step="any"
               value={costInput}
               onChange={(e) => setCostInput(e.target.value)}

@@ -23,7 +23,10 @@ import {
   isValidEnvId,
   parseGameVariant
 } from "../shared/variants.js";
-import { evalTopUp, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES } from "../shared/evaluation.js";
+import {
+  DEFAULT_SANDBOX_CPUS, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
+  MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES, SANDBOX_CPU_OPTIONS
+} from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES, hydrateMatchReplay } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -90,6 +93,7 @@ function resolveBaseUrl(req: FastifyRequest): string {
 
 interface EvalRunnerHeartbeat {
   runnerId: string;
+  catalogAt?: number;
   hostname: string;
   models: string[];
   clis: string[];
@@ -160,7 +164,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   evalRecovery.unref();
 
   const app = Fastify({
-    logger: process.env.NODE_ENV !== "test",
+    // Console and experiment URLs carry private capabilities. Log the route template, not the URL.
+    logger: process.env.NODE_ENV === "test" ? false : {
+      serializers: { req: (req: FastifyRequest) => ({ method: req.method, route: req.routeOptions?.url }) }
+    },
     bodyLimit: 8 * 1024 * 1024
   });
 
@@ -234,7 +241,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // Shared by the env route and the claim-scoped runner route; `authorized` gates blind rival execution.
   const createTournament = async (
-    req: FastifyRequest, reply: FastifyReply, envId: string, authorized: () => boolean
+    req: FastifyRequest, reply: FastifyReply, envId: string, authorized: () => boolean,
+    pausingExperiment?: EvalExperimentRecord
   ) => {
     const body = (req.body || {}) as {
       name?: string;
@@ -274,6 +282,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
       return reply.code(202).send({ tournament: previous, matches: db.listMatchesByTournament(previous.id, envId) });
     }
+    // A retry can still recover an accepted tournament, but a pause blocks new ones.
+    if (pausingExperiment) return { experiment: pausingExperiment };
 
     const strategies: StrategyRecord[] = [];
     for (const id of rawIds) {
@@ -1125,6 +1135,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             hostname: evalRunnerState.hostname,
             models: evalRunnerState.models,
             modelClis: evalRunnerState.modelClis,
+            catalogAt: evalRunnerState.catalogAt,
             clis: evalRunnerState.clis,
             busy: evalRunnerState.busy,
             activeEvalId: evalRunnerState.activeEvalId,
@@ -1149,6 +1160,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
             hostname: evalRunnerState.hostname,
             models: evalRunnerState.models,
             modelClis: evalRunnerState.modelClis,
+            catalogAt: evalRunnerState.catalogAt,
             clis: evalRunnerState.clis,
             busy: evalRunnerState.busy,
             activeEvalId: evalRunnerState.activeEvalId,
@@ -1181,6 +1193,43 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Params: { token: string; envId: string };
+    Body: { sandboxCpus: number; expectedRevision: number };
+  }>("/api/console/:token/env/:envId/cpu", async (req, reply) => {
+    if (!verifyConsoleToken(req.params.token)) return reply.code(404).send({ error: "Not found." });
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No experiment found." });
+    if (!SANDBOX_CPU_OPTIONS.includes(req.body?.sandboxCpus)) {
+      return reply.code(400).send({ error: "Choose a supported CPU limit per sandbox." });
+    }
+    if (!["queued", "running", "paused", "awaiting_provider", "awaiting_budget"].includes(experiment.status) ||
+        req.body.expectedRevision !== (experiment.cpuRevision ?? 0)) {
+      return reply.code(409).send({ error: "Experiment or resource settings changed. Refresh before updating." });
+    }
+    db.setEvalCpuLimit(experiment, req.body.sandboxCpus);
+    return { ok: true, experiment };
+  });
+
+  app.post<{
+    Params: { token: string; envId: string };
+  }>("/api/console/:token/env/:envId/pause", async (req, reply) => {
+    if (!verifyConsoleToken(req.params.token)) return reply.code(404).send({ error: "Not found." });
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No experiment found." });
+    if (experiment.status === "queued" || experiment.status === "running") {
+      experiment.status = experiment.status === "queued" ? "paused" : "pausing";
+      db.saveEvalExperiment(experiment);
+    } else if (experiment.status !== "paused" && experiment.status !== "pausing") {
+      return reply.code(409).send({ error: "This experiment cannot be paused." });
+    }
+    return { ok: true, experiment };
+  });
+
+  app.post<{
+    Params: { token: string; envId: string };
   }>("/api/console/:token/env/:envId/cancel", async (req, reply) => {
     if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
@@ -1189,7 +1238,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
-    if (["queued", "running", "awaiting_budget"].includes(experiment.status)) {
+    if (["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };
@@ -1197,7 +1246,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Params: { token: string; envId: string };
-    Body: { additionalUsd: number; expectedBudgetUsd: number };
+    Body: { concurrency?: number } & ({ additionalUsd: number; expectedBudgetUsd: number } | { expectedUpdatedAt: string });
   }>("/api/console/:token/env/:envId/resume", async (req, reply) => {
     if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
@@ -1206,12 +1255,31 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const exp = db.getEvalExperimentByEnv(envId);
     if (!exp) return reply.code(404).send({ error: "No experiment found." });
-    if (exp.status !== "awaiting_budget" || req.body?.expectedBudgetUsd !== exp.maxTotalCostUsd) {
+    if (!req.body || typeof req.body !== "object") return reply.code(400).send({ error: "Missing resume parameters." });
+    const { concurrency = exp.concurrency } = req.body;
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
+      return reply.code(400).send({ error: "Choose between 1 and 4 parallel sandboxes." });
+    }
+    if (exp.status === "paused" || exp.status === "awaiting_provider") {
+      if (!("expectedUpdatedAt" in req.body) || req.body.expectedUpdatedAt !== exp.updatedAt || "additionalUsd" in req.body) {
+        return reply.code(409).send({ error: "Pause changed. Refresh before resuming." });
+      }
+      const live = evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS ? evalRunnerState : null;
+      if ((exp.status === "awaiting_provider" || exp.unavailableModels?.length) &&
+          !evalProvidersReady(exp.competitors, live, exp.updatedAt)) {
+        return reply.code(409).send({ error: "Wait for a fresh runner catalog with every original harness and model." });
+      }
+      const experiment = db.resumeEvalExperiment(exp, exp.maxTotalCostUsd, concurrency);
+      if (!experiment) return reply.code(409).send({ error: "The experiment is no longer paused." });
+      return { ok: true, experiment };
+    }
+    if (exp.status !== "awaiting_budget" || !("expectedBudgetUsd" in req.body) ||
+        req.body.expectedBudgetUsd !== exp.maxTotalCostUsd) {
       return reply.code(409).send({ error: "Budget or experiment status changed. Refresh before resuming." });
     }
     const { nextThreshold, issue } = evalTopUp(exp.maxTotalCostUsd, exp.totalCostUsd, req.body.additionalUsd);
     if (issue) return reply.code(400).send({ error: issue });
-    const experiment = db.resumeEvalExperiment(exp, nextThreshold);
+    const experiment = db.resumeEvalExperiment(exp, nextThreshold, concurrency);
     if (!experiment) return reply.code(409).send({ error: "This experiment is no longer waiting for a budget." });
     return { ok: true, experiment };
   });
@@ -1225,6 +1293,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       clis?: string[];
       busy?: boolean;
       activeEvalId?: string | null;
+      claimGeneration?: number;
+      catalogAt?: number;
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
@@ -1234,13 +1304,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       hostname: (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
       modelClis: req.body?.modelClis,
+      catalogAt: Number.isSafeInteger(req.body?.catalogAt) ? Math.min(req.body.catalogAt ?? 0, Date.now()) : undefined,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
       lastSeenMs: Date.now()
     };
     if (evalRunnerState.busy && evalRunnerState.activeEvalId) {
-      const activeExperiment = db.heartbeatEvalExperiment(evalRunnerState.activeEvalId, evalRunnerState.runnerId);
+      const activeExperiment = db.heartbeatEvalExperiment(
+        evalRunnerState.activeEvalId, evalRunnerState.runnerId, req.body.claimGeneration
+      );
       return { ok: true, activeExperiment };
     }
     return { ok: true };
@@ -1281,14 +1354,26 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const incoming = req.body.experiment;
     if (incoming.id !== existing.id || incoming.envId !== existing.envId ||
         incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId ||
+        incoming.claimGeneration !== existing.claimGeneration || incoming.concurrency !== existing.concurrency ||
         incoming.maxTotalCostUsd !== existing.maxTotalCostUsd ||
         JSON.stringify(incoming.promptVersions) !== JSON.stringify(existing.promptVersions)) {
       return reply.code(409).send({ error: "Experiment does not match the current claim." });
     }
     if (existing.status === "cancelled" || existing.status === "failed") {
       db.reconcileEvalCost(existing, incoming);
-    } else if (existing.status === "running" && incoming.status !== "queued" &&
+    } else if ((existing.status === "running" || existing.status === "pausing") && incoming.status !== "queued" &&
                incoming.totalCostUsd >= existing.totalCostUsd && incoming.currentRound >= existing.currentRound) {
+      if ((incoming.status === "pausing" || incoming.status === "paused") && existing.status !== "pausing") {
+        return reply.code(409).send({ error: "Only a Console operator can request a pause." });
+      }
+      if (incoming.status === "paused" && incoming.rounds.some(r => r.tasks.some(t => t.status === "coding"))) {
+        return reply.code(409).send({ error: "A pause requires a settled checkpoint." });
+      }
+      // A progress snapshot in flight must not undo the operator's pause request.
+      if (existing.status === "pausing" && incoming.status === "running") incoming.status = "pausing";
+      if (incoming.cpuRevision !== existing.cpuRevision) incoming.cpuStatus = existing.cpuStatus;
+      incoming.cpuRevision = existing.cpuRevision;
+      incoming.sandboxCpus = existing.sandboxCpus;
       db.saveEvalExperiment(incoming);
       return { ok: true, experiment: incoming };
     }
@@ -1297,13 +1382,14 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Params: { id: string };
-    Body: { runnerId?: string; strategyIds?: string[] };
+    Body: { runnerId?: string; claimGeneration?: number; strategyIds?: string[] };
   }>("/api/eval/runner/:id/tournaments", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const exp = db.getEvalExperiment(req.params.id);
     if (!exp) return reply.code(404).send({ error: "Experiment not found." });
-    if (exp.status !== "running" || !req.body?.runnerId || exp.runnerId !== req.body.runnerId) {
+    if ((exp.status !== "running" && exp.status !== "pausing") || !req.body?.runnerId || exp.runnerId !== req.body.runnerId ||
+        (exp.claimGeneration ?? 0) !== (req.body.claimGeneration ?? 0)) {
       return reply.code(409).send({ error: "Experiment is not claimed by this runner." });
     }
     const own = new Set(exp.rounds.flatMap((r) => r.tasks.map((t) => t.strategyId)).filter(Boolean));
@@ -1311,7 +1397,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (ids.some((id) => !own.has(id))) {
       return reply.code(403).send({ error: "Only this experiment's recorded submissions can enter its tournament." });
     }
-    return createTournament(req, reply, exp.envId, () => true);
+    return createTournament(req, reply, exp.envId, () => true, exp.status === "pausing" ? exp : undefined);
   });
 
   app.post<{
@@ -1334,6 +1420,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       seedCount?: number;
       swapSeats?: boolean;
       concurrency?: number;
+      sandboxCpus?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
       competitors?: EvalCompetitorSpec[];
@@ -1345,6 +1432,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
     const swapSeats = body.swapSeats !== false;
     const concurrency = Math.min(4, Math.max(1, Math.floor(Number(body.concurrency) || 2)));
+    const sandboxCpus = body.sandboxCpus === undefined ? DEFAULT_SANDBOX_CPUS : body.sandboxCpus;
+    if (!SANDBOX_CPU_OPTIONS.includes(sandboxCpus)) {
+      return reply.code(400).send({ error: "Choose a supported CPU limit per sandbox." });
+    }
     const rawTimeout = body.timeoutSec === undefined ? 0 : Number(body.timeoutSec);
     const timeoutSec =
       !Number.isFinite(rawTimeout) || rawTimeout <= 0
@@ -1404,6 +1495,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       seedCount,
       swapSeats,
       concurrency,
+      sandboxCpus,
       timeoutSec,
       maxTotalCostUsd,
       competitors
@@ -1449,7 +1541,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
-    if (["queued", "running", "awaiting_budget"].includes(experiment.status)) {
+    if (["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
     return { ok: true, experiment };

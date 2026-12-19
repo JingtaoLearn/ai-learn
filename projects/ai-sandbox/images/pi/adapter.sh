@@ -114,7 +114,13 @@ if [[ -n "${SANDBOX_EXTRA_ARGS:-}" ]]; then
 fi
 
 if [[ -n "${SANDBOX_PROMPT:-}" ]]; then
-  ARGS+=(--no-session -p "${SANDBOX_PROMPT}")
+  if [[ -n "${SANDBOX_HISTORY:-}" ]]; then
+    ARGS+=(--session-dir /session-history)
+    if [[ "$SANDBOX_HISTORY" == "resume" ]]; then ARGS+=(--continue); fi
+  else
+    ARGS+=(--no-session)
+  fi
+  ARGS+=(-p "${SANDBOX_PROMPT}")
 fi
 
 exec pi "${ARGS[@]}" "$@"

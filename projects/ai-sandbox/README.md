@@ -135,6 +135,21 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Grok Build CLI (`grok`)** speaks OpenAI `/v1/responses` (or `/v1/chat/completions` for `*-chat` models), with the model's context window and output limit from LiteLLM. It may send auxiliary calls at a lower effort or for other models; refused ones are listed in `summary.proxy.blocked`.
 - **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry).
 
+## Runner session retention
+
+The host may opt into `historyDir` for Claude Code, Codex, Copilot and Pi.
+The Runner isolates history by experiment, round, competitor, harness and model.
+Only that directory is mounted; the generated configuration and home stay ephemeral.
+On a retry `resumeHistory` requests native continuation when a nonempty JSONL
+transcript exists. Otherwise the CLI starts with the retained workspace. Other
+harnesses always use workspace recovery. Rebuild the base and CLI images together.
+
+Treat transcripts as private: they can contain prompts, tool output, and private
+experiment links. Use a restricted directory on persistent storage, never a
+shared user home. Remove retained histories after the experiments are finished.
+Continuation does not restore an in-flight inference, guarantee support in older
+CLI versions, or undo any tool actions that already ran.
+
 ## Testing
 
 ```bash

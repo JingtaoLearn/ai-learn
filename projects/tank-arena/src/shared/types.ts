@@ -533,7 +533,10 @@ export interface EvalCompetitorSpec {
 export type EvalRunStatus =
   | "queued"
   | "running"
+  | "pausing"
+  | "paused"
   | "awaiting_budget"
+  | "awaiting_provider"
   | "completed"
   | "failed"
   | "cancelled";
@@ -566,6 +569,10 @@ export interface EvalCompetitorRoundState {
   totalRequests?: number;
   /** The task was coding at interruption, possibly before its start time was published. */
   costPending?: boolean;
+  /** Host receipt for an attempt in progress. Observed charges are already in the experiment subtotal. */
+  pendingBill?: { id: string; attempt: number; observedUsd: number; priorIncomplete: boolean };
+  /** The CLI finished successfully before registration; reconcile or validate its draft without relaunching. */
+  fallbackPending?: boolean;
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens?: number | null;
@@ -578,14 +585,16 @@ export interface EvalCompetitorRoundState {
   promptVersion?: string;
   /** Sandbox launches so far, including a transient-failure retry. */
   attempts?: number;
-  /** A queued task that reruns once in its kept workspace: after a transient failure that waits for budget, or after a restart. */
+  /** Reconcile prior submissions before continuing in the kept workspace. */
   retryPending?: boolean;
 }
 
 export interface EvalRoundSummary {
   round: number;
-  status: "pending" | "coding" | "awaiting_budget" | "tournament" | "completed" | "failed" | "cancelled";
+  status: "pending" | "coding" | "paused" | "awaiting_budget" | "awaiting_provider" | "tournament" | "completed" | "failed" | "cancelled";
   tournamentId: string | null;
+  tournamentKey?: string;
+  tournamentRetried?: boolean;
   tournamentName: string | null;
   startedAt: string | null;
   finishedAt: string | null;
@@ -603,6 +612,10 @@ export interface EvalExperimentRecord {
   seedCount: number;
   swapSeats: boolean;
   concurrency: number;
+  /** Older records used the sandbox's two-CPU default. */
+  sandboxCpus?: number;
+  cpuRevision?: number;
+  cpuStatus?: "pending" | "applied" | "failed";
   timeoutSec: number;
   maxTotalCostUsd: number;
   competitors: EvalCompetitorSpec[];
@@ -615,6 +628,10 @@ export interface EvalExperimentRecord {
   runnerId: string | null;
   /** Times a runner or server restart requeued this experiment. */
   autoResumes?: number;
+  /** Every fresh claim fences late reports from an earlier one, even on the same runner. */
+  claimGeneration?: number;
+  /** An outage is latched until an operator resumes the original matrix. */
+  unavailableModels?: string[];
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;

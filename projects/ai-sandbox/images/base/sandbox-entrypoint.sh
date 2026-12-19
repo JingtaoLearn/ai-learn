@@ -45,6 +45,13 @@ export XDG_DATA_HOME="${HOME}/.local/share"
 export XDG_STATE_HOME="${HOME}/.local/state"
 mkdir -p "$HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_STATE_HOME"
 
+# Never retain the home directory or credentials for the Runner's history-only mode.
+if [[ "${SANDBOX_HISTORY:-}" == "resume" ]] &&
+   [[ -z "$(find /session-history -type f -name '*.jsonl' -size +0c -print -quit)" ]]; then
+  echo "[ai-sandbox] No saved conversation; resuming from workspace." >&2
+  export SANDBOX_HISTORY=new
+fi
+
 if [[ -z "${LLM_PROXY_URL:-}" ]]; then
   echo "[ai-sandbox] ERROR: LLM_PROXY_URL is required." >&2
   exit 2

@@ -29,6 +29,10 @@ EOF
 fi
 
 ARGS=(--model "${SANDBOX_MODEL}")
+if [[ -n "${SANDBOX_HISTORY:-}" ]]; then
+  ln -s /session-history "${HOME}/.claude/projects"
+  if [[ "$SANDBOX_HISTORY" == "resume" ]]; then ARGS+=(--continue); fi
+fi
 
 if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
   ARGS+=(--effort "${SANDBOX_REASONING_EFFORT}")

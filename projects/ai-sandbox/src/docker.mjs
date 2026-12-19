@@ -1,5 +1,5 @@
 import os from 'node:os';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import process from 'node:process';
 
 function getLocalIpv4Addresses() {
@@ -77,6 +77,8 @@ export function buildDockerRunArgs({
   containerName,
   workspace,
   stateDir = '',
+  historyDir = '',
+  resumeHistory = false,
   readOnly = false,
   allowAll = false,
   model,
@@ -154,6 +156,11 @@ export function buildDockerRunArgs({
     SANDBOX_EXTRA_ARGS: extraArgs.length > 0 ? JSON.stringify(extraArgs) : '',
   };
 
+  if (historyDir) {
+    args.push('-v', `${historyDir}:/session-history:rw`);
+    envMap.SANDBOX_HISTORY = resumeHistory ? 'resume' : 'new';
+  }
+
   for (const [k, v] of Object.entries(envMap)) {
     args.push('-e', `${k}=${v}`);
   }
@@ -169,8 +176,14 @@ export function buildDockerRunArgs({
 /**
  * Spawn docker run and wait for completion (with optional timeout & output capture).
  */
-export function executeDockerRun(dockerArgs, { containerName, interactive = false, timeoutMs = 0, captureOutput = false } = {}) {
+export function executeDockerRun(dockerArgs, {
+  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl,
+} = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(Object.assign(new Error('Sandbox launch cancelled'), { code: 'SANDBOX_LAUNCH_DECLINED' }));
+      return;
+    }
     const stdio = interactive && !captureOutput
       ? 'inherit'
       : captureOutput
@@ -183,6 +196,21 @@ export function executeDockerRun(dockerArgs, { containerName, interactive = fals
     let stderr = '';
     let timedOut = false;
     let timer = null;
+    let stopping = false;
+    let closed = false;
+
+    const docker = (args, timeout) => new Promise((done, fail) => {
+      execFile('docker', [...args, containerName], { timeout }, err => {
+        if (err) fail(new Error(`Docker ${args[0]} failed`));
+        else done();
+      });
+    });
+    // The caller gets a capability for just this job, never a client-selected container name.
+    const unregister = containerName && onCpuControl?.(async cpus => {
+      if (closed || stopping) return;
+      if (!Number.isFinite(cpus) || cpus <= 0) throw new Error('Invalid CPU limit');
+      await docker(['update', '--cpus', String(cpus)], 10_000);
+    });
 
     if (captureOutput) {
       child.stdout?.on('data', (d) => {
@@ -193,42 +221,55 @@ export function executeDockerRun(dockerArgs, { containerName, interactive = fals
       });
     }
 
-    const forwardSignal = (sig) => {
-      if (!child.killed) {
-        child.kill(sig);
-      }
-      if (containerName) {
+    const stop = async () => {
+      if (stopping || closed) return;
+      stopping = true;
+      clearTimeout(timer);
+      if (!containerName) return child.kill('SIGTERM');
+      // Keep docker run attached and the host event loop responsive while the CLI flushes.
+      try {
+        await docker(['stop', '--time', '10'], 15_000);
+      } catch {
+        if (closed) return;
+        console.warn('[ai-sandbox] Graceful stop failed; forcing removal.');
         try {
-          execFileSync('docker', ['rm', '-f', containerName], { stdio: 'ignore' });
+          await docker(['rm', '-f'], 10_000);
         } catch {
-          // ignore
+          if (!closed) {
+            console.error('[ai-sandbox] Container stop unconfirmed; waiting for docker run to exit.');
+            child.kill('SIGTERM');
+          }
         }
       }
     };
 
-    const onSigInt = () => forwardSignal('SIGINT');
-    const onSigTerm = () => forwardSignal('SIGTERM');
-    process.once('SIGINT', onSigInt);
-    process.once('SIGTERM', onSigTerm);
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+    signal?.addEventListener('abort', stop, { once: true });
 
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
         timedOut = true;
-        forwardSignal('SIGTERM');
+        void stop();
       }, timeoutMs);
     }
 
-    child.on('error', (err) => {
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      if (unregister) unregister();
       if (timer) clearTimeout(timer);
-      process.removeListener('SIGINT', onSigInt);
-      process.removeListener('SIGTERM', onSigTerm);
+      process.removeListener('SIGINT', stop);
+      process.removeListener('SIGTERM', stop);
+      signal?.removeEventListener('abort', stop);
+    };
+    child.on('error', (err) => {
+      cleanup();
       reject(err);
     });
 
     child.on('close', (code, signal) => {
-      if (timer) clearTimeout(timer);
-      process.removeListener('SIGINT', onSigInt);
-      process.removeListener('SIGTERM', onSigTerm);
+      cleanup();
       resolve({
         exitCode: timedOut ? 124 : code ?? (signal ? 1 : 0),
         signal: signal || null,

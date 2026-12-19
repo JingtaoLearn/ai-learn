@@ -1,6 +1,8 @@
-import type { EvalCli } from "./types.js";
+import type { EvalCli, EvalCompetitorSpec } from "./types.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 10;
+export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
+export const DEFAULT_SANDBOX_CPUS = 1;
 export const MAX_EVAL_BUDGET_USD = 500;
 
 // The $500 limit is for fresh spend, not for covering an overrun already incurred.
@@ -30,4 +32,14 @@ export function isEvalModelCompatible(cli: EvalCli, model: string, modelClis?: R
   if (!modelClis) return true;
   const supported = modelClis[model];
   return Array.isArray(supported) && supported.includes(cli);
+}
+
+export function evalProvidersReady(
+  competitors: EvalCompetitorSpec[],
+  runner: { models: string[]; clis: string[]; modelClis?: Record<string, EvalCli[]>; catalogAt?: number } | null,
+  since?: string
+): boolean {
+  return !!runner?.modelClis && (!since || (runner.catalogAt ?? 0) >= Date.parse(since)) && competitors.every(({ model, cli }) =>
+    runner.models.includes(model) && runner.clis.includes(cli) && isEvalModelCompatible(cli, model, runner.modelClis)
+  );
 }

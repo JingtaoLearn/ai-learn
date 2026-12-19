@@ -53,6 +53,10 @@ if [[ -n "${SANDBOX_PROMPT:-}" ]]; then
   else
     ARGS+=(--sandbox workspace-write)
   fi
+  if [[ -n "${SANDBOX_HISTORY:-}" ]]; then
+    ln -s /session-history "${CODEX_HOME}/sessions"
+    if [[ "$SANDBOX_HISTORY" == "resume" ]]; then ARGS+=(resume --last); fi
+  fi
   exec codex "${ARGS[@]}" "${EXTRA[@]}" "$@" "${SANDBOX_PROMPT}"
 else
   ARGS=(--model "${SANDBOX_MODEL}")

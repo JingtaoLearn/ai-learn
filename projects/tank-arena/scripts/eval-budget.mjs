@@ -10,10 +10,10 @@ function toCount(value) {
 // the dispatcher reads exhausted(); running models never see a budget decision.
 export function createExperimentBudget(exp) {
   let spent = exp.totalCostUsd;
-  function startTask() {
-    let metered = 0;
+  function startTask(alreadyIncludedUsd = 0) {
+    let metered = alreadyIncludedUsd;
     let incomplete = false;
-    let observed = false;
+    let observed = alreadyIncludedUsd > 0;
     let liveTotal = 0;
     let liveUnmetered = 0;
 

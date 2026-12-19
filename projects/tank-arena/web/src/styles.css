@@ -965,6 +965,29 @@ tr:last-child td {
   gap: 6px;
 }
 
+.eval-controls {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface-soft);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.eval-controls-row {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+}
+.eval-controls label { font-weight: 600; }
+.eval-controls small { color: var(--ink-muted); }
+.eval-controls select, #resume-concurrency { width: auto; }
+.eval-controls .row { min-width: 0; }
+
 .eval-kpi-grid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -992,7 +1015,7 @@ tr:last-child td {
 
 .eval-params-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -1121,6 +1144,11 @@ tr:last-child td {
     flex: 1 1 auto;
     min-height: 38px;
   }
+  .eval-controls button, .eval-controls select, #resume-concurrency {
+    min-height: 42px;
+  }
+  .eval-controls button { flex: 1 1 auto; }
+  .eval-controls select { font-size: 16px; }
   .eval-preset-bar .btn {
     width: 100%;
     justify-content: flex-start;

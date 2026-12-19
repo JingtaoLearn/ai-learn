@@ -12,6 +12,7 @@ Numbered shell scripts for server provisioning. Run them in order on a fresh Ubu
 | `03-set-env.sh` | Set server environment variables in `/etc/environment` | Yes |
 | `04-install-python-tools.sh` | Install Python tools (router-maestro) using pipx | No |
 | `05-install-azure-cli.sh` | Install Azure CLI for managing Azure resources via Managed Identity | Yes |
+| `06-install-model-gateway.sh` | Optional private model gateway files and user unit, without starting it | No |
 
 ## Usage
 

@@ -1,0 +1,17 @@
+[Unit]
+Description=Private model gateway
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=%h/.config/model-gateway/.env
+ExecStart=/usr/bin/node %h/.local/lib/model-gateway/gateway.mjs
+Restart=on-failure
+RestartSec=5
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+UnsetEnvironment=NODE_OPTIONS NODE_DEBUG NODE_TLS_REJECT_UNAUTHORIZED
+
+[Install]
+WantedBy=default.target
