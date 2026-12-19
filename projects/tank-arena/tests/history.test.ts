@@ -29,11 +29,9 @@ it("preserves a custom guide created in the same second as a shipped revision", 
   }
 });
 
-it("promotes all four previous built-in guides in public and existing evaluation environments", () => {
-  const dir = mkdtempSync(join(tmpdir(), "arena-guides-"));
-  const file = join(dir, "arena.db");
-  // Public and headless content hashes recorded from the release at 8b56e50.
-  const previous = [
+// Public and headless content hashes of earlier built-in releases.
+const RELEASES = {
+  "8b56e50": [
     ["classic", "initial", "20261217-150000",
       "0d9a237c9e8113e60424bce61f18834a9adc0bfd6c86423f4a940a41fa6af90a",
       "715cddb81ddae30ee83e9abf2ab400d3c7e770e21674ebb2ab2091d0abe0970f"],
@@ -46,7 +44,26 @@ it("promotes all four previous built-in guides in public and existing evaluation
     ["tactical-fog", "iterate", "20261216-150001",
       "10699fbc11364e879e4b60a0330afe5c9608631236a0f64f411492f47da671f0",
       "db3b026bf82e0e65349cc300db76810192b988f028c59f8025e2abaee8c7659b"]
-  ] as const;
+  ],
+  "20261218-12000x": [
+    ["classic", "initial", "20261218-120000",
+      "d3ab6692c78dbb989e630c4c37a240fec092a409c9a36370ecd3b3f8cf35fa38",
+      "1d9a6d3bc4029fcb6a0ee5e01903a9e8afd46b40164cf100fa927995c0f42e99"],
+    ["classic", "iterate", "20261218-120001",
+      "8e2548f13917a3dff77f8897cd085be7fe68a66154b566336833ce8d7af8f46e",
+      "b64e00f292d51425e06f64bd9ca39e06480b27586533c52b9db24612014ef305"],
+    ["tactical-fog", "initial", "20261218-120002",
+      "ebe95f6f0502405bf27a6cd5e4f1f92a678de0b97c3caf1fed52a27ce3294ac7",
+      "123cb056cb9ae463d4fe1cdcde98b7dd10bf39a78723320ec9afbf566983775c"],
+    ["tactical-fog", "iterate", "20261218-120003",
+      "003df13cc049da164f3ade2cb6f5a7399b7ae6e374aeae35dd6be1e39180a02d",
+      "9dc4379dec364835bd9a6f59c66318123d6407bb2e2d36137e379a5daf25a3cd"]
+  ]
+} as const;
+
+it.each(Object.entries(RELEASES))("promotes all four %s built-in guides in public and existing evaluation environments", (_, previous) => {
+  const dir = mkdtempSync(join(tmpdir(), "arena-guides-"));
+  const file = join(dir, "arena.db");
   try {
     const initial = new ArenaDatabase(file);
     initial.seedPrompts();

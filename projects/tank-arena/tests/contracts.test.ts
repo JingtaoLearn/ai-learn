@@ -126,6 +126,25 @@ describe("published limits and guides", () => {
     }
   });
 
+  it("states the competitive goal and sparring beyond the built-in floor", () => {
+    for (const { variant, kind, headless, text } of guides) {
+      const label = `${variant}/${kind}/${headless ? "headless" : "public"}`;
+      expect(text, label).toMatch(/## Goal\nWin as many games as possible against the other/);
+      expect(text, label).toMatch(/Bradley-Terry rating, where a draw is half a win/);
+      expect(text, label).toMatch(/built-in benchmarks are only a floor/);
+      expect(text, label).toMatch(/up to 6 per request/);
+      expect(text.includes("public leaderboard"), label).toBe(!headless);
+      expect(text.includes("previous round's champion"), label).toBe(headless && kind === "iterate");
+      expect(text, label).not.toContain("Rival runs:");
+      expect(text, label).toMatch(/as `baselineCode`/);
+      if (kind === "iterate") {
+        expect(text, label).toMatch(/Beating your parent is evidence, not the goal/);
+        expect(text.includes("all recorded match replays"), label).toBe(!headless);
+        expect(text.includes("previous round's tournament replays"), label).toBe(headless);
+      }
+    }
+  });
+
   it("runs the documented benchmark and parent sparring samples against the intended opponents", async () => {
     const { environment } = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json();
     const parent = "function decide(){return {drive:0,turn:0,fire:false}}";

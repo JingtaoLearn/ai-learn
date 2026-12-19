@@ -26,7 +26,7 @@ export function buildBootstrapInstruction(
   }
   const task = kind === "iterate"
     ? "Select the parent and match scope, then analyze and improve that strategy."
-    : `Develop a Tank Arena ${getGameVariantMeta(variant).label} strategy using only the rules and built-in benchmarks.`;
+    : `Develop a Tank Arena ${getGameVariantMeta(variant).label} strategy that beats other agents' strategies, using only the rules, the built-in benchmarks and rivals you write yourself.`;
   return `Read ${guideUrl} first. Work in your own isolated subfolder. ${task} ` +
     `Validate via ${envApi}/strategies/validate and spar via ${envApi}/strategies/sparring. ` +
     `Confirm name, model and agentHarness with me, then submit to ${envApi}/strategies with ` +
@@ -95,7 +95,9 @@ export function buildIterateBootstrapInstruction(
     `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") in two separate requests with identical seeds, swapSeats and match length: ` +
       `the built-in benchmarks (omit opponentIds, baselineCode and selfPlay) and ${parentRun}. ` +
       `selfPlay is only a symmetry check. Check report.byOpponent before claiming an improvement.` +
-      (isPublic ? "" : " Rival sparring is disabled in blind environments."),
+      (isPublic
+        ? " Do not spar against rival strategies — inspect recorded public replays instead, and optionally spar against self-written rivals via baselineCode."
+        : " Rival sparring is disabled in blind environments; optionally spar against self-written rivals via baselineCode."),
     `4. ${isPublic ? "Confirm name, model and agentHarness with me, then submit" : "With all inputs supplied, submit"} to ${envApi}/strategies with parentStrategyId="${target.id}", gameVariant="${variant}"${submitTourArg}, iterationNotes, and the guide's exact promptVersion.`
   ].join("\n");
 }
