@@ -521,7 +521,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
           if (model === "B" && launches.length === 2) {
             online = false;
             writeFileSync(file, "draft");
-            return { exitCode: 0, proxy: { providerOffline: true }, cost: { source: "header", totalUsd: 0.1 } };
+            await runner.refreshModels();
+            return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
           }
           if (model === "B" && readFileSync(file, "utf8") !== "draft") throw new Error("Lost draft");
           writeFileSync(file, `// ${model}\nfunction decide(){return {drive:0,turn:0,fire:false}}`);

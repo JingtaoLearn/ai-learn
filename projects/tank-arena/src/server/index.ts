@@ -9,6 +9,7 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalTarget,
   GameVariant,
   MatchReplay,
   PromptKind,
@@ -116,6 +117,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
   const evalConsoleToken = (process.env.EVAL_CONSOLE_TOKEN || "").trim().toLowerCase();
+  const localToken = (process.env.EVAL_LOCAL_RUNNER_TOKEN || "").trim();
+  const localId = (process.env.EVAL_LOCAL_RUNNER_ID || "local").trim();
+  if (localToken && (!workerToken || !evalConsoleToken || !/^[\w.-]{1,64}$/.test(localId) ||
+      localToken.toLowerCase() === evalConsoleToken || [workerToken, evalTriggerPasscode].includes(localToken))) {
+    throw new Error("Local evaluation requires a dedicated token, a runner ID and protected worker and console access.");
+  }
   // Without a worker token, runner routes are open, which a protected deployment cannot allow.
   const evalRunnerConfigIssue = !workerToken && (evalConsoleToken || evalTriggerPasscode)
     ? "Auto Eval is disabled: set the same COMPUTE_WORKER_TOKEN on the server and the eval Runner " +
@@ -157,9 +164,45 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
     return false;
   };
+  const canManageEnvironment = (req: FastifyRequest, envId: string) =>
+    db.getEvalExperimentByEnv(envId)?.executionTarget === "local"
+      ? verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""))
+      : verifyEvalTriggerAuth(req);
 
-  let evalRunnerState: EvalRunnerHeartbeat | null = null;
+  const runnerTarget = (req: FastifyRequest): EvalTarget | null => {
+    if (localToken && timingSafeEq(req.headers.authorization || "", `Bearer ${localToken}`)) return "local";
+    return verifyWorkerAuth(req) ? "cloud" : null;
+  };
+  const assigned = (exp: EvalExperimentRecord, target: EvalTarget) =>
+    (exp.executionTarget ?? "cloud") === target && (target === "cloud" || exp.targetRunnerId === localId);
+  const runners: Partial<Record<EvalTarget, EvalRunnerHeartbeat>> = {};
   const RUNNER_TTL_MS = 30_000;
+  function liveRunnerFor(target: EvalTarget) {
+    const state = runners[target];
+    return state && Date.now() - state.lastSeenMs <= RUNNER_TTL_MS ? state : null;
+  }
+  function runnerView(target: EvalTarget) {
+    const state = runners[target];
+    if (!state) return { online: false, runner: null };
+    const { lastSeenMs, ...info } = state;
+    return { online: Boolean(liveRunnerFor(target)), runner: { ...info, lastSeenAt: new Date(lastSeenMs).toISOString() } };
+  }
+  function experimentRunner(exp: EvalExperimentRecord) {
+    const live = liveRunnerFor(exp.executionTarget ?? "cloud");
+    return exp.executionTarget === "local" && live?.runnerId !== exp.targetRunnerId ? null : live;
+  }
+  function canUseStrategy(req: FastifyRequest, target: EvalTarget, strategy: StrategyRecord) {
+    const owner = db.getEvalExperimentByEnv(strategy.envId);
+    if (target === "cloud") return owner?.executionTarget !== "local";
+    if (!owner || !assigned(owner, target) || owner.runnerId !== localId ||
+        !["running", "pausing"].includes(owner.status) || req.headers["x-eval-claim"] !== `${owner.id}:${owner.claimGeneration}`) {
+      return false;
+    }
+    return owner.rounds.some(r => r.tasks.some(t =>
+      req.method === "GET" ? t.strategyId === strategy.id :
+        t.strategyName === strategy.name && t.cli === strategy.agentHarness && t.model === strategy.model
+    ));
+  }
   const evalRecovery = setInterval(() => db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS), RUNNER_TTL_MS);
   evalRecovery.unref();
 
@@ -195,7 +238,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const compute = coordinator.getComputeStatus();
     const classicCount = db.listStrategies({ envId: ENV_ID_PUBLIC, gameVariant: "classic" }).length;
     const tacticalCount = db.listStrategies({ envId: ENV_ID_PUBLIC, gameVariant: "tactical-fog" }).length;
-    const evalRunnerOnline = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
+    const evalRunnerOnline = Boolean(liveRunnerFor("cloud") || liveRunnerFor("local"));
     return {
       status: "ok",
       strategies: classicCount,
@@ -890,7 +933,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.patch(`${prefix}/strategies/:id`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      if (db.isBlindEnvironment(envId) && !verifyEvalTriggerAuth(req)) {
+      if (db.isBlindEnvironment(envId) && !canManageEnvironment(req, envId)) {
         return reply.code(403).send({ error: "Modifying strategies in a blind environment requires admin/console auth." });
       }
       const id = (req.params as { id: string }).id;
@@ -913,7 +956,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.delete(`${prefix}/strategies/:id`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      if (db.isBlindEnvironment(envId) && !verifyEvalTriggerAuth(req)) {
+      if (db.isBlindEnvironment(envId) && !canManageEnvironment(req, envId)) {
         return reply.code(403).send({ error: "Deleting strategies in a blind environment requires admin/console auth." });
       }
       const id = (req.params as { id: string }).id;
@@ -940,7 +983,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
         strategies.push(s);
       }
-      if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !verifyEvalTriggerAuth(req)) {
+      if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !canManageEnvironment(req, envId)) {
         return reply.code(403).send({
           error: "Running matches with non-builtin strategies in a blind environment requires console/runner auth."
         });
@@ -1009,7 +1052,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.post(`${prefix}/tournaments`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      return createTournament(req, reply, envId, () => verifyEvalTriggerAuth(req));
+      return createTournament(req, reply, envId, () => canManageEnvironment(req, envId));
     });
 
     app.get(`${prefix}/games/:variant/tournaments`, async (req, reply) => {
@@ -1124,24 +1167,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   // ---- Automated Evaluation Experiments API (Web Trigger + Host Eval Runner) ----
 
   app.get("/api/eval/runner/status", async () => {
-    const online = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
     return {
-      online,
+      ...runnerView("cloud"),
       consoleProtected: Boolean(evalConsoleToken),
-      passcodeRequired: Boolean(evalTriggerPasscode) && !Boolean(evalConsoleToken),
-      runner: evalRunnerState
-        ? {
-            runnerId: evalRunnerState.runnerId,
-            hostname: evalRunnerState.hostname,
-            models: evalRunnerState.models,
-            modelClis: evalRunnerState.modelClis,
-            catalogAt: evalRunnerState.catalogAt,
-            clis: evalRunnerState.clis,
-            busy: evalRunnerState.busy,
-            activeEvalId: evalRunnerState.activeEvalId,
-            lastSeenAt: new Date(evalRunnerState.lastSeenMs).toISOString()
-          }
-        : null
+      passcodeRequired: Boolean(evalTriggerPasscode) && !Boolean(evalConsoleToken)
     };
   });
 
@@ -1150,24 +1179,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
     }
-    const online = Boolean(evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS);
-    const experiments = db.listEvalExperiments(30);
+    const cloud = runnerView("cloud");
     return {
-      online,
-      runner: evalRunnerState
-        ? {
-            runnerId: evalRunnerState.runnerId,
-            hostname: evalRunnerState.hostname,
-            models: evalRunnerState.models,
-            modelClis: evalRunnerState.modelClis,
-            catalogAt: evalRunnerState.catalogAt,
-            clis: evalRunnerState.clis,
-            busy: evalRunnerState.busy,
-            activeEvalId: evalRunnerState.activeEvalId,
-            lastSeenAt: new Date(evalRunnerState.lastSeenMs).toISOString()
-          }
-        : null,
-      experiments
+      ...cloud,
+      runners: { cloud, ...(localToken && { local: runnerView("local") }) },
+      experiments: db.listEvalExperiments(30)
     };
   });
 
@@ -1260,11 +1276,14 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
       return reply.code(400).send({ error: "Choose between 1 and 4 parallel sandboxes." });
     }
+    const live = experimentRunner(exp);
+    if (exp.executionTarget === "local" && !evalProvidersReady(exp.competitors, live, exp.updatedAt)) {
+      return reply.code(409).send({ error: "Reconnect the original Local Runner with a fresh catalog before resuming." });
+    }
     if (exp.status === "paused" || exp.status === "awaiting_provider") {
       if (!("expectedUpdatedAt" in req.body) || req.body.expectedUpdatedAt !== exp.updatedAt || "additionalUsd" in req.body) {
         return reply.code(409).send({ error: "Pause changed. Refresh before resuming." });
       }
-      const live = evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS ? evalRunnerState : null;
       if ((exp.status === "awaiting_provider" || exp.unavailableModels?.length) &&
           !evalProvidersReady(exp.competitors, live, exp.updatedAt)) {
         return reply.code(409).send({ error: "Wait for a fresh runner catalog with every original harness and model." });
@@ -1297,11 +1316,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       catalogAt?: number;
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const target = runnerTarget(req);
+    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
-    evalRunnerState = {
-      runnerId: (req.body?.runnerId || "ailearn-eval-runner").trim(),
-      hostname: (req.body?.hostname || "ailearn").trim(),
+    const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
+    if (localToken && (target === "local") !== (runnerId === localId)) {
+      return reply.code(403).send({ error: "Runner identity does not match its credentials." });
+    }
+    const state: EvalRunnerHeartbeat = {
+      runnerId,
+      hostname: target === "local" ? "Local" : (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
       modelClis: req.body?.modelClis,
       catalogAt: Number.isSafeInteger(req.body?.catalogAt) ? Math.min(req.body.catalogAt ?? 0, Date.now()) : undefined,
@@ -1310,12 +1334,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       activeEvalId: req.body?.activeEvalId ?? null,
       lastSeenMs: Date.now()
     };
-    if (evalRunnerState.busy && evalRunnerState.activeEvalId) {
-      const activeExperiment = db.heartbeatEvalExperiment(
-        evalRunnerState.activeEvalId, evalRunnerState.runnerId, req.body.claimGeneration
-      );
+    if (state.busy && state.activeEvalId) {
+      const exp = db.getEvalExperiment(state.activeEvalId);
+      if (!exp || !assigned(exp, target)) {
+        return { ok: true, activeExperiment: { id: state.activeEvalId, status: "failed", claimLost: true } };
+      }
+      const activeExperiment = db.heartbeatEvalExperiment(state.activeEvalId, runnerId, req.body.claimGeneration);
+      if (!("claimLost" in activeExperiment)) runners[target] = state;
       return { ok: true, activeExperiment };
     }
+    runners[target] = state;
     return { ok: true };
   });
 
@@ -1327,18 +1355,28 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   });
 
   app.get<{ Params: { id: string } }>("/api/eval/runner/strategies/:id/code", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const target = runnerTarget(req);
+    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const strat = db.getStrategy(req.params.id);
     if (!strat) return reply.code(404).send({ error: "Strategy not found." });
+    if (!canUseStrategy(req, target, strat)) return reply.code(403).send({ error: "Strategy outside active claim." });
     return { id: strat.id, code: strat.code };
   });
 
-  app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+  app.post<{ Body: { runnerId?: string; experimentId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
+    const target = runnerTarget(req);
+    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
-    const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req));
+    if (localToken && (target === "local") !== (runnerId === localId)) {
+      return reply.code(403).send({ error: "Runner identity does not match its credentials." });
+    }
+    const localExperiment = target === "local" ? req.body?.experimentId : undefined;
+    if (target === "local" && (typeof localExperiment !== "string" || !/^eval-[0-9a-f-]{36}$/.test(localExperiment))) {
+      return reply.code(400).send({ error: "Local claims require one approved experiment ID." });
+    }
+    const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req), localExperiment);
     return { experiment };
   });
 
@@ -1346,13 +1384,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { experiment?: EvalExperimentRecord };
   }>("/api/eval/runner/:id/state", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const target = runnerTarget(req);
+    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const existing = db.getEvalExperiment(req.params.id);
     if (!existing) return reply.code(404).send({ error: "Experiment not found." });
+    if (!assigned(existing, target)) return reply.code(403).send({ error: "Experiment belongs to a different runner." });
     if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
     const incoming = req.body.experiment;
     if (incoming.id !== existing.id || incoming.envId !== existing.envId ||
+        incoming.executionTarget !== existing.executionTarget || incoming.targetRunnerId !== existing.targetRunnerId ||
         incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId ||
         incoming.claimGeneration !== existing.claimGeneration || incoming.concurrency !== existing.concurrency ||
         incoming.maxTotalCostUsd !== existing.maxTotalCostUsd ||
@@ -1363,7 +1404,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       db.reconcileEvalCost(existing, incoming);
     } else if ((existing.status === "running" || existing.status === "pausing") && incoming.status !== "queued" &&
                incoming.totalCostUsd >= existing.totalCostUsd && incoming.currentRound >= existing.currentRound) {
-      if ((incoming.status === "pausing" || incoming.status === "paused") && existing.status !== "pausing") {
+      // A Local host may stop its own work. It still needs a Console resume and another explicit approval.
+      const localStop = target === "local" && incoming.status === "paused";
+      if (!localStop && (incoming.status === "pausing" || incoming.status === "paused") && existing.status !== "pausing") {
         return reply.code(409).send({ error: "Only a Console operator can request a pause." });
       }
       if (incoming.status === "paused" && incoming.rounds.some(r => r.tasks.some(t => t.status === "coding"))) {
@@ -1384,10 +1427,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { runnerId?: string; claimGeneration?: number; strategyIds?: string[] };
   }>("/api/eval/runner/:id/tournaments", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const target = runnerTarget(req);
+    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const exp = db.getEvalExperiment(req.params.id);
     if (!exp) return reply.code(404).send({ error: "Experiment not found." });
+    if (!assigned(exp, target)) return reply.code(403).send({ error: "Experiment belongs to a different runner." });
     if ((exp.status !== "running" && exp.status !== "pausing") || !req.body?.runnerId || exp.runnerId !== req.body.runnerId ||
         (exp.claimGeneration ?? 0) !== (req.body.claimGeneration ?? 0)) {
       return reply.code(409).send({ error: "Experiment is not claimed by this runner." });
@@ -1404,9 +1449,13 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { telemetry?: StrategyTelemetry };
   }>("/api/eval/runner/strategies/:id/telemetry", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
+    const target = runnerTarget(req);
+    if (!target) return reply.code(401).send({ error: "Unauthorized runner token." });
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     if (!req.body?.telemetry) return reply.code(400).send({ error: "Missing telemetry payload." });
+    const strategy = db.getStrategy(req.params.id);
+    if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
+    if (!canUseStrategy(req, target, strategy)) return reply.code(403).send({ error: "Strategy outside active claim." });
     const updated = db.updateStrategyTelemetry(req.params.id, req.body.telemetry);
     if (!updated) return reply.code(404).send({ error: "Strategy not found." });
     return { ok: true };
@@ -1414,6 +1463,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   const createEvalExperimentHandler = async (req: FastifyRequest, reply: FastifyReply) => {
     const body = (req.body || {}) as {
+      executionTarget?: EvalTarget;
       name?: string;
       gameVariant?: GameVariant;
       totalRounds?: number;
@@ -1455,8 +1505,17 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           (totalRounds > 1 ? " Later rounds reserve a seat for the previous champion." : "")
       });
     }
-    const liveRunner = evalRunnerState && Date.now() - evalRunnerState.lastSeenMs <= RUNNER_TTL_MS
-      ? evalRunnerState : null;
+    const target = body.executionTarget ?? "cloud";
+    if (target !== "cloud" && target !== "local") return reply.code(400).send({ error: "Unknown execution target." });
+    const liveRunner = liveRunnerFor(target);
+    if (target === "local") {
+      if (!verifyConsoleToken((req.params as { token?: string }).token)) {
+        return reply.code(403).send({ error: "Local experiments require the private Console." });
+      }
+      if (!localToken || !liveRunner?.modelClis) {
+        return reply.code(409).send({ error: "Local Runner is offline or has no catalog." });
+      }
+    }
     const competitors: EvalCompetitorSpec[] = [];
     const seenKeys = new Set<string>();
 
@@ -1465,12 +1524,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         return reply.code(400).send({ error: "Each competitor needs a valid harness and a 1-64 character model ID." });
       }
       const model = c.model.trim();
-      if (!isEvalModelCompatible(c.cli, model, liveRunner?.modelClis) ||
+      if ((target === "local" && !liveRunner?.models.includes(model)) ||
+          !isEvalModelCompatible(c.cli, model, liveRunner?.modelClis) ||
           (liveRunner && !liveRunner.clis.includes(c.cli))) {
         return reply.code(400).send({ error: `Unavailable harness/model combination: ${c.cli} / ${model}.` });
       }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
+      if (baseKey === "." || baseKey === ".." || baseKey.length > 180) {
+        return reply.code(400).send({ error: "Invalid competitor workspace key." });
+      }
       let key = baseKey;
       let n = 2;
       while (seenKeys.has(key)) key = `${baseKey}_${n++}`;
@@ -1489,6 +1552,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
 
     const experiment = db.createEvalExperiment({
+      targetRunnerId: target === "local" ? localId : undefined,
       name: (body.name || "").trim() || `${gameVariant === "tactical-fog" ? "Tactical Fog" : "Classic"} Auto Eval`,
       gameVariant,
       totalRounds,
@@ -1530,7 +1594,13 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const strategies = db
       .listStrategies({ envId, gameVariant: experiment.gameVariant })
       .map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
-    return { experiment, tournaments, strategies };
+    const runner = experimentRunner(experiment);
+    const runnerStatus = {
+      online: Boolean(runner),
+      busy: Boolean(runner?.busy),
+      providersReady: evalProvidersReady(experiment.competitors, runner, experiment.updatedAt)
+    };
+    return { experiment, tournaments, strategies, runnerStatus };
   });
 
   app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/cancel", async (req, reply) => {
@@ -1539,6 +1609,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
     const envId = resolveEnvOr404(req.params.envId, reply);
     if (!envId) return;
+    if (!canManageEnvironment(req, envId)) return reply.code(403).send({ error: "Use the private Console." });
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
     if (["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {

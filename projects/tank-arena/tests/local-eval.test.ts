@@ -1,0 +1,202 @@
+import { expect, it, vi } from "vitest";
+import { createServer } from "../src/server/index.js";
+import { Runner } from "../scripts/eval-runner.mjs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+
+const portal = `/api/console/${"b".repeat(64)}`;
+const cloud = "fixture-cloud";
+const local = "fixture-local";
+
+async function fixture() {
+  vi.stubEnv("EVAL_CONSOLE_TOKEN", "b".repeat(64));
+  vi.stubEnv("COMPUTE_WORKER_TOKEN", cloud);
+  vi.stubEnv("EVAL_LOCAL_RUNNER_TOKEN", local);
+  vi.stubEnv("EVAL_LOCAL_RUNNER_ID", "desk");
+  try {
+    const arena = await createServer(":memory:");
+    const post = (url: string, payload: object, token = "", key = "") => arena.inject({
+      method: "POST", url, payload, headers: {
+        ...(token && { authorization: `Bearer ${token}` }),
+        ...(key && { "idempotency-key": key })
+      }
+    });
+    const heartbeat = (token: string, runnerId: string, model: string) => post("/api/eval/runner/heartbeat", {
+      runnerId, models: [model], clis: ["pi"], modelClis: { [model]: ["pi"] }, catalogAt: Date.now()
+    }, token);
+    const create = (executionTarget: string, model: string) => post(`${portal}/experiments`, {
+      executionTarget, totalRounds: 1, competitors: [{ cli: "pi", model }, { cli: "pi", model }]
+    });
+    const claim = (token: string, runnerId: string, experimentId?: string, key?: string) =>
+      post("/api/eval/runner/claim", { runnerId, experimentId }, token, key);
+    return { arena, post, heartbeat, create, claim };
+  } finally {
+    vi.unstubAllEnvs();
+  }
+}
+
+it("routes whole experiments to independent catalogs and never lets Cloud drain the Local queue", async ({ onTestFinished }) => {
+  const { arena, heartbeat, create, claim, post } = await fixture();
+  onTestFinished(() => arena.close());
+  expect((await create("local", "desk-model")).statusCode).toBe(409);
+  expect((await heartbeat(local, "desk", "desk-model")).statusCode).toBe(200);
+  expect((await heartbeat(cloud, "vm", "cloud-model")).statusCode).toBe(200);
+  const status = (await arena.inject(`${portal}/status`)).json();
+  expect(status.runners.local.runner.models).toEqual(["desk-model"]);
+  expect(status.runner.models).toEqual(["cloud-model"]);
+  expect((await arena.inject("/api/eval/runner/status")).body).not.toContain("desk-model");
+  expect((await create("local", "cloud-model")).statusCode).toBe(400);
+  expect((await create("other", "desk-model")).statusCode).toBe(400);
+  expect((await post(`${portal}/experiments`, {
+    executionTarget: "local", competitors: ["..", "ok"].map(key => ({ key, cli: "pi", model: "desk-model" }))
+  })).statusCode).toBe(400);
+  const desk = (await create("local", "desk-model")).json().experiment;
+  expect(desk).toMatchObject({ executionTarget: "local", targetRunnerId: "desk" });
+  await post("/api/eval/runner/heartbeat", {
+    runnerId: "desk", models: ["desk-model", "private-model"], clis: ["pi"],
+    modelClis: { "desk-model": ["pi"], "private-model": ["pi"] }, catalogAt: Date.now()
+  }, local);
+  const view = (await arena.inject(`/api/env/${desk.envId}/eval`)).json();
+  expect(view.runnerStatus).toEqual({ online: true, busy: false, providersReady: true });
+  expect((await post(`/api/env/${desk.envId}/eval/cancel`, {}, cloud)).statusCode).toBe(403);
+  const vm = (await create("cloud", "cloud-model")).json().experiment;
+  expect((await claim(cloud, "vm")).json().experiment.id).toBe(vm.id);
+  expect((await claim(cloud, "vm")).json().experiment).toBeNull();
+  expect((await claim(local, "desk")).statusCode).toBe(400);
+  expect((await claim(local, "wrong", desk.id)).statusCode).toBe(403);
+  expect((await claim(local, "desk", vm.id)).json().experiment).toBeNull();
+  const active = (await claim(local, "desk", desk.id, "claim")).json().experiment;
+  expect(active).toMatchObject({ id: desk.id, status: "running", runnerId: "desk" });
+  expect((await claim(local, "desk", desk.id, "claim")).json().experiment.id).toBe(desk.id);
+  const other = (await create("local", "desk-model")).json().experiment;
+  expect((await claim(local, "desk", other.id)).json().experiment).toBeNull();
+  expect((await post(`/api/eval/runner/${desk.id}/state`, { experiment: active }, cloud)).statusCode).toBe(403);
+  expect((await post(`/api/eval/runner/${desk.id}/state`, { experiment: { ...active, executionTarget: "cloud" } }, local)).statusCode).toBe(409);
+  expect((await post("/api/compute/claim", { workerId: "desk" }, local)).statusCode).toBe(401);
+  expect((await post("/api/eval/runner/recover", { runnerId: "desk" }, local)).statusCode).toBe(401);
+});
+
+it("rejects wrong assignments and unsafe workspaces before touching local files", async ({ onTestFinished }) => {
+  const { arena, create, claim, heartbeat } = await fixture();
+  onTestFinished(() => arena.close());
+  await heartbeat(local, "desk", "desk-model");
+  const queued = (await create("local", "desk-model")).json().experiment;
+  const exp = (await claim(local, "desk", queued.id)).json().experiment;
+  const root = mkdtempSync(join(tmpdir(), "unused-workspace-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const runner = new Runner({
+    runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
+    fetch: async (url: string) => {
+      if (url.endsWith("/claim")) return Response.json({ experiment: exp });
+      throw new Error("No other requests are expected.");
+    }
+  });
+  await expect(runner.pollOnce(`eval-${crypto.randomUUID()}`)).rejects.toThrow(/approval/);
+  exp.rounds[0].tasks[0].competitorKey = "..";
+  await expect(runner.pollOnce(exp.id)).rejects.toThrow(/workspace/);
+  expect(readdirSync(root)).toEqual([]);
+});
+
+async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => void, interrupt?: (signal: AbortSignal) => void) {
+  const { arena, post, create } = await fixture();
+  const root = mkdtempSync(join(tmpdir(), "arena-desk-"));
+  onTestFinished(async () => { await arena.close(); rmSync(root, { recursive: true, force: true }); });
+  const launches: string[] = [];
+  const runner = new Runner({
+    runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
+    sleep: () => new Promise(resolve => setTimeout(resolve, 20)),
+    fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
+      const path = new URL(url).pathname;
+      if (!path.startsWith("/api/eval/runner/")) expect(init.headers.Authorization).toBeUndefined();
+      const r = await arena.inject({ url: path, method: init.method, headers: init.headers, payload: init.body });
+      return new Response(r.body, { status: r.statusCode });
+    },
+    sandbox: {
+      SUPPORTED_CLIS: ["pi"], listModels: async () => [{ id: "desk-model", clis: ["pi"] }],
+      runDoctor: async () => ({ images: { pi: { present: true } } }),
+      async runSandbox({ workspace, tags, signal }) {
+        launches.push(tags[2]);
+        if (interrupt) {
+          interrupt(signal);
+          return { exitCode: 143, cost: { source: "header", totalUsd: 0.2 } };
+        }
+        writeFileSync(join(workspace, "strategy.js"),
+          `// ${launches.length}\nfunction decide(){return {drive:0,turn:0,fire:false}}`);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+      }
+    }
+  });
+
+  await runner.start();
+  return { arena, post, create, runner, launches };
+}
+
+it("a manual Local stop interrupts active work and checkpoints its spend without dispatching the next seat", async ({ onTestFinished }) => {
+  let interrupted = false;
+  const { runner, create, arena, launches } = await runnerFixture(onTestFinished, signal => {
+    runner.stop();
+    interrupted = signal.aborted;
+  });
+  const exp = (await create("local", "desk-model")).json().experiment;
+  await runner.pollOnce(exp.id);
+  expect(interrupted).toBe(true);
+  expect(launches).toHaveLength(1);
+  const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
+  expect(view.experiment).toMatchObject({ status: "paused", totalCostUsd: 0.2 });
+  expect(view.experiment.rounds[0].tasks[0]).toMatchObject({ status: "queued", retryPending: true });
+});
+
+it("only runs the locally approved ID, including parent retrieval, telemetry and both tournaments", async ({ onTestFinished }) => {
+  const { arena, post, create, runner, launches } = await runnerFixture(onTestFinished);
+  const waiting = (await create("local", "desk-model")).json().experiment;
+  const selected = (await post(`${portal}/experiments`, {
+    executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1,
+    competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
+  })).json().experiment;
+  expect(await runner.pollOnce()).toBeNull();
+  expect(launches).toEqual([]);
+  const result = await runner.pollOnce(selected.id);
+  expect(result).toMatchObject({ id: selected.id, status: "completed", totalCostUsd: 0.4 });
+  expect(launches).toEqual(["round:1", "round:1", "round:2", "round:2"]);
+  const view = (await arena.inject(`/api/env/${selected.envId}/eval`)).json();
+  expect(view.tournaments).toHaveLength(2);
+  const submitted = view.strategies.filter(s => !s.isBuiltin);
+  expect(submitted).toHaveLength(4);
+  expect(submitted.every(s => s.telemetry?.costUsd === 0.1)).toBe(true);
+  expect((await arena.inject(`/api/env/${waiting.envId}/eval`)).json().experiment.status).toBe("queued");
+  const url = `/api/eval/runner/strategies/${result.rounds[0].tasks[0].strategyId}/code`;
+  for (const token of [cloud, local]) {
+    expect((await arena.inject({ url, headers: { authorization: `Bearer ${token}` } })).statusCode).toBe(403);
+  }
+});
+
+it("parks Local after disconnect, requires fresh approval on the same host and never falls back to Cloud",
+  async ({ onTestFinished }) => {
+    const { arena, heartbeat, create, post, claim } = await fixture();
+    onTestFinished(() => arena.close());
+    await heartbeat(local, "desk", "desk-model");
+    const exp = (await create("local", "desk-model")).json().experiment;
+    const first = (await claim(local, "desk", exp.id)).json().experiment;
+    first.rounds[0].status = first.rounds[0].tasks[0].status = "coding";
+    await post(`/api/eval/runner/${exp.id}/state`, { experiment: first }, local);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.now() + 120_000);
+      await post("/api/eval/runner/recover", {}, cloud);
+      const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
+      expect(view.experiment.status).toBe("paused");
+      expect(view.experiment.rounds[0].tasks[0].retryPending).toBe(true);
+      const resume = () => post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: view.experiment.updatedAt });
+      expect((await resume()).statusCode).toBe(409);
+      await heartbeat(local, "desk", "desk-model");
+      expect((await claim(local, "desk", exp.id)).json().experiment).toBeNull();
+      expect((await resume()).statusCode).toBe(200);
+      expect((await claim(cloud, "vm")).json().experiment).toBeNull();
+      const next = (await claim(local, "desk", exp.id)).json().experiment;
+      expect(next).toMatchObject({ executionTarget: "local", targetRunnerId: "desk", claimGeneration: 1 });
+      expect((await post(`/api/eval/runner/${exp.id}/state`, { experiment: first }, local)).statusCode).toBe(409);
+    } finally {
+      vi.useRealTimers();
+    }
+  });

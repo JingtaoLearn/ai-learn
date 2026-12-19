@@ -3,16 +3,17 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalTarget,
   GameVariant,
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
 import {
-  DEFAULT_SANDBOX_CPUS, evalProvidersReady, evalRoundMatches, evalTopUp, isEvalModelCompatible,
+  DEFAULT_SANDBOX_CPUS, evalRoundMatches, evalTopUp, isEvalModelCompatible,
   maxEvalCompetitors, MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
-import { api, type EvalRunnerStatus } from "../api";
+import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus } from "../api";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
@@ -89,6 +90,12 @@ type EvalAction = "cancel" | "pause" | { sandboxCpus: number } | { concurrency: 
 
 const PARALLEL_OPTIONS = [1, 2, 3, 4];
 
+function localResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarget">, providersReady?: boolean) {
+  return experiment.executionTarget === "local" && !providersReady
+    ? "Resume requires the original Local Runner online with a fresh catalog covering every original harness and model."
+    : null;
+}
+
 function ResumeConcurrency({ value, onChange, pending }: {
   value: number; onChange: (value: number) => void; pending: boolean;
 }) {
@@ -103,7 +110,7 @@ function ResumeConcurrency({ value, onChange, pending }: {
 }
 
 export const EvalRunControls: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "status" | "concurrency" | "sandboxCpus" | "cpuStatus" | "unavailableModels">;
+  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "cpuStatus" | "unavailableModels">;
   providersReady?: boolean;
   onAction?: (action: EvalAction) => void;
   pending: boolean;
@@ -114,6 +121,7 @@ export const EvalRunControls: React.FC<{
   const canPause = status === "queued" || status === "running";
   const paused = status === "paused" || status === "awaiting_provider";
   const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length);
+  const resumeIssue = localResumeIssue(experiment, providersReady);
   if (!paused && status !== "pausing" && !(onAction && (canPause || status === "awaiting_budget"))) return null;
 
   return (
@@ -141,16 +149,17 @@ export const EvalRunControls: React.FC<{
         {canPause && "CPU changes keep tasks running. Pausing stops AI tasks and saves their workspaces."}
         {status === "pausing" && "Stopping AI tasks and saving submissions and costs. Wait for Paused before changing resources."}
         {paused && "Progress saved. Only unfinished tasks restart, using their saved workspaces."}
-        {paused && outage && <div>Provider interruption: {experiment.unavailableModels?.join(", ")}. {providersReady
+        {paused && outage && <div>Provider interruption{experiment.unavailableModels?.length ? `: ${experiment.unavailableModels.join(", ")}` : ""}. {providersReady
           ? "Original models are available. Manual resume required."
-          : "Waiting for a fresh catalog with all original harnesses and models."}</div>}
+          : resumeIssue ?? "Waiting for a fresh catalog with all original harnesses and models."}</div>}
+        {paused && !outage && resumeIssue && <div>{resumeIssue}</div>}
       </div>
       {onAction && status !== "awaiting_budget" && (
         <div className="row">
           {canPause && <button className="btn btn-sm" disabled={pending} onClick={() => onAction("pause")}>Pause experiment</button>}
           {paused && <>
             <ResumeConcurrency value={concurrency} onChange={setConcurrency} pending={pending} />
-            <button className="btn btn-primary btn-sm" disabled={pending || (outage && !providersReady)}
+            <button className="btn btn-primary btn-sm" disabled={pending || !!resumeIssue || (outage && !providersReady)}
               onClick={() => onAction({ concurrency })}>Resume experiment</button>
           </>}
           <button className="btn btn-sm btn-danger" disabled={pending} onClick={() => onAction("cancel")}>Cancel</button>
@@ -197,12 +206,13 @@ export const CostDisplay: React.FC<{
 };
 
 export const EvalBudget: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> & { concurrency?: number };
+  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> & { concurrency?: number };
+  providersReady?: boolean;
   amount: string;
   onAmountChange: (amount: string) => void;
   onAction?: (action: EvalAction) => void;
   pending: boolean;
-}> = ({ experiment, amount, onAmountChange, onAction, pending }) => {
+}> = ({ experiment, amount, onAmountChange, onAction, pending, providersReady }) => {
   const [concurrency, setConcurrency] = useState(experiment.concurrency ?? 2);
   const { maxTotalCostUsd, totalCostUsd, costIncomplete } = experiment;
   const paused = experiment.status === "awaiting_budget";
@@ -211,6 +221,7 @@ export const EvalBudget: React.FC<{
 
   const additionalUsd = Number(amount);
   const { maximum, nextThreshold, issue } = evalTopUp(maxTotalCostUsd, totalCostUsd, additionalUsd);
+  const resumeIssue = localResumeIssue(experiment, providersReady);
 
   return (
     <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
@@ -223,6 +234,7 @@ export const EvalBudget: React.FC<{
       {paused && <div>Only queued AI tasks resume. Completed work is kept and the runner has been released.</div>}
       {paused && onAction && (
         <>
+          {resumeIssue && <div role="status">{resumeIssue}</div>}
           <div className="row" style={{ marginTop: 8 }}>
             <label htmlFor="eval-additional">Additional budget (USD)</label>
             <input
@@ -239,7 +251,7 @@ export const EvalBudget: React.FC<{
             <ResumeConcurrency value={concurrency} onChange={setConcurrency} pending={pending} />
             <button
               className="btn btn-primary btn-sm"
-              disabled={pending || !!issue}
+              disabled={pending || !!issue || !!resumeIssue}
               onClick={() => onAction({ additionalUsd, concurrency })}
             >
               Add budget &amp; resume
@@ -255,29 +267,68 @@ export const EvalBudget: React.FC<{
   );
 };
 
+function PinnedRunner({ target = "cloud" }: { target?: EvalTarget }) {
+  return <span className="badge badge-blue">Execution Runner: {target === "local" ? "Local" : "Cloud"}</span>;
+}
+
+export const EvalExperimentControls: React.FC<{
+  experiment: EvalExperimentRecord;
+  runnerStatus?: EvalExperimentRunnerStatus;
+  pending: boolean;
+  onAction?: (action: EvalAction) => void;
+  amount: string;
+  onAmountChange: (amount: string) => void;
+}> = ({ experiment, runnerStatus, pending, onAction, amount, onAmountChange }) => {
+  const providersReady = runnerStatus?.online && runnerStatus.providersReady;
+  const awaitingApproval = experiment.executionTarget === "local" && experiment.status === "queued";
+  return (
+    <>
+      <div className="row" role="status" style={{ marginTop: 12 }}>
+        <PinnedRunner target={experiment.executionTarget} />
+        <small>
+          {!runnerStatus ? "Runner status unavailable" : !runnerStatus.online ? "Offline · Waiting for runner heartbeat"
+            : `Online · ${runnerStatus.busy ? "Busy" : "Idle"} · ${providersReady ? "Providers ready" : "Waiting for providers"}`}
+        </small>
+      </div>
+      {awaitingApproval && (
+        <div className="alert alert-info" role="status" style={{ marginTop: 12, marginBottom: 0 }}>
+          <strong>Waiting for local approval</strong>
+          {onAction && <>
+            <div>After each launch or resume, run this in WSL on the original Local Runner:</div>
+            <code className="mono name-wrap">~/.local/bin/tank-local approve {experiment.id}</code>
+          </>}
+        </div>
+      )}
+      <EvalRunControls
+        key={`${experiment.id}:${experiment.status}:${experiment.cpuRevision}`}
+        experiment={experiment}
+        providersReady={providersReady}
+        onAction={onAction}
+        pending={pending}
+      />
+      <EvalBudget
+        key={`${experiment.id}:${experiment.status}`}
+        experiment={experiment}
+        providersReady={providersReady}
+        amount={amount}
+        onAmountChange={onAmountChange}
+        onAction={onAction}
+        pending={pending}
+      />
+    </>
+  );
+};
+
 export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExperimentVariant, isCurrent }) => {
   const isPrivateEnv = envId !== ENV_ID_PUBLIC;
   const isConsoleMode = Boolean(consoleToken);
 
-  const [runnerStatus, setRunnerStatus] = useState<EvalRunnerStatus | null>(null);
-  const [serverExperiments, setServerExperiments] = useState<EvalExperimentRecord[]>([]);
+  const [runnerStatus, setRunnerStatus] = useState<EvalExperimentRunnerStatus>();
+  const [consoleStatus, setConsoleStatus] = useState<EvalConsoleStatus | null>(null);
+  const [executionTarget, setExecutionTarget] = useState<EvalTarget>("cloud");
   const [consoleDenied, setConsoleDenied] = useState(false);
   const [recentLinks, setRecentLinks] = useState<SavedEvalLink[]>(() => loadRecentLinks());
 
-  // New Experiment Builder state (default to Tactical Fog 2v2 on Private Console)
-  const [expName, setExpName] = useState("Tactical Fog — 5-Harness Top Models R1→R3");
-  const [expVariant, setExpVariant] = useState<GameVariant>(
-    isConsoleMode ? "tactical-fog" : variant
-  );
-  const [totalRounds, setTotalRounds] = useState(3);
-  const [seedCount, setSeedCount] = useState(5);
-  const [concurrency, setConcurrency] = useState(2);
-  const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
-  const [timeoutSec, setTimeoutSec] = useState(0);
-  const [costInput, setCostInput] = useState("20");
-  const [competitors, setCompetitors] = useState<EvalCompetitorSpec[]>(PRESET_MATRICES[0].competitors);
-  const [submitting, setSubmitting] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
   const [runnerError, setRunnerError] = useState<string | null>(null);
   const [runnerSyncedAt, setRunnerSyncedAt] = useState<number | null>(null);
 
@@ -295,12 +346,6 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
 
   const rememberedConsoleToken = consoleToken || getRememberedConsoleToken();
 
-  useEffect(() => {
-    if (!isConsoleMode) {
-      setExpVariant(variant);
-    }
-  }, [variant, isConsoleMode]);
-
   // Remember valid console token locally once verified by the server
   useEffect(() => {
     if (!consoleToken) return;
@@ -309,31 +354,23 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
 
   // Poll runner status & server-side experiment list when inside Private Console (`/console/:token`)
   useEffect(() => {
+    if (!consoleToken) return;
     const ac = new AbortController();
     let pending = false;
     const load = async () => {
       if (pending || !isCurrent()) return;
       pending = true;
       try {
-        if (consoleToken) {
-          const res = await api.getConsoleStatus(consoleToken, ac.signal);
-          if (ac.signal.aborted || !isCurrent()) return;
-          setConsoleDenied(false);
-          setRunnerError(null);
-          setRunnerSyncedAt(Date.now());
-          setRunnerStatus({ online: res.online, passcodeRequired: false, runner: res.runner });
-          setServerExperiments(res.experiments || []);
-        } else {
-          const res = await api.getEvalRunnerStatus(ac.signal);
-          if (ac.signal.aborted || !isCurrent()) return;
-          setRunnerError(null);
-          setRunnerSyncedAt(Date.now());
-          setRunnerStatus(res);
-        }
+        const res = await api.getConsoleStatus(consoleToken, ac.signal);
+        if (ac.signal.aborted || !isCurrent()) return;
+        setConsoleDenied(false);
+        setRunnerError(null);
+        setRunnerSyncedAt(Date.now());
+        setConsoleStatus(res);
       } catch (err) {
         if (ac.signal.aborted || !isCurrent()) return;
         const status = (err as { status?: number })?.status;
-        if (consoleToken && (status === 401 || status === 403 || status === 404)) {
+        if (status === 401 || status === 403 || status === 404) {
           setConsoleDenied(true);
         } else {
           setRunnerError(`Cannot reach runner (${err instanceof Error ? err.message : String(err)}). Retrying…`);
@@ -354,6 +391,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   useEffect(() => {
     if (!isPrivateEnv) {
       setExperiment(null);
+      setRunnerStatus(undefined);
       setTournaments([]);
       setStrategies([]);
       return;
@@ -374,6 +412,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
         .then((res) => {
           if (ac.signal.aborted || !isCurrent()) return;
           setExperiment(res.experiment);
+          setRunnerStatus(res.runnerStatus);
           if (res.experiment.status !== "awaiting_budget") setAdditionalBudget("");
           onExperimentVariant?.(res.experiment.gameVariant);
           setTournaments(res.tournaments);
@@ -401,6 +440,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
         .catch((err) => {
           if (ac.signal.aborted || !isCurrent()) return;
           setLoadingExp(false);
+          setRunnerStatus(undefined);
           setExpError(err instanceof Error ? err.message : String(err));
         })
         .finally(() => { pending = false; });
@@ -414,88 +454,22 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     };
   }, [envId, isPrivateEnv, onExperimentVariant, isCurrent, actionPending]);
 
-  const runner = runnerStatus?.online ? runnerStatus.runner : null;
-  const modelsFor = (cli: EvalCli) => runner?.clis.includes(cli)
-    ? runner.models.filter((m) => m.trim() && m.length <= 64 && isEvalModelCompatible(cli, m, runner.modelClis))
-    : [];
-  const activeClis = CLI_OPTIONS.filter((cli) => modelsFor(cli).length > 0);
-  const limit = maxEvalCompetitors(totalRounds);
-  const maxCostUsd = Number(costInput);
-  const runnerReady = runnerStatus?.online && !runnerError;
-  const launchIssue = !runnerReady ? "The host runner must be online."
-    : activeClis.length === 0 ? "The runner has no compatible models available."
-    : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
-    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > MAX_EVAL_BUDGET_USD
-      ? `Start threshold must be between $1 and $${MAX_EVAL_BUDGET_USD}.`
-    : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
-      ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
-    : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
-    : null;
-
-  const addCompetitor = () => {
-    const cli = activeClis[0];
-    if (!cli || competitors.length >= limit) return;
-    setCompetitors((prev) => [
-      ...prev,
-      { key: `comp-${Date.now()}`, cli, model: modelsFor(cli)[0], reasoningEffort: "high" }
-    ]);
-  };
-
-  const updateCompetitor = (idx: number, patch: Partial<EvalCompetitorSpec>) => {
-    setCompetitors((prev) =>
-      prev.map((c, i) => {
-        if (i !== idx) return c;
-        const next = { ...c, ...patch };
-        if (patch.cli) {
-          const models = modelsFor(patch.cli);
-          if (!models.includes(next.model)) next.model = models[0] || "";
-        }
-        return next;
-      })
-    );
-  };
-
-  const removeCompetitor = (idx: number) => {
-    setCompetitors((prev) => prev.filter((_, i) => i !== idx));
-  };
-
-  const handleCreate = async () => {
-    if (!consoleToken || !isCurrent() || submitting || launchIssue) return;
-    setFormError(null);
-    setSubmitting(true);
-    try {
-      const res = await api.createConsoleExperiment(consoleToken, {
-        name: expName.trim() || `${expVariant} Auto Eval`,
-        gameVariant: expVariant,
-        totalRounds,
-        seedCount,
-        swapSeats: true,
-        concurrency,
-        sandboxCpus,
-        timeoutSec,
-        maxTotalCostUsd: maxCostUsd,
-        competitors
-      });
-      if (!isCurrent()) return;
-      setRecentLinks(
-        saveRecentLink({
-          envId: res.experiment.envId,
-          name: res.experiment.name,
-          gameVariant: res.experiment.gameVariant,
-          createdAt: res.experiment.createdAt
-        })
-      );
-      navigateTo(envGamePath(res.experiment.envId, res.experiment.gameVariant, "eval"));
-    } catch (err) {
-      setFormError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitting(false);
-    }
+  const handleCreate = async (input: Parameters<typeof api.createConsoleExperiment>[1]) => {
+    if (!consoleToken || !isCurrent()) return;
+    const { experiment } = await api.createConsoleExperiment(consoleToken, input);
+    if (!isCurrent()) return;
+    setRecentLinks(saveRecentLink({
+      envId: experiment.envId, name: experiment.name, gameVariant: experiment.gameVariant, createdAt: experiment.createdAt
+    }));
+    navigateTo(envGamePath(experiment.envId, experiment.gameVariant, "eval"));
   };
 
   const handleAction = async (action: EvalAction) => {
     if (!experiment || !rememberedConsoleToken || actionPending || !isCurrent()) return;
+    if (typeof action === "object" && "concurrency" in action &&
+        localResumeIssue(experiment, runnerStatus?.online && runnerStatus.providersReady)) return;
     setActionPending(true);
+    setRunnerStatus(undefined);
     setActionError(null);
     try {
       let res;
@@ -658,16 +632,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
             </div>
           </div>
 
-          <EvalRunControls
-            key={`${experiment.id}:${experiment.status}:${experiment.cpuRevision}`}
+          <EvalExperimentControls
             experiment={experiment}
-            providersReady={runnerReady && evalProvidersReady(experiment.competitors, runner, experiment.updatedAt)}
-            onAction={rememberedConsoleToken ? handleAction : undefined}
-            pending={actionPending}
-          />
-          <EvalBudget
-            key={`${experiment.id}:${experiment.status}`}
-            experiment={experiment}
+            runnerStatus={runnerStatus}
             amount={additionalBudget}
             onAmountChange={setAdditionalBudget}
             onAction={rememberedConsoleToken ? handleAction : undefined}
@@ -684,12 +651,6 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           {experiment.errorMessage && (
             <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
               {experiment.errorMessage}
-            </div>
-          )}
-          {runnerError && <div className="alert alert-info">{runnerError}</div>}
-          {!runnerError && runnerStatus && !runnerStatus.online && (experiment.status === "queued" || experiment.status === "running") && (
-            <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
-              Host Eval Runner offline — waiting for <code>ailearn</code> runner heartbeat.
             </div>
           )}
         </div>
@@ -960,6 +921,141 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   }
 
   // ---- 3. Private 64-Hex Management Console (`/console/<64-hex>`) ----
+  return (
+    <EvalConsole
+      status={consoleStatus}
+      runnerError={runnerError}
+      runnerSyncedAt={runnerSyncedAt}
+      executionTarget={executionTarget}
+      onTargetChange={setExecutionTarget}
+      onLaunch={handleCreate}
+      recentCount={recentLinks.length}
+    />
+  );
+};
+
+function localDefaults(clis: EvalCli[], modelsFor: (cli: EvalCli) => string[]): EvalCompetitorSpec[] {
+  if (!clis.length) return [];
+  const [first, second = first] = clis;
+  const model = modelsFor(first)[0];
+  const other = second === first ? modelsFor(first)[1] : modelsFor(second)[0];
+  return [
+    { key: "local-1", cli: first, model, reasoningEffort: "high" },
+    { key: "local-2", cli: second, model: other ?? model, reasoningEffort: other ? "high" : "medium" }
+  ];
+}
+
+export const EvalConsole: React.FC<{
+  status: EvalConsoleStatus | null;
+  executionTarget: EvalTarget;
+  onTargetChange: (target: EvalTarget) => void;
+  onLaunch: (input: Parameters<typeof api.createConsoleExperiment>[1]) => Promise<void>;
+  runnerError?: string | null;
+  runnerSyncedAt?: number | null;
+  recentCount?: number;
+}> = ({ status, executionTarget, onTargetChange, onLaunch, runnerError, runnerSyncedAt = null, recentCount = 0 }) => {
+  const [expVariant, setExpVariant] = useState<GameVariant>("tactical-fog");
+  const [totalRounds, setTotalRounds] = useState(3);
+  const [seedCount, setSeedCount] = useState(5);
+  const [concurrency, setConcurrency] = useState(2);
+  const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
+  const [timeoutSec, setTimeoutSec] = useState(0);
+  const [costInput, setCostInput] = useState("20");
+  const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [names, setNames] = useState({ cloud: "Tactical Fog — 5-Harness Top Models R1→R3", local: "Local Auto Eval" });
+  const [cloudMatrix, setCloudMatrix] = useState(PRESET_MATRICES[0].competitors);
+  const [localMatrix, setLocalMatrix] = useState<EvalCompetitorSpec[]>([]);
+
+  const serverExperiments = status?.experiments ?? [];
+  const runners = status?.runners ?? (status ? { cloud: status } : null);
+  const isLocal = executionTarget === "local";
+  const runnerStatus = runners?.[executionTarget];
+  const runner = runnerStatus?.online ? runnerStatus.runner : null;
+  const runnerIssue = runnerError || (!status ? "Checking runner status…"
+    : isLocal && !runnerStatus ? "Local Runner is not configured. Choose Cloud or configure Local on the server."
+    : !runner && isLocal ? "Local Runner is offline. Start it in WSL and wait for its heartbeat."
+    : !runner ? `Cloud Runner is offline. Wait for it to reconnect${runners?.local?.online ? " or choose Local" : ""}.`
+    : isLocal && !runner.modelClis ? "Local Runner has not reported its catalog. Wait for a fresh catalog before launching."
+    : null);
+  const modelsFor = (cli: EvalCli) => !runnerIssue && runner?.clis.includes(cli)
+    ? runner.models.filter((m) => m && m === m.trim() && m.length <= 64 && isEvalModelCompatible(cli, m, runner.modelClis))
+    : [];
+  const activeClis = CLI_OPTIONS.filter((cli) => modelsFor(cli).length > 0);
+  const defaults = isLocal ? localDefaults(activeClis, modelsFor) : [];
+  const competitors = isLocal ? (localMatrix.length ? localMatrix : defaults) : cloudMatrix;
+  const setCompetitors = isLocal ? setLocalMatrix : setCloudMatrix;
+  const expName = names[executionTarget];
+  const setExpName = (name: string) => setNames({ ...names, [executionTarget]: name });
+
+  // Pin the initial Local choices so later heartbeats cannot silently replace an entrant.
+  useEffect(() => {
+    if (!localMatrix.length && defaults.length) setLocalMatrix(defaults);
+  }, [defaults, localMatrix]);
+
+  const limit = maxEvalCompetitors(totalRounds);
+  const maxCostUsd = Number(costInput);
+  const launchIssue = runnerIssue || (activeClis.length === 0 ? "No compatible models. Check the selected runner’s harnesses and catalog."
+    : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
+    : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > MAX_EVAL_BUDGET_USD
+      ? `Start threshold must be between $1 and $${MAX_EVAL_BUDGET_USD}.`
+    : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
+      ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
+    : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
+    : null);
+
+  const addCompetitor = () => {
+    const cli = activeClis[0];
+    if (!cli || competitors.length >= limit) return;
+    setCompetitors((prev) => [
+      ...prev,
+      { key: `comp-${Date.now()}`, cli, model: modelsFor(cli)[0], reasoningEffort: "high" }
+    ]);
+  };
+
+  const updateCompetitor = (idx: number, patch: Partial<EvalCompetitorSpec>) => {
+    setCompetitors((prev) =>
+      prev.map((c, i) => {
+        if (i !== idx) return c;
+        const next = { ...c, ...patch };
+        if (patch.cli) {
+          const models = modelsFor(patch.cli);
+          if (!models.includes(next.model)) next.model = models[0] || "";
+        }
+        return next;
+      })
+    );
+  };
+
+  const removeCompetitor = (idx: number) => {
+    setCompetitors((prev) => prev.filter((_, i) => i !== idx));
+  };
+
+  const handleCreate = async () => {
+    if (submitting || launchIssue) return;
+    setFormError(null);
+    setSubmitting(true);
+    try {
+      await onLaunch({
+        executionTarget,
+        name: expName.trim() || `${expVariant} Auto Eval`,
+        gameVariant: expVariant,
+        totalRounds,
+        seedCount,
+        swapSeats: true,
+        concurrency,
+        sandboxCpus,
+        timeoutSec,
+        maxTotalCostUsd: maxCostUsd,
+        competitors
+      });
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
   const estimate = (seeds: number) =>
     `R1: ${evalRoundMatches(competitors.length, seeds, true, 1)} matches` +
     (totalRounds > 1 ? ` · R2+: ${evalRoundMatches(competitors.length, seeds, true, 2)} matches` : "");
@@ -976,24 +1072,44 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           </div>
           <div className="row" style={{ gap: 8 }}>
             <LiveRefreshBadge
-              active={!runnerError && !consoleDenied && runnerSyncedAt !== null}
+              active={!runnerError && runnerSyncedAt !== null}
               intervalSec={6}
               lastSyncedAt={runnerSyncedAt}
               inactiveLabel={runnerError ? "Refresh stalled" : "Auto-refresh off"}
             />
-            <span className={`badge ${runnerError ? "badge-amber" : runnerStatus?.online ? "badge-green" : "badge-red"} mono`}>
-              {runnerError
-                ? `Runner status stale${runnerStatus?.runner ? ` · ${runnerStatus.runner.hostname}` : ""}`
-                : runnerStatus?.online
-                ? `Runner Online · ${runnerStatus.runner?.hostname}${runnerStatus.runner?.busy ? " (BUSY)" : " (IDLE)"}`
-                : "Host Eval Runner Offline"}
-            </span>
+          </div>
+        </div>
+
+        <div className="field">
+          <label htmlFor="eval-execution-target">Execution Runner</label>
+          <select id="eval-execution-target" value={executionTarget} disabled={submitting}
+            onChange={e => { setFormError(null); onTargetChange(e.target.value as EvalTarget); }}>
+            <option value="cloud">Cloud</option>
+            <option value="local" disabled={!runners?.local}>Local</option>
+          </select>
+          <div className="row" role="status">
+            {(["cloud", "local"] as const).map(target => {
+              const view = runners?.[target];
+              const state = runnerError ? "Status stale" : !runners ? "Checking…" : !view ? "Not configured"
+                : !view.online ? "Offline" : view.runner?.busy ? "Online · Busy" : "Online · Idle";
+              return (
+                <span key={target} className={`badge ${runnerError || !view ? "badge-neutral" : view.online ? "badge-green" : "badge-red"}`}
+                  title={view?.runner?.hostname}>
+                  {target === "local" ? "Local" : "Cloud"} · {state}
+                </span>
+              );
+            })}
           </div>
         </div>
 
         <div className="eval-preset-bar">
           <span className="eval-preset-label">Quick Presets:</span>
-          {PRESET_MATRICES.map((p) => (
+          {isLocal && (
+            <button type="button" className="btn btn-sm" disabled={!defaults.length} onClick={() => setLocalMatrix(defaults)}>
+              Use Local defaults
+            </button>
+          )}
+          {PRESET_MATRICES.filter(p => !isLocal || p.competitors.every(c => modelsFor(c.cli).includes(c.model))).map((p) => (
             <button
               key={p.id}
               type="button"
@@ -1008,7 +1124,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           ))}
         </div>
 
-        {runnerError && <div className="alert alert-err">{runnerError}</div>}
+        {runnerIssue && (status || runnerError) && <div className="alert alert-err" role="status">{runnerIssue}</div>}
         {formError && <div className="alert alert-err">{formError}</div>}
 
         <div className="grid-2" style={{ gap: 10 }}>
@@ -1170,7 +1286,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           </div>
         </div>
 
-        {runnerReady && launchIssue && <div className="alert alert-err">{launchIssue}</div>}
+        {!runnerIssue && launchIssue && <div className="alert alert-err" role="status">{launchIssue}</div>}
         <button
           className="btn btn-primary eval-launch-btn"
           disabled={submitting || Boolean(launchIssue)}
@@ -1178,8 +1294,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
         >
           {submitting
             ? "Creating Isolated 64-Hex Environment..."
-            : !runnerReady
-              ? "Waiting for Host Eval Runner..."
+            : runnerIssue
+              ? isLocal ? "Waiting for Local Runner..." : "Waiting for Host Eval Runner..."
               : `Launch ${totalRounds}-Round Experiment (${competitors.length} Competitors)`}
         </button>
       </div>
@@ -1187,7 +1303,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
       <div className="card">
         <div className="card-title">
           <span>All Private Experiments</span>
-          <span className="badge badge-neutral">{serverExperiments.length || recentLinks.length}</span>
+          <span className="badge badge-neutral">{serverExperiments.length || recentCount}</span>
         </div>
         <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
           Synced across desktop &amp; phone via this private 64-hex console URL. Public visitors cannot see this list.
@@ -1215,6 +1331,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                   <div className="matchup-stack" style={{ flex: 1 }}>
                     <div className="row" style={{ gap: 6, justifyContent: "space-between" }}>
                       <strong className="name-wrap">{exp.name}</strong>
+                      <PinnedRunner target={exp.executionTarget} />
                       <span className={`badge ${badge} mono`}>{statusLabel(exp.status)}</span>
                     </div>
                     <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>

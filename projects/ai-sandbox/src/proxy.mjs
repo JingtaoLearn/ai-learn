@@ -57,8 +57,6 @@ const STRIP_REQUEST_HEADERS = new Set([
 ]);
 
 const STRIP_RESPONSE_HEADERS = new Set([
-  'x-model-status',
-  'x-inference-uncertain',
   'connection',
   'keep-alive',
   'transfer-encoding',
@@ -381,21 +379,9 @@ export async function startLlmProxy({
   sseKeepaliveMs = 25_000,
   pricingMap = null,
   onInferenceCost,
-  onProviderOffline,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
   const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
-  // The Gemini CLI sends only the slug. Keep the assigned provider on the upstream wire.
-  const qualified = new Map();
-  if (cli === 'antigravity') {
-    for (const id of allowedSet) {
-      const slash = id.indexOf('/');
-      if (slash === -1) continue;
-      const slug = id.slice(slash + 1);
-      if (qualified.has(slug)) throw new Error('Ambiguous Gemini model slug.');
-      qualified.set(slug, id);
-    }
-  }
   const litellmTags = Array.from(new Set(['ai-sandbox', `cli:${cli}`, ...tags])).join(',');
   const spendMetadata = JSON.stringify({
     sandbox: 'ai-sandbox',
@@ -443,23 +429,7 @@ export async function startLlmProxy({
     requests: [],
     // Status of the most recently completed inference; the trace above is capped.
     lastStatus: null,
-    providerOffline: false,
   };
-
-  const offlineModels = new Set();
-  // Trust only the configured upstream's control headers, never CLI text or model output.
-  function unavailable(model) {
-    if (offlineModels.has(model)) return;
-    offlineModels.add(model);
-    metrics.providerOffline = true;
-    onProviderOffline?.(model);
-  }
-
-  function refuseReplay(model, res) {
-    if (!offlineModels.has(model)) return false;
-    sendJson(res, 503, { error: { code: 'provider_offline', message: 'Model unavailable.' } });
-    return true;
-  }
 
   const MAX_BLOCKED_ENTRIES = 20;
   function recordBlocked(entry) {
@@ -496,9 +466,7 @@ export async function startLlmProxy({
       const headers = response?.headers ?? {};
       const rawCost = headers['x-litellm-response-cost'];
       const headerCost = String(rawCost ?? '').trim() ? Number(rawCost) : NaN;
-      const pricing = headers['x-model-status'] === 'guarded' || requestedModel.includes('/')
-        ? livePricing.get(requestedModel)
-        : lookupModelPricing(livePricing, requestedModel, tapped?.responseModel);
+      const pricing = lookupModelPricing(livePricing, tapped?.responseModel, requestedModel);
       const calculated = tapped?.hasUsage && pricing ? calculateTokenCost(tapped.usage, pricing) : null;
       let costBreakdown = null;
       let costSource = 'unavailable';
@@ -511,7 +479,7 @@ export async function startLlmProxy({
           cacheWriteUsd: calculated?.cacheWriteUsd || 0,
           outputUsd: Number(headers['x-litellm-response-cost-output']) || calculated?.outputUsd || 0,
         };
-      } else if (response?.statusCode >= 400 && headers['x-inference-uncertain'] !== '1') {
+      } else if (response?.statusCode >= 400) {
         // Only an actual provider error is uncharged, not a local transport failure.
         costSource = 'no_charge';
         costBreakdown = { totalUsd: 0 };
@@ -544,11 +512,6 @@ export async function startLlmProxy({
       interrupt,
       observe(upstream, client) {
         response = upstream;
-        if (response.headers['x-model-status'] === 'provider_offline' && response.statusCode === 503) unavailable(requestedModel);
-        if (response.headers['x-model-status'] === 'guarded') {
-          // Closing a fully metered stream ourselves is not a provider outage.
-          response.once('aborted', () => { if (pendingBills.has(done.promise)) unavailable(requestedModel); });
-        }
         tap = createResponseTelemetryTap({
           pathname: usagePath,
           contentType: String(response.headers['content-type'] || ''),
@@ -767,7 +730,7 @@ export async function startLlmProxy({
       return;
     }
 
-    const requestedModel = qualified.get(geminiInfo.model) ?? geminiInfo.model;
+    const requestedModel = geminiInfo.model;
     if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
       recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });
@@ -781,7 +744,6 @@ export async function startLlmProxy({
       return;
     }
 
-    if (refuseReplay(requestedModel, res)) return;
     // For countTokens, return a lightweight token estimate locally
     if (geminiInfo.action === 'countTokens') {
       metrics.allowedRequests += 1;
@@ -948,7 +910,7 @@ export async function startLlmProxy({
       return;
     }
 
-    if (qualified.has(requestedModel) || (!allowAllModels && !allowedSet.has(requestedModel))) {
+    if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
       recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });
       sendJson(res, 403, {
@@ -961,7 +923,6 @@ export async function startLlmProxy({
       return;
     }
 
-    if (refuseReplay(requestedModel, res)) return;
     let requestedEffort = extractRequestEffort(parsedBody);
     const isStreamRequest = geminiInfo
       ? geminiInfo.action === 'streamGenerateContent'
@@ -1047,9 +1008,6 @@ export async function startLlmProxy({
         { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
         (upstreamRes) => {
           meter?.observe(upstreamRes, res);
-          if (!meter && upstreamRes.statusCode === 503 && upstreamRes.headers['x-model-status'] === 'provider_offline') {
-            unavailable(requestedModel);
-          }
           upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
 

@@ -1214,6 +1214,7 @@ export class ArenaDatabase {
 
   createEvalExperiment(input: {
     name: string;
+    targetRunnerId?: string;
     gameVariant: GameVariant;
     totalRounds: number;
     seedCount: number;
@@ -1285,6 +1286,8 @@ export class ArenaDatabase {
 
     const record: EvalExperimentRecord = {
       id,
+      executionTarget: input.targetRunnerId ? "local" : "cloud",
+      targetRunnerId: input.targetRunnerId,
       envId: env.id,
       gameVariant: input.gameVariant,
       name: input.name.trim() || `Auto Eval ${env.id.slice(0, 8)}`,
@@ -1324,6 +1327,8 @@ export class ArenaDatabase {
         record.name,
         record.status,
         JSON.stringify({
+          executionTarget: record.executionTarget,
+          targetRunnerId: record.targetRunnerId,
           totalRounds: record.totalRounds,
           seedCount: record.seedCount,
           swapSeats: record.swapSeats,
@@ -1378,7 +1383,7 @@ export class ArenaDatabase {
     return { id, status: exp.status, errorMessage: exp.errorMessage };
   }
 
-  /** Requeue experiments whose runner stopped heartbeating; interrupted tasks rerun once in their kept workspaces. */
+  /** Only Cloud may auto-resume; a lost Local claim always needs a new operator decision. */
   recoverInterruptedEvalExperiments(staleMs: number): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
@@ -1388,7 +1393,8 @@ export class ArenaDatabase {
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
-      const park = exp.status === "pausing" ? "paused" : exp.unavailableModels?.length ? "awaiting_provider" : null;
+      const park = exp.status === "pausing" || exp.executionTarget === "local"
+        ? "paused" : exp.unavailableModels?.length ? "awaiting_provider" : null;
       const resume = park !== null || resumes < MAX_EVAL_AUTO_RESUMES;
       for (const rd of exp.rounds) {
         if (rd.status === "coding") rd.status = park ?? (resume ? "pending" : "failed");
@@ -1441,8 +1447,8 @@ export class ArenaDatabase {
     return recovered;
   }
 
-  claimNextQueuedEvalExperiment(runnerId: string, key?: string): EvalExperimentRecord | null {
-    const claimKey = key ? JSON.stringify([runnerId, key]) : null;
+  claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string): EvalExperimentRecord | null {
+    const claimKey = key ? JSON.stringify(approvedId ? ["local", runnerId, approvedId, key] : [runnerId, key]) : null;
     if (claimKey) {
       const prior = this.db.prepare("SELECT id, status FROM eval_experiments WHERE claim_key = ?").get(claimKey);
       if (prior) return prior.status === "running" ? this.getEvalExperiment(String(prior.id)) : null;
@@ -1453,9 +1459,18 @@ export class ArenaDatabase {
       UPDATE eval_experiments SET status = 'running', claim_key = ?, updated_at = ?,
         state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?, '$.cpuStatus', 'applied',
           '$.claimGeneration', coalesce(json_extract(state_json, '$.claimGeneration'), -1) + 1)
-      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1)
+      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' AND (
+        (? IS NULL AND coalesce(json_extract(state_json, '$.executionTarget'), 'cloud') = 'cloud') OR
+        (id = ? AND json_extract(state_json, '$.executionTarget') = 'local'
+          AND json_extract(state_json, '$.targetRunnerId') = ?
+          AND NOT EXISTS (
+            SELECT 1 FROM eval_experiments active WHERE active.status IN ('running', 'pausing')
+            AND json_extract(active.state_json, '$.executionTarget') = 'local'
+            AND json_extract(active.state_json, '$.runnerId') = ?
+          ))
+      ) ORDER BY created_at, rowid LIMIT 1)
       RETURNING state_json
-    `).get(claimKey, now, runnerId, now);
+    `).get(claimKey, now, runnerId, now, approvedId ?? null, approvedId ?? null, runnerId, runnerId);
     return row ? JSON.parse(String(row.state_json)) : null;
   }
 
