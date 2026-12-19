@@ -5,6 +5,7 @@ export const REPLAY_PAGE_SIZE = 120;
 
 export type MatchOutcomeFilter = "all" | "win" | "draw";
 export type ParticipantRoleFilter = "any" | "winner" | "non-winner";
+export type MultiMatchMode = "all" | "any";
 export type MatchSortKey = "newest" | "longest" | "shortest" | "most-stalls" | "most-bounces";
 
 export type MatchTraitKey =
@@ -21,9 +22,27 @@ export type MatchTraitKey =
   | "ram"
   | "resupply";
 
+const VALID_TRAITS = new Set<MatchTraitKey>([
+  "blitz",
+  "late-zone",
+  "stalled",
+  "fault-dq",
+  "ffa",
+  "ricochet",
+  "self-kill",
+  "zone-kill",
+  "high-bounce",
+  "rear-hit",
+  "ram",
+  "resupply"
+]);
+
+const VALID_SORTS = new Set<MatchSortKey>(["newest", "longest", "shortest", "most-stalls", "most-bounces"]);
+
 export interface MatchFilterState {
-  model: string;
-  strategy: string;
+  models: string[];
+  strategies: string[];
+  matchMode: MultiMatchMode;
   role: ParticipantRoleFilter;
   outcome: MatchOutcomeFilter;
   seed: string;
@@ -32,8 +51,9 @@ export interface MatchFilterState {
 }
 
 export const EMPTY_MATCH_FILTER: MatchFilterState = {
-  model: "",
-  strategy: "",
+  models: [],
+  strategies: [],
+  matchMode: "all",
   role: "any",
   outcome: "all",
   seed: "",
@@ -136,7 +156,8 @@ export interface FilterFacets {
   outcomeCounts: { all: number; win: number; draw: number };
 }
 
-export function extractFilterFacets(matches: MatchSummary[], selectedModel: string): FilterFacets {
+export function extractFilterFacets(matches: MatchSummary[], selectedModels: string[]): FilterFacets {
+  const modelSet = new Set(selectedModels);
   const modelMap = new Map<string, number>();
   const stratMap = new Map<string, { model: string; count: number }>();
   const outcomeCounts = { all: matches.length, win: 0, draw: 0 };
@@ -167,7 +188,7 @@ export function extractFilterFacets(matches: MatchSummary[], selectedModel: stri
         seenModels.add(model);
         modelMap.set(model, (modelMap.get(model) ?? 0) + 1);
       }
-      if (!selectedModel || model === selectedModel) {
+      if (modelSet.size === 0 || modelSet.has(model)) {
         if (!seenStrats.has(p.name)) {
           seenStrats.add(p.name);
           const prev = stratMap.get(p.name);
@@ -193,15 +214,17 @@ export function extractFilterFacets(matches: MatchSummary[], selectedModel: stri
   };
 }
 
+export function countActiveMatchFilters(f: MatchFilterState): number {
+  let n = f.models.length + f.strategies.length + f.traits.length;
+  if (f.outcome !== "all") n += 1;
+  if (f.seed.trim()) n += 1;
+  if (f.role !== "any" && (f.models.length > 0 || f.strategies.length > 0)) n += 1;
+  if (f.sort !== "newest") n += 1;
+  return n;
+}
+
 export function hasActiveMatchFilters(f: MatchFilterState): boolean {
-  return Boolean(
-    f.model ||
-      f.strategy ||
-      f.outcome !== "all" ||
-      f.seed.trim() ||
-      f.traits.length > 0 ||
-      f.sort !== "newest"
-  );
+  return countActiveMatchFilters(f) > 0;
 }
 
 export function applyMatchFilters(matches: MatchSummary[], f: MatchFilterState): MatchSummary[] {
@@ -210,11 +233,31 @@ export function applyMatchFilters(matches: MatchSummary[], f: MatchFilterState):
     if (f.outcome !== "all" && m.outcome !== f.outcome) return false;
     if (cleanSeed && !String(m.seed).includes(cleanSeed)) return false;
 
-    if (f.model || f.strategy) {
+    const pModels = m.participants.map((p) => (p.model || "unknown").trim());
+    const pNames = m.participants.map((p) => p.name);
+
+    if (f.models.length > 0) {
+      const ok =
+        f.matchMode === "all"
+          ? f.models.every((wanted) => pModels.includes(wanted))
+          : f.models.some((wanted) => pModels.includes(wanted));
+      if (!ok) return false;
+    }
+
+    if (f.strategies.length > 0) {
+      const ok =
+        f.matchMode === "all"
+          ? f.strategies.every((wanted) => pNames.includes(wanted))
+          : f.strategies.some((wanted) => pNames.includes(wanted));
+      if (!ok) return false;
+    }
+
+    if ((f.models.length > 0 || f.strategies.length > 0) && f.role !== "any") {
       const matchedParticipants = m.participants.filter((p) => {
-        const modelOk = !f.model || (p.model || "unknown").trim() === f.model;
-        const stratOk = !f.strategy || p.name === f.strategy;
-        return modelOk && stratOk;
+        const model = (p.model || "unknown").trim();
+        const modelHit = f.models.length === 0 || f.models.includes(model);
+        const stratHit = f.strategies.length === 0 || f.strategies.includes(p.name);
+        return modelHit && stratHit;
       });
       if (matchedParticipants.length === 0) return false;
       if (f.role === "winner") {
@@ -238,8 +281,11 @@ export function applyMatchFilters(matches: MatchSummary[], f: MatchFilterState):
   const sorted = [...filtered];
   if (f.sort === "longest") sorted.sort((a, b) => b.totalTicks - a.totalTicks);
   else if (f.sort === "shortest") sorted.sort((a, b) => a.totalTicks - b.totalTicks);
-  else if (f.sort === "most-stalls") sorted.sort((a, b) => totalStalledTicks(b) - totalStalledTicks(a) || b.totalTicks - a.totalTicks);
-  else if (f.sort === "most-bounces") sorted.sort((a, b) => (b.highlights?.bounces ?? 0) - (a.highlights?.bounces ?? 0) || b.totalTicks - a.totalTicks);
+  else if (f.sort === "most-stalls") {
+    sorted.sort((a, b) => totalStalledTicks(b) - totalStalledTicks(a) || b.totalTicks - a.totalTicks);
+  } else if (f.sort === "most-bounces") {
+    sorted.sort((a, b) => (b.highlights?.bounces ?? 0) - (a.highlights?.bounces ?? 0) || b.totalTicks - a.totalTicks);
+  }
   return sorted;
 }
 
@@ -290,4 +336,162 @@ export function getMatchTraitBadges(m: MatchSummary): MatchTraitBadge[] {
     badges.push({ label: "Blitz", tone: "green", title: "Decided in under 15 seconds" });
   }
   return badges.slice(0, 4);
+}
+
+const FILTER_PARAM_KEYS = ["models", "strategies", "mm", "role", "outcome", "seed", "traits", "sort"] as const;
+
+export function parseFilterFromSearch(search: string): MatchFilterState {
+  const params = new URLSearchParams(search || "");
+  const splitList = (raw: string | null) =>
+    raw
+      ? Array.from(
+          new Set(
+            raw
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          )
+        )
+      : [];
+
+  const models = splitList(params.get("models"));
+  const strategies = splitList(params.get("strategies"));
+  const matchMode: MultiMatchMode = params.get("mm") === "any" ? "any" : "all";
+  const rawRole = params.get("role");
+  const role: ParticipantRoleFilter =
+    rawRole === "winner" || rawRole === "non-winner" ? rawRole : "any";
+  const rawOutcome = params.get("outcome");
+  const outcome: MatchOutcomeFilter =
+    rawOutcome === "win" || rawOutcome === "draw" ? rawOutcome : "all";
+  const seed = (params.get("seed") || "").trim();
+  const traits = splitList(params.get("traits")).filter((t): t is MatchTraitKey =>
+    VALID_TRAITS.has(t as MatchTraitKey)
+  );
+  const rawSort = params.get("sort");
+  const sort: MatchSortKey = rawSort && VALID_SORTS.has(rawSort as MatchSortKey) ? (rawSort as MatchSortKey) : "newest";
+
+  return {
+    models,
+    strategies,
+    matchMode,
+    role: models.length > 0 || strategies.length > 0 ? role : "any",
+    outcome,
+    seed,
+    traits,
+    sort
+  };
+}
+
+export function serializeFilterToSearch(filter: MatchFilterState, existingSearch = ""): string {
+  const params = new URLSearchParams(existingSearch || "");
+  for (const key of FILTER_PARAM_KEYS) params.delete(key);
+
+  if (filter.models.length > 0) params.set("models", filter.models.join(","));
+  if (filter.strategies.length > 0) params.set("strategies", filter.strategies.join(","));
+  if ((filter.models.length >= 2 || filter.strategies.length >= 2) && filter.matchMode === "any") {
+    params.set("mm", "any");
+  }
+  if ((filter.models.length > 0 || filter.strategies.length > 0) && filter.role !== "any") {
+    params.set("role", filter.role);
+  }
+  if (filter.outcome !== "all") params.set("outcome", filter.outcome);
+  if (filter.seed.trim()) params.set("seed", filter.seed.trim().replace(/^#/, ""));
+  if (filter.traits.length > 0) params.set("traits", filter.traits.join(","));
+  if (filter.sort !== "newest") params.set("sort", filter.sort);
+
+  const qs = params.toString();
+  return qs ? `?${qs}` : "";
+}
+
+export function syncFilterToUrl(filter: MatchFilterState): void {
+  if (typeof window === "undefined" || !window.history?.replaceState) return;
+  const nextSearch = serializeFilterToSearch(filter, window.location.search);
+  const nextUrl = `${window.location.pathname}${nextSearch}${window.location.hash}`;
+  if (`${window.location.pathname}${window.location.search}${window.location.hash}` !== nextUrl) {
+    window.history.replaceState(window.history.state, "", nextUrl);
+  }
+}
+
+export interface H2HSeatSplit {
+  wins: number;
+  draws: number;
+  losses: number;
+}
+
+export interface H2HBreakdown {
+  matches: MatchSummary[];
+  bySeed: Array<{ seed: number; matches: MatchSummary[] }>;
+  rowWins: number;
+  draws: number;
+  colWins: number;
+  rowScorePct: number;
+  rowAsSeat0: H2HSeatSplit;
+  rowAsSeat1: H2HSeatSplit;
+  avgTicks: number;
+  totalStalls: number;
+}
+
+export function computeH2HBreakdown(
+  allMatches: MatchSummary[],
+  rowStrategyId: string,
+  colStrategyId: string
+): H2HBreakdown {
+  const pairMatches = allMatches.filter((m) => {
+    const ids = m.participants.map((p) => p.strategyId);
+    return ids.includes(rowStrategyId) && ids.includes(colStrategyId);
+  });
+
+  let rowWins = 0;
+  let draws = 0;
+  let colWins = 0;
+  let totalTicks = 0;
+  let totalStalls = 0;
+  const rowAsSeat0: H2HSeatSplit = { wins: 0, draws: 0, losses: 0 };
+  const rowAsSeat1: H2HSeatSplit = { wins: 0, draws: 0, losses: 0 };
+  const seedMap = new Map<number, MatchSummary[]>();
+
+  for (const m of pairMatches) {
+    totalTicks += m.totalTicks;
+    totalStalls += totalStalledTicks(m);
+
+    const rowPart = m.participants.find((p) => p.strategyId === rowStrategyId);
+    const bucket = rowPart && rowPart.seat === 0 ? rowAsSeat0 : rowAsSeat1;
+
+    if (m.outcome === "draw" || !m.winnerStrategyId) {
+      draws++;
+      bucket.draws++;
+    } else if (m.winnerStrategyId === rowStrategyId) {
+      rowWins++;
+      bucket.wins++;
+    } else if (m.winnerStrategyId === colStrategyId) {
+      colWins++;
+      bucket.losses++;
+    } else {
+      draws++;
+      bucket.draws++;
+    }
+
+    const list = seedMap.get(m.seed) ?? [];
+    list.push(m);
+    seedMap.set(m.seed, list);
+  }
+
+  const total = pairMatches.length;
+  const rowScorePct = total > 0 ? Math.round(((rowWins + 0.5 * draws) / total) * 1000) / 10 : 0;
+  const bySeed = Array.from(seedMap.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([seed, matches]) => ({ seed, matches }));
+
+  return {
+    matches: pairMatches,
+    bySeed,
+    rowWins,
+    draws,
+    colWins,
+    rowScorePct,
+    rowAsSeat0,
+    rowAsSeat1,
+    avgTicks: total > 0 ? Math.round(totalTicks / total) : 0,
+    totalStalls
+  };
 }

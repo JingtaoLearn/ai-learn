@@ -12,7 +12,16 @@ import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
 import { TournamentTab } from "../web/src/components/TournamentTab";
 import { experimentEvalPath, navigateTo, parseRoute, replaceTo } from "../web/src/router";
-import { applyMatchFilters, EMPTY_MATCH_FILTER, extractFilterFacets, getMatchTraitBadges } from "../web/src/matchFilters";
+import {
+  applyMatchFilters,
+  computeH2HBreakdown,
+  EMPTY_MATCH_FILTER,
+  extractFilterFacets,
+  getMatchTraitBadges,
+  parseFilterFromSearch,
+  serializeFilterToSearch
+} from "../web/src/matchFilters";
+import { H2HModal } from "../web/src/components/H2HModal";
 import { LiveRefreshBadge } from "../web/src/components/LiveRefreshBadge";
 import { MatchFilterBar } from "../web/src/components/MatchFilterBar";
 
@@ -333,11 +342,33 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
     })
   ];
 
-  // Filter by model + role
-  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gemini-4-neon" }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
-  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gemini-4-neon", role: "winner" })).toHaveLength(0);
-  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gpt-6.3-astra", role: "winner" }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
-  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, model: "gpt-6.3-astra", role: "non-winner" }).map((m) => m.id)).toEqual(["m-zone-draw"]);
+  // Multi-select model filter (All/H2H vs Any) + role
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, models: ["gemini-4-neon"] }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, models: ["gpt-6.3-astra", "gemini-4-neon"], matchMode: "all" }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, models: ["gemini-4-neon", "builtin"], matchMode: "any" }).map((m) => m.id)).toEqual(["m-blitz-ricochet", "m-zone-draw"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, models: ["gemini-4-neon"], role: "winner" })).toHaveLength(0);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, models: ["gpt-6.3-astra"], role: "winner" }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
+  expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, models: ["gpt-6.3-astra"], role: "non-winner" }).map((m) => m.id)).toEqual(["m-zone-draw"]);
+
+  // URL query round-trip preserves unrelated params and multi-select state
+  const fSample = {
+    ...EMPTY_MATCH_FILTER,
+    models: ["gpt-6.3-astra", "gemini-4-neon"],
+    matchMode: "any" as const,
+    traits: ["stalled" as const, "ricochet" as const],
+    sort: "most-stalls" as const
+  };
+  const qs = serializeFilterToSearch(fSample, "?variant=tactical-fog");
+  expect(qs).toContain("variant=tactical-fog");
+  expect(qs).toContain("mm=any");
+  expect(parseFilterFromSearch(qs)).toEqual(fSample);
+
+  // H2H breakdown computes W-D-L, seat splits, and seed groups
+  const h2h = computeH2HBreakdown(list, "s-a", "s-n");
+  expect(h2h.rowWins).toBe(1);
+  expect(h2h.colWins).toBe(0);
+  expect(h2h.rowAsSeat0.wins).toBe(1);
+  expect(h2h.bySeed.map((g) => g.seed)).toEqual([101]);
 
   // Filter by characteristics (stalled + ricochet + blitz vs self-kill + fault-dq + seed)
   expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, traits: ["stalled", "ricochet", "blitz"] }).map((m) => m.id)).toEqual(["m-blitz-ricochet"]);
@@ -349,8 +380,8 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
   expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, sort: "most-stalls" }).map((m) => m.id)).toEqual(["m-blitz-ricochet", "m-zone-draw"]);
   expect(applyMatchFilters(list, { ...EMPTY_MATCH_FILTER, sort: "most-bounces" }).map((m) => m.id)).toEqual(["m-blitz-ricochet", "m-zone-draw"]);
 
-  // Facets & rendered filter bar stay clean English
-  const facets = extractFilterFacets(list, "");
+  // Facets & rendered filter bar + H2H modal stay clean English
+  const facets = extractFilterFacets(list, []);
   expect(facets.models.map((m) => m.value)).toContain("gemini-4-neon");
   expect(getMatchTraitBadges(list[0]).map((b) => b.label)).toContain("Ricochet ×1");
   const html = renderToStaticMarkup(
@@ -358,14 +389,31 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
       variant: "classic",
       matches: list,
       filteredCount: list.length,
-      filter: EMPTY_MATCH_FILTER,
+      filter: fSample,
       onChange: () => {}
     })
   );
-  expect(html).toContain("gpt-6.3-astra (2)");
+  expect(html).toContain("Models: 2 selected");
+  expect(html).toContain("All (H2H)");
   expect(html).toContain("Ricochet Kill");
   expect(html).toContain("Thinking Stall");
   expect(html).not.toMatch(/\p{Script=Han}/u);
+
+  const h2hHtml = renderToStaticMarkup(
+    createElement(H2HModal, {
+      variant: "classic",
+      row: { strategyId: "s-a", name: "Astra-R3", version: "1", model: "gpt-6.3-astra", promptVersion: "v1", isBuiltin: false, parentStrategyId: null, iterationRound: 3, wins: 1, draws: 0, losses: 0, winRate: 100, rating: 1250, ratingDelta: 50, faults: 0 },
+      col: { strategyId: "s-n", name: "Neon-R3", version: "1", model: "gemini-4-neon", promptVersion: "v1", isBuiltin: false, parentStrategyId: null, iterationRound: 3, wins: 0, draws: 0, losses: 1, winRate: 0, rating: 950, ratingDelta: -50, faults: 0 },
+      matches: list,
+      gamePath: (_v, sub) => `/env/public/games/classic/${sub || ""}`,
+      onWatchMatch: () => {},
+      onClose: () => {}
+    })
+  );
+  expect(h2hHtml).toContain("Head-to-Head Breakdown");
+  expect(h2hHtml).toContain("Map Seed #101");
+  expect(h2hHtml).toContain("+300");
+  expect(h2hHtml).not.toMatch(/\p{Script=Han}/u);
 
   // LiveRefreshBadge renders animated green state when active and static gray state when idle
   const liveHtml = renderToStaticMarkup(
