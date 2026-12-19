@@ -4,7 +4,9 @@ import { getGameVariantMeta } from "../../../src/shared/variants";
 import { api } from "../api";
 import { gamePath, navigateTo } from "../router";
 import { stripVersionSuffix } from "../format";
+import { applyMatchFilters, EMPTY_MATCH_FILTER, hasActiveMatchFilters, type MatchFilterState } from "../matchFilters";
 import { ArenaCanvas } from "./ArenaCanvas";
+import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 import { TacticalCanvas } from "./TacticalCanvas";
 
 interface Props {
@@ -42,6 +44,11 @@ export const ArenaTab: React.FC<Props> = ({
   const [running, setRunning] = useState(false);
   const [copiedLink, setCopiedLink] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [matchFilter, setMatchFilter] = useState<MatchFilterState>(EMPTY_MATCH_FILTER);
+  const [visibleLimit, setVisibleLimit] = useState(20);
+
+  const filteredMatches = applyMatchFilters(matches, matchFilter);
+  const shownMatches = filteredMatches.slice(0, visibleLimit);
 
   const effectiveSeats = meta.supportsFfa ? seatCount : 2;
   const validIds = new Set(strategies.map((s) => s.id));
@@ -205,72 +212,143 @@ export const ArenaTab: React.FC<Props> = ({
       <div className="card">
         <div className="card-title">
           <span>Recent Matches</span>
-          <span className="badge badge-neutral">{matches.length}</span>
+          <span className="badge badge-neutral">
+            {hasActiveMatchFilters(matchFilter) ? `${filteredMatches.length} / ${matches.length}` : matches.length}
+          </span>
         </div>
         {matches.length === 0 ? (
           <p style={{ color: "var(--ink-muted)", fontSize: 13 }}>
             No {meta.label} matches recorded yet. Launch a match on the left to watch.
           </p>
         ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Matchup</th>
-                  <th>Result</th>
-                  <th>Replay</th>
-                </tr>
-              </thead>
-              <tbody>
-                {matches.slice(0, 18).map((m) => {
-                  const cleanWinner = stripVersionSuffix(m.winnerName);
-                  return (
-                    <tr key={m.id}>
-                      <td>
-                        <div className="matchup-stack">
-                          <div
-                            className="matchup-line"
-                            title={m.participants.map((p) => p.name).join(" vs ")}
-                          >
-                            {m.participants.map((p, idx) => (
-                              <React.Fragment key={p.seat}>
-                                {idx > 0 && <span className="matchup-vs">vs</span>}
-                                <span>{p.name}</span>
-                              </React.Fragment>
-                            ))}
-                          </div>
-                          <div className="mono" style={{ fontSize: 11.5, color: "var(--ink-subtle)" }}>
-                            seed #{m.seed} · {m.totalTicks} ticks · {m.durationMs}ms
-                          </div>
-                        </div>
-                      </td>
-                      <td>
-                        {m.outcome === "win" ? (
-                          <span className="badge badge-green badge-trunc" title={m.winnerName || cleanWinner}>
-                            {cleanWinner}
-                          </span>
-                        ) : (
-                          <span className="badge badge-amber">Draw</span>
-                        )}
-                      </td>
-                      <td>
-                        <a
-                          className="btn btn-sm"
-                          href={gamePath(m.gameVariant, `matches/${m.id}`)}
-                          onClick={(e) => {
-                            e.preventDefault();
-                            navigateTo(gamePath(m.gameVariant, `matches/${m.id}`));
-                          }}
-                        >
-                          Watch
-                        </a>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+          <>
+            <MatchFilterBar
+              variant={variant}
+              matches={matches}
+              filteredCount={filteredMatches.length}
+              filter={matchFilter}
+              onChange={(next) => {
+                setMatchFilter(next);
+                setVisibleLimit(20);
+              }}
+              compact
+            />
+            {filteredMatches.length === 0 ? (
+              <div className="match-filter-empty">
+                <p>No matches match the current filters.</p>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setMatchFilter({ ...EMPTY_MATCH_FILTER })}
+                >
+                  Clear filters
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Matchup</th>
+                        <th>Result</th>
+                        <th>Replay</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {shownMatches.map((m) => {
+                        const cleanWinner = stripVersionSuffix(m.winnerName);
+                        const isActiveRow = m.id === activeMatchId;
+                        return (
+                          <tr key={m.id} className={isActiveRow ? "match-row-active" : undefined}>
+                            <td>
+                              <div className="matchup-stack">
+                                <div
+                                  className="matchup-line"
+                                  title={m.participants.map((p) => `${p.name} [${p.model}]`).join(" vs ")}
+                                >
+                                  {m.participants.map((p, idx) => (
+                                    <React.Fragment key={p.seat}>
+                                      {idx > 0 && <span className="matchup-vs">vs</span>}
+                                      <span>{p.name}</span>
+                                    </React.Fragment>
+                                  ))}
+                                </div>
+                                <div className="match-meta-line mono">
+                                  <button
+                                    type="button"
+                                    className="match-meta-link"
+                                    title="Filter matches on this map seed"
+                                    onClick={() => setMatchFilter((prev) => ({ ...prev, seed: String(m.seed) }))}
+                                  >
+                                    #{m.seed}
+                                  </button>
+                                  <span>· {m.totalTicks}t</span>
+                                  {Array.from(new Set(m.participants.map((p) => (p.model || "unknown").trim()))).map(
+                                    (model) => (
+                                      <button
+                                        key={model}
+                                        type="button"
+                                        className={`match-model-tag ${matchFilter.model === model ? "active" : ""}`}
+                                        title={`Filter matches containing model ${model}`}
+                                        onClick={() =>
+                                          setMatchFilter((prev) => ({
+                                            ...prev,
+                                            model: prev.model === model ? "" : model,
+                                            strategy: ""
+                                          }))
+                                        }
+                                      >
+                                        {model}
+                                      </button>
+                                    )
+                                  )}
+                                </div>
+                                <MatchTraitBadges match={m} />
+                              </div>
+                            </td>
+                            <td>
+                              {m.outcome === "win" ? (
+                                <span className="badge badge-green badge-trunc" title={m.winnerName || cleanWinner}>
+                                  {cleanWinner}
+                                </span>
+                              ) : (
+                                <span className="badge badge-amber">Draw</span>
+                              )}
+                            </td>
+                            <td>
+                              <a
+                                className="btn btn-sm"
+                                href={gamePath(m.gameVariant, `matches/${m.id}`)}
+                                onClick={(e) => {
+                                  if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+                                  e.preventDefault();
+                                  navigateTo(gamePath(m.gameVariant, `matches/${m.id}`));
+                                }}
+                              >
+                                Watch
+                              </a>
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+                {filteredMatches.length > visibleLimit && (
+                  <div style={{ marginTop: 10, textAlign: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setVisibleLimit((n) => n + 25)}
+                    >
+                      Show more ({filteredMatches.length - visibleLimit} remaining)
+                    </button>
+                  </div>
+                )}
+              </>
+            )}
+          </>
         )}
       </div>
     </div>
