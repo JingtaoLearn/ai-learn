@@ -52,8 +52,19 @@ its own token, paths and model allowlist. Verify the visible catalog with
 - Inference is limited to Messages, Messages token counting, Chat Completions
   and Responses. The primary receives its native protocol. The optional
   endpoint must support authenticated `GET /v1/models` and `POST /v1/messages`
-  (JSON and SSE), and token counting for clients that use it. It owns its
-  own authorization, request attribution and quotas.
+  (JSON and SSE), and token counting for clients that use it. Only configure
+  an authorized endpoint that accepts one interaction per sandbox launch.
+- For optional inference and token counting, the gateway uses the UUIDv4
+  `run_id` in the authenticated host proxy's `x-litellm-spend-logs-metadata`
+  as `X-InteractionId`. The ID stays constant across requests in that launch.
+  A new launch has a new ID, even when resuming a saved workspace. Missing or
+  invalid run metadata returns `400 invalid_run_metadata`. Caller-provided
+  interaction headers are ignored. No tags or full metadata are sent to the
+  optional endpoint. Primary requests and catalog probes are unchanged.
+- A `429` from the optional endpoint stays a `429`. The gateway forwards
+  a valid `Retry-After` (seconds or IMF-fixdate) and blocks further optional
+  inference locally until that deadline, across runs in the same gateway
+  process. There is no automatic replay. Provider quotas still apply.
 - The optional bridge supports stateless text and function-tool exchanges,
   not remote tools, multimodal input or server-side conversation history.
   Use full history. Requests have a 32 MiB limit and a ten-minute deadline.

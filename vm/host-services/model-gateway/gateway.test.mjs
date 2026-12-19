@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import http from 'node:http';
 import https from 'node:https';
@@ -48,6 +48,10 @@ async function fixture(t, handle, extraModel = 'secondary') {
       return res.end(JSON.stringify({ error: credential }));
     }
     if (path === '/v1/models') {
+      if (secondary && state.catalogGate) {
+        state.catalogGate.started.resolve();
+        await state.catalogGate.release.promise;
+      }
       const ids = secondary ? [extraModel, 'private'] : ['ordinary', 'secondary'];
       return res.end(JSON.stringify({ data: ids.map(id => ({ id, owner: credential })) }));
     }
@@ -59,7 +63,7 @@ async function fixture(t, handle, extraModel = 'secondary') {
         }, params: { url: 'private' },
       })) }));
     }
-    if (handle) handle({ res, body, path, secondary });
+    if (handle) handle({ res, body, path, secondary, headers: req.headers });
     else res.end(JSON.stringify({ model: body.model }));
   }));
   // Exercise the production request construction, but send only to the local test double.
@@ -71,12 +75,115 @@ async function fixture(t, handle, extraModel = 'secondary') {
     return http.request(`${upstream}/${secondary ? 'secondary' : 'primary'}${target.pathname}`, opts, callback);
   });
   const url = await listen(t, createGateway(env));
-  const headers = { authorization: `Bearer ${env.MODEL_GATEWAY_KEY}`, 'content-type': 'application/json' };
+  const headers = {
+    authorization: `Bearer ${env.MODEL_GATEWAY_KEY}`, 'content-type': 'application/json',
+    'x-litellm-spend-logs-metadata': JSON.stringify({ sandbox: 'ai-sandbox', run_id: randomUUID() }),
+  };
   const request = (path, body, extraHeaders) => fetch(url + path, {
     headers: { ...headers, ...extraHeaders }, method: body ? 'POST' : 'GET', body: body ? JSON.stringify(body) : undefined,
   });
   return { url, env, state, request, calls };
 }
+
+test('only the optional provider receives the host run ID, stable across inference formats and isolated per run', async t => {
+  const requests = [];
+  const { url, env } = await fixture(t, ({ headers, secondary, path, res }) => {
+    requests.push({
+      secondary, path, id: headers['x-interactionid'],
+      metadata: !!headers['x-litellm-spend-logs-metadata'], tags: !!headers['x-litellm-tags'],
+    });
+    res.end(JSON.stringify({ id: 'fixture', type: 'message', content: [], stop_reason: 'end_turn' }));
+  });
+  const ids = [];
+  for (let i = 0; i < 2; i++) {
+    const proxy = await startLlmProxy({
+      litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary', 'ordinary'],
+    });
+    t.after(() => proxy.close());
+    ids.push(proxy.getMetrics().runId);
+    for (const [path, model] of [
+      ['/v1/messages', 'secondary'], ['/v1/messages/count_tokens', 'secondary'],
+      ['/v1/chat/completions', 'secondary'], ['/v1/responses', 'secondary'], ['/v1/messages', 'ordinary'],
+    ]) {
+      const result = await fetch(proxy.listenUrl + path, {
+        method: 'POST', headers: {
+          authorization: `Bearer ${proxy.sessionToken}`, 'x-interactionid': randomUUID(),
+          'x-litellm-spend-logs-metadata': JSON.stringify({ sandbox: 'ai-sandbox', run_id: randomUUID() }),
+        },
+        body: JSON.stringify({ model, max_tokens: 4, input: 'ok', messages: [{ role: 'user', content: 'ok' }] }),
+      });
+      assert.equal(result.status, 200);
+      await result.text();
+    }
+  }
+  assert.notEqual(ids[0], ids[1]);
+  const extra = requests.filter(r => r.secondary);
+  assert.deepEqual(extra.map(r => r.id), ids.flatMap(id => Array(4).fill(id)));
+  assert.ok(extra.every(r => !r.metadata && !r.tags));
+  const primary = requests.filter(r => !r.secondary);
+  assert.equal(primary.length, 2);
+  assert.ok(primary.every(r => !r.id && r.metadata && r.tags));
+});
+
+test('missing or invalid host metadata cannot create a new interaction or reach the optional endpoint', async t => {
+  const { url, env, calls } = await fixture(t);
+  for (const value of [undefined, '{', 'null', JSON.stringify({ run_id: randomUUID() }),
+    JSON.stringify({ sandbox: 'ai-sandbox', run_id: 'invalid' })]) {
+    const headers = { authorization: `Bearer ${env.MODEL_GATEWAY_KEY}`, 'x-interactionid': randomUUID() };
+    if (value !== undefined) headers['x-litellm-spend-logs-metadata'] = value;
+    const response = await fetch(`${url}/v1/messages`, {
+      method: 'POST', headers, body: JSON.stringify({ model: 'secondary', max_tokens: 4 }),
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'invalid_run_metadata');
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('a provider 429 preserves Retry-After and blocks early retries without delaying the primary', async t => {
+  const { url, env, calls } = await fixture(t, ({ res, secondary }) => {
+    if (secondary) res.writeHead(429, { 'retry-after': '30' });
+    res.end('{}');
+  });
+  const proxy = await startLlmProxy({
+    litellmBaseUrl: url, litellmApiKey: env.MODEL_GATEWAY_KEY, allowedModels: ['secondary', 'ordinary'],
+  });
+  t.after(() => proxy.close());
+  const send = model => fetch(`${proxy.listenUrl}/v1/messages`, {
+    method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+    body: JSON.stringify({ model, max_tokens: 4 }),
+  });
+  const first = await send('secondary');
+  assert.equal(first.status, 429);
+  assert.equal(first.headers.get('retry-after'), '30');
+  assert.equal((await send('secondary')).status, 429);
+  assert.equal((await send('ordinary')).status, 200);
+  assert.equal(calls.filter(c => c.secondary && c.body).length, 1);
+  assert.equal(proxy.getMetrics().providerOffline, false);
+});
+
+test('a 429 arriving during a second catalog probe prevents dispatch', { timeout: 5000 }, async t => {
+  const started = Promise.withResolvers();
+  const { request, state, calls } = await fixture(t, ({ res }) => {
+    if (state.catalogGate) res.end('{}');
+    else started.resolve(res);
+  });
+  const send = () => request('/v1/messages', { model: 'secondary', max_tokens: 4 }, {
+    'x-litellm-spend-logs-metadata': JSON.stringify({ sandbox: 'ai-sandbox', run_id: randomUUID() }),
+  });
+  const first = send();
+  const upstream = await started.promise;
+  const gate = state.catalogGate = { started: Promise.withResolvers(), release: Promise.withResolvers() };
+  const second = send();
+  await gate.started.promise;
+  const deadline = new Date(Date.now() + 60_000).toUTCString();
+  upstream.writeHead(429, { 'retry-after': deadline });
+  upstream.end('{}');
+  assert.equal((await first).headers.get('retry-after'), deadline);
+  gate.release.resolve();
+  assert.equal((await second).status, 429);
+  assert.equal(calls.filter(c => c.body).length, 1);
+});
 
 test('refuses partial configuration, shared credentials and non-private secondary endpoints', () => {
   const defaults = primaryConfig();
