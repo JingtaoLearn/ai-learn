@@ -159,12 +159,14 @@ describe("published limits and guides", () => {
       expect(text.includes("Use only this environment's API"), label).toBe(headless);
       if (variant === "tactical-fog") expect(text, label).toContain("there is no `alive` field");
       expect(text.includes("public leaderboard"), label).toBe(!headless);
-      expect(text.includes("previous round's champion"), label).toBe(headless && kind === "iterate");
+      expect(text.includes("against the other agents' new strategies plus every strategy submitted in the previous round, including your own parent, in this experiment's next round tournament"), label)
+        .toBe(headless && kind === "iterate");
+      expect(text, label).not.toMatch(/champion|plays rivals, not your parent/);
       expect(text, label).not.toContain("Rival runs:");
       expect(text, label).toMatch(/as `baselineCode`/);
       if (kind === "iterate") {
         expect(text, label).toMatch(/Beating your parent is evidence, not the goal/);
-        expect(text, label).toMatch(/Rival model: .*copies the strongest rival's habits you saw in the replays/);
+        expect(text, label).toMatch(/Rival model: .*copies the strongest rival's habits you saw in the replays.*most entries in the next tournament are rivals, not your parent\./);
         expect(text, label).toMatch(/remove code your changes make obsolete/);
         expect(text.includes("all recorded match replays"), label).toBe(!headless);
         expect(text.includes("previous round's tournament replays"), label).toBe(headless);

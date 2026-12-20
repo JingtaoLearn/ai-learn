@@ -48,6 +48,14 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261219-220003": [
+    "8793304bb1e1da6107ef083dad47ce01d3c2be6bb860284e15cb5bf204d7e1e1",
+    "877d44e40baac3d698406d077f083d1541662accbd44efa63835aa55d0730dca"
+  ],
+  "20261219-220001": [
+    "659f0686166a061aba252a397dff224040a7883322c1b01322b344d664b5adac",
+    "5d094038450e63eac913539dfe2518e4d9689b9ee8f689ec68a3b4c2e3c6da16"
+  ],
   "20261219-150003": [
     "64aea70e530dc0f8d2bf3983455a6660164dad3da549845d3aa00e18a14a3087",
     "fb2498b606e58ccee2023f305c58a37fda6fa95b0950295a7ca1a1910ce75661"
@@ -174,7 +182,7 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
 // A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
 const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
   "20261219-220000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
-  "20261219-220001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
+  "20261220-130001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 /** Restarts an experiment survives by requeueing; after that it fails instead of looping. */
@@ -1191,16 +1199,18 @@ export class ArenaDatabase {
       .run(summary.status, JSON.stringify(summary), summary.id);
   }
 
+  /** Without matchIds, which would dominate every list of large tournaments. */
   listTournaments(limit = 25, variant?: GameVariant, envId: string = ENV_ID_PUBLIC): TournamentSummary[] {
     const cleanEnv = normalizeEnvId(envId);
+    const summary = "json_remove(summary_json, '$.matchIds') AS summary_json";
     const rows = variant
       ? (this.db
           .prepare(
-            "SELECT summary_json FROM tournaments WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?"
+            `SELECT ${summary} FROM tournaments WHERE env_id = ? AND game_variant = ? ORDER BY created_at DESC LIMIT ?`
           )
           .all(cleanEnv, variant, limit) as Array<{ summary_json: string }>)
       : (this.db
-          .prepare("SELECT summary_json FROM tournaments WHERE env_id = ? ORDER BY created_at DESC LIMIT ?")
+          .prepare(`SELECT ${summary} FROM tournaments WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`)
           .all(cleanEnv, limit) as Array<{ summary_json: string }>);
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }

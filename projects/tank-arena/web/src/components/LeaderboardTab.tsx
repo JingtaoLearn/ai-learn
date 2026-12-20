@@ -2,6 +2,7 @@ import React from "react";
 import type { GameVariant, HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
 import { gamePath, navigateTo } from "../router";
 import { shortStrategyName } from "../format";
+import { COMPACT_MATRIX_ENTRIES } from "./StandingBadges";
 
 interface Props {
   variant: GameVariant;
@@ -170,8 +171,8 @@ export const LeaderboardTab: React.FC<Props> = ({
           <div className="card-title">
             <span>Global Head-to-Head Matrix</span>
           </div>
-          <div className="table-wrap">
-            <table className="matrix-table">
+          <div className="table-wrap matrix-wrap">
+            <table className={`matrix-table${standings.length > COMPACT_MATRIX_ENTRIES ? " matrix-compact" : ""}`}>
               <thead>
                 <tr>
                   <th className="matrix-row-head">Strategy</th>

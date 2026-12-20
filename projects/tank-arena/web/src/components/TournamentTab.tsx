@@ -6,7 +6,7 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { MAX_TOURNAMENT_STRATEGIES } from "../../../src/shared/evaluation";
+import { MAX_PUBLIC_TOURNAMENT_STRATEGIES, tournamentGames } from "../../../src/shared/evaluation";
 import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
@@ -23,6 +23,7 @@ import { H2HModal } from "./H2HModal";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 import { ReplayModal } from "./ReplayModal";
+import { COMPACT_MATRIX_ENTRIES, isCarried, ParentDelta, RoundBadge } from "./StandingBadges";
 
 interface Props {
   isCurrent: () => boolean;
@@ -30,9 +31,17 @@ interface Props {
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
   computeStatus: ComputeStatusResponse | null;
+  /** From the spec: public and unauthorized requests stay at the public cap until it loads. */
+  maxStrategies?: number;
   initialTournamentId?: string;
   onTournamentCreated: () => void;
 }
+
+// A 48-entry cup has thousands of games: poll its summary only and reload replays when it ends.
+const LIVE_REPLAY_LIMIT = 500;
+const REPLAY_ROWS = 200;
+// The pre-checked cup keeps its pre-48 size; larger fields take an explicit choice.
+const DEFAULT_PICKS = 10;
 
 export const TournamentTab: React.FC<Props> = ({
   isCurrent,
@@ -40,6 +49,7 @@ export const TournamentTab: React.FC<Props> = ({
   strategies,
   tournaments,
   computeStatus,
+  maxStrategies = MAX_PUBLIC_TOURNAMENT_STRATEGIES,
   initialTournamentId,
   onTournamentCreated
 }) => {
@@ -70,6 +80,7 @@ export const TournamentTab: React.FC<Props> = ({
     matches: MatchSummary[];
     fromH2H?: boolean;
   } | null>(null);
+  const [replayRows, setReplayRows] = useState(REPLAY_ROWS);
 
   const updateMatchFilter = (next: MatchFilterState) => {
     setMatchFilter(next);
@@ -79,18 +90,19 @@ export const TournamentTab: React.FC<Props> = ({
   useEffect(() => {
     setH2hPair(null);
     setModalReplay(null);
+    setReplayRows(REPLAY_ROWS);
   }, [initialTournamentId, variant]);
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
   const showBuiltins = showBaselines ?? customStrategies.length < 2;
-  const limit = mode === "ffa" ? 4 : MAX_TOURNAMENT_STRATEGIES;
+  const limit = mode === "ffa" ? 4 : maxStrategies;
   const baseline = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
   const defaults = customStrategies.length === 0
     ? builtinStrategies.slice(0, 4)
     : customStrategies.length === 1 && baseline
       ? [customStrategies[0], baseline]
-      : customStrategies.slice(0, limit);
+      : customStrategies.slice(0, Math.min(limit, DEFAULT_PICKS));
   // null follows the current roster; an explicit Clear must stay empty on refresh.
   const validIds = new Set(strategies.map((s) => s.id));
   const selectedIds = [...new Set(selection ?? defaults.map((s) => s.id))].filter((id) => validIds.has(id));
@@ -138,22 +150,25 @@ export const TournamentTab: React.FC<Props> = ({
     if (activeTour.status !== "queued" && activeTour.status !== "running") return;
 
     const id = activeTour.id;
+    const live = activeTour.totalMatches <= LIVE_REPLAY_LIMIT;
     let cancelled = false;
     let pending = false;
     const timer = window.setInterval(() => {
       if (pending || !isCurrent()) return;
       pending = true;
-      api
-        .getTournament(id)
-        .then((res) => {
+      const poll: Promise<{ tournament: TournamentSummary; matches?: MatchSummary[] }> =
+        live ? api.getTournament(id) : api.getTournamentSummary(id);
+      poll
+        .then(async (res) => {
+          if (cancelled || !isCurrent()) return;
+          const done = res.tournament.status === "completed" || res.tournament.status === "failed";
+          const matches = res.matches ?? (done ? (await api.getTournament(id)).matches : null);
           if (cancelled || !isCurrent()) return;
           setPollError(false);
           setLastSyncedAt(Date.now());
           setActiveTour(res.tournament);
-          setActiveMatches(res.matches);
-          if (res.tournament.status === "completed" || res.tournament.status === "failed") {
-            onTournamentCreated();
-          }
+          if (matches) setActiveMatches(matches);
+          if (done) onTournamentCreated();
         })
         .catch(() => {
           if (!cancelled && isCurrent()) setPollError(true);
@@ -171,10 +186,7 @@ export const TournamentTab: React.FC<Props> = ({
     setSelectedIds(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
   };
 
-  const estimatedGames =
-    mode === "1v1"
-      ? ((selectedIds.length * (selectedIds.length - 1)) / 2) * seedCount * (swapSeats ? 2 : 1)
-      : seedCount * (swapSeats ? selectedIds.length : 1);
+  const estimatedGames = tournamentGames(selectedIds.length, seedCount, swapSeats, mode);
 
   const remoteByCount = validSelection && computeStatus?.remoteOnline && estimatedGames > computeStatus.heavyThreshold;
 
@@ -532,11 +544,7 @@ export const TournamentTab: React.FC<Props> = ({
                       </td>
                       <td className="name-wrap" style={{ minWidth: 165 }}>
                         <strong title={r.name}>{r.name}</strong>{" "}
-                        {!r.isBuiltin && (
-                          <span className={`badge ${r.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
-                            R{r.iterationRound}
-                          </span>
-                        )}
+                        {!r.isBuiltin && <RoundBadge round={r.iterationRound} carried={isCarried(activeTour, r)} />}
                         <div className="mono" style={{ fontSize: 11, color: "var(--ink-subtle)" }}>
                           {r.version}
                         </div>
@@ -566,9 +574,7 @@ export const TournamentTab: React.FC<Props> = ({
                         <strong>{r.rating}</strong>
                         {r.ratingDelta !== null && (
                           <div style={{ marginTop: 2 }}>
-                            <span className={`badge ${r.ratingDelta >= 0 ? "badge-green" : "badge-red"}`}>
-                              {r.ratingDelta >= 0 ? `+${r.ratingDelta}` : r.ratingDelta}
-                            </span>
+                            <ParentDelta delta={r.ratingDelta} />
                           </div>
                         )}
                       </td>
@@ -605,23 +611,25 @@ export const TournamentTab: React.FC<Props> = ({
                     Click any cell for pair ratings &amp; replays
                   </span>
                 </div>
-                <div className="table-wrap">
-                  <table className="matrix-table">
+                <div className="table-wrap matrix-wrap">
+                  <table className={`matrix-table${activeTour.standings.length > COMPACT_MATRIX_ENTRIES ? " matrix-compact" : ""}`}>
                     <thead>
                       <tr>
                         <th className="matrix-row-head">Strategy</th>
-                        {activeTour.standings.map((c) => (
-                          <th key={c.strategyId} className="matrix-col-head" title={c.name}>
-                            {shortStrategyName(c.name, 16)}
+                        {activeTour.standings.map((c, i) => (
+                          <th key={c.strategyId} className="matrix-col-head" title={`#${i + 1} ${c.name}`}>
+                            #{i + 1}
+                            {activeTour.standings.length <= COMPACT_MATRIX_ENTRIES && <div>{shortStrategyName(c.name, 16)}</div>}
                           </th>
                         ))}
                       </tr>
                     </thead>
                     <tbody>
-                      {activeTour.standings.map((row) => (
+                      {activeTour.standings.map((row, i) => (
                         <tr key={row.strategyId}>
                           <td className="matrix-row-head" title={row.name}>
-                            <strong>{row.name}</strong>
+                            <span className="mono">#{i + 1}</span> <strong>{row.name}</strong>
+                            {isCarried(activeTour, row) && <> <RoundBadge round={row.iterationRound} carried /></>}
                           </td>
                           {activeTour.standings.map((col) => {
                             if (row.strategyId === col.strategyId) {
@@ -673,6 +681,10 @@ export const TournamentTab: React.FC<Props> = ({
                     <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)" }}>
                       Tournament Replays ({hasActiveMatchFilters(matchFilter) ? `${filteredTourMatches.length} / ${activeMatches.length}` : activeMatches.length})
                     </div>
+                    {activeTour.totalMatches > LIVE_REPLAY_LIMIT &&
+                      (activeTour.status === "queued" || activeTour.status === "running") && (
+                      <small>This list refreshes when the tournament finishes.</small>
+                    )}
                   </div>
                   <MatchFilterBar
                     variant={activeTour.gameVariant || variant}
@@ -695,7 +707,7 @@ export const TournamentTab: React.FC<Props> = ({
                     </div>
                   ) : (
                     <div className="event-feed" style={{ maxHeight: 360 }}>
-                      {filteredTourMatches.map((m) => {
+                      {filteredTourMatches.slice(0, replayRows).map((m) => {
                         const cleanWin = stripVersionSuffix(m.winnerName);
                         return (
                           <div
@@ -763,6 +775,12 @@ export const TournamentTab: React.FC<Props> = ({
                           </div>
                         );
                       })}
+                      {filteredTourMatches.length > replayRows && (
+                        <button type="button" className="btn btn-sm" onClick={() => setReplayRows((n) => n + REPLAY_ROWS)}>
+                          Show {Math.min(REPLAY_ROWS, filteredTourMatches.length - replayRows)} more
+                          ({filteredTourMatches.length - replayRows} not shown)
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>

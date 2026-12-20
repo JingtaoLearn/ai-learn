@@ -23,20 +23,20 @@ export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (
 export const DEFAULT_PROMPT_CHANGELOG =
   "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261219-220001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261220-130001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
+  "Auto Eval R2+ tournaments seat the other agents' new strategies plus every previous-round strategy, including your parent.";
 
 export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261219-220002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
   "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261219-220003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261220-130003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
+  "Auto Eval R2+ tournaments seat the other agents' new strategies plus every previous-round strategy, including your parent.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -176,7 +176,7 @@ curl -sS -X POST {{ENV_API_BASE}}/strategies/sparring \\
   const seeds = `Each seed generates a different map and tournaments use seeds you have not tried, so vary \`seeds\` between runs (at most ${MAX_SPARRING_SEEDS} per request) and confirm an improvement on seeds you did not tune on.`;
   const budget = `The server is shared: send one sparring request at a time. A request starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s and returns the games it finished (\`report.truncated\`, \`report.requestedGames\`), so spread a large sample over several requests.`;
   const ownRivals = "write one or two rivals of a deliberately different style yourself (for example one that rushes and one that holds back) and spar against each as `baselineCode`";
-  const rivalModel = "write a sparring partner that copies the strongest rival's habits you saw in the replays (how it moves, faces its armor and picks shots) and spar against it as `baselineCode`: the next tournament plays rivals, not your parent";
+  const rivalModel = "write a sparring partner that copies the strongest rival's habits you saw in the replays (how it moves, faces its armor and picks shots) and spar against it as `baselineCode`: most entries in the next tournament are rivals, not your parent";
   if (kind === "initial") {
     return `2. **Spar**. ${benchmark} ${report}
 ${curl("")}
@@ -219,7 +219,9 @@ function submissionGuide(kind: PromptKind, headless: boolean): string {
 function goalSection(variant: GameVariant, kind: PromptKind, headless: boolean): string {
   const iterate = kind === "iterate";
   const field = headless
-    ? `the other agents' strategies in this experiment's ${iterate ? "next round tournament, which also seats the previous round's champion" : "round tournament"}`
+    ? iterate
+      ? "the other agents' new strategies plus every strategy submitted in the previous round, including your own parent, in this experiment's next round tournament"
+      : "the other agents' strategies in this experiment's round tournament"
     : "the other strategies submitted to this environment";
   const ffa = !headless && getGameVariantMeta(variant).supportsFfa
     ? " In a free-for-all the winner beats every other tank and a draw ties every pair."

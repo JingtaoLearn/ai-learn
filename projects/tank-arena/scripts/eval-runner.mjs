@@ -278,10 +278,10 @@ function buildHeadlessPrompt({
     ``,
     `[Required Steps]`,
     `1. Use this assigned guide and promptVersion even if analysis links to a newer version: curl -fsS '${guideUrl}'`,
-    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays from the official tournament to diagnose rival tactics and your own weaknesses (tip: summarize large replay JSONs with a quick node script instead of printing raw JSON to stdout).`,
+    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays from the official tournament to diagnose rival tactics and your own weaknesses (tip: summarize the large tournament and replay JSONs with a quick node script instead of printing raw JSON to stdout).`,
     `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
     `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") in SEPARATE runs with identical seeds, swapSeats and maxTicks, one request at a time: (a) the built-in benchmark run (omit opponentIds, baselineCode and selfPlay — built-ins are only a floor); (b) the parent comparison run with only baselineCode: fs.readFileSync("prev-strategy.js","utf8"); (c) a rival-model run: write a sparring partner that copies the strongest rival's habits you saw in the tournament replays (movement, armor facing, shot choice) and pass it as baselineCode, because the next tournament plays rivals, not your parent. Check report.byOpponent in each run before claiming an improvement, and verify on fresh seeds you did not tune on. selfPlay: true (a mirror match) is only a symmetry check, never a comparison with your parent. Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
+    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") in SEPARATE runs with identical seeds, swapSeats and maxTicks, one request at a time: (a) the built-in benchmark run (omit opponentIds, baselineCode and selfPlay — built-ins are only a floor); (b) the parent comparison run with only baselineCode: fs.readFileSync("prev-strategy.js","utf8"); (c) a rival-model run: write a sparring partner that copies the strongest rival's habits you saw in the tournament replays (movement, armor facing, shot choice) and pass it as baselineCode, because your parent is only one entry in the next tournament: it also seats every other previous-round strategy and the other agents' new ones. Check report.byOpponent in each run before claiming an improvement, and verify on fresh seeds you did not tune on. selfPlay: true (a mirror match) is only a symmetry check, never a comparison with your parent. Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
     `6. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
     `   - gameVariant: "${variant}"`,
     `   - name: "${task.strategyName}"`,
@@ -328,7 +328,8 @@ async function waitForTournament(apiJson, sleep, envId, tournamentId, halted) {
   while (true) {
     await sleep(3000);
     if (halted()) return {};
-    const { tournament } = await apiJson(`/api/env/${envId}/tournaments/${tournamentId}`);
+    // The match list grows with entries squared; progress needs only the summary.
+    const { tournament } = await apiJson(`/api/env/${envId}/tournaments/${tournamentId}?matches=0`);
     const { experiment } = await apiJson(`/api/env/${envId}/eval`);
     if (isTerminal(experiment.status) || experiment.status === "pausing" || experiment.status === "paused") {
       return { experiment };
@@ -466,7 +467,7 @@ async function executeExperiment(exp, runner) {
     if (roundObj.status === "completed") continue;
     if (rIdx > 0 && !prevTournament) {
       const previousId = exp.rounds[rIdx - 1].tournamentId;
-      const { tournament } = await apiJson(`${envApi}/tournaments/${previousId}`);
+      const { tournament } = await apiJson(`${envApi}/tournaments/${previousId}?matches=0`);
       if (tournament?.id !== previousId || tournament.status !== "completed") {
         throw new Error("Cannot resume without the completed previous tournament.");
       }
@@ -534,7 +535,7 @@ async function executeExperiment(exp, runner) {
         return;
       }
 
-      // A champion seat alone isn't an iteration: require this competitor's last round submission.
+      // A carried seat alone isn't an iteration: require this competitor's last round submission.
       const parent = exp.rounds[rIdx - 1]?.tasks.find((t) =>
         t.competitorKey === task.competitorKey && t.round === round - 1 && t.status === "submitted"
       );
@@ -908,18 +909,18 @@ async function executeExperiment(exp, runner) {
       return;
     }
 
-    // Launch round tournament among all submitted strategies in this round (+ prev round champion anchor on R2+)
-    const roundStrategyIds = roundObj.tasks.filter((t) => t.status === "submitted").map((t) => t.strategyId).filter(Boolean);
-    if (round > 1 && prevTournament?.standings?.[0]?.strategyId) {
-      const anchor = prevTournament.standings[0].strategyId;
-      if (!roundStrategyIds.includes(anchor)) roundStrategyIds.push(anchor);
-    }
+    // R2+ also seats every previous-round strategy, so each child faces its own parent; older rounds stay out.
+    const submitted = (r) => r?.tasks.filter((t) => t.status === "submitted" && t.strategyId).map((t) => t.strategyId) ?? [];
+    const fresh = submitted(roundObj);
+    const roundStrategyIds = [...new Set([...fresh, ...submitted(exp.rounds[rIdx - 1])])];
 
-    if (roundStrategyIds.length < 2) {
+    if (!fresh.length || roundStrategyIds.length < 2) {
       roundObj.status = "failed";
       roundObj.finishedAt = timestamp();
       exp.status = "failed";
-      exp.errorMessage = `Round ${round} produced fewer than 2 valid strategies (${roundStrategyIds.length}).`;
+      exp.errorMessage = fresh.length
+        ? `Round ${round} produced fewer than 2 valid strategies (${roundStrategyIds.length}).`
+        : `Round ${round} produced no valid strategies.`;
       await pushState();
       return;
     }

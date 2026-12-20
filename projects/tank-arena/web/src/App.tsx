@@ -437,6 +437,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
             strategies={strategies}
             tournaments={tournaments}
             computeStatus={computeStatus}
+            maxStrategies={spec?.tournamentLimits?.maxStrategies}
             initialTournamentId={route.tournamentId}
             onTournamentCreated={refreshAll}
           />

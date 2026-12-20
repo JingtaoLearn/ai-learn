@@ -1,12 +1,20 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
-import type { EvalExperimentRecord, MatchReplay, StrategyRecord, TournamentSummary } from "../src/shared/types";
+import type {
+  EvalExperimentRecord, EvalRoundSummary, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
+} from "../src/shared/types";
+import {
+  evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, tournamentGames, tournamentLimits
+} from "../src/shared/evaluation";
 import { App } from "../web/src/App";
 import { api, type ApiSpec, type EvalConsoleStatus } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
-import { CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRunControls, TaskDuration } from "../web/src/components/EvalTab";
+import {
+  CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRoundStandings, EvalRunControls, TaskDuration, TaskResult
+} from "../web/src/components/EvalTab";
+import { isCarried, PARENT_DELTA_HINT } from "../web/src/components/StandingBadges";
 import { formatDurationSec } from "../web/src/format";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
@@ -159,6 +167,16 @@ it("counts current tournament entrants without promising local execution below t
   expect(cup).toContain("Est. 6 matches");
   expect(cup).not.toContain("→ local");
   expect(cup).toMatch(/more than 10 matches or at least 4 CPU seconds/i);
+  // Until the spec grants more, the field stays at the public cap.
+  const roster = Array.from({ length: 30 }, (_, i) => strategy(`S${i}`));
+  expect(view(roster)).toContain("10 selected) · Choose 2–10");
+  // An operator in a private environment may pick 48, but the pre-checked cup stays at 10.
+  const operator = renderToStaticMarkup(createElement(TournamentTab, {
+    variant: "classic", strategies: roster, tournaments: [], onTournamentCreated: () => {}, isCurrent: () => true,
+    computeStatus: null, maxStrategies: 48
+  }));
+  expect(operator).toContain("10 selected) · Choose 2–48");
+  expect(operator).toContain("Select All Custom (30)");
 });
 
 it("keeps past tournaments available while another tournament's details are loading", () => {
@@ -187,14 +205,62 @@ it("reserves each strategy for one seat and blocks a duel with only one entrant"
   expect(duel).toMatch(/<option[^>]*disabled[^>]*>A .*?<option[^>]*selected[^>]*>B /);
 });
 
-it("opens the bookmarked console directly and estimates the extra champion in rounds 2 and 3", () => {
+it("opens the bookmarked console directly and estimates R2+ with every previous-round strategy seated", () => {
   const console = page(`/console/${"b".repeat(64)}`);
   expect(console).toContain("Auto Eval Private Console");
-  expect(console).toContain("5/9 competitors");
+  expect(console).toContain("5/24 competitors");
   expect(console).toContain("R1: 100 matches");
-  expect(console).toContain("R2+: 150 matches");
+  expect(console).toContain("R2+: 450 matches");
+  expect(console).toContain("R2+ also seats every strategy from the previous round, so each child plays its own parent.");
   expect(console).toMatch(/<button[^>]*disabled[^>]*>Waiting for Host Eval Runner/);
   expect(console).not.toMatch(/\p{Script=Han}/u);
+});
+
+it("allows 48 entries per tournament and doubles them from R2 in caps and estimates", () => {
+  expect(MAX_TOURNAMENT_STRATEGIES).toBe(48);
+  expect([1, 2, 5].map(maxEvalCompetitors)).toEqual([48, 24, 24]);
+  expect(evalRoundMatches(24, 4, true, 1)).toBe(2208);
+  expect(evalRoundMatches(24, 4, true, 2)).toBe(9024);
+  expect(evalRoundMatches(3, 1, false, 3)).toBe(15);
+});
+
+it("keeps public and anonymous tournaments at the old field and caps their games", () => {
+  expect(tournamentLimits("public", true)).toEqual({ maxStrategies: 10, maxGames: 2000 });
+  expect(tournamentLimits(envId, false)).toEqual({ maxStrategies: 10, maxGames: 2000 });
+  expect(tournamentLimits(envId, true)).toEqual({ maxStrategies: 48, maxGames: null });
+  // Requests are clamped to 10 seeds, so 10 entries already bound a public cup at 900 games.
+  expect(tournamentGames(10, 10, true, "1v1")).toBe(900);
+  expect(tournamentGames(4, 10, true, "ffa")).toBe(40);
+});
+
+it("marks carried entries, labels the parent delta and ranks each task's own strategy", () => {
+  const entry = (strategyId: string, iterationRound: number, rating: number, ratingDelta: number | null): RatingEntry => ({
+    strategyId, name: strategyId, version: "20261201-010000", model: "m", promptVersion: "p", iterationRound,
+    parentStrategyId: null, ratingDelta, isBuiltin: false, rating, wins: 2, draws: 0, losses: 2, games: 4, winRate: 50,
+    kills: 0, faults: 0
+  });
+  // The carried parent outranks its own child.
+  const standings = [entry("a-R1", 1, 1040, null), entry("a-R2", 2, 1010, -30), entry("b-R2", 2, 990, 10), entry("b-R1", 1, 960, null)];
+  const tour = { id: "tour-2", envId, standings, completedMatches: 12, totalMatches: 12, status: "completed" } as TournamentSummary;
+  const task = (strategyId: string) => ({ strategyId, status: "submitted", summary: `Submitted ${strategyId}`, error: null });
+  const rounds = [1, 2].map((round) => ({ round, tasks: ["a", "b"].map((k) => task(`${k}-R${round}`)) })) as unknown as EvalRoundSummary[];
+
+  const html = renderToStaticMarkup(createElement(EvalRoundStandings, { round: 2, tour, rounds, strategies: [] }));
+  expect(html.match(/carried · R1/g)).toHaveLength(2);
+  expect(html).toMatch(/a-R1<\/strong> <span[^>]*>carried · R1/);
+  expect(html).toMatch(/a-R2<\/strong> <span[^>]*>R2</);
+  expect(html).toContain(`title="${PARENT_DELTA_HINT}">Child − Parent</th>`);
+  expect(html).toMatch(/>-30<\/span>[\s\S]*>\+10<\/span>/);
+
+  const own = renderToStaticMarkup(createElement(TaskResult, { task: rounds[1].tasks[0], standings }));
+  expect(own).toContain("#2/4 · BT 1010");
+  expect(own).toContain("-30 vs parent");
+  expect(own).toContain("Submitted a-R2");
+  expect(own).not.toContain("1040");
+  expect(renderToStaticMarkup(createElement(TaskResult, { task: { strategyId: null, error: null, summary: "" }, fallback: "—" }))).toBe("—");
+
+  expect(standings.map((s) => isCarried(tour, s))).toEqual([true, false, false, true]);
+  expect(standings.map((s) => isCarried({ ...tour, envId: "public" }, s))).toEqual([false, false, false, false]);
 });
 
 function selectedValues(html: string) {

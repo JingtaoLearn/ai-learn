@@ -45,6 +45,8 @@ export interface ApiSpec {
     maxStrikes: number;
   };
   rules: ArenaRules | TacticalRules;
+  /** This requester's tournament field; absent from servers before 48-entry tournaments. */
+  tournamentLimits?: { maxStrategies: number; maxGames: number | null };
   starterTemplate: string;
   aiPrompt: string;
 }
@@ -324,6 +326,11 @@ export const api = {
   getTournament: (id: string, signal?: AbortSignal, envId?: string) =>
     request<{ tournament: TournamentSummary; matches: MatchSummary[] }>(
       `${envPrefix(envId)}/tournaments/${encodeURIComponent(id)}`,
+      { signal }
+    ),
+  getTournamentSummary: (id: string, signal?: AbortSignal, envId?: string) =>
+    request<{ tournament: TournamentSummary }>(
+      `${envPrefix(envId)}/tournaments/${encodeURIComponent(id)}?matches=0`,
       { signal }
     ),
   getComputeStatus: (signal?: AbortSignal) =>

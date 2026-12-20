@@ -25,7 +25,7 @@ import {
 } from "../shared/variants.js";
 import {
   DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
-  MAX_EVAL_BUDGET_USD, MAX_TOURNAMENT_STRATEGIES, SANDBOX_CPU_OPTIONS
+  MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
@@ -344,8 +344,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
     const rawIds = Array.isArray(body.strategyIds) ? Array.from(new Set(body.strategyIds)) : [];
     const mode = body.mode === "ffa" ? "ffa" : "1v1";
-    if (rawIds.length < 2 || rawIds.length > MAX_TOURNAMENT_STRATEGIES || rawIds.length !== body.strategyIds?.length) {
-      return reply.code(400).send({ error: `Select between 2 and ${MAX_TOURNAMENT_STRATEGIES} unique strategies.` });
+    const allowed = authorized();
+    const { maxStrategies, maxGames } = tournamentLimits(envId, allowed);
+    const scope = envId === ENV_ID_PUBLIC ? "Public tournaments" : maxGames ? "Tournaments without operator access" : "Tournaments";
+    if (rawIds.length < 2 || rawIds.length > maxStrategies || rawIds.length !== body.strategyIds?.length) {
+      return reply.code(400).send({ error: `${scope} accept 2 to ${maxStrategies} unique strategies.` });
     }
     if (mode === "ffa" && rawIds.length > 4) {
       return reply.code(400).send({ error: "Free-for-all mode supports up to 4 strategies per map." });
@@ -361,6 +364,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       ? Math.floor(Math.abs(body.baseSeed)) % 1000000
       : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
     const swapSeats = body.swapSeats !== false;
+    const games = tournamentGames(rawIds.length, seedCount, swapSeats, mode);
+    if (maxGames !== null && games > maxGames) {
+      return reply.code(400).send({ error: `${scope} allow at most ${maxGames} games; this one would play ${games}.` });
+    }
     const cupName = (variant: GameVariant) =>
       body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`;
     if (previous) {
@@ -381,7 +388,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!s) return reply.code(404).send({ error: `Strategy not found in this environment: ${id}` });
       strategies.push(s);
     }
-    if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !authorized()) {
+    if (db.isBlindEnvironment(envId) && strategies.some((s) => !s.isBuiltin) && !allowed) {
       return reply.code(403).send({
         error: "Creating tournaments with non-builtin strategies in a blind environment requires console/runner auth."
       });
@@ -482,6 +489,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           : "function decide(state, memory) -> { drive, turn, fire }",
         optionalFunction: "function init(meta, memory) -> void",
         limits: specLimits(variant),
+        // Tells the tournament page this requester's field size; tournament creation checks the same auth.
+        tournamentLimits: tournamentLimits(envId, canManageEnvironment(req, envId)),
         rules: isTactical ? TACTICAL_RULES : DEFAULT_RULES,
         starterTemplate: isTactical ? TACTICAL_STARTER_TEMPLATE_CODE : STARTER_TEMPLATE_CODE,
         aiPrompt: renderPromptContent(active.content, baseUrl, active.version, envId)
@@ -1143,6 +1152,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const id = (req.params as { id: string }).id;
       const t = db.getTournament(id, envId);
       if (!t) return reply.code(404).send({ error: "Tournament not found." });
+      // Pollers skip match data that grows with entries squared.
+      if ((req.query as { matches?: string }).matches === "0") return { tournament: { ...t, matchIds: undefined } };
       const matches = db.listMatchesByTournament(t.id, envId);
       return { tournament: t, matches };
     });
@@ -1569,7 +1580,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (rawCompetitors.length > limit) {
       return reply.code(400).send({
         error: `At most ${limit} competitors are allowed.` +
-          (totalRounds > 1 ? " Later rounds reserve a seat for the previous champion." : "")
+          (totalRounds > 1 ? " Rounds 2+ also seat every strategy from the previous round." : "")
       });
     }
     const target = body.executionTarget ?? "cloud";

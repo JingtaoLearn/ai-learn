@@ -2194,6 +2194,32 @@ tr:last-child td {
   z-index: 2;
 }
 
+/* Large matrices (48-entry cups, the global leaderboard): both headers stay visible while the grid scrolls. */
+.matrix-wrap {
+  max-height: 72vh;
+  overflow: auto;
+}
+
+.matrix-wrap thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+}
+
+.matrix-wrap thead .matrix-row-head {
+  z-index: 3;
+}
+
+.matrix-compact th,
+.matrix-compact td {
+  padding: 3px 4px;
+}
+
+.matrix-compact .matrix-cell-btn {
+  min-width: 0;
+  padding: 2px 5px;
+}
+
 .matrix-cell-btn {
   display: inline-flex;
   align-items: center;

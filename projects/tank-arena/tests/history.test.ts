@@ -72,10 +72,19 @@ const RELEASES = {
     ["tactical-fog", "iterate", "20261218-230003",
       "c6cdbfc439f3b0619912e622253e490cecb7148cfd0e23a6849eb6c9d42beab5",
       "84794050cfd7c2506ab172c17fb2a68233eb463529341c7b747d97bf1c40c555"]
+  ],
+  // Only the iterate guides changed after this release (the R2+ tournament composition).
+  "20261219-22000x": [
+    ["classic", "iterate", "20261219-220001",
+      "659f0686166a061aba252a397dff224040a7883322c1b01322b344d664b5adac",
+      "5d094038450e63eac913539dfe2518e4d9689b9ee8f689ec68a3b4c2e3c6da16"],
+    ["tactical-fog", "iterate", "20261219-220003",
+      "8793304bb1e1da6107ef083dad47ce01d3c2be6bb860284e15cb5bf204d7e1e1",
+      "877d44e40baac3d698406d077f083d1541662accbd44efa63835aa55d0730dca"]
   ]
 } as const;
 
-it.each(Object.entries(RELEASES))("promotes all four %s built-in guides in public and existing evaluation environments", (_, previous) => {
+it.each(Object.entries(RELEASES))("promotes every %s built-in guide in public and existing evaluation environments", (_, previous) => {
   const dir = mkdtempSync(join(tmpdir(), "arena-guides-"));
   const file = join(dir, "arena.db");
   try {

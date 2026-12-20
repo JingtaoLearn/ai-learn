@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MAX_EVAL_AUTO_RESUMES } from "../src/server/db.js";
+import { DEFAULT_ITERATE_PROMPT_VERSION } from "../src/builtins/prompts.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +35,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     await app.close();
   });
 
-  it("rejects invalid budgets and oversized matrices before reserving a champion seat", async () => {
+  it("rejects invalid budgets and matrices whose R2+ tournaments would exceed 48 entries", async () => {
     const create = (count: number, totalRounds: number, maxTotalCostUsd = 5) =>
       app.inject({
         method: "POST",
@@ -45,13 +46,16 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         }
       });
     expect((await create(2, 1, 0)).statusCode).toBe(400);
-    expect((await create(11, 1)).statusCode).toBe(400);
-    expect((await create(10, 2)).statusCode).toBe(400);
-    for (const [count, rounds] of [[10, 1], [9, 2]]) {
+    expect((await create(49, 1)).statusCode).toBe(400);
+    const doubled = await create(25, 2);
+    expect(doubled.statusCode).toBe(400);
+    expect(doubled.json().error).toBe("At most 24 competitors are allowed. Rounds 2+ also seat every strategy from the previous round.");
+    for (const [count, rounds] of [[48, 1], [24, 3]]) {
       const reply = await create(count, rounds);
       expect(reply.statusCode).toBe(201);
       const { experiment } = reply.json();
       expect(experiment.competitors).toHaveLength(count);
+      expect(experiment.promptVersions.iterate).toBe(DEFAULT_ITERATE_PROMPT_VERSION);
       await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
     }
   });
@@ -402,8 +406,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost", token: workerSecret,
       sleep: () => new Promise(resolve => setTimeout(resolve, 50)),
       fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
-        const endpoint = new URL(url).pathname;
-        const result = await arena.inject({ url: endpoint, method: init.method, headers: init.headers, payload: init.body });
+        const { pathname: endpoint, search } = new URL(url);
+        const result = await arena.inject({ url: endpoint + search, method: init.method, headers: init.headers, payload: init.body });
         if (init.method === "POST" && /\/(claim|tournaments)$/.test(endpoint) && !dropped.has(endpoint)) {
           dropped.add(endpoint);
           throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
@@ -468,9 +472,13 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(launches).toEqual(["round:1 A", "round:1 B", "round:2 A", "round:2 B"]);
       expect(dropped.size).toBe(2);
       expect(view.experiment).toMatchObject({ status: "completed", totalCostUsd: 1.6 });
-      expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 3]);
+      expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 6]);
       const [initial, child] = view.experiment.rounds;
       expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
+      // Each child faces its own parent: R2 seats both rounds' submissions, current round first.
+      const seated = view.tournaments.find((t: { id: string }) => t.id === child.tournamentId).strategyIds;
+      expect(seated).toEqual([...child.tasks, ...initial.tasks].map((t: { strategyId: string }) => t.strategyId));
+      expect(view.tournaments.some((t: object) => "matchIds" in t)).toBe(false);
       const versionOf = (id: string) => view.strategies.find((s: { id: string }) => s.id === id).promptVersion;
       expect(child.tasks.map((t: { strategyId: string }) => versionOf(t.strategyId))).toEqual([pinned.iterate, pinned.iterate]);
       expect(view.experiment.promptVersions).toEqual(pinned);
@@ -929,6 +937,49 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       method: "POST", url: `/api/env/${experiment.envId}/tournaments`, payload: { strategyIds: ids, seedCount: 1 }
     });
     expect(agent.statusCode).toBe(403);
+  });
+
+  it("seats 48 entries for the eval Runner and Console operators, but not for anonymous private requests", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const operator = { "x-eval-console-token": portalToken };
+    const ids = (n: number, prefix = "strategy") => Array.from({ length: n }, (_, i) => `${prefix}-${i}`);
+    // Anyone can create a private environment, so its anonymous requests keep the public limits.
+    const { environment } = (await arena.inject({ method: "POST", url: "/api/env", payload: { blindMode: false } })).json();
+    const cup = (count: number, headers: Record<string, string> = {}) => arena.inject({
+      method: "POST", url: `/api/env/${environment.id}/tournaments`, headers, payload: { strategyIds: ids(count), seedCount: 1 }
+    });
+    const anonymous = await cup(11);
+    expect(anonymous.statusCode).toBe(400);
+    expect(anonymous.json()).toEqual({ error: "Tournaments without operator access accept 2 to 10 unique strategies." });
+    // Past the size checks, the unknown strategies are what fails.
+    expect((await cup(48, operator)).json()).toEqual({ error: "Strategy not found in this environment: strategy-0" });
+    expect((await cup(49, operator)).json()).toEqual({ error: "Tournaments accept 2 to 48 unique strategies." });
+    const limits = async (headers: Record<string, string> = {}) =>
+      (await arena.inject({ url: `/api/env/${environment.id}/games/classic/spec`, headers })).json().tournamentLimits;
+    expect(await limits()).toEqual({ maxStrategies: 10, maxGames: 2000 });
+    expect(await limits(operator)).toEqual({ maxStrategies: 48, maxGames: null });
+
+    // The Runner seats a doubled R2 field (24 competitors) of its own submissions: 9,024 games at 4 seeds.
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { totalRounds: 2, competitors: ids(24, "model").map(model => ({ cli: "pi", model })) }
+    })).json();
+    const claimed = (await arena.inject({
+      method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "owner" }
+    })).json().experiment;
+    claimed.rounds.forEach((round: { tasks: Array<{ status: string; strategyId: string }> }, r: number) =>
+      round.tasks.forEach((t, i) => Object.assign(t, { status: "submitted", strategyId: `own-${r}-${i}` })));
+    await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
+    });
+    const entries = claimed.rounds.flatMap((round: { tasks: Array<{ strategyId: string }> }) => round.tasks.map(t => t.strategyId));
+    expect(entries).toHaveLength(48);
+    const official = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/tournaments`, headers: worker,
+      payload: { runnerId: "owner", claimGeneration: claimed.claimGeneration, strategyIds: entries, seedCount: 4 }
+    });
+    expect(official.json()).toEqual({ error: "Strategy not found in this environment: own-0-0" });
   });
 
   it("pins the experiment's guides at creation and refuses a runner state that changes them", async ({ onTestFinished }) => {
