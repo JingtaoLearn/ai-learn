@@ -1,6 +1,22 @@
 import type { EvalCli, EvalCompetitorSpec } from "./types.js";
+import { ENV_ID_PUBLIC } from "./variants.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 48;
+export const MAX_PUBLIC_TOURNAMENT_STRATEGIES = 10;
+export const MAX_PUBLIC_TOURNAMENT_GAMES = 2000;
+
+/** Anyone can create public cups and private environments, so 48-entry fields need operator or Runner auth. */
+export function tournamentLimits(envId: string, authorized: boolean): { maxStrategies: number; maxGames: number | null } {
+  return envId !== ENV_ID_PUBLIC && authorized
+    ? { maxStrategies: MAX_TOURNAMENT_STRATEGIES, maxGames: null }
+    : { maxStrategies: MAX_PUBLIC_TOURNAMENT_STRATEGIES, maxGames: MAX_PUBLIC_TOURNAMENT_GAMES };
+}
+
+export function tournamentGames(entries: number, seeds: number, swapSeats: boolean, mode: "1v1" | "ffa"): number {
+  return mode === "ffa"
+    ? seeds * (swapSeats ? entries : 1)
+    : (entries * (entries - 1) / 2) * seeds * (swapSeats ? 2 : 1);
+}
 export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
 export const DEFAULT_SANDBOX_CPUS = 1;
 export const MAX_EVAL_BUDGET_USD = 500;
@@ -23,8 +39,7 @@ export function maxEvalCompetitors(rounds: number): number {
 }
 
 export function evalRoundMatches(players: number, seeds: number, swapSeats: boolean, round: number): number {
-  const entries = round > 1 ? players * 2 : players;
-  return (entries * (entries - 1) / 2) * seeds * (swapSeats ? 2 : 1);
+  return tournamentGames(round > 1 ? players * 2 : players, seeds, swapSeats, "1v1");
 }
 
 export function isEvalModelCompatible(cli: EvalCli, model: string, modelClis?: Record<string, EvalCli[]>): boolean {

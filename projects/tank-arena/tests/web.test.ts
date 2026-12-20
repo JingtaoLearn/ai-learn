@@ -4,7 +4,9 @@ import { afterEach, expect, it, vi } from "vitest";
 import type {
   EvalExperimentRecord, EvalRoundSummary, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
 } from "../src/shared/types";
-import { evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors } from "../src/shared/evaluation";
+import {
+  evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, tournamentGames, tournamentLimits
+} from "../src/shared/evaluation";
 import { App } from "../web/src/App";
 import { api, type ApiSpec, type EvalConsoleStatus } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
@@ -165,10 +167,16 @@ it("counts current tournament entrants without promising local execution below t
   expect(cup).toContain("Est. 6 matches");
   expect(cup).not.toContain("→ local");
   expect(cup).toMatch(/more than 10 matches or at least 4 CPU seconds/i);
-  // Up to 48 entries are allowed, but the pre-checked cup stays at 10.
-  const roster = view(Array.from({ length: 30 }, (_, i) => strategy(`S${i}`)));
-  expect(roster).toContain("10 selected) · Choose 2–48");
-  expect(roster).toContain("Select All Custom (30)");
+  // Until the spec grants more, the field stays at the public cap.
+  const roster = Array.from({ length: 30 }, (_, i) => strategy(`S${i}`));
+  expect(view(roster)).toContain("10 selected) · Choose 2–10");
+  // An operator in a private environment may pick 48, but the pre-checked cup stays at 10.
+  const operator = renderToStaticMarkup(createElement(TournamentTab, {
+    variant: "classic", strategies: roster, tournaments: [], onTournamentCreated: () => {}, isCurrent: () => true,
+    computeStatus: null, maxStrategies: 48
+  }));
+  expect(operator).toContain("10 selected) · Choose 2–48");
+  expect(operator).toContain("Select All Custom (30)");
 });
 
 it("keeps past tournaments available while another tournament's details are loading", () => {
@@ -214,6 +222,15 @@ it("allows 48 entries per tournament and doubles them from R2 in caps and estima
   expect(evalRoundMatches(24, 4, true, 1)).toBe(2208);
   expect(evalRoundMatches(24, 4, true, 2)).toBe(9024);
   expect(evalRoundMatches(3, 1, false, 3)).toBe(15);
+});
+
+it("keeps public and anonymous tournaments at the old field and caps their games", () => {
+  expect(tournamentLimits("public", true)).toEqual({ maxStrategies: 10, maxGames: 2000 });
+  expect(tournamentLimits(envId, false)).toEqual({ maxStrategies: 10, maxGames: 2000 });
+  expect(tournamentLimits(envId, true)).toEqual({ maxStrategies: 48, maxGames: null });
+  // Requests are clamped to 10 seeds, so 10 entries already bound a public cup at 900 games.
+  expect(tournamentGames(10, 10, true, "1v1")).toBe(900);
+  expect(tournamentGames(4, 10, true, "ffa")).toBe(40);
 });
 
 it("marks carried entries, labels the parent delta and ranks each task's own strategy", () => {

@@ -6,7 +6,7 @@ import type {
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
-import { MAX_TOURNAMENT_STRATEGIES } from "../../../src/shared/evaluation";
+import { MAX_PUBLIC_TOURNAMENT_STRATEGIES, tournamentGames } from "../../../src/shared/evaluation";
 import { api } from "../api";
 import { buildClientIteratePrompt } from "../iteratePrompt";
 import { gamePath, navigateTo, replaceTo } from "../router";
@@ -31,6 +31,8 @@ interface Props {
   strategies: StrategyRecord[];
   tournaments: TournamentSummary[];
   computeStatus: ComputeStatusResponse | null;
+  /** From the spec: public and unauthorized requests stay at the public cap until it loads. */
+  maxStrategies?: number;
   initialTournamentId?: string;
   onTournamentCreated: () => void;
 }
@@ -47,6 +49,7 @@ export const TournamentTab: React.FC<Props> = ({
   strategies,
   tournaments,
   computeStatus,
+  maxStrategies = MAX_PUBLIC_TOURNAMENT_STRATEGIES,
   initialTournamentId,
   onTournamentCreated
 }) => {
@@ -93,7 +96,7 @@ export const TournamentTab: React.FC<Props> = ({
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
   const showBuiltins = showBaselines ?? customStrategies.length < 2;
-  const limit = mode === "ffa" ? 4 : MAX_TOURNAMENT_STRATEGIES;
+  const limit = mode === "ffa" ? 4 : maxStrategies;
   const baseline = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
   const defaults = customStrategies.length === 0
     ? builtinStrategies.slice(0, 4)
@@ -183,10 +186,7 @@ export const TournamentTab: React.FC<Props> = ({
     setSelectedIds(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id]);
   };
 
-  const estimatedGames =
-    mode === "1v1"
-      ? ((selectedIds.length * (selectedIds.length - 1)) / 2) * seedCount * (swapSeats ? 2 : 1)
-      : seedCount * (swapSeats ? selectedIds.length : 1);
+  const estimatedGames = tournamentGames(selectedIds.length, seedCount, swapSeats, mode);
 
   const remoteByCount = validSelection && computeStatus?.remoteOnline && estimatedGames > computeStatus.heavyThreshold;
 

@@ -939,6 +939,49 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(agent.statusCode).toBe(403);
   });
 
+  it("seats 48 entries for the eval Runner and Console operators, but not for anonymous private requests", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const operator = { "x-eval-console-token": portalToken };
+    const ids = (n: number, prefix = "strategy") => Array.from({ length: n }, (_, i) => `${prefix}-${i}`);
+    // Anyone can create a private environment, so its anonymous requests keep the public limits.
+    const { environment } = (await arena.inject({ method: "POST", url: "/api/env", payload: { blindMode: false } })).json();
+    const cup = (count: number, headers: Record<string, string> = {}) => arena.inject({
+      method: "POST", url: `/api/env/${environment.id}/tournaments`, headers, payload: { strategyIds: ids(count), seedCount: 1 }
+    });
+    const anonymous = await cup(11);
+    expect(anonymous.statusCode).toBe(400);
+    expect(anonymous.json()).toEqual({ error: "Tournaments without operator access accept 2 to 10 unique strategies." });
+    // Past the size checks, the unknown strategies are what fails.
+    expect((await cup(48, operator)).json()).toEqual({ error: "Strategy not found in this environment: strategy-0" });
+    expect((await cup(49, operator)).json()).toEqual({ error: "Tournaments accept 2 to 48 unique strategies." });
+    const limits = async (headers: Record<string, string> = {}) =>
+      (await arena.inject({ url: `/api/env/${environment.id}/games/classic/spec`, headers })).json().tournamentLimits;
+    expect(await limits()).toEqual({ maxStrategies: 10, maxGames: 2000 });
+    expect(await limits(operator)).toEqual({ maxStrategies: 48, maxGames: null });
+
+    // The Runner seats a doubled R2 field (24 competitors) of its own submissions: 9,024 games at 4 seeds.
+    const { experiment } = (await arena.inject({
+      method: "POST", url: `${portal}/experiments`,
+      payload: { totalRounds: 2, competitors: ids(24, "model").map(model => ({ cli: "pi", model })) }
+    })).json();
+    const claimed = (await arena.inject({
+      method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "owner" }
+    })).json().experiment;
+    claimed.rounds.forEach((round: { tasks: Array<{ status: string; strategyId: string }> }, r: number) =>
+      round.tasks.forEach((t, i) => Object.assign(t, { status: "submitted", strategyId: `own-${r}-${i}` })));
+    await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
+    });
+    const entries = claimed.rounds.flatMap((round: { tasks: Array<{ strategyId: string }> }) => round.tasks.map(t => t.strategyId));
+    expect(entries).toHaveLength(48);
+    const official = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/tournaments`, headers: worker,
+      payload: { runnerId: "owner", claimGeneration: claimed.claimGeneration, strategyIds: entries, seedCount: 4 }
+    });
+    expect(official.json()).toEqual({ error: "Strategy not found in this environment: own-0-0" });
+  });
+
   it("pins the experiment's guides at creation and refuses a runner state that changes them", async ({ onTestFinished }) => {
     const arena = await createPortalServer();
     onTestFinished(() => arena.close());

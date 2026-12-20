@@ -45,6 +45,8 @@ export interface ApiSpec {
     maxStrikes: number;
   };
   rules: ArenaRules | TacticalRules;
+  /** This requester's tournament field; absent from servers before 48-entry tournaments. */
+  tournamentLimits?: { maxStrategies: number; maxGames: number | null };
   starterTemplate: string;
   aiPrompt: string;
 }

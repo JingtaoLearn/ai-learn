@@ -305,6 +305,17 @@ describe("Tank Arena REST API", () => {
     expect(afterMatches).toBe(beforeMatches);
   });
 
+  it("keeps public tournaments at 10 entries and 2,000 games, even with operator access", async () => {
+    // No console token or passcode is configured here, so every request has operator access.
+    const reply = await app.inject({
+      method: "POST", url: "/api/tournaments", payload: { strategyIds: Array.from({ length: 11 }, (_, i) => `s${i}`) }
+    });
+    expect(reply.statusCode).toBe(400);
+    expect(reply.json()).toEqual({ error: "Public tournaments accept 2 to 10 unique strategies." });
+    const spec = (await app.inject("/api/env/public/games/classic/spec")).json();
+    expect(spec.tournamentLimits).toEqual({ maxStrategies: 10, maxGames: 2000 });
+  });
+
   it("runs matches, tournaments, and prompt-filtered leaderboard", async () => {
     const matchRes = await app.inject({
       method: "POST",
