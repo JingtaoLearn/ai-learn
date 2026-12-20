@@ -1,9 +1,19 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { buildDefaultPromptContent } from "../src/builtins/prompts.js";
+import { buildDefaultPromptContent, strategyLimits } from "../src/builtins/prompts.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../src/engine/index.js";
-import { actorDecisionBudgetMs, CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG, setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
-import { MAX_STRATEGY_BYTES, VALIDATION_DECISION_BUDGET_MS, validateStrategyCode } from "../src/sandbox/validator.js";
+import { actorDecisionBudgetMs, CLASSIC_THINKING_CONFIG, FIRST_CALL_CPU_WEIGHT, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG, setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
+import {
+  MAX_STRATEGY_BYTES,
+  VALIDATION_DECISION_BUDGET_MS,
+  VALIDATION_RUNS,
+  VALIDATION_TICKS_PER_RUN,
+  validateStrategyCode
+} from "../src/sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { runSparring } from "../src/sandbox/sparring.js";
@@ -126,80 +136,106 @@ describe("published limits and guides", () => {
     }
   });
 
-  it("states the driver and zone numbers and uses no placeholder values in samples", () => {
+  it("states the driver's numbers, cites limits by their limits.json names and uses no placeholder values in samples", () => {
     for (const { variant, kind, headless, text } of guides) {
-      const cfg = config(variant);
-      const rules = variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES;
-      const num = (re: RegExp) => Number(text.match(re)?.[1]);
       const label = `${variant}/${kind}/${headless ? "headless" : "public"}`;
-      expect(num(/Thinking unit (\d+) ms/), label).toBe(cfg.unitCpuMs);
-      expect(num(/`ceil\(ms \/ (\d+)\)`/), label).toBe(cfg.unitCpuMs);
-      expect(num(/at least 1 and at most (\d+)\./), label).toBe(cfg.maxStallTicks);
-      expect(num(/Hard cap (\d+) ms/), label).toBe(cfg.hardTimeoutMs);
-      expect(num(/(\d+) consecutive faults disqualify/), label).toBe(cfg.maxConsecutiveFaults);
-      expect(num(/Init timeout (\d+) ms/), label).toBe(INIT_TIMEOUT_MS);
-      expect(num(/Match CPU budget ([\d.]+) s/), label).toBe(actorDecisionBudgetMs(rules.maxTicks, cfg) / 1000);
-      expect(num(/more than ([\d.]+) s in total/), label).toBe(VALIDATION_DECISION_BUDGET_MS / 1000);
-      expect(num(/From tick (\d+)/), label).toBe(rules.shrinkStartTick);
-      expect(num(/lasts up to (\d+) ticks/), label).toBe(rules.maxTicks);
-      expect(text, label).not.toMatch(/\b25 ms|peak|any (hard )?timeout disqualif/i);
+      const limits = strategyLimits(variant);
+      expect(text, label).toContain(`\`thinkingUnitMs\` is ${config(variant).unitCpuMs} ms`);
+      expect(text, label).toContain(`\`ceil(ms / thinkingUnitMs)\` ticks`);
+      expect(text, label).toContain(`a match's first decision counts ${FIRST_CALL_CPU_WEIGHT} of its time`);
+      expect(text, label).toContain(`at most ${MAX_STRATEGY_BYTES} UTF-8 bytes`);
+      expect(text, label).toContain(`a ${VALIDATION_RUNS.length * VALIDATION_TICKS_PER_RUN}-tick smoke test from both sides`);
+      expect(text, label).toContain(`more than ${VALIDATION_DECISION_BUDGET_MS / 1000} s in total`);
+      for (const name of ["thinkingUnitMs", "maxThinkingTicks", "decisionHardCapMs", "maxConsecutiveFaults", "matchDecisionCpuBudgetMs", "initTimeoutMs"]) {
+        expect(text, `${label}: ${name}`).toContain(`\`${name}\``);
+        expect(limits).toHaveProperty(name);
+      }
+      // The rules are the reference code: no restated constants or rule prose.
+      expect(text, label).not.toMatch(/```json|shrinkStartTick|safe zone|\b25 ms|peak|any (hard )?timeout disqualif/i);
       expect(text, label).not.toMatch(/"<|_OR_EMPTY/);
       for (const block of text.match(/```[\s\S]*?```/g) ?? []) expect(block, label).not.toMatch(/<[A-Z_]+>/);
+      expect(text.includes("Minimal valid shape"), label).toBe(kind === "initial");
     }
   });
 
-  it("states the competitive goal and sparring beyond the built-in floor", () => {
+  it("states the official objective, the seat's access and unrestricted testing, but no round and no method", () => {
     for (const { variant, kind, headless, text } of guides) {
       const label = `${variant}/${kind}/${headless ? "headless" : "public"}`;
-      expect(text, label).toMatch(/## Goal\nWin as many games as possible against the other/);
-      expect(text, label).toMatch(/Bradley-Terry rating, where a draw is half a win/);
-      expect(text, label).toMatch(/built-in benchmarks are only a floor/);
-      expect(text, label).toMatch(/at most 6 per request/);
-      expect(text, label).toMatch(/send one sparring request at a time\. A request starts no new game after 35 s/);
-      expect(text.includes("Use only this environment's API"), label).toBe(headless);
-      if (variant === "tactical-fog") expect(text, label).toContain("there is no `alive` field");
-      expect(text.includes("public leaderboard"), label).toBe(!headless);
-      expect(text.includes("against the other agents' new strategies plus every strategy submitted in the previous round, including your own parent, in this experiment's next round tournament"), label)
-        .toBe(headless && kind === "iterate");
-      expect(text, label).not.toMatch(/champion|plays rivals, not your parent/);
-      expect(text, label).not.toContain("Rival runs:");
-      expect(text, label).toMatch(/as `baselineCode`/);
-      if (kind === "iterate") {
-        expect(text, label).toMatch(/Beating your parent is evidence, not the goal/);
-        expect(text, label).toMatch(/Rival model: .*copies the strongest rival's habits you saw in the replays.*most entries in the next tournament are rivals, not your parent\./);
-        expect(text, label).toMatch(/remove code your changes make obsolete/);
-        expect(text.includes("all recorded match replays"), label).toBe(!headless);
-        expect(text.includes("previous round's tournament replays"), label).toBe(headless);
+      const iterate = kind === "iterate";
+      if (headless) {
+        expect(text, label).toContain(
+          "Your strategy is scored by its average result (win 1, draw ½, loss 0) against every other strategy in this experiment — " +
+          "all harnesses and all rounds, including stronger later-round strategies you will never see — " +
+          (variant === "tactical-fog" ? "on hidden maps, playing each map as both teams. " : "in 1v1 games on hidden maps, playing both seats of each map. ") +
+          "Maximise expected score against a broad, strong, unknown field; exploiting one particular opponent earns little."
+        );
+        expect(text, label).toContain("`./reference/src/server/scoring.ts` (`scoreFinalEvaluation`) computes the score");
+        expect(text, label).toContain("a tournament seats that round's new strategies plus every strategy submitted in the round before it");
+        expect(text, label).toContain("do not count toward the score");
+        expect(text, label).toContain("are not in the field and do not count");
+        expect(text, label).toContain("The sandbox has no internet.");
+        expect(text, label).toContain("the built-ins' code is hidden");
+        expect(text, label).toContain("Rival strategies cannot be sparred.");
+        expect(text.includes("Your submission is scored like any other strategy, against that whole field."), label).toBe(iterate);
+        expect(text.includes("the tournaments, matches and replays of this experiment's earlier rounds"), label).toBe(iterate);
+        expect(text.includes("you learn about them only from feedback-tournament standings and replays"), label).toBe(iterate);
+        expect(text, label).not.toMatch(/Environment:|public leaderboard|\*\*Confirm\*\*/);
+      } else {
+        expect(text, label).toMatch(/## Goal\nWin as many games as possible against the other strategies submitted to this environment\./);
+        expect(text, label).toContain("Bradley-Terry rating (`./reference/src/server/rating.ts`), where a draw is half a win");
+        expect(text, label).toContain("public leaderboard");
+        expect(text, label).toContain("Environment: {{ENV_ID}}");
+        expect(text, label).toContain("Pass only your own strategies' IDs in `opponentIds`, never rivals'.");
+        expect(text, label).toContain("**Confirm** `name`, `model` and `agentHarness` with the user before submitting.");
+        expect(text.includes("Your child is rated like any other strategy, against the whole field."), label).toBe(iterate);
+        expect(text, label).not.toMatch(/no internet|Autonomous Headless/);
       }
+      expect(text.includes("prev-strategy.js"), label).toBe(headless && iterate);
+      expect(text, label).toContain("Testing is unrestricted");
+      expect(text, label).toContain("`--think-latency off` charges every decision exactly one tick");
+      expect(text, label).toContain("{{ENV_API_BASE}}/strategies/sparring/jobs/$JOB_ID?waitMs=25000");
+      expect(text, label).toContain("wait the `Retry-After` seconds and retry the same request");
+      expect(text, label).toMatch(/`DELETE \{\{ENV_API_BASE\}\}\/strategies\/sparring\/jobs\/\$JOB_ID` cancels it/);
+      expect(text, label).not.toMatch(/\bR(?:ound\s*)?\d|Cold-Start|Black-Box|champion/i);
+      expect(text, label).not.toMatch(/one (sparring )?request at a time|server is shared|rival model|Rival runs|separate requests|evidence, not the goal/i);
     }
   });
 
-  it("runs the documented benchmark and parent sparring samples against the intended opponents", async () => {
+  it("runs the documented validation and sparring samples, and keeps the job sample within its limits", async () => {
     const { environment } = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json();
-    const parent = "function decide(){return {drive:0,turn:0,fire:false}}";
-    const child = "function decide(s){return {drive:0.5,turn:0.1,fire:s.tick%7===0}}";
-    const { strategy } = (await app.inject({
-      method: "POST", url: "/api/strategies", payload: { name: "Parent", model: "test", promptVersion: "manual", code: parent }
-    })).json();
+    const code = "function decide(s){return {drive:0.5,turn:0.1,fire:s.tick%7===0}}";
+    const fakeRequire = () => ({ readFileSync: () => code });
     for (const envId of ["public", environment.id]) {
       const text = buildDefaultPromptContent("classic", "iterate", envId !== "public");
-      const samples = [...text.matchAll(/strategies\/sparring[\s\S]*?JSON\.stringify\((\{[\s\S]*?\})\)\)'/g)].map((m) => m[1]);
-      expect(samples).toHaveLength(2);
-      const files: Record<string, string> = { "strategy.js": child, "prev-strategy.js": parent };
-      const fakeRequire = () => ({ readFileSync: (file: string) => files[file] });
-      const opponents: string[][] = [];
-      for (const sample of samples) {
-        const body = new Function("require", "process", `return (${sample});`)(fakeRequire, { env: { PARENT_ID: strategy.id } });
-        const res = await app.inject({
-          method: "POST", url: `/api/env/${envId}/strategies/sparring`, payload: { ...body, seeds: [101], maxTicks: 120 }
-        });
-        expect(res.statusCode, res.body).toBe(200);
-        opponents.push(res.json().report.byOpponent.map((o: { opponentId: string }) => o.opponentId));
+      const samples = new Map([...text.matchAll(/-X POST \{\{ENV_API_BASE\}\}(\/strategies\/[\w/]+) \\\n[\s\S]*?JSON\.stringify\((\{[\s\S]*?\})\)\)'/g)]
+        .map(([, route, body]) => [route, new Function("require", `return (${body});`)(fakeRequire)]));
+      expect([...samples.keys()]).toEqual(["/strategies/sparring", "/strategies/sparring/jobs", "/strategies/validate"]);
+      const validation = await app.inject({ method: "POST", url: `/api/env/${envId}/strategies/validate`, payload: samples.get("/strategies/validate") });
+      expect(validation.json().report.valid, validation.body).toBe(true);
+      const sparring = await app.inject({
+        method: "POST", url: `/api/env/${envId}/strategies/sparring`, payload: { ...samples.get("/strategies/sparring"), seeds: [101], maxTicks: 120 }
+      });
+      expect(sparring.statusCode, sparring.body).toBe(200);
+      expect(sparring.json().report.byOpponent.map((o: { opponentId: string }) => o.opponentId)).toEqual(GAME_VARIANTS.classic.defaultSparringOpponents);
+      const { seeds } = samples.get("/strategies/sparring/jobs");
+      expect(new Set(seeds).size).toBe(20);
+      expect(seeds.length * 2 * GAME_VARIANTS.classic.defaultSparringOpponents.length).toBeLessThanOrEqual(400);
+    }
+  });
+
+  it("writes the reference bundle with the documented command", () => {
+    const files = [{ path: "README.md", content: "# Reference" }, { path: "src/engine/prng.ts", content: "export {};" }];
+    const dir = mkdtempSync(join(tmpdir(), "tank-guide-reference-"));
+    try {
+      for (const { variant, kind, headless, text } of guides) {
+        const script = text.match(/\/games\/[\w-]+\/reference \| node -e '([^']+)'/)?.[1];
+        expect(script, `${variant}/${kind}/${headless}`).toBeTruthy();
+        execFileSync(process.execPath, ["-e", script!], { cwd: dir, input: JSON.stringify({ variant, hash: "", files }) });
+        for (const f of files) expect(readFileSync(join(dir, "reference", f.path), "utf8")).toBe(f.content);
+        rmSync(join(dir, "reference"), { recursive: true });
       }
-      expect(opponents).toEqual([
-        GAME_VARIANTS.classic.defaultSparringOpponents,
-        [envId === "public" ? strategy.id : "sparring-baseline"]
-      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
