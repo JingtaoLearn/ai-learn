@@ -11,6 +11,9 @@ const vm = require("node:vm");
 
 const { code, mode = "classic", tickTimeoutMs = 25, initTimeoutMs, threadCpu = false, cpuScale = 1 } = workerData;
 
+// Guards the harness setup against hangs; not a strategy budget, so it must survive a saturated host.
+const HARNESS_TIMEOUT_MS = 1000;
+
 const readCpuUs = threadCpu && typeof process.threadCpuUsage === "function"
   ? () => { const u = process.threadCpuUsage(); return u.user + u.system; }
   : null;
@@ -42,7 +45,7 @@ function buildIsolatedRealm() {
       const res = __decideFn(JSON.parse(stateJson), __mem);
       return JSON.stringify(res);
     }
-  \`, ctx, { timeout: 50 });
+  \`, ctx, { timeout: HARNESS_TIMEOUT_MS });
   return ctx;
 }
 

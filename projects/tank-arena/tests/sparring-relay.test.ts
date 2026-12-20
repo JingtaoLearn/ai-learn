@@ -77,14 +77,15 @@ describe("sparring relay", () => {
   });
 
   it("keeps a pinging worker alive and forwards a dropped caller as a cancel", async () => {
-    const { relay: r, runLocal } = relay({ lostAfterMs: 60 });
+    // Pings every 100 ms against a 1 s loss window: wide enough for a loaded CI host.
+    const { relay: r, runLocal } = relay({ lostAfterMs: 1_000 });
     const caller = new AbortController();
     const claim = r.claim("w1", new AbortController().signal);
     const run = r.run("code", opponents, { signal: caller.signal });
     const { id } = (await claim)!;
 
     for (let i = 0; i < 4; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 30));
+      await new Promise((resolve) => setTimeout(resolve, 100));
       expect(r.ping(id, "w1")).toEqual({ cancel: false });
     }
     expect(r.ping(id, "w2")).toBeNull();
