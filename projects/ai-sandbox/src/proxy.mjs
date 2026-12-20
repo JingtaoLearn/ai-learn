@@ -65,6 +65,57 @@ function findControlKey(body) {
   ) ?? null;
 }
 
+// Tools the provider runs itself (web search or fetch, code execution, remote MCP) would reach the internet
+// for the agent, so only tools the CLI executes inside its own sandbox are forwarded.
+const CLIENT_TOOL_TYPES = {
+  messages: new Set([undefined, 'custom']),
+  openai: new Set(['function', 'custom']),
+};
+const PROVIDER_TOOL_FIELDS = ['mcp_servers', 'web_search_options'];
+
+function clientTools(tools, dialect, stripped) {
+  return tools.filter((tool) => {
+    // Codex groups its own function tools in namespaces; the CLI runs those like any function tool.
+    if (dialect === 'openai' && tool?.type === 'namespace' && Array.isArray(tool.tools)) {
+      tool.tools = clientTools(tool.tools, dialect, stripped);
+      return tool.tools.length > 0;
+    }
+    if (tool && typeof tool === 'object' && CLIENT_TOOL_TYPES[dialect].has(tool.type)) return true;
+    const kind = tool && typeof tool === 'object' ? tool.type ?? Object.keys(tool)[0] : typeof tool;
+    stripped.push(String(kind ?? 'unknown').slice(0, 64));
+    return false;
+  });
+}
+
+const toolNames = (tools) => tools.flatMap((tool) =>
+  tool.type === 'namespace' ? toolNames(tool.tools) : [tool.name ?? tool.function?.name ?? tool.custom?.name]);
+
+/** Removes provider-run tools from a parsed request in place and returns what it removed. */
+export function stripProviderTools(pathname, body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return [];
+  const dialect = isAnthropicPath(pathname) ? 'messages' : 'openai';
+  const stripped = [];
+  if (Array.isArray(body.tools)) {
+    const kept = clientTools(body.tools, dialect, stripped);
+    if (kept.length) body.tools = kept;
+    else delete body.tools;
+  }
+  for (const field of PROVIDER_TOOL_FIELDS) {
+    if (Object.hasOwn(body, field)) {
+      delete body[field];
+      stripped.push(field);
+    }
+  }
+  // A choice naming a removed tool, or any choice once no tool is left, would fail upstream.
+  const choice = body.tool_choice;
+  if (stripped.length && choice !== undefined) {
+    const names = new Set(toolNames(body.tools ?? []));
+    const generic = typeof choice === 'string' || ['auto', 'any', 'none'].includes(choice?.type);
+    if (!body.tools || !(generic || names.has(choice?.name ?? choice?.function?.name))) delete body.tool_choice;
+  }
+  return stripped;
+}
+
 const STRIP_REQUEST_HEADERS = new Set([
   'host',
   'connection',
@@ -818,6 +869,14 @@ export async function startLlmProxy({
 
     const requestedEffort = extractRequestEffort(parsedBody);
     const isStreamRequest = geminiInfo.action === 'streamGenerateContent';
+    // The bridge forwards only function declarations; note Gemini's own tools (search, URL context, code).
+    for (const group of Array.isArray(parsedBody?.tools) ? parsedBody.tools : []) {
+      for (const kind of Object.keys(group ?? {})) {
+        if (kind !== 'functionDeclarations' && kind !== 'function_declarations') {
+          recordBlocked({ reason: 'tool', method: req.method, path: parsedUrl.pathname, model: requestedModel, param: kind.slice(0, 64) });
+        }
+      }
+    }
     const openaiBody = geminiRequestToOpenAIChat(parsedBody, requestedModel, { stream: isStreamRequest });
     const effectiveRequestedEffort = openaiBody.reasoning_effort || requestedEffort;
     const forwardBuf = Buffer.from(JSON.stringify(openaiBody), 'utf8');
@@ -1002,6 +1061,11 @@ export async function startLlmProxy({
       return;
     }
 
+    const strippedTools = stripProviderTools(parsedUrl.pathname, parsedBody);
+    for (const tool of strippedTools) {
+      recordBlocked({ reason: 'tool', method: req.method, path: parsedUrl.pathname, model: requestedModel, param: tool });
+    }
+
     let requestedEffort = extractRequestEffort(parsedBody);
     const isStreamRequest = Boolean(parsedBody?.stream);
 
@@ -1009,7 +1073,7 @@ export async function startLlmProxy({
     // 1) Auto-enable stream_options.include_usage for streaming token/cost accounting.
     // 2) Auto-pass allowed_openai_params: ["reasoning_effort"] when reasoning_effort is set
     //    (required by LiteLLM for openai/gemini-4-* routes) and clamp unsupported Gemini 4 levels.
-    let forwardBuf = bodyBuf;
+    let forwardBuf = strippedTools.length ? Buffer.from(JSON.stringify(parsedBody), 'utf8') : bodyBuf;
     if (isChatCompletionsPath(parsedUrl.pathname)) {
       let mutated = false;
       const patched = { ...parsedBody };
