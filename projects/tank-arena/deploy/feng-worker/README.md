@@ -1,8 +1,10 @@
 # Remote Compute Workers
 
-Stateless Node 24 pull workers that run Tank Arena tournament matches and sparring requests for the server. Any number of workers can be online at once: each heavy tournament is split into chunks that every eligible worker leases at the same time. A worker is a plain `dist` directory plus a user systemd unit, with no `node_modules`.
+Stateless Node pull workers that run Tank Arena tournament matches and sparring requests for the server. Any number of workers can be online at once: each heavy tournament is split into chunks that every eligible worker leases at the same time. A worker is a plain `dist` directory plus a user systemd unit, with no `node_modules`.
 
 This guide covers `feng-learn` and an additional worker on a Linux or WSL2 workstation.
+
+Workers need a Node release with `process.threadCpuUsage`: Node 22.x as on `feng-learn` (22.22.0), or later. Without it the worker exits at start with code 78, which the unit does not restart.
 
 ## Behavior
 
@@ -10,10 +12,14 @@ This guide covers `feng-learn` and an additional worker on a Linux or WSL2 works
 - **Heavy tournaments** go to the remote pool (`computeTarget: "remote"`) when at least one eligible worker has sent a heartbeat in the last 35 seconds. The routing reason names the workers and their slots. Older rows stored as `feng-learn` read as `remote`.
 - **Chunks**: a lease holds `slots × 4` matches in plan order, so earlier waves finish first. A worker leases its next chunk while its slots still have a round of work.
   - Each new result renews every chunk the worker holds.
-  - A chunk with no new result for a full match timeout plus 30 s (about 6 minutes) expires. Only its unfinished matches go back to the pool.
+  - A chunk expires when its worker has been offline for 35 s, or has recorded nothing for the plan's worst-case match time plus a minute. That worst case lets every seat crash its match thread once, each crash restarting the hard timeout: about 10 minutes for a Classic duel and 29 minutes for a four-tank free-for-all. Only the chunk's unfinished matches go back to the pool.
   - A worker whose chunk expired, or that reported an error, waits 60 s before it may lease that tournament again.
-  - A restarted worker process returns its previous chunks at its first heartbeat.
-- **Results** are idempotent per plan index. The first valid result is recorded, including a late one from a worker whose chunk was reassigned. Later results are acknowledged and ignored. Each match records the worker that ran it (`workerId`, `ailearn-local` for the server). The tournament records `workerMatches`, `activeWorkers` and `uncalibratedWorkers`.
+  - Each lease request lists the chunks the worker is still running. The server returns any other chunk it holds for that worker, such as one whose reply was lost. A restarted worker process returns its previous chunks at its first heartbeat.
+- **Results** are idempotent per plan index. The first valid result is recorded, including a late one from a worker whose chunk was reassigned. Later results are acknowledged and ignored.
+  - Only a worker that held the match may report it. After a server restart, a match not yet leased again also accepts a late result.
+  - The outcome must be a win with a participant as winner, or a draw. Ticks, kills and faults must be finite non-negative numbers.
+  - A worker retries a finished result through network errors and server errors, such as a server restart, for as long as the chunk's lease lasts.
+  - Each match records the worker that ran it (`workerId`, `ailearn-local` for the server). The tournament records `workerMatches`, `activeWorkers` and `uncalibratedWorkers`.
 - **Fallback**: the server runs chunks of a remote tournament itself only while no remote worker can take them. This is the case when no worker is online, when every worker is stopping or waiting out a failure, or when none has asked for work for 35 s. When a worker can take the tournament again, the server finishes its current chunk and leaves the rest to the remote pool. A stopping worker finishes its running matches and returns the unstarted ones at once.
 - **Platform and calibration**: thinking latency is measured in thread CPU time and scaled by each host's CPU calibration, and every worker keeps applying its own. Windows thread clocks advance in about 15.6 ms steps, which makes outcomes there effectively random.
   - Workers must run on Linux (WSL2 counts) and report a calibration. The server refuses other chunk leases with HTTP 403 and shows the reason in `GET /api/compute/status`.
@@ -22,7 +28,7 @@ This guide covers `feng-learn` and an additional worker on a Linux or WSL2 works
   - The worker runs the request within the caller's remaining 35 s budget and pings every 2 s. The server reruns the request locally within the same budget on a worker error, on a stopping worker, or after 6 s without a ping. A worker that vanishes without closing its connections (power loss, network cut) can therefore cost up to `WORKER_SPARRING_SLOTS` requests 6 s each.
   - A caller that disconnects is passed to the worker on its next ping, which starts no further games.
 
-`GET /api/compute/status` lists each worker's protocol, platform, calibration, slots, leased matches and tournaments.
+`GET /api/compute/status` lists each worker's protocol, platform, calibration, slots and leased matches, with a count of its tournaments. Their ids are included only with the worker token or the Console token (`x-eval-console-token`), because they span private environments.
 
 Leave `LOCAL_TOURNAMENT_CONCURRENCY` empty on the server for automatic scheduling of its own slots.
 
@@ -64,7 +70,7 @@ systemctl --user status tank-arena-worker.service
 
 ## Additional worker on a Linux or WSL2 workstation
 
-Use Linux or WSL2 with a user systemd session (on WSL2, `[boot]` `systemd=true` in `/etc/wsl.conf`) and Node 24 or later. As your normal user, from `projects/tank-arena` at the server's revision:
+Use Linux or WSL2 with a user systemd session (on WSL2, `[boot]` `systemd=true` in `/etc/wsl.conf`) and a Node release with `process.threadCpuUsage` (see above). As your normal user, from `projects/tank-arena` at the server's revision:
 
 ```bash
 npm ci && npm run build:server
@@ -84,7 +90,7 @@ systemctl --user enable --now tank-arena-worker.service
 journalctl --user -u tank-arena-worker -f
 ```
 
-Check that `GET /api/compute/status` shows the worker online with platform `linux`, a `cpuScale` and no `ineligibleReason`. The unit pins `/usr/bin/node`; adjust `ExecStart` if Node 24 is installed elsewhere. To update, stop the unit, replace `dist` as above and start it again. On WSL2 the worker runs only while the distro is running. A stopped distro is an offline worker, and the server falls back as described above.
+Check that `GET /api/compute/status` shows the worker online with platform `linux`, a `cpuScale` and no `ineligibleReason`. The unit pins `/usr/bin/node`; adjust `ExecStart` if Node is installed elsewhere. To update, stop the unit, replace `dist` as above and start it again. On WSL2 the worker runs only while the distro is running. A stopped distro is an offline worker, and the server falls back as described above.
 
 ### Sharing the workstation with the AI runner
 

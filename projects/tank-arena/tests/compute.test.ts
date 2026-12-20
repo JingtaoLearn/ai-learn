@@ -7,7 +7,7 @@ import { runMatch } from "../src/sandbox/runner.js";
 import type { StrategyRecord } from "../src/shared/types.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
-import { buildTournamentPlan, LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "../src/server/compute.js";
+import { buildTournamentPlan, chunkLeaseTimeoutMs, LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "../src/server/compute.js";
 import { chooseDynamicConcurrency } from "../src/server/scheduler.js";
 import { matchHardTimeoutMs } from "../src/sandbox/matchPool.js";
 import { RemoteComputeWorker } from "../src/worker/remoteWorker.js";
@@ -116,7 +116,9 @@ describe("Tournament execution and recovery", () => {
     const active = { ...heartbeat, busy: true, activeJobId: id };
     const first = await report(0, 101);
     const fullMatch = matchHardTimeoutMs();
-    const lease = coordinator.remoteLeaseTimeoutMs;
+    // A Classic duel: each seat may crash its match thread once, and each rerun restarts the hard timeout.
+    const lease = chunkLeaseTimeoutMs("classic", 2);
+    expect(lease).toBe(3 * matchHardTimeoutMs(undefined, 2) + 60_000);
     clock.mockReturnValue(fullMatch);
     coordinator.recordHeartbeat(active);
     coordinator.checkStaleRemoteJobs();

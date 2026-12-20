@@ -5,6 +5,7 @@ import type {
   ComputeMatchAck,
   ComputeStatusResponse,
   ComputeWorkerInfo,
+  GameVariant,
   MatchHighlights,
   MatchReplay,
   MatchSummary,
@@ -27,11 +28,20 @@ export const CHUNK_MATCHES_PER_SLOT = 4;
 const LEGACY_CHUNK_MATCHES_PER_SLOT = 8;
 const MAX_WORKER_SLOTS = 64;
 
+/**
+ * How long a chunk may go without a new result: a match's worst case, where every seat crashes the
+ * match thread once and each forfeit rerun restarts the hard timeout, plus a minute for queueing and upload.
+ */
+export function chunkLeaseTimeoutMs(variant: GameVariant, seats: number): number {
+  return (seats + 1) * matchHardTimeoutMs(undefined, seats, variant) + 60_000;
+}
+
 export interface CoordinatorOptions {
   heavyThreshold?: number;
   heavyCpuSecThreshold?: number;
   localConcurrency?: number;
   workerOnlineTtlMs?: number;
+  /** Replaces the per-tournament `chunkLeaseTimeoutMs`; for tests. */
   remoteLeaseTimeoutMs?: number;
   watchdogIntervalMs?: number;
   /** How long a worker that failed or stalled on a tournament waits before leasing it again. */
@@ -95,8 +105,11 @@ interface JobRuntimeState {
   completedIndices: Set<number>;
   leases: Map<string, Lease>;
   leaseByIndex: Map<number, Lease>;
-  /** Workers that ever held a chunk; only they may report results. */
-  lessees: Set<string>;
+  /** Plan index -> workers that ever held it; only they may report its result. */
+  holders: Map<number, Set<string>>;
+  leaseTimeoutMs: number;
+  /** Set once the final status is decided; nothing new starts while its write is retried. */
+  ending: { status: "completed" | "failed"; errorMessage?: string } | null;
   workerMatches: Map<string, number>;
   uncalibrated: Set<string>;
   /** Worker -> time before which it may not lease this tournament again. */
@@ -110,9 +123,26 @@ interface JobRuntimeState {
   lastWriteAt: number;
 }
 
+/** 404: the tournament is not running here; 409: this worker never held that match; 400: the result is invalid. */
 export type RemoteMatchResult =
   | ({ ok: true } & ComputeMatchAck)
-  | { ok: false; notActive: boolean; error: string; completedMatches: number; totalMatches: number; done: false };
+  | { ok: false; status: 400 | 404 | 409; error: string; completedMatches: number; totalMatches: number; done: false };
+
+/** The engine's invariants; a report breaking them would skew standings differently in live and recomputed views. */
+function resultProblem(replay: MatchReplay): string | null {
+  const participants = replay.participants;
+  if (replay.outcome !== "win" && replay.outcome !== "draw") return "Outcome must be win or draw.";
+  const winner = Number.isInteger(replay.winnerSeat) ? participants[replay.winnerSeat as number] : undefined;
+  const winnerOk = replay.outcome === "win"
+    ? Boolean(winner) && winner!.strategyId === replay.winnerStrategyId
+    : replay.winnerSeat === null && replay.winnerStrategyId === null;
+  if (!winnerOk) return "The winner must be a participant, or absent in a draw.";
+  const count = (n: unknown) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  if (!count(replay.totalTicks) || participants.some((p) => !count(p.kills) || !count(p.faults))) {
+    return "Ticks, kills and faults must be finite non-negative numbers.";
+  }
+  return null;
+}
 
 function matchesPlanItem(
   item: TournamentPlanItem,
@@ -212,6 +242,7 @@ function coversPlan(t: TournamentSummary, rows: MatchSummary[]): boolean {
   return t.totalMatches === plan.length && rows.length === plan.length && matchRowsToPlan(plan, rows, t.gameVariant) !== null;
 }
 
+const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const cleanPlatform = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim().slice(0, 32) : null);
 const cleanScale = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value >= MIN_CPU_SCALE && value <= 2 ? value : null;
@@ -228,7 +259,7 @@ export class TournamentCoordinator {
   readonly heavyCpuSecThreshold: number;
   readonly localConcurrencyOverride?: number;
   readonly workerOnlineTtlMs: number;
-  readonly remoteLeaseTimeoutMs: number;
+  readonly remoteLeaseTimeoutMs?: number;
   readonly workerRetryDelayMs: number;
   readonly allowUncalibratedWorkers: boolean;
   readonly largeTournamentMatches: number;
@@ -252,8 +283,7 @@ export class TournamentCoordinator {
       ? localConcurrency
       : undefined;
     this.workerOnlineTtlMs = options.workerOnlineTtlMs ?? 35_000;
-    // Allow a full match plus time to transfer its replay. Heartbeats only establish presence.
-    this.remoteLeaseTimeoutMs = options.remoteLeaseTimeoutMs ?? matchHardTimeoutMs() + 30_000;
+    this.remoteLeaseTimeoutMs = options.remoteLeaseTimeoutMs;
     this.workerRetryDelayMs = options.workerRetryDelayMs ?? 60_000;
     this.allowUncalibratedWorkers = options.allowUncalibratedWorkers ?? false;
     this.largeTournamentMatches = options.largeTournamentMatches ?? 400;
@@ -261,7 +291,13 @@ export class TournamentCoordinator {
 
     const watchdogMs = options.watchdogIntervalMs ?? 15_000;
     if (watchdogMs > 0) {
-      this.watchdogTimer = setInterval(() => this.checkStaleRemoteJobs(), watchdogMs);
+      this.watchdogTimer = setInterval(() => {
+        try {
+          this.checkStaleRemoteJobs();
+        } catch (err) {
+          console.error(`[compute] Lease watchdog failed: ${errorText(err)}`);
+        }
+      }, watchdogMs);
       this.watchdogTimer.unref();
     }
   }
@@ -280,7 +316,10 @@ export class TournamentCoordinator {
 
   /** Continues every queued or running tournament from its persisted matches after a server restart. */
   recoverInterruptedJobs(): void {
-    for (const t of this.db.listAllInterruptedTournaments()) this.resume(t);
+    // Oldest first, so leases and the local queue keep serving the earliest request first.
+    const interrupted = this.db.listAllInterruptedTournaments()
+      .sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
+    for (const t of interrupted) this.resume(t);
   }
 
   private resume(t: TournamentSummary): void {
@@ -354,11 +393,12 @@ export class TournamentCoordinator {
     return this.toWorkerInfo(w, now);
   }
 
-  getComputeStatus(): ComputeStatusResponse {
+  /** Tournament ids span private environments, so only `details` (worker or console auth) includes them. */
+  getComputeStatus(details = false): ComputeStatusResponse {
     const now = Date.now();
     const list: ComputeWorkerInfo[] = [];
     for (const w of this.workers.values()) {
-      if (now - w.lastSeenMs < 15 * 60_000) list.push(this.toWorkerInfo(w, now));
+      if (now - w.lastSeenMs < 15 * 60_000) list.push(this.toWorkerInfo(w, now, details));
     }
     return {
       heavyThreshold: this.heavyThreshold,
@@ -474,7 +514,10 @@ export class TournamentCoordinator {
       completedIndices: new Set(),
       leases: new Map(),
       leaseByIndex: new Map(),
-      lessees: new Set(),
+      holders: new Map(),
+      // Every item of a plan seats the same number of strategies.
+      leaseTimeoutMs: this.remoteLeaseTimeoutMs ?? chunkLeaseTimeoutMs(summary.gameVariant, plan[0]?.strategyIds.length ?? 2),
+      ending: null,
       workerMatches: new Map(),
       uncalibrated: new Set(summary.uncalibratedWorkers ?? []),
       retryAfter: new Map(),
@@ -495,6 +538,8 @@ export class TournamentCoordinator {
     platform?: unknown;
     cpuScale?: unknown;
     cachedTournamentIds?: string[];
+    /** Chunks the worker is still running; with one lease request in flight, any other chunk of it was lost. */
+    heldLeaseIds?: string[];
   }): { lease: ComputeLease | null } | { refused: string } {
     const now = Date.now();
     const w = this.workerState(input.workerId, now);
@@ -504,6 +549,14 @@ export class TournamentCoordinator {
     w.slots = cleanSlots(input.slots) ?? w.slots ?? 1;
     this.noteSession(w, input.session);
     this.notePoll(w, now);
+    if (input.heldLeaseIds) {
+      const held = new Set(input.heldLeaseIds);
+      // A lost reply or failed release would otherwise pin these matches while the worker's other results keep the lease alive.
+      for (const { tournamentId, lease } of this.leasesOf(w.workerId)) {
+        const rt = this.jobs.get(tournamentId);
+        if (rt && lease.protocol === 2 && !held.has(lease.id) && this.returnLease(rt, lease)) this.save(rt);
+      }
+    }
     const refused = this.ineligibleReason(w);
     if (refused) return { refused };
 
@@ -521,7 +574,7 @@ export class TournamentCoordinator {
         name: rt.summary.name,
         items: [...lease.items].map((index) => rt.plan[index]),
         ...(cached ? {} : { strategies }),
-        leaseTimeoutMs: this.remoteLeaseTimeoutMs
+        leaseTimeoutMs: rt.leaseTimeoutMs
       }
     };
   }
@@ -595,24 +648,24 @@ export class TournamentCoordinator {
     }
   ): RemoteMatchResult {
     const rt = this.jobs.get(tournamentId);
-    if (!rt || !(rt.resumed || rt.lessees.has(input.workerId))) {
-      return { ok: false, notActive: true, error: "Tournament job not active.", completedMatches: 0, totalMatches: 0, done: false };
+    if (!rt || rt.ending) {
+      return { ok: false, status: 404, error: "Tournament job not active.", completedMatches: 0, totalMatches: 0, done: false };
     }
+    const reject = (status: 400 | 409, error: string): RemoteMatchResult =>
+      ({ ok: false, status, error, completedMatches: rt.completedIndices.size, totalMatches: rt.plan.length, done: false });
     const item = rt.plan[input.planIndex];
     if (
       !item || item.index !== input.planIndex ||
       (input.replay.variant ?? "classic") !== rt.summary.gameVariant ||
       !matchesPlanItem(item, input.mode, input.replay)
     ) {
-      return {
-        ok: false,
-        notActive: false,
-        error: "Match does not match the tournament plan.",
-        completedMatches: rt.completedIndices.size,
-        totalMatches: rt.plan.length,
-        done: false
-      };
+      return reject(400, "Match does not match the tournament plan.");
     }
+    const holders = rt.holders.get(item.index);
+    // After a restart nobody is known to hold a match until it is leased again; until then a late result still counts.
+    if (!(holders ? holders.has(input.workerId) : rt.resumed)) return reject(409, "This worker never held that match.");
+    const problem = resultProblem(input.replay);
+    if (problem) return reject(400, problem);
 
     const recorded = this.record(rt, input.workerId, item, input.replay, input.durationMs, input.highlights ?? null);
     const done = rt.completedIndices.size === rt.plan.length;
@@ -644,17 +697,25 @@ export class TournamentCoordinator {
     this.fallBackWhereNeeded(now);
   }
 
+  /**
+   * A chunk expires when its worker has been offline for the presence window, or has recorded nothing
+   * for the plan's lease timeout; a late result still counts, because the worker stays a holder.
+   */
   private expireStaleLeases(now: number): void {
     for (const rt of this.jobs.values()) {
       for (const lease of [...rt.leases.values()]) {
         if (lease.protocol === 0) continue;
-        const progressMs = Math.max(lease.grantedMs, this.workers.get(lease.workerId)?.lastProgressMs ?? 0);
-        if (now - progressMs < this.remoteLeaseTimeoutMs) continue;
+        const w = this.workers.get(lease.workerId);
+        const offline = !w || !this.isOnline(w, now);
+        const progressMs = Math.max(lease.grantedMs, w?.lastProgressMs ?? 0);
+        if (!offline && now - progressMs < rt.leaseTimeoutMs) continue;
         const returned = this.returnLease(rt, lease);
         rt.retryAfter.set(lease.workerId, now + this.workerRetryDelayMs);
+        const cause = offline
+          ? `went offline`
+          : `made no progress for ${Math.round(rt.leaseTimeoutMs / 1000)} s`;
         this.save(rt, {
-          errorMessage: `${lease.workerId} made no progress for ${Math.round(this.remoteLeaseTimeoutMs / 1000)} s; ` +
-            `its ${returned} unfinished matches went back to the pool.`
+          errorMessage: `${lease.workerId} ${cause}; its ${returned} unfinished matches went back to the pool.`
         }, true);
       }
     }
@@ -677,7 +738,7 @@ export class TournamentCoordinator {
   /** The server takes chunks of a remote tournament only while no remote worker can. */
   private maybeFallBack(rt: JobRuntimeState, now: number): void {
     const id = rt.summary.id;
-    if (this.closed || !rt.remote || rt.localRunning || this.localQueue.includes(id) || now < rt.fallbackAfter) return;
+    if (this.closed || !rt.remote || rt.ending || rt.localRunning || this.localQueue.includes(id) || now < rt.fallbackAfter) return;
     if (!this.hasFreeItems(rt) || this.remoteCanServe(rt, now)) return;
     const previous = rt.summary.errorMessage;
     const note = "No remote worker can take it now; the server runs the remaining matches until one can.";
@@ -719,7 +780,8 @@ export class TournamentCoordinator {
     try {
       while (!this.closed && this.localQueue.length > 0) {
         const tourId = this.localQueue.shift()!;
-        await this.executeLocally(tourId);
+        // A failed write must not stop the queue or surface as an unhandled rejection.
+        await this.executeLocally(tourId).catch((err) => console.error(`[compute] Local run of ${tourId} failed: ${errorText(err)}`));
       }
     } finally {
       this.localPumpActive = false;
@@ -736,7 +798,7 @@ export class TournamentCoordinator {
       const strategyList = this.participants(rt);
       if (!strategyList) return;
       const chosen = this.localConcurrency(rt.workload);
-      while (!this.closed && this.jobs.get(tournamentId) === rt) {
+      while (!this.closed && !rt.ending && this.jobs.get(tournamentId) === rt) {
         // Hand a remote tournament back as soon as a worker can take it again.
         if (rt.remote && this.remoteCanServe(rt, Date.now())) break;
         const free = this.freeItems(rt, rt.remote ? chosen.concurrency * CHUNK_MATCHES_PER_SLOT : rt.plan.length);
@@ -778,7 +840,7 @@ export class TournamentCoordinator {
     this.expireStaleLeases(now);
     // Oldest tournament first, so the earliest request finishes first.
     for (const rt of this.jobs.values()) {
-      if (!rt.remote || (rt.retryAfter.get(w.workerId) ?? 0) > now || !this.hasFreeItems(rt)) continue;
+      if (!rt.remote || rt.ending || (rt.retryAfter.get(w.workerId) ?? 0) > now || !this.hasFreeItems(rt)) continue;
       const strategies = this.participants(rt);
       if (!strategies) continue;
       const { slots, size } = sizeFor(rt);
@@ -793,8 +855,12 @@ export class TournamentCoordinator {
   private addLease(rt: JobRuntimeState, workerId: string, protocol: 0 | 1 | 2, slots: number, indices: number[], now: number): Lease {
     const lease: Lease = { id: crypto.randomUUID(), workerId, protocol, slots, items: new Set(indices), grantedMs: now };
     rt.leases.set(lease.id, lease);
-    for (const index of indices) rt.leaseByIndex.set(index, lease);
-    rt.lessees.add(workerId);
+    for (const index of indices) {
+      rt.leaseByIndex.set(index, lease);
+      const holders = rt.holders.get(index);
+      if (holders) holders.add(workerId);
+      else rt.holders.set(index, new Set([workerId]));
+    }
     return lease;
   }
 
@@ -991,15 +1057,34 @@ export class TournamentCoordinator {
   /**
    * Applies a change and persists it. A large tournament coalesces routine writes to one every
    * `progressWriteMs`, since each rewrites its whole summary; `urgent` changes are written at once.
+   * A failed write is logged and retried, so it never fails the tournament or escapes a timer.
    */
   private save(rt: JobRuntimeState, patch: Partial<TournamentSummary> = {}, urgent = false): void {
     rt.summary = { ...rt.summary, ...patch };
-    const wait = rt.lastWriteAt + this.progressWriteMs - performance.now();
-    if (urgent || rt.plan.length <= this.largeTournamentMatches || wait <= 0) return this.write(rt);
+    if (rt.ending) return;
+    let wait = rt.lastWriteAt + this.progressWriteMs - performance.now();
+    if (urgent || rt.plan.length <= this.largeTournamentMatches || wait <= 0) {
+      try {
+        return this.write(rt);
+      } catch (err) {
+        console.error(`[compute] Writing tournament ${rt.summary.id} failed; retrying: ${errorText(err)}`);
+        wait = this.progressWriteMs;
+      }
+    }
+    this.scheduleWrite(rt, wait, () => this.write(rt));
+  }
+
+  private scheduleWrite(rt: JobRuntimeState, delayMs: number, write: () => void): void {
     rt.writeTimer ??= setTimeout(() => {
       rt.writeTimer = null;
-      if (!this.closed && this.jobs.get(rt.summary.id) === rt) this.write(rt);
-    }, wait);
+      if (this.closed || this.jobs.get(rt.summary.id) !== rt) return;
+      try {
+        write();
+      } catch (err) {
+        console.error(`[compute] Writing tournament ${rt.summary.id} failed; retrying: ${errorText(err)}`);
+        this.scheduleWrite(rt, this.progressWriteMs, write);
+      }
+    }, delayMs);
     rt.writeTimer.unref();
   }
 
@@ -1022,20 +1107,34 @@ export class TournamentCoordinator {
   private finish(tournamentId: string, status: "completed" | "failed", errorMessage?: string): TournamentSummary | null {
     const rt = this.jobs.get(tournamentId);
     if (!rt) return this.finishFromRows(tournamentId, status, errorMessage);
+    if (rt.ending) return rt.summary;
+    rt.ending = { status, errorMessage };
     if (rt.writeTimer) clearTimeout(rt.writeTimer);
     rt.writeTimer = null;
-    this.jobs.delete(tournamentId);
+    try {
+      this.writeFinal(rt);
+    } catch (err) {
+      // The runtime stays registered, so nothing new starts and the outcome is not lost.
+      console.error(`[compute] Finishing tournament ${tournamentId} failed; retrying: ${errorText(err)}`);
+      this.scheduleWrite(rt, this.progressWriteMs, () => this.writeFinal(rt));
+    }
+    return rt.summary;
+  }
+
+  private writeFinal(rt: JobRuntimeState): void {
+    let { status, errorMessage } = rt.ending!;
+    const id = rt.summary.id;
     // The one full read of a tournament's matches; it only checks that the persisted rows cover the plan.
-    if (status === "completed" && !coversPlan(rt.summary, this.db.listMatchesByTournament(tournamentId, rt.summary.envId))) {
+    if (status === "completed" && !coversPlan(rt.summary, this.db.listMatchesByTournament(id, rt.summary.envId))) {
       status = "failed";
       errorMessage ??= "Persisted matches do not cover the tournament plan.";
     }
     // Current names and versions, as a full recompute from the database would show.
     const labels = rt.summary.strategyIds
-      .map((id) => this.db.getStrategy(id, rt.summary.envId))
+      .map((strategyId) => this.db.getStrategy(strategyId, rt.summary.envId))
       .filter((s): s is StrategyRecord => Boolean(s));
     const { standings, matrix } = rt.ratings.result(labels);
-    rt.summary = {
+    const final: TournamentSummary = {
       ...rt.summary,
       ...this.runtimeFields(rt),
       activeWorkers: [],
@@ -1046,8 +1145,9 @@ export class TournamentCoordinator {
       errorMessage: status === "completed" ? null : errorMessage ?? rt.summary.errorMessage,
       updatedAt: new Date().toISOString()
     };
-    this.db.updateTournament(rt.summary);
-    return rt.summary;
+    this.db.updateTournament(final);
+    rt.summary = final;
+    this.jobs.delete(id);
   }
 
   /** Settles a tournament that has no runtime state, from its persisted matches. */
@@ -1082,8 +1182,9 @@ export class TournamentCoordinator {
     return updated;
   }
 
-  private toWorkerInfo(w: InternalWorkerState, now: number): ComputeWorkerInfo {
+  private toWorkerInfo(w: InternalWorkerState, now: number, details = true): ComputeWorkerInfo {
     const held = this.leasesOf(w.workerId);
+    const tournamentIds = [...new Set(held.map((l) => l.tournamentId))];
     return {
       workerId: w.workerId,
       hostname: w.hostname,
@@ -1092,7 +1193,7 @@ export class TournamentCoordinator {
       freeMemMb: w.freeMemMb,
       loadAvg1m: w.loadAvg1m,
       busy: w.busy,
-      activeJobId: w.activeJobId,
+      activeJobId: details ? w.activeJobId : null,
       lastSeenAt: new Date(w.lastSeenMs).toISOString(),
       online: this.isOnline(w, now),
       protocol: w.protocol,
@@ -1101,7 +1202,8 @@ export class TournamentCoordinator {
       slots: w.slots,
       ineligibleReason: this.ineligibleReason(w),
       leasedMatches: held.reduce((sum, { lease }) => sum + lease.items.size, 0),
-      tournamentIds: [...new Set(held.map((l) => l.tournamentId))],
+      tournamentCount: tournamentIds.length,
+      ...(details ? { tournamentIds } : {}),
       matchesRecorded: w.matchesRecorded
     };
   }

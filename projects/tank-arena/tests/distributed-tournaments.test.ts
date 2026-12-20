@@ -5,10 +5,11 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
-import type { ComputeLease, MatchSummary, StrategyRecord, TournamentPlanItem, TournamentSummary } from "../src/shared/types.js";
+import type { ComputeLease, MatchReplay, MatchSummary, StrategyRecord, TournamentPlanItem, TournamentSummary } from "../src/shared/types.js";
 import { runMatch } from "../src/sandbox/runner.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
+import { computeRatings } from "../src/server/rating.js";
 import { buildTournamentPlan, LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "../src/server/compute.js";
 import { RemoteComputeWorker } from "../src/worker/remoteWorker.js";
 import { TournamentTab } from "../web/src/components/TournamentTab";
@@ -43,6 +44,7 @@ beforeEach(() => {
 afterEach(() => {
   for (const c of coordinators.splice(0)) c.close();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   db.close();
 });
 
@@ -66,8 +68,10 @@ function cup(id: string, size: number, seeds = [101, 202]) {
   return { id, name: id, gameVariant: "classic" as const, mode: "1v1" as const, strategies, seeds, swapSeats: true };
 }
 
-function lease(c: TournamentCoordinator, workerId: string, slots = 1, session = `${workerId}-1`): ComputeLease {
-  const res = c.leaseChunk({ workerId, session, slots, platform: "linux", cpuScale: 1 });
+function lease(
+  c: TournamentCoordinator, workerId: string, slots = 1, session = `${workerId}-1`, heldLeaseIds?: string[]
+): ComputeLease {
+  const res = c.leaseChunk({ workerId, session, slots, platform: "linux", cpuScale: 1, heldLeaseIds });
   if (!("lease" in res) || !res.lease) throw new Error(`No chunk for ${workerId}`);
   return res.lease;
 }
@@ -83,6 +87,17 @@ async function report(c: TournamentCoordinator, tournamentId: string, workerId: 
   return c.recordRemoteMatch(tournamentId, { workerId, leaseId: chunk.leaseId, ...(await result(item)) });
 }
 
+/** Leases and reports chunks until none is left; returns them in lease order. */
+async function drain(c: TournamentCoordinator, workerId: string, session = `${workerId}-1`): Promise<ComputeLease[]> {
+  const chunks: ComputeLease[] = [];
+  for (;;) {
+    const res = c.leaseChunk({ workerId, session, slots: 1, platform: "linux", cpuScale: 1 });
+    if (!("lease" in res) || !res.lease) return chunks;
+    chunks.push(res.lease);
+    for (const item of res.lease.items) await report(c, res.lease.tournamentId, workerId, res.lease, item);
+  }
+}
+
 describe("chunked tournament leases", () => {
   it("returns only a dead worker's unfinished matches to the pool and hands them to a live worker", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
@@ -96,13 +111,13 @@ describe("chunked tournament leases", () => {
     expect([indexes(dead), indexes(alive)]).toEqual([[0, 1, 2, 3], [4, 5, 6, 7]]);
     expect(await report(c, t.id, "dead", dead, dead.items[0])).toMatchObject({ ok: true, recorded: true });
 
-    // Only the dead worker stops reporting; a new result renews every chunk the live worker holds.
+    // Only the dead worker goes silent; a new result renews every chunk the live worker holds.
     clock.mockReturnValue(62_000);
     heartbeat(c, "alive");
     await report(c, t.id, "alive", alive, alive.items[0]);
     c.checkStaleRemoteJobs();
 
-    expect(db.getTournament(t.id)?.errorMessage).toMatch(/dead made no progress for 60 s; its 3 unfinished matches/);
+    expect(db.getTournament(t.id)?.errorMessage).toMatch(/^dead went offline; its 3 unfinished matches went back to the pool/);
     expect(c.leaseChunk({ workerId: "dead", session: "dead-1", slots: 1, platform: "linux", cpuScale: 1 })).toEqual({ lease: null });
     expect(indexes(lease(c, "alive"))).toEqual([1, 2, 3, 8]);
     expect(db.getTournament(t.id)).toMatchObject({ completedMatches: 2, activeWorkers: ["alive"], workerId: "alive" });
@@ -126,13 +141,13 @@ describe("chunked tournament leases", () => {
     const late = { workerId: "x", leaseId: x.leaseId, ...(await result(x.items[1])) };
     expect(c.recordRemoteMatch(t.id, late)).toMatchObject({ ok: true, recorded: true, leaseActive: false });
     expect(c.recordRemoteMatch(t.id, { ...late, workerId: "y", leaseId: y.leaseId })).toMatchObject({ recorded: false, leaseActive: true });
-    expect(c.recordRemoteMatch(t.id, { ...late, workerId: "never-leased" })).toMatchObject({ ok: false, notActive: true });
+    expect(c.recordRemoteMatch(t.id, { ...late, workerId: "never-leased" })).toMatchObject({ ok: false, status: 409 });
 
     for (const item of y.items.slice(1)) await report(c, t.id, "y", y, item);
     const last = lease(c, "y");
     expect(indexes(last)).toEqual([5]);
     expect(await report(c, t.id, "y", last, last.items[0])).toMatchObject({ done: true, leaseActive: false, completedMatches: 6 });
-    expect(c.recordRemoteMatch(t.id, late)).toMatchObject({ ok: false, notActive: true });
+    expect(c.recordRemoteMatch(t.id, late)).toMatchObject({ ok: false, status: 404 });
     expect(db.getTournament(t.id)).toMatchObject({ status: "completed", completedMatches: 6, workerMatches: { x: 2, y: 4 } });
     expect(db.listMatchesByTournament(t.id).map((m) => m.workerId).sort()).toEqual(["x", "x", "y", "y", "y", "y"]);
   });
@@ -147,13 +162,14 @@ describe("chunked tournament leases", () => {
     const chunk = lease(c, "pool", 2);
     expect(chunk.items).toHaveLength(8);
     expect(c.isRunningRemoteJob("pool")).toBe(true);
-    expect(c.getComputeStatus()).toMatchObject({
+    expect(c.getComputeStatus(true)).toMatchObject({
       remoteOnline: true,
       workers: [{
         workerId: "pool", protocol: 2, platform: "linux", cpuScale: 1, slots: 2, ineligibleReason: null,
-        leasedMatches: 8, tournamentIds: [t.id]
+        leasedMatches: 8, tournamentCount: 1, tournamentIds: [t.id]
       }]
     });
+    expect(c.getComputeStatus().workers[0]).not.toHaveProperty("tournamentIds");
     expect(db.getTournament(t.id)).toMatchObject({ status: "running", activeWorkers: ["pool"], effectiveConcurrency: 2 });
 
     for (const item of chunk.items.slice(0, 7)) await report(c, t.id, "pool", chunk, item);
@@ -281,6 +297,168 @@ describe("chunked tournament leases", () => {
     expect(db.getTournament(t.id)).toMatchObject({ status: "completed", completedMatches: 6 });
   });
 
+  it("returns a chunk whose lease reply was lost while the worker keeps finishing its other chunks", async () => {
+    const c = start();
+    heartbeat(c, "w");
+    const t = c.enqueueTournament(cup("lost-reply", 3));
+    const first = lease(c, "w", 1, "w-1", []);
+    // The server grants a second chunk, but its reply never reaches the worker.
+    expect(indexes(lease(c, "w", 1, "w-1", [first.leaseId]))).toEqual([4, 5, 6, 7]);
+    // Finishing the first chunk is progress, which alone would keep the lost one alive for good.
+    for (const item of first.items) await report(c, t.id, "w", first, item);
+    c.checkStaleRemoteJobs();
+    expect(c.getComputeStatus().workers[0]).toMatchObject({ leasedMatches: 4 });
+    expect(indexes(lease(c, "w", 1, "w-1", []))).toEqual([4, 5, 6, 7]);
+    expect(c.getComputeStatus().workers[0]).toMatchObject({ leasedMatches: 4 });
+  });
+
+  it("rejects results that break the outcome rules or come from a worker that never held the match", async () => {
+    const c = start();
+    heartbeat(c, "v");
+    heartbeat(c, "other");
+    const t = c.enqueueTournament(cup("invalid-results", 2, [101]));
+    const chunk = lease(c, "v");
+    const base = await result(chunk.items[0]);
+    const [seat0, seat1] = base.replay.participants;
+    const send = (patch: Partial<MatchReplay>, workerId = "v") =>
+      c.recordRemoteMatch(t.id, { workerId, leaseId: chunk.leaseId, ...base, replay: { ...base.replay, ...patch } });
+    for (const invalid of [
+      { outcome: "loss" as never },
+      { outcome: "win" as const, winnerSeat: 0, winnerStrategyId: seat1.strategyId },
+      { outcome: "win" as const, winnerSeat: null, winnerStrategyId: null },
+      { outcome: "draw" as const, winnerSeat: 0, winnerStrategyId: seat0.strategyId },
+      { participants: [{ ...seat0, kills: -1 }, seat1] },
+      { participants: [seat0, { ...seat1, faults: Number.NaN }] }
+    ]) {
+      expect(send(invalid)).toMatchObject({ ok: false, status: 400 });
+    }
+    expect(send({}, "other")).toMatchObject({ ok: false, status: 409 });
+    expect(send({ outcome: "win", winnerSeat: 1, winnerStrategyId: seat1.strategyId })).toMatchObject({ ok: true, recorded: true });
+    expect(db.listMatchesByTournament(t.id)).toMatchObject([{ outcome: "win", winnerStrategyId: seat1.strategyId, workerId: "v" }]);
+  });
+
+  it("logs and retries a failed batched summary write instead of throwing from its timer", async () => {
+    const c = start({ largeTournamentMatches: 0, progressWriteMs: 50 });
+    heartbeat(c, "big", { slots: 2 });
+    const t = c.enqueueTournament(cup("write-retry", 2, [101]));
+    const first = await result(buildTournamentPlan("1v1", BUILTINS.slice(0, 2), [101], true)[0]);
+    const chunk = lease(c, "big", 2);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.spyOn(db, "updateTournament").mockImplementationOnce(() => { throw new Error("database is locked"); });
+
+    c.recordRemoteMatch(t.id, { workerId: "big", leaseId: chunk.leaseId, ...first });
+    await vi.waitFor(() => expect(db.getTournament(t.id)?.completedMatches).toBe(1), { timeout: 3_000 });
+    expect(errors).toHaveBeenCalledWith(expect.stringMatching(/Writing tournament .* failed; retrying: database is locked/));
+  });
+
+  it("resumes Free-for-all and Tactical Fog tournaments oldest first", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const before = start();
+    heartbeat(before, "w", { slots: 8 });
+    const ffa = before.enqueueTournament({ ...cup("ffa-older", 3), mode: "ffa" });
+    clock.mockReturnValue(2_000);
+    const tactical = before.enqueueTournament({
+      ...cup("tactical-newer", 2),
+      gameVariant: "tactical-fog",
+      strategies: ["builtin-tac-frontier-recruits", "builtin-tac-iron-vanguard"].map((id) => db.getStrategy(id)!)
+    });
+    const chunks = [lease(before, "w", 8), lease(before, "w", 8)];
+    expect(chunks.map((l) => [l.tournamentId, l.items.length])).toEqual([[ffa.id, 6], [tactical.id, 4]]);
+    for (const chunk of chunks) await report(before, chunk.tournamentId, "w", chunk, chunk.items[0]);
+    before.close();
+
+    clock.mockReturnValue(3_000);
+    const after = start();
+    after.recoverInterruptedJobs();
+    heartbeat(after, "w", { session: "w-2" });
+    expect((await drain(after, "w", "w-2")).map((l) => l.tournamentId)).toEqual([ffa.id, ffa.id, tactical.id]);
+    expect(db.getTournament(ffa.id)).toMatchObject({ status: "completed", completedMatches: 6 });
+    expect(db.getTournament(tactical.id)).toMatchObject({ status: "completed", completedMatches: 4 });
+    expect(db.listMatchesByTournament(tactical.id).map((m) => m.gameVariant)).toEqual(Array(4).fill("tactical-fog"));
+    clock.mockRestore();
+  });
+
+  it("waits out the presence window after a restart before running a remote tournament on the server", async () => {
+    const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+    const before = start();
+    heartbeat(before, "w");
+    const t = before.enqueueTournament(cup("restart-wait", 2, [101]));
+    before.close();
+
+    const after = start();
+    after.recoverInterruptedJobs();
+    clock.mockReturnValue(1_000 + after.workerOnlineTtlMs - 1);
+    after.checkStaleRemoteJobs();
+    expect(db.getTournament(t.id)?.workerId).toBeNull();
+    clock.mockReturnValue(1_000 + after.workerOnlineTtlMs + 1);
+    after.checkStaleRemoteJobs();
+    expect(db.getTournament(t.id)?.workerId).toBe(LOCAL_WORKER_ID);
+    clock.mockRestore();
+    await vi.waitFor(() => expect(db.getTournament(t.id)?.status).toBe("completed"));
+  });
+
+  it("records one result when a server run and a late remote result race for the same match", async () => {
+    const c = start({ localConcurrency: 1 });
+    heartbeat(c, "w");
+    const t = c.enqueueTournament(cup("race", 2, [101]));
+    const chunk = lease(c, "w");
+    const late = await result(chunk.items[0]);
+    let open!: () => void;
+    const gate = new Promise<void>((resolve) => { open = resolve; });
+    vi.mocked(runMatch).mockImplementation(async (strategies, seed) => {
+      await gate;
+      return realRunMatch(strategies, seed, 1);
+    });
+    // The worker stops, so the server starts both matches; the worker's result for the first still arrives.
+    c.releaseLease(t.id, { workerId: "w", leaseId: chunk.leaseId, stopping: true });
+    expect(db.getTournament(t.id)).toMatchObject({ activeWorkers: [LOCAL_WORKER_ID] });
+    expect(c.recordRemoteMatch(t.id, { workerId: "w", leaseId: chunk.leaseId, ...late })).toMatchObject({ ok: true, recorded: true });
+    open();
+    await vi.waitFor(() => expect(db.getTournament(t.id)?.status).toBe("completed"));
+    expect(db.getTournament(t.id)?.workerMatches).toEqual({ w: 1, [LOCAL_WORKER_ID]: 1 });
+    expect(db.listMatchesByTournament(t.id).map((m) => [m.participants[0].strategyId, m.workerId])).toEqual([
+      [chunk.items[0].strategyIds[0], "w"],
+      [chunk.items[1].strategyIds[0], LOCAL_WORKER_ID]
+    ]);
+  });
+
+  it("refuses an old worker's report once the tournament has ended", async () => {
+    const c = start();
+    c.recordHeartbeat({ workerId: "old", hostname: "old", cores: 1, memoryMb: 2048, busy: false, activeJobId: null });
+    heartbeat(c, "new");
+    const t = c.enqueueTournament(cup("old-late", 2, [101]));
+    const late = await result(c.claimRemoteJob("old").job!.remainingItems[0]);
+    // The old worker stops and the new one finishes the tournament.
+    c.completeRemoteJob(t.id, "Worker stopping; resume pending matches.", "old");
+    await drain(c, "new");
+    expect(db.getTournament(t.id)?.status).toBe("completed");
+    expect(c.recordRemoteMatch(t.id, { workerId: "old", ...late })).toMatchObject({ ok: false, status: 404 });
+    expect(c.completeRemoteJob(t.id, "Tournament job not active.", "old")).toMatchObject({ status: "completed" });
+    expect(db.listMatchesByTournament(t.id)).toHaveLength(2);
+  });
+
+  it("ends with the standings a full recompute from the stored matches gives", async () => {
+    const c = start();
+    heartbeat(c, "s", { slots: 4 });
+    const t = c.enqueueTournament(cup("standings", 3));
+    const chunk = lease(c, "s", 4);
+    expect(chunk.items).toHaveLength(12);
+    for (const item of chunk.items) {
+      const r = await result(item);
+      const seat = item.index % 3 === 0 ? null : item.index % 2;
+      const replay: MatchReplay = seat === null
+        ? { ...r.replay, outcome: "draw", winnerSeat: null, winnerStrategyId: null }
+        : { ...r.replay, outcome: "win", winnerSeat: seat, winnerStrategyId: r.replay.participants[seat].strategyId };
+      expect(c.recordRemoteMatch(t.id, { workerId: "s", leaseId: chunk.leaseId, ...r, replay })).toMatchObject({ ok: true, recorded: true });
+    }
+    const final = db.getTournament(t.id)!;
+    const recomputed = computeRatings(BUILTINS.slice(0, 3).map((id) => db.getStrategy(id)!), db.listMatchesByTournament(t.id));
+    expect(final.status).toBe("completed");
+    expect(final.standings).toEqual(recomputed.standings);
+    expect(final.matrix).toEqual(recomputed.matrix);
+    expect(new Set(final.standings.map((s) => s.rating)).size).toBeGreaterThan(1);
+  });
+
   it("returns a restarted worker's chunks at once instead of at lease expiry", async () => {
     const c = start();
     heartbeat(c, "r");
@@ -406,7 +584,50 @@ describe("chunk-leasing workers over HTTP", () => {
     });
   });
 
-  it("answers a lease from a non-Linux or uncalibrated worker with 403", async () => {
+  it("recovers a chunk whose lease reply never reached the worker", async () => {
+    await withServer(anyPlatform, async (app, baseUrl) => {
+      const worker = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "w", concurrency: 1 });
+      await worker.sendHeartbeat();
+      const created = await createCup(app, "Lost Reply Cup", 3, 2);
+      const realFetch = globalThis.fetch;
+      let leases = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const res = await realFetch(url, init);
+        // The server grants the second chunk, but the worker never sees the reply.
+        if (String(url).endsWith("/api/compute/v2/lease") && ++leases === 2) throw new TypeError("fetch failed");
+        return res;
+      });
+      while (await worker.leaseAndRunOnce()) { /* until no chunk is left */ }
+      const { tournament } = await detail(app, created.id);
+      expect(tournament).toMatchObject({ status: "completed", completedMatches: 12, workerMatches: { w: 12 } });
+    });
+  });
+
+  it("shows tournament ids in the compute status only to worker or Console callers", async () => {
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", "status-token");
+    vi.stubEnv("EVAL_CONSOLE_TOKEN", "c".repeat(64));
+    await withServer(anyPlatform, async (app) => {
+      const auth = { authorization: "Bearer status-token" };
+      const capabilities = { workerId: "w", protocol: 2, session: "s", platform: "linux", cpuScale: 1, slots: 1 };
+      await app.inject({
+        method: "POST", url: "/api/compute/heartbeat", headers: auth,
+        payload: { hostname: "w", cores: 4, memoryMb: 4096, busy: false, ...capabilities }
+      });
+      const created = await createCup(app, "Private Ids Cup", 3, 1);
+      const leased = await app.inject({ method: "POST", url: "/api/compute/v2/lease", headers: auth, payload: capabilities });
+      expect(leased.statusCode).toBe(200);
+      const status = async (headers: Record<string, string>) =>
+        (await app.inject({ method: "GET", url: "/api/compute/status", headers })).json().workers[0];
+
+      const anonymous = await status({});
+      expect(anonymous).toMatchObject({ workerId: "w", leasedMatches: 4, tournamentCount: 1, activeJobId: null });
+      expect(anonymous).not.toHaveProperty("tournamentIds");
+      expect((await status(auth)).tournamentIds).toEqual([created.id]);
+      expect((await status({ "x-eval-console-token": "c".repeat(64) })).tournamentIds).toEqual([created.id]);
+    });
+  });
+
+  it("answers a lease from a non-Linux or uncalibrated worker with 403 and a reserved or malformed id with 400", async () => {
     await withServer({}, async (app) => {
       const lease = (payload: object) => app.inject({ method: "POST", url: "/api/compute/v2/lease", payload });
       const windows = await lease({ workerId: "win-box", platform: "win32", cpuScale: 1, slots: 4 });
@@ -414,6 +635,12 @@ describe("chunk-leasing workers over HTTP", () => {
       expect(windows.json().error).toMatch(/Linux/);
       expect((await lease({ workerId: "no-scale", platform: "linux", slots: 4 })).statusCode).toBe(403);
       expect((await lease({ workerId: "bad id!" })).statusCode).toBe(400);
+      expect((await lease({ workerId: LOCAL_WORKER_ID, platform: "linux", cpuScale: 1 })).statusCode).toBe(400);
+      for (const route of ["heartbeat", "claim"]) {
+        for (const workerId of [LOCAL_WORKER_ID, "bad id!"]) {
+          expect((await app.inject({ method: "POST", url: `/api/compute/${route}`, payload: { workerId } })).statusCode).toBe(400);
+        }
+      }
       expect((await lease({ workerId: "linux-box", platform: "linux", cpuScale: 1, slots: 4 })).json()).toEqual({ lease: null });
     });
   });
@@ -446,6 +673,46 @@ describe("remote worker chunk loop", () => {
     expect(await worker.leaseAndRunOnce()).toBe(true);
     expect(calls).toEqual(["match L1 0", "release L2 pool broke"]);
     expect(runMatch).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("remote worker protocol fallbacks", () => {
+  it("falls back to whole-tournament claims when the server has no chunk leases", async () => {
+    const calls: string[] = [];
+    const worker = new RemoteComputeWorker({ serverUrl: "http://arena.test", workerId: "w", sparringSlots: 0 });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url) => {
+      const route = new URL(String(url)).pathname;
+      calls.push(route);
+      if (route.endsWith("/v2/lease")) return Response.json({ error: "API route not found." }, { status: 404 });
+      if (route.endsWith("/claim")) {
+        worker.stop();
+        return Response.json({ job: null });
+      }
+      return Response.json({ ok: true });
+    });
+    await worker.startLoop(10, 60_000);
+    expect(calls).toEqual(["/api/compute/heartbeat", "/api/compute/v2/lease", "/api/compute/claim"]);
+  });
+
+  it("retries a finished result through a short outage and stops a tournament reported done", async () => {
+    const ids = BUILTINS.slice(0, 2);
+    const strategies = ids.map((id) => db.getStrategy(id)!) as StrategyRecord[];
+    const items = buildTournamentPlan("1v1", ids, [101, 202], true);
+    const leases = [{ leaseId: "L1", tournamentId: "T1", name: "T1", items, strategies, leaseTimeoutMs: 60_000 }];
+    const calls: string[] = [];
+    let outage = 1;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+      const route = new URL(String(url)).pathname.split("/").pop();
+      if (route === "lease") return Response.json({ lease: leases.shift() ?? null });
+      calls.push(`${route} ${JSON.parse(String(init?.body)).planIndex}`);
+      if (outage-- > 0) throw new TypeError("fetch failed");
+      return Response.json({ recorded: true, leaseActive: true, done: true, completedMatches: 4, totalMatches: 4 });
+    });
+
+    const worker = new RemoteComputeWorker({ serverUrl: "http://arena.test", workerId: "w", concurrency: 1 });
+    expect(await worker.leaseAndRunOnce()).toBe(true);
+    expect(calls).toEqual(["match 0", "match 0"]);
+    expect(runMatch).toHaveBeenCalledTimes(1);
   });
 });
 

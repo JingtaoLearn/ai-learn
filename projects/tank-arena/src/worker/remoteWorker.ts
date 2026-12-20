@@ -36,7 +36,12 @@ interface HeldLease {
   tournamentId: string;
   remaining: number;
   lost: boolean;
+  /** How long the server keeps the chunk without a result; finished results are retried for this long. */
+  timeoutMs: number;
 }
+
+const LEASE_REQUEST_TIMEOUT_MS = 30_000;
+const RESULT_REQUEST_TIMEOUT_MS = 60_000;
 
 /** Thread-CPU calibration is only fine-grained on Linux; elsewhere the worker reports none. */
 function cpuCalibration(): number | null {
@@ -255,12 +260,26 @@ export class RemoteComputeWorker {
   private async lease(slots: number): Promise<HeldLease | null> {
     const { lease } = await postJson<{ lease: ComputeLease | null }>(
       `${this.baseUrl}/api/compute/v2/lease`,
-      { workerId: this.workerId, ...this.capabilities(), slots, cachedTournamentIds: [...this.rosters.keys()] },
-      this.token
+      {
+        workerId: this.workerId,
+        ...this.capabilities(),
+        slots,
+        cachedTournamentIds: [...this.rosters.keys()],
+        // Only one lease request is in flight, so the server returns any other chunk it holds for this worker.
+        heldLeaseIds: [...this.held.values()].filter((l) => !l.lost).map((l) => l.id)
+      },
+      this.token,
+      AbortSignal.timeout(LEASE_REQUEST_TIMEOUT_MS)
     );
     if (!lease) return null;
     if (lease.strategies) this.cacheRoster(lease.tournamentId, lease.strategies);
-    const held: HeldLease = { id: lease.leaseId, tournamentId: lease.tournamentId, remaining: lease.items.length, lost: false };
+    const held: HeldLease = {
+      id: lease.leaseId,
+      tournamentId: lease.tournamentId,
+      remaining: lease.items.length,
+      lost: false,
+      timeoutMs: lease.leaseTimeoutMs
+    };
     this.held.set(held.id, held);
     this.activeJobId = lease.tournamentId;
     for (const item of lease.items) this.queue.push({ lease: held, item });
@@ -288,9 +307,9 @@ export class RemoteComputeWorker {
       });
       const { replay, durationMs } = await runMatch(participants, item.seed);
       const ack = await this.report(lease, item, replay, durationMs);
-      // The tournament ended, or the server handed this chunk's other matches to another worker.
-      if (!ack) this.dropTournament(lease.tournamentId);
-      else if (!ack.leaseActive) lease.lost = true;
+      // An ended tournament stops all its chunks here; a chunk the server moved on stops alone.
+      if (ack === "ended" || (ack !== "refused" && ack.done)) this.dropTournament(lease.tournamentId);
+      else if (ack === "refused" || !ack.leaseActive) lease.lost = true;
     } catch (err) {
       console.error(`[worker:${this.workerId}] Chunk of ${lease.tournamentId} failed: ${errorText(err)}`);
       await this.giveBack(lease, errorText(err));
@@ -299,13 +318,13 @@ export class RemoteComputeWorker {
     }
   }
 
-  /** Null once the tournament is no longer running. */
+  /** "ended" once the tournament is no longer running; "refused" when the server never gave this worker the match. */
   private async report(
     lease: HeldLease,
     item: TournamentPlanItem,
     replay: MatchReplay,
     durationMs: number
-  ): Promise<ComputeMatchAck | null> {
+  ): Promise<ComputeMatchAck | "ended" | "refused"> {
     const url = `${this.baseUrl}/api/compute/v2/jobs/${encodeURIComponent(lease.tournamentId)}/match`;
     const body = {
       workerId: this.workerId,
@@ -317,14 +336,17 @@ export class RemoteComputeWorker {
       highlights: extractMatchHighlights(replay),
       durationMs
     };
-    for (let attempt = 1; ; attempt++) {
+    // A finished match outlasts short outages such as a server restart, which still accepts it, for as long as its lease.
+    const deadline = Date.now() + lease.timeoutMs;
+    for (let delay = 1_000; ; delay = Math.min(delay * 2, 30_000)) {
       try {
-        return await postJson<ComputeMatchAck>(url, body, this.token);
+        return await postJson<ComputeMatchAck>(url, body, this.token, AbortSignal.timeout(RESULT_REQUEST_TIMEOUT_MS));
       } catch (err) {
-        if (err instanceof HttpError && err.status === 404) return null;
-        // A finished match is worth two more tries, unless the server rejected it outright.
-        if ((err instanceof HttpError && err.status < 500) || attempt >= 3) throw err;
-        await new Promise((r) => setTimeout(r, 1000));
+        const status = err instanceof HttpError ? err.status : 0;
+        if (status === 404) return "ended";
+        if (status === 409) return "refused";
+        if ((status >= 400 && status < 500) || Date.now() + delay > deadline) throw err;
+        await new Promise((r) => setTimeout(r, delay));
       }
     }
   }
@@ -499,6 +521,15 @@ export class RemoteComputeWorker {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Matches charge thinking latency in thread CPU time; without it they would fall back to the wall clock.
+  if (typeof (process as unknown as { threadCpuUsage?: unknown }).threadCpuUsage !== "function") {
+    console.error(
+      `Tank Arena workers need process.threadCpuUsage, which Node ${process.version} lacks. ` +
+      "Install a Node 22 or later release that has it (feng-learn runs 22.22.0)."
+    );
+    // EX_CONFIG, which the unit does not restart on.
+    process.exit(78);
+  }
   const worker = new RemoteComputeWorker({
     serverUrl: process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun",
     // Every worker needs its own id; leases, retries and per-match records are keyed by it.

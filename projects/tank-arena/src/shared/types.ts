@@ -925,6 +925,8 @@ export interface ComputeWorkerInfo {
   /** Why the worker may not lease tournament chunks; null when it may. */
   ineligibleReason?: string | null;
   leasedMatches?: number;
+  tournamentCount?: number;
+  /** Only for worker or console callers: tournament ids span private environments. */
   tournamentIds?: string[];
   /** Tournament matches it reported since the server started. */
   matchesRecorded?: number;
