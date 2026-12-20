@@ -471,7 +471,12 @@ describe("chunked tournament leases", () => {
 });
 
 describe("chunk-leasing workers over HTTP", () => {
+  // Worker routes have no open mode, so every worker and direct call carries the shared token.
+  const token = "distributed-worker-token".padEnd(32, "-");
+  const auth = { authorization: `Bearer ${token}` };
+
   async function withServer(options: CoordinatorOptions, run: (app: FastifyInstance, baseUrl: string) => Promise<void>) {
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", token);
     const app = await createServer(":memory:", { heavyThreshold: 2, heavyCpuSecThreshold: 999, watchdogIntervalMs: 0, ...options });
     try {
       await run(app, await app.listen({ port: 0, host: "127.0.0.1" }));
@@ -504,8 +509,8 @@ describe("chunk-leasing workers over HTTP", () => {
 
   it("splits one tournament between two in-process workers and records who ran each match", async () => {
     await withServer(anyPlatform, async (app, baseUrl) => {
-      const a = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "worker-a", concurrency: 1 });
-      const b = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "worker-b", concurrency: 1 });
+      const a = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "worker-a", concurrency: 1 });
+      const b = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "worker-b", concurrency: 1 });
       await Promise.all([a.sendHeartbeat(), b.sendHeartbeat()]);
       const created = await createCup(app, "Split Cup", 3, 2);
       expect(created).toMatchObject({ computeTarget: "remote", totalMatches: 12, effectiveConcurrency: 2 });
@@ -530,10 +535,11 @@ describe("chunk-leasing workers over HTTP", () => {
       await app.inject({
         method: "POST",
         url: "/api/compute/heartbeat",
+        headers: auth,
         payload: { workerId: "old-worker", hostname: "old", cores: 1, memoryMb: 2048, busy: false, activeJobId: null }
       });
-      const old = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "old-worker", concurrency: 1 });
-      const fresh = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "new-worker", concurrency: 1 });
+      const old = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "old-worker", concurrency: 1 });
+      const fresh = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "new-worker", concurrency: 1 });
       await fresh.sendHeartbeat();
       const created = await createCup(app, "Mixed Cup", 4, 2);
       expect(created.totalMatches).toBe(24);
@@ -570,7 +576,7 @@ describe("chunk-leasing workers over HTTP", () => {
 
   it("drains the running match on stop and hands the unstarted rest back for the server to finish", async () => {
     await withServer({ ...anyPlatform, localConcurrency: 1 }, async (app, baseUrl) => {
-      const worker = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "leaving", concurrency: 1 });
+      const worker = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "leaving", concurrency: 1 });
       await worker.sendHeartbeat();
       const created = await createCup(app, "Stop Cup", 3, 2);
       vi.mocked(runMatch).mockImplementationOnce(async (strategies, seed) => {
@@ -586,7 +592,7 @@ describe("chunk-leasing workers over HTTP", () => {
 
   it("recovers a chunk whose lease reply never reached the worker", async () => {
     await withServer(anyPlatform, async (app, baseUrl) => {
-      const worker = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "w", concurrency: 1 });
+      const worker = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "w", concurrency: 1 });
       await worker.sendHeartbeat();
       const created = await createCup(app, "Lost Reply Cup", 3, 2);
       const realFetch = globalThis.fetch;
@@ -604,10 +610,8 @@ describe("chunk-leasing workers over HTTP", () => {
   });
 
   it("shows tournament ids in the compute status only to worker or Console callers", async () => {
-    vi.stubEnv("COMPUTE_WORKER_TOKEN", "status-token");
     vi.stubEnv("EVAL_CONSOLE_TOKEN", "c".repeat(64));
     await withServer(anyPlatform, async (app) => {
-      const auth = { authorization: "Bearer status-token" };
       const capabilities = { workerId: "w", protocol: 2, session: "s", platform: "linux", cpuScale: 1, slots: 1 };
       await app.inject({
         method: "POST", url: "/api/compute/heartbeat", headers: auth,
@@ -629,7 +633,8 @@ describe("chunk-leasing workers over HTTP", () => {
 
   it("answers a lease from a non-Linux or uncalibrated worker with 403 and a reserved or malformed id with 400", async () => {
     await withServer({}, async (app) => {
-      const lease = (payload: object) => app.inject({ method: "POST", url: "/api/compute/v2/lease", payload });
+      const lease = (payload: object, headers: Record<string, string> = auth) => app.inject({ method: "POST", url: "/api/compute/v2/lease", headers, payload });
+      expect((await lease({ workerId: "linux-box", platform: "linux", cpuScale: 1, slots: 4 }, {})).statusCode).toBe(401);
       const windows = await lease({ workerId: "win-box", platform: "win32", cpuScale: 1, slots: 4 });
       expect(windows.statusCode).toBe(403);
       expect(windows.json().error).toMatch(/Linux/);
@@ -638,7 +643,7 @@ describe("chunk-leasing workers over HTTP", () => {
       expect((await lease({ workerId: LOCAL_WORKER_ID, platform: "linux", cpuScale: 1 })).statusCode).toBe(400);
       for (const route of ["heartbeat", "claim"]) {
         for (const workerId of [LOCAL_WORKER_ID, "bad id!"]) {
-          expect((await app.inject({ method: "POST", url: `/api/compute/${route}`, payload: { workerId } })).statusCode).toBe(400);
+          expect((await app.inject({ method: "POST", url: `/api/compute/${route}`, headers: auth, payload: { workerId } })).statusCode).toBe(400);
         }
       }
       expect((await lease({ workerId: "linux-box", platform: "linux", cpuScale: 1, slots: 4 })).json()).toEqual({ lease: null });

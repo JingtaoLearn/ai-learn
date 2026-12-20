@@ -24,6 +24,7 @@ const SEAT_ROUTES = new Set([
   "GET /api/env/:envId/games/:variant/llms-iterate.txt",
   "GET /api/env/:envId/games/:variant/spec",
   "GET /api/env/:envId/spec",
+  "GET /api/env/:envId/games/:variant/reference",
   "GET /api/env/:envId/games/:variant/prompts",
   "GET /api/env/:envId/prompts",
   "GET /api/env/:envId/prompts/latest",

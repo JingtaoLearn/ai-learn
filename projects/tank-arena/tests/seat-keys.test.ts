@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import type { FastifyRequest } from "fastify";
 import { createServer } from "../src/server/index.js";
@@ -80,9 +83,15 @@ async function secondRound(w: Awaited<ReturnType<typeof world>>) {
 }
 
 describe("Auto Eval seat keys", () => {
-  it("reaches only the guide, spec, validation, sparring and submission routes of its own environment", async ({ onTestFinished }) => {
+  it("reaches only the guide, spec, engine reference, validation, sparring and submission routes of its own environment", async ({ onTestFinished }) => {
     const w = await world(onTestFinished);
     const { key } = await w.seat(1, "a");
+    const references = fs.mkdtempSync(path.join(os.tmpdir(), "seat-reference-"));
+    onTestFinished(() => fs.rmSync(references, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(references, "classic.json"), JSON.stringify({ hash: "h", files: [] }));
+    vi.stubEnv("REFERENCE_DIR", references);
+    onTestFinished(() => vi.unstubAllEnvs());
+    expect((await w.as(key, "GET", `${w.env}/games/classic/reference`)).json()).toEqual({ hash: "h", files: [] });
     const pv = w.exp().promptVersions!.initial;
     for (const url of [
       `${w.env}/games/classic/spec`, `${w.env}/spec`, `${w.env}/games/classic/llms.txt`, `${w.env}/prompts/${pv}?format=text`,
@@ -112,6 +121,9 @@ describe("Auto Eval seat keys", () => {
       ["POST", `${w.env}/matches`], ["POST", `${w.env}/tournaments`], ["PATCH", `${w.env}/strategies/${rival}`],
       ["DELETE", `${w.env}/strategies/${rival}`], ["POST", `${w.env}/eval/cancel`], ["GET", "/api/env/public/games/classic/spec"],
       ["GET", "/api/spec"], ["POST", "/api/strategies"], ["POST", "/api/env"], ["GET", "/api/health"],
+      ["GET", "/api/games/classic/reference"], ["GET", "/api/compute/status"], ["POST", "/api/compute/heartbeat"],
+      ["POST", "/api/compute/v2/lease"], ["POST", "/api/compute/v2/jobs/x/match"], ["POST", "/api/compute/v2/jobs/x/release"],
+      ["POST", "/api/compute/sparring/claim"],
       ["POST", "/api/eval/runner/claim"], ["GET", `${portal}/status`], ["POST", `/api/eval/runner/${w.exp().id}/seats`]
     ];
     for (const [method, url] of denied) {
@@ -180,6 +192,32 @@ describe("Auto Eval seat keys", () => {
       parentStrategyId: parent, basedOnTournamentId: tournamentId, iterationRound: 2,
       promptVersion: w.exp().promptVersions!.iterate
     });
+    // Round 2's tournament also seats every round 1 strategy, the parent included. The key is deliberately still live.
+    const sibling = await w.as((await w.seat(2, "b")).key, "POST", `${w.env}/strategies`, { gameVariant: "classic", code: code(-0.4) });
+    const children = [child.json().strategy.id, sibling.json().strategy.id];
+    await w.report(exp => {
+      exp.rounds[1].status = "tournament";
+      exp.rounds[1].tasks.forEach((task, i) => Object.assign(task, { status: "submitted", strategyId: children[i] }));
+    });
+    const current = await w.runner(`/api/eval/runner/${w.exp().id}/tournaments`, {
+      ...w.claim(), strategyIds: [...children, parent, rival], seedCount: 1, swapSeats: false, name: "Round 2"
+    });
+    expect(current.statusCode).toBe(202);
+    const currentId: string = current.json().tournament.id;
+    await vi.waitFor(async () => {
+      expect((await w.arena.inject(`${w.env}/tournaments/${currentId}?matches=0`)).json().tournament.status).toBe("completed");
+    }, { timeout: 60_000, interval: 200 });
+    const parentMatch: string = (await w.arena.inject(`${w.env}/tournaments/${currentId}`)).json().matches
+      .find((m: { participants: Array<{ strategyId: string }> }) => m.participants.some(p => p.strategyId === parent)).id;
+    for (const url of [
+      `${w.env}/tournaments/${currentId}`, `${w.env}/tournaments/${currentId}?matches=0`, `${w.env}/matches/${parentMatch}`,
+      `${w.env}/strategies/${parent}/analysis?tournamentId=${currentId}`
+    ]) {
+      expect((await w.as(key, "GET", url)).statusCode, url).toBe(403);
+    }
+    const summary = (await w.as(key, "GET", `${w.env}/tournaments/${tournamentId}?matches=0`)).json();
+    expect(summary.tournament.id).toBe(tournamentId);
+    expect([summary.matches, summary.tournament.matchIds]).toEqual([undefined, undefined]);
     // The seat's analysis defaults to the round it iterates on and omits this round's records.
     const scoped = (await w.as(key, "GET", `${w.env}/strategies/${parent}/analysis`)).json().analysis;
     expect(scoped.scope.tournamentId).toBe(tournamentId);
@@ -187,6 +225,7 @@ describe("Auto Eval seat keys", () => {
     expect(scoped.tournaments.map((entry: { id: string }) => entry.id)).toEqual([tournamentId]);
     const owner = (await w.arena.inject(`${w.env}/strategies/${parent}/analysis`)).json().analysis;
     expect(owner.lineage.map((entry: { id: string }) => entry.id)).toContain(child.json().strategy.id);
+    expect(owner.tournaments.map((entry: { id: string }) => entry.id)).toEqual(expect.arrayContaining([tournamentId, currentId]));
   });
 
   it("returns 401 for an unknown, rotated, revoked or expired key and when the experiment stops running", async ({ onTestFinished }) => {
@@ -314,7 +353,10 @@ describe("runner and worker routes without COMPUTE_WORKER_TOKEN", () => {
       ]) {
         expect((await post(url, headers)).statusCode, url).toBe(409);
       }
-      for (const url of ["/api/compute/heartbeat", "/api/compute/claim", "/api/compute/jobs/x/match", "/api/compute/jobs/x/complete"]) {
+      for (const url of [
+        "/api/compute/heartbeat", "/api/compute/claim", "/api/compute/jobs/x/match", "/api/compute/jobs/x/complete",
+        "/api/compute/v2/lease", "/api/compute/v2/jobs/x/match", "/api/compute/v2/jobs/x/release"
+      ]) {
         expect((await post(url, headers)).statusCode, url).toBe(401);
       }
       expect((await post("/api/compute/sparring/claim", headers)).statusCode).toBe(404);

@@ -644,7 +644,13 @@ test("each sandbox receives its assigned guide revision and the right replay for
     assert.ok(child.includes(`${seatApi}/prompts/${iterate}?format=text`));
     assert.ok(child.includes(`${seatApi}/strategies/s-a-R1/analysis?tournamentId=tour-1`));
     assert.ok(child.includes(frames));
+    assert.ok(child.includes("(c) a rival-model run"));
     assert.ok([...prompts.values()].every(prompt => !prompt.includes(jobEnv) && !prompt.includes("arena.invalid")));
+    // Each prompt points to ./reference/, and every link in it is the local game socket.
+    for (const prompt of prompts.values()) {
+      assert.ok(prompt.includes("start with ./reference/README.md"));
+      assert.deepEqual(prompt.match(/https?:\/\/[^\s'"`]+/g).filter(url => !url.startsWith(`${seatApi}/`)), []);
+    }
   }
 });
 
@@ -1779,12 +1785,13 @@ test("the local game socket serves the engine reference of either game", async (
   const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
   const envId = "c".repeat(64);
   const origin = "https://arena.invalid";
+  const key = `seat_${"r".repeat(43)}`;
   const seen = [];
-  const fetch = async (url) => {
-    seen.push(url);
+  const fetch = async (url, init) => {
+    seen.push([url, init.headers.authorization]);
     return Response.json(referenceManifest());
   };
-  await withSeatApi({ envId, origin, fetch }, async ({ socketPath }) => {
+  await withSeatApi({ envId, origin, key, fetch }, async ({ socketPath }) => {
     const get = (urlPath) => new Promise((resolve, reject) => {
       http.get({ socketPath, path: urlPath }, (res) => {
         let data = "";
@@ -1797,7 +1804,7 @@ test("the local game socket serves the engine reference of either game", async (
     assert.deepEqual(JSON.parse(ok.data), referenceManifest());
     assert.equal((await get("/api/env/local/games/chess/reference")).status, 403);
   });
-  assert.deepEqual(seen, [`${origin}/api/env/${envId}/games/tactical-fog/reference`]);
+  assert.deepEqual(seen, [[`${origin}/api/env/${envId}/games/tactical-fog/reference`, `Bearer ${key}`]]);
 });
 
 test("workspace seeding replaces a planted symlink instead of writing through it", (t) => {

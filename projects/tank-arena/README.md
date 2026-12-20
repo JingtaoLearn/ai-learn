@@ -56,14 +56,14 @@ environment URL. Build the AI Sandbox base and harness images from this release 
 
 | A seat key may | Only for |
 |---|---|
-| Read guides, prompts and the game spec | its experiment's environment; prompts omit their usage counts |
+| Read guides, prompts, the game spec and the engine reference | its experiment's environment; prompts omit their usage counts |
 | Validate and spar | built-ins, inline `baselineCode` or `selfPlay` |
 | Submit with `POST .../strategies` | the server sets name, model, harness, author `AutoEval`, guide, parent, iteration round and previous tournament from the seat, and records the seat |
 | Read a strategy and its analysis | its own parent, with code; the analysis covers an earlier round's tournament (by default the one it iterates on), and its lineage and tournaments only earlier rounds |
-| Read tournaments, matches and replays | earlier rounds' tournaments of its experiment |
+| Read tournaments, matches and replays | earlier rounds' tournaments of its experiment, with or without `?matches=0`; a parent seated in the current round's tournament opens nothing of it |
 
 Everything else returns HTTP 403, including `/eval`, strategy lists, leaderboards, other seats' records,
-prompt writes, match or tournament creation and other environments. When an agent stops without a
+prompt writes, match or tournament creation, every `/api/compute/*` route and other environments. When an agent stops without a
 submission, the Runner registers its draft under the attempt's seat with
 `POST /api/eval/runner/<experimentId>/seats/<seatId>/strategies`. The environment URL still gives its owner
 full access, and the public environment is unchanged.
