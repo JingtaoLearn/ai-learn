@@ -149,4 +149,4 @@ Local containers, like Cloud ones, have no external network. They see a per-run 
 separate game socket for the assigned guide, strategy validation, sparring, submission and replay data.
 The host supplies the private environment URL and the attempt's
 [seat key](../../README.md#agent-access-seat-keys), and keeps both and the operator credentials outside
-the container. Use AI Sandbox images built from #382 or later: older entrypoints lack the game socket relay.
+the container. Build the AI Sandbox images from this release or later: older entrypoints lack the game socket relay.

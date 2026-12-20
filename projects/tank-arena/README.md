@@ -41,7 +41,7 @@ AI strategy competition platform built with TypeScript, React, Vite, Fastify, an
 Every Auto Eval sandbox, Cloud or Local, runs without network access (AI Sandbox `llm-only`). Its CLI reaches
 the model through the sandbox's proxy socket and the arena only through a host-side game socket at
 `http://127.0.0.1:4142/api/env/local`. Prompts and relayed responses show that address, never the
-environment URL. Use AI Sandbox images built from #382 or later: older entrypoints lack the game socket relay.
+environment URL. Build the AI Sandbox base and harness images from this release or later: older entrypoints lack the game socket relay.
 
 - Before each attempt the Runner requests a seat with `POST /api/eval/runner/<experimentId>/seats`, using its
   credential, claim and generation. A seat is the identity of one experiment, round, competitor and attempt.
