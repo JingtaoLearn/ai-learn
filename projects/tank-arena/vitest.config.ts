@@ -1,9 +1,25 @@
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
+
+// A decision's hard cap is a wall-clock vm timeout; beside the tournament-heavy files a saturated CPU trips it.
+const WALL_CLOCK_FILES = [
+  "tests/sandbox.test.ts",
+  "tests/tactical.test.ts",
+  "tests/contracts.test.ts",
+  "tests/validation-limits.test.ts",
+  "tests/sandbox-hardening.test.ts"
+];
 
 export default defineConfig({
   test: {
     environment: "node",
-    include: ["tests/**/*.test.ts"],
-    testTimeout: 30000
+    testTimeout: 30000,
+    projects: [
+      { extends: true, test: { name: "suite", include: ["tests/**/*.test.ts"], exclude: [...configDefaults.exclude, ...WALL_CLOCK_FILES] } },
+      // After the rest, one file at a time.
+      {
+        extends: true,
+        test: { name: "wall-clock", include: WALL_CLOCK_FILES, sequence: { groupOrder: 1 }, poolOptions: { forks: { singleFork: true } } }
+      }
+    ]
   }
 });

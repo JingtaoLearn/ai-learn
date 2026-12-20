@@ -711,7 +711,9 @@ async function executeExperiment(exp, runner) {
       : [];
 
     // Execute all competitor sandboxes in this round with configured concurrency
-    const queued = dispatchOrder(roundObj.tasks, roundObj.dispatchSeed).filter(task => task.status === "queued");
+    const shuffled = dispatchOrder(roundObj.tasks, roundObj.dispatchSeed).filter(task => task.status === "queued");
+    // A half-done agent resumes before fresh launches take the slots; each group keeps the seeded order.
+    const queued = [...shuffled.filter(task => task.retryPending), ...shuffled.filter(task => !task.retryPending)];
     const pairOf = task => `${task.cli} / ${task.model}`;
     const unavailable = new Set();
     const blocked = task => unavailable.has(pairOf(task));

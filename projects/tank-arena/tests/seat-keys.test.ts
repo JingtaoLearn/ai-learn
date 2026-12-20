@@ -1,9 +1,10 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import type { FastifyRequest } from "fastify";
-import { createServer } from "../src/server/index.js";
+import { createServer, type ServerOptions } from "../src/server/index.js";
 import { requestPrincipal } from "../src/server/seats.js";
 import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
 import type { EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
@@ -16,10 +17,10 @@ const code = (turn: number) => `function decide() { return { drive: 1, turn: ${t
 
 type OnFinished = (fn: () => Promise<void> | void) => void;
 
-async function world(onTestFinished: OnFinished, { rounds = 1 } = {}) {
+async function world(onTestFinished: OnFinished, { rounds = 1, server = {} as ServerOptions } = {}) {
   vi.stubEnv("EVAL_CONSOLE_TOKEN", consoleToken);
   vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
-  const arena = await createServer(":memory:").finally(() => vi.unstubAllEnvs());
+  const arena = await createServer(":memory:", undefined, server).finally(() => vi.unstubAllEnvs());
   onTestFinished(() => arena.close());
   const created = await arena.inject({
     method: "POST", url: `${portal}/experiments`,
@@ -368,6 +369,59 @@ describe("Auto Eval seat keys", () => {
     expect([refused.statusCode, refused.headers["retry-after"]]).toEqual([429, expect.any(String)]);
     expect((await w.as(b, "POST", jobs, body)).statusCode).toBe(202);
     expect((await w.as(a, "DELETE", mine)).statusCode).toBe(200);
+  });
+
+  it("cancels a seat's queued and running sparring jobs when its key is revoked, and starts none after", async ({ onTestFinished }) => {
+    // Every source validates, and a game holds the only slot until its job is cancelled.
+    const games: Array<{ code: string; signal?: AbortSignal }> = [];
+    const w = await world(onTestFinished, {
+      server: {
+        sparring: {
+          localSlots: 1,
+          validate: async () => ({
+            valid: true, codeHash: "h", byteLength: 1, stages: [],
+            metrics: { ticksSimulated: 0, avgTickMs: 0, maxTickMs: 0, fireCount: 0, moveCount: 0, sampleActions: [] }
+          }),
+          playGame: (candidate, _task, _maxTicks, signal) => new Promise<never>((_resolve, reject) => {
+            games.push({ code: candidate.code, signal });
+            signal?.addEventListener("abort", () => reject(Object.assign(new Error("cancelled"), { name: "AbortError" })));
+          })
+        }
+      }
+    });
+    const [a, b] = [await w.seat(1, "a"), await w.seat(1, "b")];
+    const jobs = `${w.env}/strategies/sparring/jobs`;
+    const body = (turn: number) => ({ gameVariant: "classic", code: code(turn), seeds: [101], swapSeats: false, maxTicks: 120 });
+    const sparring = async () => (await w.arena.inject("/api/compute/status")).json().sparring;
+    for (const [key, turn] of [[a.key, 0.2], [a.key, 0.3], [b.key, -0.2]] as const) {
+      expect((await w.as(key, "POST", jobs, body(turn))).statusCode).toBe(202);
+    }
+    await vi.waitFor(() => expect(games.map(g => g.code)).toEqual([code(0.2)]));
+    expect(await sparring()).toMatchObject({ activePrincipals: 2, busyLocalSlots: 1 });
+
+    // The attempt ends: A's running game is told to stop, its queued job never starts and the slot goes to B.
+    await w.runner(`/api/eval/runner/${w.exp().id}/seats/${a.seat.id}/revoke`, w.claim());
+    expect(games[0].signal?.aborted).toBe(true);
+    await vi.waitFor(() => expect(games.map(g => g.code)).toEqual([code(0.2), code(-0.2)]));
+    expect(await sparring()).toMatchObject({ activePrincipals: 1, queuedJobs: 0, runningJobs: 1, busyLocalSlots: 1 });
+
+    // A request that passed the key check before the revocation starts nothing once its body arrives.
+    const late = await w.seat(1, "a", 2);
+    const stream = new PassThrough();
+    const pending = w.arena.inject({
+      method: "POST", url: jobs, payload: stream,
+      headers: { authorization: `Bearer ${late.key}`, "content-type": "application/json" }
+    });
+    await new Promise(resolve => setTimeout(resolve, 50));
+    await w.runner(`/api/eval/runner/${w.exp().id}/seats/${late.seat.id}/revoke`, w.claim());
+    stream.end(JSON.stringify(body(0.4)));
+    expect((await pending).statusCode).toBe(401);
+
+    // A pause revokes every seat of the experiment.
+    await w.arena.inject({ method: "POST", url: `${portal}/env/${w.exp().envId}/pause` });
+    expect(games[1].signal?.aborted).toBe(true);
+    await vi.waitFor(async () => expect(await sparring()).toMatchObject({ activePrincipals: 0, busyLocalSlots: 0 }));
+    expect(games).toHaveLength(2);
   });
 
   it("names a request's principal by its seat, otherwise by its environment", () => {

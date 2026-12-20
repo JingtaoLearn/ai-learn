@@ -41,9 +41,11 @@ const SEAT_ROUTES = new Set([
   "GET /api/env/:envId/matches/:id"
 ]);
 
+export const seatPrincipal = (seatId: string) => `seat:${seatId}`;
+
 /** Who a request acts for: its seat, otherwise the environment in its path. */
 export function requestPrincipal(req: FastifyRequest): string {
-  if (req.seat) return `seat:${req.seat.id}`;
+  if (req.seat) return seatPrincipal(req.seat.id);
   const envId = (req.params as { envId?: unknown } | undefined)?.envId;
   return `env:${typeof envId === "string" ? envId.toLowerCase() : "public"}`;
 }

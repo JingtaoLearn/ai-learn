@@ -2115,7 +2115,8 @@ test("a running task publishes when its live duration started, counting earlier 
     }
   });
   const result = await host.runner.pollOnce();
-  assert.deepEqual(seen, [["coding", "2026-01-01T00:00:00.000Z"], ["coding", "2025-12-31T23:59:30.000Z"]]);
+  // The resumed task launches first.
+  assert.deepEqual(seen, [["coding", "2025-12-31T23:59:30.000Z"], ["coding", "2026-01-01T00:00:00.000Z"]]);
   assert.deepEqual(result.rounds[0].tasks.map((t) => [t.durationSec, t.runningSince]), [[0, undefined], [30, undefined]]);
 });
 
@@ -2764,6 +2765,30 @@ test("a round with fewer slots than competitors starts in a recorded, seeded shu
   const ordered = await full.runner.pollOnce();
   assert.equal(ordered.rounds[0].dispatchSeed, undefined);
   assert.deepEqual(full.runs.map((r) => r.name), names);
+});
+
+test("a resumed round relaunches its interrupted attempts before unstarted tasks, each group in the seeded order", async () => {
+  const names = ["a", "b", "c", "d", "e"].map((model) => `${model}-R1`);
+  const interrupted = ["b-R1", "e-R1"];
+  const host = jobHost({
+    setup({ experiment }) {
+      const round = experiment.rounds[0];
+      // Recorded before the restart.
+      round.dispatchSeed = 12345;
+      round.tasks = names.map((name) => ({
+        ...round.tasks[0], model: name[0], competitorKey: name[0], strategyName: name,
+        ...(interrupted.includes(name) && { retryPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z" })
+      }));
+    },
+    run({ name, submit }) {
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  assert.deepEqual(dispatchOrder(done.rounds[0].tasks, 12345).map((t) => t.strategyName), ["a-R1", "c-R1", "d-R1", "b-R1", "e-R1"]);
+  assert.deepEqual(host.runs.map((r) => r.name), ["b-R1", "e-R1", "a-R1", "c-R1", "d-R1"]);
 });
 
 test("a resumed agent gets a neutral notice and the unchanged task, with or without its session history", () => {
