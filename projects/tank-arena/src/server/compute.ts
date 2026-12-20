@@ -272,6 +272,8 @@ export class TournamentCoordinator {
   private localPumpActive = false;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Leased matches left a worker, so sparring waiting for its free slots can be handed out. */
+  onSlotsFreed: (() => void) | null = null;
 
   constructor(db: ArenaDatabase, options: CoordinatorOptions = {}) {
     this.db = db;
@@ -870,6 +872,7 @@ export class TournamentCoordinator {
     for (const index of lease.items) {
       if (rt.leaseByIndex.get(index) === lease) rt.leaseByIndex.delete(index);
     }
+    this.onSlotsFreed?.();
     return lease.items.size;
   }
 
@@ -935,6 +938,7 @@ export class TournamentCoordinator {
       holder.items.delete(item.index);
       rt.leaseByIndex.delete(item.index);
       if (!holder.items.size) rt.leases.delete(holder.id);
+      this.onSlotsFreed?.();
     }
     rt.workerMatches.set(workerId, (rt.workerMatches.get(workerId) ?? 0) + 1);
     const w = this.workers.get(workerId);
@@ -1148,6 +1152,7 @@ export class TournamentCoordinator {
     this.db.updateTournament(final);
     rt.summary = final;
     this.jobs.delete(id);
+    if (rt.leases.size > 0) this.onSlotsFreed?.();
   }
 
   /** Settles a tournament that has no runtime state, from its persisted matches. */

@@ -17,7 +17,7 @@ export interface RemoteWorkerConfig {
   workerId: string;
   token?: string;
   concurrency?: number;
-  /** Sparring requests served at once; 0 leaves all sparring on the server. */
+  /** Sparring batches served at once, each one game at a time (default: the core count); 0 leaves sparring on the server. */
   sparringSlots?: number;
   pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
@@ -95,7 +95,7 @@ export class RemoteComputeWorker {
     this.workerId = config.workerId;
     this.token = config.token;
     this.overrideConcurrency = config.concurrency;
-    this.sparringSlots = Math.max(0, Math.floor(config.sparringSlots ?? 2));
+    this.sparringSlots = Math.max(0, Math.floor(config.sparringSlots ?? Math.max(2, os.cpus().length)));
   }
 
   async sendHeartbeat(): Promise<void> {
@@ -407,7 +407,7 @@ export class RemoteComputeWorker {
 
     const jobUrl = `${this.baseUrl}/api/compute/sparring/${encodeURIComponent(job.id)}`;
     const stop = new AbortController();
-    const send = (body: { outcome?: unknown; error?: string }) =>
+    const send = (body: { outcome?: unknown; error?: string; elapsedMs?: number }) =>
       postJson(`${jobUrl}/result`, { workerId: this.workerId, ...body }, this.token);
     // A stopping worker hands the request back at once; in-flight games would otherwise delay the server's rerun.
     let handedBack: Promise<unknown> | null = null;
@@ -424,15 +424,17 @@ export class RemoteComputeWorker {
     void ping();
     const pinger = setInterval(ping, SPARRING_PING_INTERVAL_MS);
 
-    let result: { outcome?: unknown; error?: string };
+    let result: { outcome?: unknown; error?: string; elapsedMs?: number };
     try {
       const { budgetMs, ...options } = job.options;
+      const startedAt = Date.now();
       const outcome = await runSparring(job.code, job.opponents, {
         ...options,
         signal: stop.signal,
-        deadlineMs: budgetMs === undefined ? undefined : Date.now() + budgetMs
+        deadlineMs: budgetMs === undefined ? undefined : startedAt + budgetMs
       });
-      result = { outcome };
+      // The server charges the job this, not the time since it handed the batch out.
+      result = { outcome, elapsedMs: Date.now() - startedAt };
     } catch (err) {
       result = { error: errorText(err) };
     } finally {

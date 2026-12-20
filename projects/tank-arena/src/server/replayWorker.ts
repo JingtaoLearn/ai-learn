@@ -1,4 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
-import { renderFullReplay, type FullReplayRequest } from "./replayRender.js";
+import type { MatchReplay } from "../shared/types.js";
+import { renderFullReplay, type ReplayWorkerData } from "./replayRender.js";
 
-parentPort!.postMessage(renderFullReplay(workerData as FullReplayRequest));
+const { summary, replayJson } = workerData as ReplayWorkerData;
+parentPort!.postMessage(renderFullReplay({ summary, replay: JSON.parse(replayJson) as MatchReplay, acceptsGzip: true }));

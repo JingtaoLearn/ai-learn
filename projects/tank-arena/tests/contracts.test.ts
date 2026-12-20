@@ -191,7 +191,7 @@ describe("published limits and guides", () => {
       for (const sample of samples) {
         const body = new Function("require", "process", `return (${sample});`)(fakeRequire, { env: { PARENT_ID: strategy.id } });
         const res = await app.inject({
-          method: "POST", url: `/api/env/${envId}/strategies/sparring`, payload: { ...body, seeds: [101], maxTicks: 60 }
+          method: "POST", url: `/api/env/${envId}/strategies/sparring`, payload: { ...body, seeds: [101], maxTicks: 120 }
         });
         expect(res.statusCode, res.body).toBe(200);
         opponents.push(res.json().report.byOpponent.map((o: { opponentId: string }) => o.opponentId));

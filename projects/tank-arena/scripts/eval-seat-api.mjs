@@ -9,8 +9,9 @@ import { pipeline } from "node:stream/promises";
 
 const localOrigin = "http://127.0.0.1:4142";
 const prefix = "/api/env/local/";
-const read = /^(?:prompts\/[\w-]+|games\/(?:classic|tactical-fog)\/(?:spec|reference|llms(?:-iterate)?\.txt)|(?:matches|tournaments)\/[\w-]+|strategies\/[\w-]+(?:\/analysis)?)$/;
-const write = /^strategies(?:\/(?:validate|sparring))?$/;
+const read = /^(?:prompts\/[\w-]+|games\/(?:classic|tactical-fog)\/(?:spec|reference|llms(?:-iterate)?\.txt)|(?:matches|tournaments)\/[\w-]+|strategies\/[\w-]+(?:\/analysis)?|strategies\/sparring\/jobs\/[\w-]+)$/;
+const write = /^strategies(?:\/(?:validate|sparring(?:\/jobs)?))?$/;
+const cancel = /^strategies\/sparring\/jobs\/[\w-]+$/;
 // Per seat socket, as in the model proxy: one sandbox must not exhaust the Runner every seat shares.
 const MAX_IN_FLIGHT = 8;
 const MAX_BODY_BYTES = 8 * 1024 * 1024;
@@ -101,7 +102,8 @@ export async function withSeatApi({ origin, envId, key, fetch = globalThis.fetch
       const { pathname, search } = new URL(req.url, localOrigin);
       const route = pathname.slice(prefix.length);
       if (!pathname.startsWith(prefix) ||
-          !(req.method === "GET" && read.test(route) || req.method === "POST" && write.test(route))) {
+          !(req.method === "GET" && read.test(route) || req.method === "POST" && write.test(route) ||
+            req.method === "DELETE" && cancel.test(route))) {
         req.resume();
         res.writeHead(403).end();
         return;
@@ -122,7 +124,8 @@ export async function withSeatApi({ origin, envId, key, fetch = globalThis.fetch
         ...(req.method === "POST" && { body }),
         signal: AbortSignal.any([gone.signal, AbortSignal.timeout(60_000)])
       });
-      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
+      const retryAfter = upstream.headers.get("retry-after");
+      res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json", ...(retryAfter && { "retry-after": retryAfter }) });
       if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), localizing(), res);
       else res.end();
     } catch (err) {

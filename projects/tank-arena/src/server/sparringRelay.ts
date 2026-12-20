@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
-import type { SparringRelayStatus, StrategyRecord } from "../shared/types.js";
-import { runSparring, type SparringJob, type SparringOptions, type SparringOutcome } from "../sandbox/sparring.js";
+import type { SparringJob, SparringOutcome } from "../sandbox/sparring.js";
 
 /** How long a worker's claim waits for a sparring request before it returns empty and re-polls. */
 export const SPARRING_CLAIM_HOLD_MS = 25_000;
@@ -10,8 +9,13 @@ export const SPARRING_PING_INTERVAL_MS = 2_000;
 export interface SparringRelayOptions {
   claimHoldMs?: number;
   lostAfterMs?: number;
-  runLocal?: typeof runSparring;
   workerBusy?: (workerId: string) => boolean;
+}
+
+/** `elapsedMs` is the worker's own time for the batch; workers older than the job queue do not send it. */
+export interface RemoteResult {
+  outcome: SparringOutcome;
+  elapsedMs?: number;
 }
 
 interface Waiter {
@@ -23,43 +27,60 @@ interface Dispatched {
   workerId: string;
   cancelled: boolean;
   timer: NodeJS.Timeout;
-  settle: (outcome: SparringOutcome | null) => void;
+  cap: NodeJS.Timeout | null;
+  settle: (result: RemoteResult | null) => void;
 }
 
 /**
- * Hands sparring requests to remote workers that are waiting in a long-poll claim, and runs a request
- * locally when no worker is idle or the worker that took it fails or stops pinging.
+ * Hands sparring batches to remote workers that are waiting in a long-poll claim. A batch whose worker
+ * fails, sends a malformed outcome, stops pinging or overruns its cap resolves to null, and the caller runs it elsewhere.
  */
 export class SparringRelay {
   private readonly claimHoldMs: number;
   private readonly lostAfterMs: number;
-  private readonly runLocal: typeof runSparring;
   private readonly workerBusy: (workerId: string) => boolean;
   private waiters: Waiter[] = [];
   private dispatched = new Map<string, Dispatched>();
-  private counts = { remoteRuns: 0, localRuns: 0, remoteFallbacks: 0 };
+  /** Called whenever a worker starts waiting, so queued work can be handed to it. */
+  onIdle: (() => void) | null = null;
 
   constructor(options: SparringRelayOptions = {}) {
     this.claimHoldMs = options.claimHoldMs ?? SPARRING_CLAIM_HOLD_MS;
     this.lostAfterMs = options.lostAfterMs ?? SPARRING_PING_INTERVAL_MS * 3;
-    this.runLocal = options.runLocal ?? runSparring;
     this.workerBusy = options.workerBusy ?? (() => false);
   }
 
-  async run(code: string, opponents: StrategyRecord[], options: SparringOptions): Promise<SparringOutcome> {
-    // A caller that already left gets the local run, which returns without playing.
-    const idx = options.signal?.aborted ? -1 : this.waiters.findIndex((w) => !this.workerBusy(w.workerId));
-    if (idx >= 0) {
-      const [waiter] = this.waiters.splice(idx, 1);
-      const outcome = await this.dispatch(waiter, code, opponents, options);
-      if (outcome) {
-        this.counts.remoteRuns++;
-        return outcome;
-      }
-      this.counts.remoteFallbacks++;
-    }
-    this.counts.localRuns++;
-    return this.runLocal(code, opponents, options);
+  /** True when a waiting worker is not running a tournament, whose games would delay the batch. */
+  hasIdle(): boolean {
+    return this.waiters.some((w) => !this.workerBusy(w.workerId));
+  }
+
+  /** Null when no worker is idle; otherwise resolves to the worker's result, or null when it failed. */
+  dispatch(job: Omit<SparringJob, "id">, signal?: AbortSignal, maxMs?: number): Promise<RemoteResult | null> | null {
+    const idx = this.waiters.findIndex((w) => !this.workerBusy(w.workerId));
+    if (idx < 0) return null;
+    const [waiter] = this.waiters.splice(idx, 1);
+    const id = crypto.randomUUID();
+    return new Promise((resolve) => {
+      const onAbort = () => { entry.cancelled = true; };
+      const entry: Dispatched = {
+        workerId: waiter.workerId,
+        cancelled: Boolean(signal?.aborted),
+        timer: setTimeout(() => entry.settle(null), this.lostAfterMs),
+        // A worker that keeps pinging but never finishes is given up as well.
+        cap: maxMs === undefined ? null : setTimeout(() => entry.settle(null), maxMs),
+        settle: (result) => {
+          clearTimeout(entry.timer);
+          if (entry.cap) clearTimeout(entry.cap);
+          signal?.removeEventListener("abort", onAbort);
+          this.dispatched.delete(id);
+          resolve(result);
+        }
+      };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      this.dispatched.set(id, entry);
+      waiter.take({ ...job, id });
+    });
   }
 
   claim(workerId: string, gone: AbortSignal): Promise<SparringJob | null> {
@@ -82,6 +103,7 @@ export class SparringRelay {
       if (gone.aborted) return leave();
       gone.addEventListener("abort", leave, { once: true });
       this.waiters.push(waiter);
+      this.onIdle?.();
     });
   }
 
@@ -93,49 +115,27 @@ export class SparringRelay {
     return { cancel: job.cancelled };
   }
 
-  /** An error or malformed outcome reruns the request locally. */
-  complete(jobId: string, workerId: string, outcome: unknown, error?: string): boolean {
+  /** An error or malformed outcome hands the batch back. */
+  complete(jobId: string, workerId: string, outcome: unknown, error?: string, elapsedMs?: unknown): boolean {
     const job = this.dispatched.get(jobId);
     if (!job || job.workerId !== workerId) return false;
-    job.settle(!error && isOutcome(outcome) ? outcome : null);
+    const elapsed = typeof elapsedMs === "number" && Number.isFinite(elapsedMs) && elapsedMs >= 0 ? elapsedMs : undefined;
+    job.settle(!error && isOutcome(outcome) ? { outcome, elapsedMs: elapsed } : null);
     return true;
   }
 
-  status(): SparringRelayStatus {
-    return { idleRemoteSlots: this.waiters.length, ...this.counts };
+  /** Waiting workers that are running a tournament are not idle. */
+  status(): { idleRemoteSlots: number; busyRemoteSlots: number } {
+    return {
+      idleRemoteSlots: this.waiters.filter((w) => !this.workerBusy(w.workerId)).length,
+      busyRemoteSlots: this.dispatched.size
+    };
   }
 
   close(): void {
+    this.onIdle = null;
     for (const waiter of this.waiters.splice(0)) waiter.take(null);
     for (const job of [...this.dispatched.values()]) job.settle(null);
-  }
-
-  private dispatch(
-    waiter: Waiter,
-    code: string,
-    opponents: StrategyRecord[],
-    { variant, seeds, swapSeats, maxTicks, deadlineMs, signal }: SparringOptions
-  ): Promise<SparringOutcome | null> {
-    const id = crypto.randomUUID();
-    // Clocks differ between hosts, so the worker gets the remaining budget rather than the deadline.
-    const budgetMs = deadlineMs === undefined ? undefined : Math.max(0, deadlineMs - Date.now());
-    return new Promise((resolve) => {
-      const onAbort = () => { job.cancelled = true; };
-      const job: Dispatched = {
-        workerId: waiter.workerId,
-        cancelled: Boolean(signal?.aborted),
-        timer: setTimeout(() => job.settle(null), this.lostAfterMs),
-        settle: (outcome) => {
-          clearTimeout(job.timer);
-          signal?.removeEventListener("abort", onAbort);
-          this.dispatched.delete(id);
-          resolve(outcome);
-        }
-      };
-      signal?.addEventListener("abort", onAbort, { once: true });
-      this.dispatched.set(id, job);
-      waiter.take({ id, code, opponents, options: { variant, seeds, swapSeats, maxTicks, budgetMs } });
-    });
   }
 }
 

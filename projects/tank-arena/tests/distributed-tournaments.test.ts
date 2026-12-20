@@ -99,6 +99,22 @@ async function drain(c: TournamentCoordinator, workerId: string, session = `${wo
 }
 
 describe("chunked tournament leases", () => {
+  it("tells sparring whenever leased matches leave a worker", async () => {
+    const c = start();
+    const freed = vi.fn();
+    c.onSlotsFreed = freed;
+    heartbeat(c, "w");
+    const t = c.enqueueTournament(cup("slots-freed", 2));
+    const chunk = lease(c, "w");
+    expect(c.isRunningRemoteJob("w")).toBe(true);
+    expect(freed).not.toHaveBeenCalled();
+    await report(c, t.id, "w", chunk, chunk.items[0]);
+    expect(freed).toHaveBeenCalledTimes(1);
+    c.releaseLease(t.id, { workerId: "w", leaseId: chunk.leaseId });
+    expect(freed).toHaveBeenCalledTimes(2);
+    expect(c.isRunningRemoteJob("w")).toBe(false);
+  });
+
   it("returns only a dead worker's unfinished matches to the pool and hands them to a live worker", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
     const c = start({ remoteLeaseTimeoutMs: 60_000 });

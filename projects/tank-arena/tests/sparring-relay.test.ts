@@ -1,87 +1,88 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type { StrategyRecord } from "../src/shared/types.js";
-import type { SparringOutcome } from "../src/sandbox/sparring.js";
+import type { SparringJob, SparringOutcome } from "../src/sandbox/sparring.js";
 import { createServer } from "../src/server/index.js";
 import { SparringRelay } from "../src/server/sparringRelay.js";
 import { RemoteComputeWorker } from "../src/worker/remoteWorker.js";
 
-const opponents = [{ id: "opp" } as StrategyRecord];
+const batch: Omit<SparringJob, "id"> = {
+  code: "code",
+  opponents: [{ id: "opp" } as StrategyRecord],
+  options: { variant: "classic", seeds: [7], maxTicks: 120, budgetMs: 30_000, concurrency: 1 }
+};
 const remote = { ok: true, report: { totalGames: 2, ranOn: "remote" } } as unknown as SparringOutcome;
-const local = { ok: true, report: { totalGames: 2, ranOn: "local" } } as unknown as SparringOutcome;
-
-function relay(options: { lostAfterMs?: number; claimHoldMs?: number; workerBusy?: (id: string) => boolean } = {}) {
-  const runLocal = vi.fn(async () => local);
-  return { relay: new SparringRelay({ runLocal, ...options }), runLocal };
-}
 
 describe("sparring relay", () => {
-  it("runs locally when no worker is waiting", async () => {
-    const { relay: r, runLocal } = relay();
-    await expect(r.run("code", opponents, {})).resolves.toBe(local);
-    expect(runLocal).toHaveBeenCalledOnce();
-    expect(r.status()).toEqual({ idleRemoteSlots: 0, remoteRuns: 0, localRuns: 1, remoteFallbacks: 0 });
+  it("has nothing to dispatch to when no worker is waiting", () => {
+    const r = new SparringRelay();
+    expect(r.hasIdle()).toBe(false);
+    expect(r.dispatch(batch)).toBeNull();
+    expect(r.status()).toEqual({ idleRemoteSlots: 0, busyRemoteSlots: 0 });
   });
 
-  it("hands a request to a waiting worker with the remaining budget and returns its outcome", async () => {
-    const { relay: r, runLocal } = relay();
+  it("hands a batch to a waiting worker, tells the scheduler it waits, and returns the outcome", async () => {
+    const r = new SparringRelay();
+    const onIdle = vi.fn();
+    r.onIdle = onIdle;
     const claim = r.claim("w1", new AbortController().signal);
-    expect(r.status().idleRemoteSlots).toBe(1);
+    expect(onIdle).toHaveBeenCalledOnce();
+    expect(r.hasIdle()).toBe(true);
 
-    const run = r.run("code", opponents, { variant: "classic", seeds: [7], maxTicks: 120, deadlineMs: Date.now() + 30_000 });
+    const run = r.dispatch(batch)!;
     const job = (await claim)!;
-    expect(job).toMatchObject({ code: "code", opponents, options: { variant: "classic", seeds: [7], maxTicks: 120 } });
-    expect(job.options.budgetMs).toBeGreaterThan(29_000);
-    expect(job.options.budgetMs).toBeLessThanOrEqual(30_000);
+    expect(job).toMatchObject(batch);
+    expect(r.status()).toEqual({ idleRemoteSlots: 0, busyRemoteSlots: 1 });
 
     expect(r.complete(job.id, "w2", remote)).toBe(false);
-    expect(r.complete(job.id, "w1", remote)).toBe(true);
-    await expect(run).resolves.toBe(remote);
-    expect(runLocal).not.toHaveBeenCalled();
-    expect(r.status()).toEqual({ idleRemoteSlots: 0, remoteRuns: 1, localRuns: 0, remoteFallbacks: 0 });
+    expect(r.complete(job.id, "w1", remote, undefined, 1234)).toBe(true);
+    await expect(run).resolves.toEqual({ outcome: remote, elapsedMs: 1234 });
+    expect(r.status()).toEqual({ idleRemoteSlots: 0, busyRemoteSlots: 0 });
   });
 
-  it("skips a worker that is running a tournament and a caller that already left", async () => {
-    const { relay: r, runLocal } = relay({ workerBusy: (id) => id === "busy" });
+  it("skips and does not count as idle a worker that is running a tournament", async () => {
+    let tournament = true;
+    const r = new SparringRelay({ workerBusy: (id) => tournament && id === "busy" });
     const busy = r.claim("busy", new AbortController().signal);
-    const free = r.claim("free", new AbortController().signal);
-    const gone = new AbortController();
-    gone.abort();
-    await expect(r.run("code", opponents, { signal: gone.signal })).resolves.toBe(local);
-    expect(r.status().idleRemoteSlots).toBe(2);
+    expect(r.hasIdle()).toBe(false);
+    expect(r.status().idleRemoteSlots).toBe(0);
+    expect(r.dispatch(batch)).toBeNull();
 
-    const run = r.run("code", opponents, {});
+    const free = r.claim("free", new AbortController().signal);
+    const run = r.dispatch(batch)!;
     const job = (await free)!;
     r.complete(job.id, "free", remote);
-    await expect(run).resolves.toBe(remote);
-    expect(runLocal).toHaveBeenCalledOnce();
-    expect(r.status()).toMatchObject({ idleRemoteSlots: 1, remoteRuns: 1, localRuns: 1 });
+    await expect(run).resolves.toEqual({ outcome: remote, elapsedMs: undefined });
+    expect(r.status().idleRemoteSlots).toBe(0);
+    tournament = false;
+    expect(r.status().idleRemoteSlots).toBe(1);
     r.close();
     await expect(busy).resolves.toBeNull();
   });
 
-  it("reruns locally when the worker reports an error, sends a malformed outcome or stops pinging", async () => {
-    const { relay: r, runLocal } = relay({ lostAfterMs: 40 });
+  it("hands the batch back when the worker reports an error, sends a malformed outcome, stops pinging or overruns its cap", async () => {
+    const r = new SparringRelay({ lostAfterMs: 40 });
     for (const finish of [
       (id: string) => r.complete(id, "w1", undefined, "worker crashed"),
       (id: string) => r.complete(id, "w1", { ok: true }),
-      () => undefined
+      () => undefined,
+      // Keeps pinging, never finishes.
+      (id: string) => { const t = setInterval(() => r.ping(id, "w1") ?? clearInterval(t), 10); }
     ]) {
       const claim = r.claim("w1", new AbortController().signal);
-      const run = r.run("code", opponents, {});
+      const run = r.dispatch(batch, undefined, 200)!;
       finish((await claim)!.id);
-      await expect(run).resolves.toBe(local);
+      await expect(run).resolves.toBeNull();
     }
-    expect(runLocal).toHaveBeenCalledTimes(3);
-    expect(r.status()).toEqual({ idleRemoteSlots: 0, remoteRuns: 0, localRuns: 3, remoteFallbacks: 3 });
+    expect(r.status().busyRemoteSlots).toBe(0);
   });
 
-  it("keeps a pinging worker alive and forwards a dropped caller as a cancel", async () => {
+  it("keeps a pinging worker alive and forwards a stopped job as a cancel", async () => {
     // Pings every 100 ms against a 1 s loss window: wide enough for a loaded CI host.
-    const { relay: r, runLocal } = relay({ lostAfterMs: 1_000 });
-    const caller = new AbortController();
+    const r = new SparringRelay({ lostAfterMs: 1_000 });
+    const stop = new AbortController();
     const claim = r.claim("w1", new AbortController().signal);
-    const run = r.run("code", opponents, { signal: caller.signal });
+    const run = r.dispatch(batch, stop.signal)!;
     const { id } = (await claim)!;
 
     for (let i = 0; i < 4; i++) {
@@ -89,15 +90,14 @@ describe("sparring relay", () => {
       expect(r.ping(id, "w1")).toEqual({ cancel: false });
     }
     expect(r.ping(id, "w2")).toBeNull();
-    caller.abort();
+    stop.abort();
     expect(r.ping(id, "w1")).toEqual({ cancel: true });
     r.complete(id, "w1", remote);
-    await expect(run).resolves.toBe(remote);
-    expect(runLocal).not.toHaveBeenCalled();
+    await expect(run).resolves.toEqual({ outcome: remote, elapsedMs: undefined });
   });
 
   it("drops a claim whose connection closes or whose hold expires", async () => {
-    const { relay: r } = relay({ claimHoldMs: 20 });
+    const r = new SparringRelay({ claimHoldMs: 20 });
     const gone = new AbortController();
     const closed = r.claim("w1", gone.signal);
     const expired = r.claim("w2", new AbortController().signal);
@@ -114,10 +114,11 @@ describe("sparring offload through a remote worker", () => {
   let baseUrl = "";
 
   const token = "test-worker-token".padEnd(32, "-");
+  const code = "function decide(){return {drive:0,turn:0,fire:false}}";
 
   beforeAll(async () => {
     vi.stubEnv("COMPUTE_WORKER_TOKEN", token);
-    app = await createServer(":memory:", { watchdogIntervalMs: 0 });
+    app = await createServer(":memory:", { watchdogIntervalMs: 0 }, { sparring: { localSlots: 1 } });
     vi.unstubAllEnvs();
     baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
   });
@@ -129,6 +130,7 @@ describe("sparring offload through a remote worker", () => {
   afterEach(() => vi.unstubAllEnvs());
 
   const status = async () => (await app.inject({ method: "GET", url: "/api/compute/status" })).json().sparring;
+  const auth = { authorization: `Bearer ${token}` };
 
   it("runs a sparring request on the worker that is waiting for one", async () => {
     const worker = new RemoteComputeWorker({ serverUrl: baseUrl, workerId: "feng-learn", token });
@@ -138,21 +140,44 @@ describe("sparring offload through a remote worker", () => {
     const res = await app.inject({
       method: "POST",
       url: "/api/strategies/sparring",
-      payload: {
-        code: "function decide(){return {drive:0,turn:0,fire:false}}",
-        opponentIds: ["builtin-target-dummy"],
-        seeds: [101],
-        maxTicks: 120
-      }
+      payload: { code, opponentIds: ["builtin-target-dummy"], seeds: [101], maxTicks: 120 }
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().report).toMatchObject({ totalGames: 2, requestedGames: 2, truncated: false });
     await expect(served).resolves.toBe(true);
-    expect(await status()).toEqual({ idleRemoteSlots: 0, remoteRuns: 1, localRuns: 0, remoteFallbacks: 0 });
+    expect(await status()).toMatchObject({ idleRemoteSlots: 0, busyRemoteSlots: 0, remoteRuns: 2, localRuns: 0, remoteFallbacks: 0 });
+  });
+
+  it("plays a failed remote batch here and still returns every game", async () => {
+    const before = await status();
+    // A raw worker that takes the batch and reports an error, as a crashing worker would.
+    const claim = fetch(`${baseUrl}/api/compute/sparring/claim`, {
+      method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify({ workerId: "flaky" })
+    }).then((r) => r.json() as Promise<{ job: SparringJob }>);
+    await vi.waitFor(async () => expect((await status()).idleRemoteSlots).toBe(1));
+
+    const spar = app.inject({
+      method: "POST",
+      url: "/api/strategies/sparring",
+      payload: { code, opponentIds: ["builtin-target-dummy"], seeds: [101], maxTicks: 120 }
+    });
+    const { job } = await claim;
+    expect(job.options).toMatchObject({ seeds: [101], swapSeats: true, concurrency: 1, validation: { valid: true } });
+    expect(job.options.budgetMs).toBeGreaterThan(0);
+    const result = await app.inject({
+      method: "POST", url: `/api/compute/sparring/${job.id}/result`, headers: auth, payload: { workerId: "flaky", error: "crashed" }
+    });
+    expect(result.statusCode).toBe(200);
+
+    const res = await spar;
+    expect(res.statusCode).toBe(200);
+    expect(res.json().report).toMatchObject({ totalGames: 2, truncated: false });
+    expect(await status()).toMatchObject({
+      remoteFallbacks: before.remoteFallbacks + 2, localRuns: before.localRuns + 2, remoteRuns: before.remoteRuns
+    });
   });
 
   it("rejects worker calls without the token or a worker id", async () => {
-    const auth = { authorization: `Bearer ${token}` };
     const anonymous = await app.inject({ method: "POST", url: "/api/compute/sparring/claim", payload: { workerId: "w" } });
     expect(anonymous.statusCode).toBe(401);
     const noId = await app.inject({ method: "POST", url: "/api/compute/sparring/claim", headers: auth, payload: {} });

@@ -854,7 +854,7 @@ export interface SparringReport {
   totalGames: number;
   requestedGames: number;
   truncated: boolean;
-  stopReason?: "time_budget" | "client_closed";
+  stopReason?: "time_budget" | "client_closed" | "cancelled";
   wins: number;
   draws: number;
   losses: number;
@@ -873,6 +873,32 @@ export interface SparringReport {
     winRate: number;
   }>;
   matches: SparringMatchDiagnostic[];
+}
+
+export type SparringJobStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled";
+
+export interface SparringJobView {
+  id: string;
+  status: SparringJobStatus;
+  /** Jobs of the same session that start before this one. */
+  queuePosition: number;
+  progress: { gamesDone: number; gamesTotal: number };
+  /** Match time used and allowed; queue time is not counted. */
+  usedMs: number;
+  budgetMs: number;
+  gameVariant: GameVariant;
+  seeds: number[];
+  swapSeats: boolean;
+  maxTicks: number;
+  opponentIds: string[];
+  /** Partial while running; null until the candidate is validated. */
+  report: SparringReport | null;
+  error: string | null;
+  /** The report of the source that failed validation. */
+  validation: ValidationReport | null;
+  createdAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
 }
 
 export interface MatchHighlights {
@@ -1002,12 +1028,20 @@ export interface ComputeStatusResponse {
   sparring?: SparringRelayStatus;
 }
 
-/** Counts since the server started; a fallback is also counted as a local run. */
+/** Runs and fallbacks count games since the server started; a fallback is a game a remote worker handed back. */
 export interface SparringRelayStatus {
   idleRemoteSlots: number;
+  busyRemoteSlots: number;
+  localSlots: number;
+  busyLocalSlots: number;
   remoteRuns: number;
   localRuns: number;
   remoteFallbacks: number;
+  queuedJobs: number;
+  runningJobs: number;
+  /** Games not yet started across queued and running jobs. */
+  queueDepth: number;
+  activePrincipals: number;
 }
 
 export interface TournamentSummary {

@@ -1201,6 +1201,24 @@ export class ArenaDatabase {
     }
   }
 
+  /** Leaves the replay unread, so serving a replay never parses it on the request thread. */
+  getMatchSummary(id: string, envId?: string): MatchSummary | null {
+    const row = this.db
+      .prepare(
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, worker_id, created_at
+         FROM matches WHERE id = ?`
+      )
+      .get(id) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    const summary = this.mapMatchSummary(row);
+    return envId && summary.envId !== normalizeEnvId(envId) ? null : summary;
+  }
+
+  getMatchReplayJson(id: string): string | null {
+    const row = this.db.prepare("SELECT replay_json FROM matches WHERE id = ?").get(id) as { replay_json: string } | undefined;
+    return row ? String(row.replay_json) : null;
+  }
+
   getMatch(id: string, envId?: string): { summary: MatchSummary; replay: MatchReplay } | null {
     const row = this.db
       .prepare(

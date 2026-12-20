@@ -15,7 +15,7 @@ function seatRequest(socketPath, method, path, { body, headers = {} } = {}) {
     const req = http.request({ socketPath, method, path, headers }, res => {
       let data = "";
       res.on("data", chunk => data += chunk);
-      res.on("end", () => resolve({ status: res.statusCode, data }));
+      res.on("end", () => resolve({ status: res.statusCode, data, retryAfter: res.headers["retry-after"] }));
     });
     req.once("error", reject);
     req.end(body === undefined ? undefined : JSON.stringify(body));
@@ -215,6 +215,31 @@ test("the game socket attaches the seat key, strips client credentials and hides
     }
     assert.ok(!JSON.stringify(seen).includes("untrusted"));
   });
+});
+
+test("the game socket admits sparring jobs and forwards Retry-After", async () => {
+  const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
+  const envId = "b".repeat(64);
+  const origin = "https://arena.invalid";
+  const key = `seat_${"k".repeat(43)}`;
+  const seen = [];
+  const fetch = async (url, init) => {
+    seen.push([init.method, url]);
+    if (url.endsWith("/strategies/sparring/jobs")) return Response.json({ error: "busy" }, { status: 429, headers: { "retry-after": "10" } });
+    return Response.json({ job: { id: "spar-1" } });
+  };
+  await withSeatApi({ envId, origin, key, fetch }, async ({ socketPath }) => {
+    const root = "/api/env/local";
+    const limited = await seatRequest(socketPath, "POST", `${root}/strategies/sparring/jobs`, { body: {} });
+    assert.deepEqual([limited.status, limited.retryAfter], [429, "10"]);
+    assert.equal((await seatRequest(socketPath, "GET", `${root}/strategies/sparring/jobs/spar-1?waitMs=25000`)).status, 200);
+    assert.equal((await seatRequest(socketPath, "DELETE", `${root}/strategies/sparring/jobs/spar-1`)).status, 200);
+    for (const path of [`${root}/strategies/s1`, `${root}/strategies/sparring/jobs`]) {
+      assert.equal((await seatRequest(socketPath, "DELETE", path)).status, 403);
+    }
+  });
+  const jobs = `${origin}/api/env/${envId}/strategies/sparring/jobs`;
+  assert.deepEqual(seen, [["POST", jobs], ["GET", `${jobs}/spar-1?waitMs=25000`], ["DELETE", `${jobs}/spar-1`]]);
 });
 
 test("heartbeats never overlap and the idle notification follows a slow busy heartbeat", async () => {

@@ -36,6 +36,13 @@ export function matchHardTimeoutMs(
   return Math.max(30_000, actorCount * perActorMs + maxTicks * ENGINE_MS_PER_TICK);
 }
 
+/** `cpuMs` is the worker thread's CPU time for the match, when the platform reports it. */
+export interface MatchResult {
+  replay: MatchReplay;
+  durationMs: number;
+  cpuMs?: number;
+}
+
 export function matchAbortedError(): Error {
   return new DOMException("Match was cancelled before it started.", "AbortError");
 }
@@ -45,7 +52,7 @@ interface QueuedTask {
   strategies: StrategyRecord[];
   seed: number;
   maxTicks: number;
-  resolve: (res: { replay: MatchReplay; durationMs: number }) => void;
+  resolve: (res: MatchResult) => void;
   reject: (err: Error) => void;
   signal?: AbortSignal;
   onAbort?: () => void;
@@ -86,7 +93,7 @@ export class MatchWorkerPool {
     seed: number,
     maxTicks = DEFAULT_RULES.maxTicks,
     signal?: AbortSignal
-  ): Promise<{ replay: MatchReplay; durationMs: number }> {
+  ): Promise<MatchResult> {
     if (this.closed) {
       return Promise.reject(new Error("MatchWorkerPool has been shut down."));
     }
@@ -211,7 +218,7 @@ export class MatchWorkerPool {
 
     worker.on(
       "message",
-      (msg: { id: number; ok: boolean; replay?: MatchReplay; durationMs?: number; error?: string }) => {
+      (msg: { id: number; ok: boolean; replay?: MatchReplay; durationMs?: number; cpuMs?: number; error?: string }) => {
         const task = slot.currentTask;
         if (!task || msg.id !== task.id) return;
         if (slot.timer) {
@@ -222,7 +229,7 @@ export class MatchWorkerPool {
         slot.currentTask = null;
 
         if (msg.ok && msg.replay) {
-          task.resolve({ replay: msg.replay, durationMs: msg.durationMs ?? 0 });
+          task.resolve({ replay: msg.replay, durationMs: msg.durationMs ?? 0, cpuMs: msg.cpuMs });
         } else {
           task.reject(new Error(msg.error || "Match execution failed in worker."));
         }
@@ -285,10 +292,9 @@ export class MatchWorkerPool {
 
 let sharedPool: MatchWorkerPool | null = null;
 
-export function getSharedMatchPool(minSlots = Math.max(2, os.cpus().length)): MatchWorkerPool {
-  if (!sharedPool) {
-    sharedPool = new MatchWorkerPool(minSlots);
-  }
+/** Runs on the request thread for every match, and `os.cpus()` can take 100 ms on Windows, so the size is read once. */
+export function getSharedMatchPool(minSlots?: number): MatchWorkerPool {
+  sharedPool ??= new MatchWorkerPool(minSlots ?? Math.max(2, os.cpus().length));
   return sharedPool;
 }
 
