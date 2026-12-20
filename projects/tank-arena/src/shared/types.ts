@@ -710,6 +710,8 @@ export interface EvalEstimate {
   value: number;
   lo: number;
   hi: number;
+  /** Lineages a harness mean covers. */
+  n?: number;
 }
 
 export interface EvalFinalStrategy {
@@ -718,7 +720,7 @@ export interface EvalFinalStrategy {
   round: number;
   /** The competitorKey whose rounds form this strategy's lineage. */
   lineage: string;
-  /** "cli / model". */
+  /** "cli / model @ effort". */
   harness: string;
   rank: number;
   tied?: boolean;
@@ -747,8 +749,12 @@ export interface EvalFinalLineage {
   mean: EvalEstimate;
 }
 
-/** Means over a harness's lineages; intervals resample lineages and seeds. */
+/**
+ * Means over a harness's lineages, each carrying the n it covers: every lineage has R1 and a mean, only those
+ * that reached the last round have a final and a gain. Intervals resample those lineages and the seeds.
+ */
 export interface EvalFinalHarness {
+  /** "cli / model @ effort". */
   harness: string;
   lineages: number;
   mean: EvalEstimate;
@@ -763,6 +769,8 @@ export interface EvalFinalResults {
   replicates: number;
   seeds: number;
   games: number;
+  /** Every Bradley-Terry fit, the point and each replicate, met its tolerance. */
+  btConverged: boolean;
   strategies: EvalFinalStrategy[];
   lineages: EvalFinalLineage[];
   /** Only harnesses with two or more lineages. */
@@ -770,7 +778,8 @@ export interface EvalFinalResults {
 }
 
 export interface EvalFinalEvaluation {
-  status: "running" | "completed" | "failed";
+  /** A failed or cancelled evaluation can be started again. */
+  status: "running" | "completed" | "failed" | "cancelled";
   trigger: "auto" | "manual";
   /** Cryptographically random, drawn after the last submission and unused by any feedback tournament. */
   seeds: number[];
@@ -928,6 +937,8 @@ export interface StrategyAnalysisReport {
     id: string;
     name: string;
     rank: number;
+    /** Shares its rank with another entry. */
+    tied?: boolean;
     totalCompetitors: number;
     rating: number;
     wins: number;

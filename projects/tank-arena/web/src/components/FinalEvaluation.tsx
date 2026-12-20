@@ -17,7 +17,9 @@ const Estimate: React.FC<{ e: EvalEstimate | null; digits?: number; signed?: boo
   return (
     <span className="mono" style={{ whiteSpace: "nowrap" }}>
       <strong>{fixed(e.value, digits, signed)}</strong>{" "}
-      <span style={{ color: "var(--ink-subtle)", fontSize: 11.5 }}>[{fixed(e.lo, digits, signed)}, {fixed(e.hi, digits, signed)}]</span>
+      <span style={{ color: "var(--ink-subtle)", fontSize: 11.5 }}>
+        [{fixed(e.lo, digits, signed)}, {fixed(e.hi, digits, signed)}]{e.n !== undefined && ` n=${e.n}`}
+      </span>
     </span>
   );
 };
@@ -31,20 +33,23 @@ export function finalEvaluationSize(experiment: Pick<EvalExperimentRecord, "roun
   return { entrants, seeds, games: (entrants * (entrants - 1) / 2) * seeds * 2 };
 }
 
+/** `onRun` and `onCancel` are for operators who can manage the experiment. */
 export const EvalFinalSection: React.FC<{
   experiment: EvalExperimentRecord;
   tournament?: TournamentSummary;
   onRun?: () => void;
+  onCancel?: () => void;
   pending?: boolean;
-}> = ({ experiment, tournament, onRun, pending = false }) => {
+}> = ({ experiment, tournament, onRun, onCancel, pending = false }) => {
   const fe = experiment.finalEvaluation;
   if (!fe && experiment.status !== "completed") return null;
   const { entrants, seeds, games } = finalEvaluationSize(experiment);
   const results = fe?.status === "completed" ? fe.results : undefined;
-  const canRun = experiment.status === "completed" && (!fe || fe.status === "failed");
+  const canRun = experiment.status === "completed" && (!fe || fe.status === "failed" || fe.status === "cancelled");
   const progress = tournament && tournament.totalMatches > 0
     ? Math.round((tournament.completedMatches / tournament.totalMatches) * 100)
     : 0;
+  const scoring = fe?.status === "running" && tournament?.status === "completed";
   const tourPath = envGamePath(experiment.envId, experiment.gameVariant, `tournaments/${fe?.tournamentId}`);
   const rounds = Array.from({ length: Math.max(0, experiment.totalRounds - 1) }, (_, i) => i + 2);
 
@@ -55,8 +60,8 @@ export const EvalFinalSection: React.FC<{
           <span>Final evaluation</span>
           <span className="badge badge-blue mono">OFFICIAL</span>
           {fe && (
-            <span className={`badge ${fe.status === "completed" ? "badge-green" : fe.status === "failed" ? "badge-red" : "badge-amber"} mono`}>
-              {fe.status === "running" ? "EVALUATING" : fe.status.toUpperCase()}
+            <span className={`badge ${fe.status === "completed" ? "badge-green" : fe.status === "running" ? "badge-amber" : "badge-red"} mono`}>
+              {scoring ? "SCORING" : fe.status === "running" ? "EVALUATING" : fe.status.toUpperCase()}
             </span>
           )}
         </div>
@@ -73,18 +78,28 @@ export const EvalFinalSection: React.FC<{
         companion Bradley-Terry scale.
       </small>
 
+      {seeds < DEFAULT_FINAL_SEED_COUNT && (
+        <div style={{ marginTop: 6 }}><small>Fewer than {DEFAULT_FINAL_SEED_COUNT} seeds give wide intervals.</small></div>
+      )}
       {fe?.status === "running" && (
         <div className="alert alert-info" role="status" style={{ marginTop: 10 }}>
           <div>
-            Running on the server, no Runner needed: {tournament ? `${tournament.completedMatches} of ${tournament.totalMatches}` : "0"} games
-            ({progress}%){fe.attempts > 1 ? ` · run ${fe.attempts}, same seeds` : ""}.
+            {scoring
+              ? "All games are played; scoring them…"
+              : <>Running on the server, no Runner needed: {tournament ? `${tournament.completedMatches} of ${tournament.totalMatches}` : "0"} games
+                ({progress}%){fe.attempts > 1 ? ` · run ${fe.attempts}, same seeds` : ""}.</>}
           </div>
           <div className="progress-track">
             <div className="progress-fill" style={{ width: `${progress}%` }} />
           </div>
+          {onCancel && (
+            <button className="btn btn-sm btn-danger" disabled={pending} onClick={onCancel}>Cancel final evaluation</button>
+          )}
         </div>
       )}
-      {fe?.status === "failed" && <div className="alert alert-err" role="alert" style={{ marginTop: 10 }}>{fe.errorMessage}</div>}
+      {(fe?.status === "failed" || fe?.status === "cancelled") && (
+        <div className="alert alert-err" role="alert" style={{ marginTop: 10 }}>{fe.errorMessage}</div>
+      )}
       {canRun && (
         <div className="row" style={{ marginTop: 10 }}>
           {!fe && <span>This experiment has no official score yet.</span>}
@@ -98,6 +113,9 @@ export const EvalFinalSection: React.FC<{
 
       {results && (
         <>
+          {results.btConverged === false && (
+            <div className="alert alert-err" style={{ marginTop: 10 }}>Some Bradley-Terry fits did not converge; trust the scores, not BT.</div>
+          )}
           <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", margin: "14px 0 6px" }}>Strategies</div>
           <div className="table-wrap">
             <table>
@@ -170,7 +188,10 @@ export const EvalFinalSection: React.FC<{
             <small>Harness means need at least two lineages of the same harness and model.</small>
           ) : (
             <>
-              <small>Means over each harness&apos;s lineages; intervals resample lineages, then seeds.</small>
+              <small>
+                Means over each harness&apos;s lineages (cli / model @ effort); n counts the lineages in a cell, and only lineages
+                that reached the last round have a final and a gain. Intervals resample those lineages and the seeds.
+              </small>
               <div className="table-wrap">
                 <table>
                   <thead>

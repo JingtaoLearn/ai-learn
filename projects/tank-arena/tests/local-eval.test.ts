@@ -217,7 +217,7 @@ it("parks on lost Local receipts and parent reads; fresh approvals reconcile wit
   async ({ onTestFinished }) => {
     const { arena, post, runner, launches, faults } = await runnerFixture(onTestFinished);
     const exp = (await post(`${portal}/experiments`, {
-      executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, finalSeedCount: 2,
+      executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, finalSeedCount: 4,
       competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
     })).json().experiment;
     for (const fault of ["refuseTimeoutDraft", "dropSubmission", "loseTelemetry", "loseTournament", "loseParent"] as const) {
@@ -263,7 +263,7 @@ it("only runs the locally approved ID, including parent retrieval, telemetry and
   const { arena, post, create, runner, launches } = await runnerFixture(onTestFinished);
   const waiting = (await create("local", "desk-model")).json().experiment;
   const selected = (await post(`${portal}/experiments`, {
-    executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, finalSeedCount: 2,
+    executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, finalSeedCount: 4,
     competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
   })).json().experiment;
   expect(await runner.pollOnce()).toBeNull();

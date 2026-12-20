@@ -14,7 +14,7 @@ import { btRating, fitBradleyTerry, rankEntries } from "./rating.js";
  * against all of them. Intervals come from a bootstrap that resamples whole seeds: every game on a seed,
  * across all pairs and both seats, stays together. A lineage is one competitor's strategies across rounds:
  * its R1 score, each child's score minus its parent's, its last-round score and its mean. Harness means
- * average lineages of the same cli and model and also resample those lineages.
+ * average lineages of the same cli, model and effort and also resample those lineages.
  */
 
 export const FINAL_BOOTSTRAP_REPLICATES = 2000;
@@ -33,7 +33,7 @@ export interface FinalEntrant {
   round: number;
   /** The competitor whose successive rounds form the lineage. */
   lineage: string;
-  /** "cli / model". */
+  /** "cli / model @ effort". */
   harness: string;
   parentId: string | null;
 }
@@ -152,7 +152,9 @@ export function scoreFinalEvaluation(input: {
   const all = new Float64Array(K).fill(1);
   const pointScore = new Float64Array(n);
   evaluate(all, pointScore);
-  const pointStrength = fitBradleyTerry({ wins: totals, pairI, pairJ, pairGames }).strength;
+  // The point fit and every replicate start the same way, from each entry's smoothed score.
+  const pointFit = fitBradleyTerry({ wins: totals, pairI, pairJ, pairGames });
+  let btConverged = pointFit.converged;
 
   // Lineages ordered by harness, then by first appearance.
   const harnessOrder = [...new Set(entrants.map((e) => e.harness))];
@@ -183,19 +185,21 @@ export function scoreFinalEvaluation(input: {
     final: l.final < 0 ? NaN : scores[l.final],
     gains: l.gains.map(({ child, parent }) => (child < 0 || parent < 0 ? NaN : scores[child] - scores[parent]))
   }));
+  const pointLineages = lineageStats(pointScore);
+  // Each harness column averages the lineages that have it: all have R1 and a mean, only finished ones a final and a gain.
+  type Column = "mean" | "r1" | "final" | "gain";
+  const COLUMNS: Column[] = ["mean", "r1", "final", "gain"];
+  const columnOf = (s: LineageStats, c: Column) => (c === "gain" ? s.final - s.r1 : s[c]);
   const harnesses = harnessOrder
-    .map((harness) => ({ harness, members: lineages.flatMap((l, k) => (l.harness === harness ? [k] : [])) }))
-    .filter((h) => h.members.length >= 2);
-  const finiteMean = (values: number[]) => {
-    const kept = values.filter(Number.isFinite);
-    return kept.length ? mean(kept) : NaN;
-  };
-  const harnessStats = (stats: LineageStats[], picks: number[]) => ({
-    mean: finiteMean(picks.map((k) => stats[k].mean)),
-    r1: finiteMean(picks.map((k) => stats[k].r1)),
-    final: finiteMean(picks.map((k) => stats[k].final)),
-    gain: finiteMean(picks.map((k) => stats[k].final - stats[k].r1))
-  });
+    .map((harness) => {
+      const members = lineages.flatMap((l, k) => (l.harness === harness ? [k] : []));
+      const sets = Object.fromEntries(COLUMNS.map((c) =>
+        [c, members.filter((k) => Number.isFinite(columnOf(pointLineages[k], c)))])) as Record<Column, number[]>;
+      return { harness, lineages: members.length, sets };
+    })
+    .filter((h) => h.lineages >= 2);
+  const columnMean = (stats: LineageStats[], picks: number[], c: Column) =>
+    picks.length ? mean(picks.map((k) => columnOf(stats[k], c))) : NaN;
 
   // Bootstrap: resample seeds; for each harness also resample its lineages.
   const B = input.replicates ?? FINAL_BOOTSTRAP_REPLICATES;
@@ -209,9 +213,8 @@ export function scoreFinalEvaluation(input: {
     final: new Float64Array(B),
     gains: l.gains.map(() => new Float64Array(B))
   }));
-  const harnessDraws = harnesses.map(() => ({
-    mean: new Float64Array(B), r1: new Float64Array(B), final: new Float64Array(B), gain: new Float64Array(B)
-  }));
+  const harnessDraws = harnesses.map(() =>
+    Object.fromEntries(COLUMNS.map((c) => [c, new Float64Array(B)])) as Record<Column, Float64Array>);
   const m = new Float64Array(K);
   const scores = new Float64Array(n);
   for (let b = 0; b < B; b++) {
@@ -226,8 +229,9 @@ export function scoreFinalEvaluation(input: {
       if (top - scores[i] <= 1e-12) leaders.push(i);
     }
     for (const i of leaders) firsts[i] += 1 / leaders.length;
-    const strength = fitBradleyTerry({ wins: totals, pairI, pairJ, pairGames }, { start: pointStrength }).strength;
-    for (let i = 0; i < n; i++) btDraws[i][b] = btRating(strength[i]);
+    const fit = fitBradleyTerry({ wins: totals, pairI, pairJ, pairGames });
+    btConverged &&= fit.converged;
+    for (let i = 0; i < n; i++) btDraws[i][b] = btRating(fit.strength[i]);
     const stats = lineageStats(scores);
     stats.forEach((s, k) => {
       lineageDraws[k].mean[b] = s.mean;
@@ -236,12 +240,11 @@ export function scoreFinalEvaluation(input: {
       s.gains.forEach((gain, r) => { lineageDraws[k].gains[r][b] = gain; });
     });
     harnesses.forEach((h, k) => {
-      const picks = h.members.map(() => h.members[Math.floor(rng() * h.members.length)]);
-      const s = harnessStats(stats, picks);
-      harnessDraws[k].mean[b] = s.mean;
-      harnessDraws[k].r1[b] = s.r1;
-      harnessDraws[k].final[b] = s.final;
-      harnessDraws[k].gain[b] = s.gain;
+      for (const c of COLUMNS) {
+        const set = h.sets[c];
+        const picks = set.map(() => set[Math.floor(rng() * set.length)]);
+        harnessDraws[k][c][b] = columnMean(stats, picks, c);
+      }
     });
   }
 
@@ -262,11 +265,10 @@ export function scoreFinalEvaluation(input: {
     games: record[i].wins + record[i].draws + record[i].losses,
     score: estimate(pointScore[i], scoreDraws[i], 4),
     pFirst: round(firsts[i] / B, 4),
-    bt: estimate(btRating(pointStrength[i]), btDraws[i], 1)
+    bt: estimate(btRating(pointFit.strength[i]), btDraws[i], 1)
   }));
 
   const optional = (value: number, draws: Float64Array) => (Number.isFinite(value) ? estimate(value, draws, 4) : null);
-  const pointLineages = lineageStats(pointScore);
   const lineageResults: EvalFinalLineage[] = lineages.map((l, k) => ({
     lineage: l.key,
     harness: l.harness,
@@ -276,21 +278,18 @@ export function scoreFinalEvaluation(input: {
     mean: estimate(pointLineages[k].mean, lineageDraws[k].mean, 4)
   }));
   const harnessResults: EvalFinalHarness[] = harnesses.map((h, k) => {
-    const point = harnessStats(pointLineages, h.members);
-    return {
-      harness: h.harness,
-      lineages: h.members.length,
-      mean: estimate(point.mean, harnessDraws[k].mean, 4),
-      r1: optional(point.r1, harnessDraws[k].r1),
-      gain: optional(point.gain, harnessDraws[k].gain),
-      final: optional(point.final, harnessDraws[k].final)
+    const cell = (c: Column) => {
+      const e = optional(columnMean(pointLineages, h.sets[c], c), harnessDraws[k][c]);
+      return e && { ...e, n: h.sets[c].length };
     };
+    return { harness: h.harness, lineages: h.lineages, mean: cell("mean")!, r1: cell("r1"), gain: cell("gain"), final: cell("final") };
   });
 
   return {
     replicates: B,
     seeds: K,
     games: games.length,
+    btConverged,
     strategies,
     lineages: lineageResults,
     harnesses: harnessResults

@@ -346,7 +346,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.start();
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
-        payload: { totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 2, finalSeedCount: 2,
+        payload: { totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 2, finalSeedCount: 4,
           competitors: ["A", "B", "C"].map(model => ({ cli: "pi", model })) }
       })).json();
       const path = `${portal}/env/${experiment.envId}`;
@@ -453,7 +453,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
         payload: {
-          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 2,
+          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 4,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }]
         }
       })).json();
@@ -578,7 +578,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.start();
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
-        payload: { totalRounds: 1, seedCount: 1, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 2,
+        payload: { totalRounds: 1, seedCount: 1, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 4,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
       })).json();
       await runner.pollOnce();

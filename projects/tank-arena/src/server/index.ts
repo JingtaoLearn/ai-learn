@@ -26,7 +26,8 @@ import {
   parseGameVariant
 } from "../shared/variants.js";
 import {
-  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalProvidersReady, evalTopUp,
+  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalFinalMatches, evalProvidersReady, evalTopUp,
+  finalEvalSizeIssue,
   isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FINAL_SEED_COUNT, MIN_FINAL_SEED_COUNT,
   SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
@@ -61,7 +62,7 @@ import {
   denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatSafePrompt, seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
-import { createFinalEvaluator, evalRole } from "./finalEvaluation.js";
+import { createFinalEvaluator, evalRole, finalEvaluationIssue } from "./finalEvaluation.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -181,7 +182,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
   // After recovery resumes interrupted tournaments, so a final evaluation reruns only one that failed.
-  const finalEval = createFinalEvaluator(db, coordinator, options.finalEvaluation);
+  const finalEval = createFinalEvaluator(db, coordinator, { ...options.finalEvaluation, dbPath });
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
   const sparring = new SparringScheduler(sparringRelay, options.sparring);
   coordinator.onSlotsFreed = () => sparring.kick();
@@ -254,6 +255,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   liveness.unref();
   const recoverStale = (localOnly = false) =>
     recoveryGate.open() ? db.recoverInterruptedEvalExperiments(claimGraceMs, localOnly) : 0;
+  // Only the server queues an experiment or runs its final evaluation.
+  const RUNNER_STATUSES = new Set<EvalExperimentRecord["status"]>([
+    "running", "pausing", "paused", "awaiting_budget", "awaiting_provider", "completed", "failed", "cancelled"
+  ]);
   const authorizeRunner = (req: FastifyRequest, reply: FastifyReply, runnerId?: string): EvalTarget | null => {
     if (evalRunnerConfigIssue) {
       reply.code(409).send({ error: evalRunnerConfigIssue });
@@ -1461,6 +1466,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (experiment.status === "queued" || experiment.status === "running") {
       experiment.status = experiment.status === "queued" ? "paused" : "pausing";
       db.saveEvalExperiment(experiment);
+    } else if (experiment.status === "evaluating") {
+      return reply.code(409).send({ error: "The final evaluation spends no AI budget and has nothing to pause; cancel it to stop it." });
     } else if (experiment.status !== "paused" && experiment.status !== "pausing") {
       return reply.code(409).send({ error: "This experiment cannot be paused." });
     }
@@ -1480,7 +1487,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
-    return { ok: true, experiment };
+    return { ok: true, experiment: finalEval.cancel(experiment) };
   });
 
   app.post<{
@@ -1628,12 +1635,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const report = claimReport(req, reply);
     if (!report) return;
     const { target, existing, incoming } = report;
+    if (!RUNNER_STATUSES.has(incoming.status)) {
+      return reply.code(409).send({ error: `A Runner cannot report the status ${JSON.stringify(incoming.status)}.` });
+    }
     if (!sameClaim(existing, incoming)) {
       return reply.code(409).send({ error: "Experiment does not match the current claim." });
     }
     if (existing.status === "cancelled" || existing.status === "failed") {
       db.reconcileEvalCost(existing, incoming);
-    } else if ((existing.status === "running" || existing.status === "pausing") && incoming.status !== "queued" &&
+    } else if ((existing.status === "running" || existing.status === "pausing") &&
                incoming.totalCostUsd >= existing.totalCostUsd && incoming.currentRound >= existing.currentRound) {
       // A Local host may stop its own work. It still needs a Console resume and another explicit approval.
       const localStop = target === "local" && incoming.status === "paused";
@@ -1846,6 +1856,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (competitors.length < 2) {
       return reply.code(400).send({ error: "Select at least 2 valid Harness × Model competitors." });
     }
+    const finalSizeIssue = finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedCount));
+    if (finalSizeIssue) return reply.code(400).send({ error: finalSizeIssue });
 
     const experiment = db.createEvalExperiment({
       targetRunnerId: target === "local" ? localId : undefined,
@@ -1905,19 +1917,26 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { experiment, tournaments, strategies, runnerStatus, canManage };
   });
 
-  // The environment's 64-hex capability authorizes it: it spends server CPU only, and at most one result is ever official.
+  // Like a 48-entry tournament, it needs Console or trigger authority; Runner seats never reach it.
   app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/final-evaluation", async (req, reply) => {
     const envId = resolveEnvOr404(req.params.envId, reply);
     if (!envId) return;
+    if (!canManageEnvironment(req, envId)) return reply.code(403).send({ error: "Use the private Console." });
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No automated experiment in this environment." });
-    if (experiment.status !== "completed" || (experiment.finalEvaluation && experiment.finalEvaluation.status !== "failed")) {
+    const fe = experiment.finalEvaluation;
+    if (experiment.status !== "completed" || (fe && fe.status !== "failed" && fe.status !== "cancelled")) {
       return reply.code(409).send({
-        error: experiment.finalEvaluation?.status === "completed"
+        error: fe?.status === "completed"
           ? "This experiment already has its official final evaluation."
-          : "Only a completed experiment without a final evaluation can start one."
+          : experiment.status === "evaluating"
+            ? "The final evaluation is already running."
+            : "Only a completed experiment without a final evaluation can start one.",
+        experiment
       });
     }
+    const issue = finalEvaluationIssue(db, experiment);
+    if (issue) return reply.code(400).send({ error: issue });
     return reply.code(202).send({ ok: true, experiment: finalEval.start(experiment, "manual") });
   });
 
@@ -1933,7 +1952,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status)) {
       db.cancelEvalExperiment(experiment);
     }
-    return { ok: true, experiment };
+    return { ok: true, experiment: finalEval.cancel(experiment) };
   });
 
   // ---- Remote Compute Worker API ----

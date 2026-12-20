@@ -17,7 +17,7 @@ import { runMatch } from "../sandbox/runner.js";
 import { matchHardTimeoutMs } from "../sandbox/matchPool.js";
 import { MIN_CPU_SCALE } from "../sandbox/genericDriver.js";
 import type { ArenaDatabase } from "./db.js";
-import { computeRatings, RatingAccumulator } from "./rating.js";
+import { BT_LIVE_STEPS, computeRatings, RatingAccumulator } from "./rating.js";
 import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "./scheduler.js";
 
 /** Worker id recorded for tournament matches the server runs itself. */
@@ -677,6 +677,11 @@ export class TournamentCoordinator {
     return { ok: true, recorded, leaseActive, done, completedMatches: rt.completedIndices.size, totalMatches: rt.plan.length };
   }
 
+  /** Ends a tournament as failed: no game starts after this, local slots stop after their current game and late results are refused. */
+  cancelTournament(tournamentId: string, reason: string): TournamentSummary | null {
+    return this.finish(tournamentId, "failed", reason);
+  }
+
   /** A pre-chunk worker finished or abandoned its chunk; unfinished matches go back to the pool. */
   completeRemoteJob(tournamentId: string, errorMessage?: string, workerId?: string): TournamentSummary | null {
     const rt = this.jobs.get(tournamentId);
@@ -816,7 +821,7 @@ export class TournamentCoordinator {
             if (this.closed || this.jobs.get(tournamentId) !== rt) return;
             this.record(rt, LOCAL_WORKER_ID, item, replay, durationMs, null);
           },
-          () => this.closed
+          () => this.closed || rt.ending !== null
         );
         this.returnLease(rt, lease);
         lease = null;
@@ -1095,7 +1100,7 @@ export class TournamentCoordinator {
   private write(rt: JobRuntimeState): void {
     if (rt.writeTimer) clearTimeout(rt.writeTimer);
     rt.writeTimer = null;
-    const { standings, matrix } = rt.ratings.result();
+    const { standings, matrix } = rt.ratings.result(undefined, { maxSteps: BT_LIVE_STEPS });
     rt.summary = {
       ...rt.summary,
       ...this.runtimeFields(rt),

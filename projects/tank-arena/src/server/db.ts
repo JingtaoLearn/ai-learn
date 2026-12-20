@@ -1189,13 +1189,15 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  /** A tournament's duels as seat 0, seat 1, seed and result, without the rest of each summary. */
-  listTournamentDuels(tournamentId: string): Array<{ a: string; b: string; seed: number; winner: string | null }> {
+  /** A tournament's duels as seat 0, seat 1, seed and seat 0's result, in a fixed order and without the rest of each row. */
+  listTournamentGames(tournamentId: string): Array<{ a: string; b: string; seed: number; scoreA: number }> {
     return (this.db.prepare(
       `SELECT json_extract(participants_json, '$[0].strategyId') AS a, json_extract(participants_json, '$[1].strategyId') AS b,
-              seed, CASE WHEN outcome = 'win' THEN winner_strategy_id END AS winner
-       FROM matches WHERE tournament_id = ? AND json_array_length(participants_json) = 2`
-    ).all(tournamentId) as Array<{ a: string; b: string; seed: number; winner: string | null }>);
+              seed, CASE WHEN outcome != 'win' THEN 0.5
+                         WHEN winner_strategy_id = json_extract(participants_json, '$[0].strategyId') THEN 1 ELSE 0 END AS scoreA
+       FROM matches WHERE tournament_id = ? AND json_array_length(participants_json) = 2
+       ORDER BY seed, a, b, id`
+    ).all(tournamentId) as Array<{ a: string; b: string; seed: number; scoreA: number }>);
   }
 
   /** Summaries only (no replay JSON), newest first, so analysis can total every match cheaply. */
@@ -1341,6 +1343,14 @@ export class ArenaDatabase {
     const rows = this.db.prepare("SELECT seeds_json FROM tournaments WHERE env_id = ?")
       .all(normalizeEnvId(envId)) as Array<{ seeds_json: string }>;
     return rows.flatMap((r) => JSON.parse(r.seeds_json) as number[]);
+  }
+
+  /** Status and error only, for pollers: a large tournament's summary runs to megabytes. */
+  getTournamentStatus(id: string): Pick<TournamentSummary, "status" | "errorMessage"> | null {
+    const row = this.db
+      .prepare("SELECT status, json_extract(summary_json, '$.errorMessage') AS error FROM tournaments WHERE id = ?")
+      .get(id) as { status: TournamentSummary["status"]; error: string | null } | undefined;
+    return row ? { status: row.status, errorMessage: row.error } : null;
   }
 
   getTournament(id: string, envId?: string): TournamentSummary | null {

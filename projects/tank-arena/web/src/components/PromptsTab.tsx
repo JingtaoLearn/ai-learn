@@ -189,7 +189,7 @@ export const PromptsTab: React.FC<Props> = ({
                 <option value="">All recorded matches of this strategy</option>
                 {relevantTours.map((rt) => (
                   <option key={rt.tournament.id} value={rt.tournament.id}>
-                    {rt.tournament.name} (#{rt.rank} · {rt.wdl} · {rt.games}g)
+                    {rt.tournament.name} ({rt.rank} · {rt.wdl} · {rt.games}g)
                   </option>
                 ))}
               </select>

@@ -28,10 +28,13 @@ export function pairwiseResults(m: RatedMatchInput): Array<{ a: string; b: strin
   return out;
 }
 
-/** Virtual games against an anchor of strength 1 (half won, half lost) keep unbeaten and winless entries finite. */
+/** Virtual games against an anchor at strength 1 (half won, half lost) keep unbeaten and winless entries finite. */
 export const BT_PRIOR_GAMES = 0.25;
 export const BT_TOLERANCE = 1e-9;
-export const BT_MAX_ITERATIONS = 10_000;
+/** Newton steps: each solves the whole system, so a fit needs a handful even when an entry never loses. */
+export const BT_MAX_STEPS = 100;
+/** Steps per live progress write; each write starts from the last fit, so successive writes converge. */
+export const BT_LIVE_STEPS = 3;
 
 /** Entries' total scores (win 1, draw ½) and the games of each unordered pair that met. */
 export interface BradleyTerryData {
@@ -41,46 +44,113 @@ export interface BradleyTerryData {
   pairGames: ArrayLike<number>;
 }
 
+const sigmoid = (x: number) => (x >= 0 ? 1 / (1 + Math.exp(-x)) : Math.exp(x) / (1 + Math.exp(x)));
+// log(e^a + e^b) without overflow.
+const logAddExp = (a: number, b: number) => Math.max(a, b) + Math.log1p(Math.exp(-Math.abs(a - b)));
+
 /**
- * Bradley-Terry strengths by MM iteration, normalized to geometric mean 1, until no log-strength
- * moves by more than the tolerance. Sparse schedules (rounds linked by a few carried entries) need
- * thousands of iterations; a round-robin needs far fewer.
+ * Bradley-Terry log-strengths θ that maximize
+ *   Σ_i (W_i + p/2)·θ_i − Σ_pairs g_ij·log(e^θi + e^θj) − p·Σ_i log(e^θi + 1),
+ * where W_i is entry i's total score, g_ij the games of a pair and p = BT_PRIOR_GAMES: every entry also
+ * plays p virtual games against an anchor at θ = 0 and wins half of them. Newton steps with backtracking
+ * stop once no θ moves by more than the tolerance. Without a start, each entry begins at the log-odds of
+ * its smoothed score. `strength` is e^θ scaled to geometric mean 1.
  */
 export function fitBradleyTerry(
   data: BradleyTerryData,
-  options: { start?: ArrayLike<number>; tolerance?: number; maxIterations?: number } = {}
-): { strength: Float64Array; iterations: number; converged: boolean } {
+  options: { start?: ArrayLike<number>; tolerance?: number; maxSteps?: number } = {}
+): { logStrength: Float64Array; strength: Float64Array; iterations: number; converged: boolean } {
   const { wins, pairI, pairJ, pairGames } = data;
   const n = wins.length;
+  const p = BT_PRIOR_GAMES;
   const tolerance = options.tolerance ?? BT_TOLERANCE;
-  const maxIterations = options.maxIterations ?? BT_MAX_ITERATIONS;
-  const s = options.start ? Float64Array.from(options.start) : new Float64Array(n).fill(1);
-  const denom = new Float64Array(n);
+  const maxSteps = options.maxSteps ?? BT_MAX_STEPS;
+  const theta = options.start ? Float64Array.from(options.start) : new Float64Array(n);
+  if (!options.start) {
+    const games = new Float64Array(n);
+    for (let e = 0; e < pairI.length; e++) {
+      games[pairI[e]] += pairGames[e];
+      games[pairJ[e]] += pairGames[e];
+    }
+    for (let i = 0; i < n; i++) theta[i] = Math.log((wins[i] + p / 2) / (games[i] - wins[i] + p / 2));
+  }
+  const objective = (t: Float64Array) => {
+    let value = 0;
+    for (let i = 0; i < n; i++) value += (wins[i] + p / 2) * t[i] - p * logAddExp(t[i], 0);
+    for (let e = 0; e < pairI.length; e++) value -= pairGames[e] * logAddExp(t[pairI[e]], t[pairJ[e]]);
+    return value;
+  };
+  const grad = new Float64Array(n);
+  const hess = new Float64Array(n * n);
+  const step = new Float64Array(n);
   const next = new Float64Array(n);
-  for (let iteration = 1; iteration <= maxIterations; iteration++) {
-    for (let i = 0; i < n; i++) denom[i] = BT_PRIOR_GAMES / (s[i] + 1);
+  let current = objective(theta);
+  let converged = false;
+  let iterations = 0;
+  while (iterations < maxSteps && !converged) {
+    iterations++;
+    // The gradient and the negative Hessian, which the prior keeps strictly diagonally dominant.
+    hess.fill(0);
+    for (let i = 0; i < n; i++) {
+      const s = sigmoid(theta[i]);
+      grad[i] = wins[i] + p / 2 - p * s;
+      hess[i * n + i] = p * s * (1 - s);
+    }
     for (let e = 0; e < pairI.length; e++) {
       const i = pairI[e];
       const j = pairJ[e];
-      const d = pairGames[e] / (s[i] + s[j]);
-      denom[i] += d;
-      denom[j] += d;
+      const win = sigmoid(theta[i] - theta[j]);
+      const w = pairGames[e] * win * (1 - win);
+      grad[i] -= pairGames[e] * win;
+      grad[j] -= pairGames[e] * (1 - win);
+      hess[i * n + i] += w;
+      hess[j * n + j] += w;
+      hess[i * n + j] -= w;
+      hess[j * n + i] -= w;
     }
-    let logSum = 0;
+    // Cholesky factor in place, then solve for the Newton step.
+    for (let j = 0; j < n; j++) {
+      let d = hess[j * n + j];
+      for (let k = 0; k < j; k++) d -= hess[j * n + k] * hess[j * n + k];
+      d = Math.sqrt(Math.max(d, 1e-300));
+      hess[j * n + j] = d;
+      for (let i = j + 1; i < n; i++) {
+        let v = hess[i * n + j];
+        for (let k = 0; k < j; k++) v -= hess[i * n + k] * hess[j * n + k];
+        hess[i * n + j] = v / d;
+      }
+    }
     for (let i = 0; i < n; i++) {
-      next[i] = Math.max(1e-4, (wins[i] + BT_PRIOR_GAMES * 0.5) / denom[i]);
-      logSum += Math.log(next[i]);
+      let v = grad[i];
+      for (let k = 0; k < i; k++) v -= hess[i * n + k] * step[k];
+      step[i] = v / hess[i * n + i];
     }
-    const scale = Math.exp(logSum / Math.max(1, n));
-    let delta = 0;
-    for (let i = 0; i < n; i++) {
-      const normalized = next[i] / scale;
-      delta = Math.max(delta, Math.abs(Math.log(normalized / s[i])));
-      s[i] = normalized;
+    let size = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      let v = step[i];
+      for (let k = i + 1; k < n; k++) v -= hess[k * n + i] * step[k];
+      step[i] = v / hess[i * n + i];
+      size = Math.max(size, Math.abs(step[i]));
     }
-    if (delta < tolerance) return { strength: s, iterations: iteration, converged: true };
+    // Halve a step that would not raise the objective; near the optimum the full step is taken.
+    let slope = 0;
+    for (let i = 0; i < n; i++) slope += grad[i] * step[i];
+    let scale = 1;
+    for (;;) {
+      for (let i = 0; i < n; i++) next[i] = theta[i] + scale * step[i];
+      const value = objective(next);
+      if (size * scale < tolerance || value >= current + 1e-4 * scale * slope || scale < 1e-12) {
+        current = value;
+        break;
+      }
+      scale /= 2;
+    }
+    theta.set(next);
+    converged = size < tolerance;
   }
-  return { strength: s, iterations: maxIterations, converged: false };
+  let mean = 0;
+  for (let i = 0; i < n; i++) mean += theta[i] / Math.max(1, n);
+  return { logStrength: theta, strength: theta.map((t) => Math.exp(t - mean)), iterations, converged };
 }
 
 /** The Elo-like display scale: 1000 at the geometric mean strength, +400 per tenfold strength. */
@@ -162,8 +232,8 @@ export class RatingAccumulator {
   // Pairwise scores: pairWins[a][b] = effective wins of a over b (1 for win, 0.5 for draw)
   private readonly pairWins = new Map<string, Map<string, number>>();
   private readonly pairGames = new Map<string, Map<string, number>>();
-  // Each solve starts from the previous one, so a growing tournament re-converges in fewer sweeps.
-  private strength: Float64Array | undefined;
+  // Each solve starts from the previous one, so a growing tournament re-converges in a step or two.
+  private logStrength: Float64Array | undefined;
   private totalMatches = 0;
 
   constructor(strategies: StrategyRecord[]) {
@@ -197,8 +267,11 @@ export class RatingAccumulator {
     for (const { a, b, scoreA } of pairwiseResults(m)) this.addPair(a, b, scoreA);
   }
 
-  /** `labels` supplies current names and versions; the matrix is the live one, so serialize it before adding more. */
-  result(labels?: StrategyRecord[]): {
+  /**
+   * `labels` supplies current names and versions; the matrix is the live one, so serialize it before adding more.
+   * `maxSteps` bounds the solve for live progress; final standings use the default and converge.
+   */
+  result(labels?: StrategyRecord[], options: { maxSteps?: number } = {}): {
     standings: RatingEntry[];
     matrix: Record<string, Record<string, HeadToHeadCell>>;
     totalMatches: number;
@@ -224,8 +297,9 @@ export class RatingAccumulator {
         }
       }
     }
-    const strength = fitBradleyTerry({ wins, pairI, pairJ, pairGames: games }, { start: this.strength }).strength;
-    this.strength = strength;
+    const fit = fitBradleyTerry({ wins, pairI, pairJ, pairGames: games }, { start: this.logStrength, maxSteps: options.maxSteps });
+    this.logStrength = fit.logStrength;
+    const { strength } = fit;
     const ratingById = new Map(ids.map((id, k) => [id, Math.round(btRating(strength[k]))]));
 
     // Equal records give equal strengths only up to the solver's tolerance, which a warm start can leave behind.

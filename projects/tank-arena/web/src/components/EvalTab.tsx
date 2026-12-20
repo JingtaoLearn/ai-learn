@@ -12,7 +12,8 @@ import type {
   TournamentSummary
 } from "../../../src/shared/types";
 import {
-  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, evalFinalMatches, evalRoundMatches, evalTopUp, isEvalModelCompatible,
+  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, evalFinalMatches, evalRoundMatches, evalTopUp, finalEvalSizeIssue,
+  isEvalModelCompatible,
   maxEvalCompetitors, MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
@@ -98,7 +99,7 @@ function statusLabel(status: string): string {
   return status === "awaiting_budget" ? "Paused: awaiting budget" : status;
 }
 
-const FINAL_SEED_OPTIONS = [2, 4, 8, 16, 32];
+const FINAL_SEED_OPTIONS = [4, 8, 16, 32];
 
 type EvalAction = "cancel" | "pause" | { sandboxCpus: number } | { concurrency: number; additionalUsd?: number };
 
@@ -636,16 +637,18 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     }
   };
 
-  // The environment link authorizes it: the final evaluation spends server CPU only.
   const handleFinalEvaluation = async () => {
-    if (!experiment || actionPending || !isCurrent()) return;
+    if (!experiment || !canManage || actionPending || !isCurrent()) return;
     setActionPending(true);
     setActionError(null);
     try {
       const res = await api.startFinalEvaluation(experiment.envId);
       if (isCurrent()) setExperiment(res.experiment);
     } catch (err) {
-      if (isCurrent()) setActionError(`Final evaluation failed to start: ${err instanceof Error ? err.message : String(err)}`);
+      // A second click, or another tab, already started it.
+      const running = (err as { payload?: { experiment?: EvalExperimentRecord } }).payload?.experiment;
+      if (isCurrent() && running?.status === "evaluating") setExperiment(running);
+      else if (isCurrent()) setActionError(`Final evaluation failed to start: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setActionPending(false);
     }
@@ -825,7 +828,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
         <EvalFinalSection
           experiment={experiment}
           tournament={finalTour}
-          onRun={handleFinalEvaluation}
+          onRun={canManage ? handleFinalEvaluation : undefined}
+          onCancel={canManage && rememberedConsoleToken ? () => handleAction("cancel") : undefined}
           pending={actionPending}
         />
 
@@ -1110,7 +1114,7 @@ export const EvalConsole: React.FC<{
     : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
       ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
-    : null);
+    : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedCount)));
 
   const addCompetitor = () => {
     const cli = activeClis[0];
@@ -1287,6 +1291,7 @@ export const EvalConsole: React.FC<{
                 </option>
               ))}
             </select>
+            {finalSeedCount < DEFAULT_FINAL_SEED_COUNT && <small>Fewer than {DEFAULT_FINAL_SEED_COUNT} seeds give wide intervals.</small>}
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="eval-parallel">Parallel Sandboxes</label>

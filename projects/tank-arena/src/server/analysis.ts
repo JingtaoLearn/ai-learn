@@ -329,7 +329,9 @@ export function buildStrategyAnalysis(
       tourEntries.push({
         id: t.id,
         name: t.name,
-        rank: idx + 1,
+        // Standings stored before ranks existed are in rank order with no ties.
+        rank: r.rank ?? idx + 1,
+        ...(r.tied ? { tied: true } : {}),
         totalCompetitors: t.standings.length,
         rating: r.rating,
         wins: r.wins,
