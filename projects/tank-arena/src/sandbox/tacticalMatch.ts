@@ -149,6 +149,7 @@ export function executeTacticalMatchInProcess(
     TacticalReplayFrame
   > = {
     variant: "tactical-fog",
+    seed,
     actorCount: 2,
     maxTicks: sim.rules.maxTicks,
     thinkingConfig: TACTICAL_THINKING_CONFIG,

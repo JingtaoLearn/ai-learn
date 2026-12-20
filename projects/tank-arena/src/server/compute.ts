@@ -5,6 +5,7 @@ import type {
   ComputeMatchAck,
   ComputeStatusResponse,
   ComputeWorkerInfo,
+  CpuCalibrationInfo,
   GameVariant,
   MatchHighlights,
   MatchReplay,
@@ -18,7 +19,7 @@ import type {
 import { runMatch } from "../sandbox/runner.js";
 import { matchHardTimeoutMs } from "../sandbox/matchPool.js";
 import { hostThreadBudget } from "../sandbox/threadBudget.js";
-import { MIN_CPU_SCALE } from "../sandbox/genericDriver.js";
+import { cpuCalibration, MAX_CPU_SCALE, MIN_CPU_SCALE } from "../sandbox/cpuCalibration.js";
 import type { ArenaDatabase } from "./db.js";
 import { BT_LIVE_STEPS, computeRatings, RatingAccumulator } from "./rating.js";
 import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "./scheduler.js";
@@ -73,6 +74,7 @@ interface InternalWorkerState {
   protocol: 1 | 2;
   platform: string | null;
   cpuScale: number | null;
+  cpuCalibration: CpuCalibrationInfo | null;
   slots: number | null;
   session: string | null;
   /** Last claim or lease request: a worker that stops asking is not taking work, even while it heartbeats. */
@@ -255,7 +257,25 @@ function coversPlan(t: TournamentSummary, rows: MatchSummary[]): boolean {
 const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const cleanPlatform = (value: unknown) => (typeof value === "string" && value.trim() ? value.trim().slice(0, 32) : null);
 const cleanScale = (value: unknown) =>
-  typeof value === "number" && Number.isFinite(value) && value >= MIN_CPU_SCALE && value <= 2 ? value : null;
+  typeof value === "number" && Number.isFinite(value) && value >= MIN_CPU_SCALE && value <= MAX_CPU_SCALE ? value : null;
+const cleanNumber = (value: unknown, max: number) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= max ? value : undefined;
+
+/** Numbers and the source only, so a worker cannot put anything else into the public status. */
+function cleanCalibration(value: unknown): CpuCalibrationInfo | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = value as Record<string, unknown>;
+  const scale = cleanScale(raw.scale);
+  if (scale === null || (raw.source !== "measured" && raw.source !== "pinned")) return null;
+  const trials = cleanNumber(raw.trials, 100_000);
+  const spreadPct = cleanNumber(raw.spreadPct, 10_000);
+  return {
+    scale,
+    source: raw.source,
+    ...(trials !== undefined ? { trials: Math.floor(trials) } : {}),
+    ...(spreadPct !== undefined ? { spreadPct } : {})
+  };
+}
 const cleanSlots = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.min(MAX_WORKER_SLOTS, Math.floor(value)) : null;
 const cleanCount = (value: unknown) =>
@@ -405,6 +425,7 @@ export class TournamentCoordinator {
     session?: string | null;
     platform?: string | null;
     cpuScale?: number | null;
+    cpuCalibration?: unknown;
     slots?: number | null;
     threadBudget?: unknown;
   }): ComputeWorkerInfo {
@@ -424,6 +445,7 @@ export class TournamentCoordinator {
       protocol: chunked ? 2 : 1,
       platform: chunked ? cleanPlatform(input.platform) : null,
       cpuScale: chunked ? cleanScale(input.cpuScale) : null,
+      cpuCalibration: chunked ? cleanCalibration(input.cpuCalibration) : null,
       slots: chunked ? cleanSlots(input.slots) : null,
       threadBudget: cleanBudget(input.threadBudget)
     });
@@ -446,7 +468,8 @@ export class TournamentCoordinator {
         cores: os.cpus().length,
         loadAvg1m: Number((os.loadavg()[0] || 0).toFixed(2)),
         freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
-        threadBudget: hostThreadBudget().status()
+        threadBudget: hostThreadBudget().status(),
+        cpuCalibration: cpuCalibration()
       },
       workers: list.sort((a, b) => Number(b.online) - Number(a.online))
     };
@@ -1097,6 +1120,7 @@ export class TournamentCoordinator {
         protocol: 1,
         platform: null,
         cpuScale: null,
+        cpuCalibration: null,
         slots: null,
         session: null,
         lastPollMs: now,
@@ -1333,6 +1357,7 @@ export class TournamentCoordinator {
       protocol: w.protocol,
       platform: w.platform,
       cpuScale: w.cpuScale,
+      cpuCalibration: w.cpuCalibration,
       slots: w.slots,
       ineligibleReason: this.ineligibleReason(w),
       leasedMatches: held.reduce((sum, { lease }) => sum + lease.items.size, 0),

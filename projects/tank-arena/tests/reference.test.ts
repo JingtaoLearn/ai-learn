@@ -10,7 +10,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildDefaultPromptContent, strategyLimits } from "../src/builtins/prompts.js";
 import { BUILTIN_STRATEGIES } from "../src/builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../src/builtins/tacticalStrategies.js";
-import { setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
+import { setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalMatch.js";
 import { createServer } from "../src/server/index.js";
@@ -67,8 +67,8 @@ describe("engine reference bundle", () => {
     const byPath = new Map(files.map((f) => [f.path, f.content]));
     const tactical = variant === "tactical-fog";
     const verbatim = [
-      "src/engine/prng.ts", "src/engine/maze.ts", "src/engine/physics.ts", "src/sandbox/genericDriver.ts", "src/server/rating.ts",
-      "src/server/scoring.ts",
+      "src/engine/prng.ts", "src/engine/maze.ts", "src/engine/physics.ts", "src/sandbox/cpuCalibration.ts", "src/sandbox/genericDriver.ts",
+      "src/server/rating.ts", "src/server/scoring.ts",
       ...(tactical ? ["src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"] : ["src/sandbox/inProcessRunner.ts"])
     ];
     const generated = ["README.md", "engine.mjs", "limits.json", "play.mjs", "src/index.ts", "src/server/tournamentPlan.ts", "src/shared/types.ts"];
@@ -229,4 +229,31 @@ describe("play.mjs fidelity", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 300_000);
+
+  it("seeds Math.random as official matches do, so repeat runs and the official driver agree", () => {
+    const code = "function decide() { return { drive: Math.random() * 2 - 1, turn: Math.random() * 2 - 1, fire: Math.random() < 0.1 }; }";
+    const clock = vi.spyOn(process, "threadCpuUsage").mockReturnValue({ user: 0, system: 0 });
+    setCpuNormalizationScaleForTest(1);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tank-random-"));
+    try {
+      const file = path.join(dir, "random.js");
+      fs.writeFileSync(file, code);
+      const tapes = [1, 2].map((run) => {
+        const replays = path.join(dir, `replays-${run}`);
+        execFileSync(process.execPath, [
+          path.join(out, "classic", "play.mjs"), "--a", file, "--b", file, "--seeds", "101", "--max-ticks", "120",
+          "--think-latency", "off", "--json", "--replays", replays
+        ], { encoding: "utf8" });
+        return JSON.parse(fs.readFileSync(path.join(replays, "seed-101-a0.json"), "utf8")).replay.actionTape;
+      });
+      expect(tapes[1]).toEqual(tapes[0]);
+      const seat = (id: string) => ({ id, name: id, code, codeHash: sha256(code), gameVariant: "classic" } as StrategyRecord);
+      const { replay } = executeMatchInProcess([seat("A"), seat("B")], 101, 120);
+      expect(tapes[0]).toEqual(JSON.parse(JSON.stringify(replay.actionTape)));
+    } finally {
+      clock.mockRestore();
+      setCpuNormalizationScaleForTest(null);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

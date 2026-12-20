@@ -1,38 +1,13 @@
 import { types } from "node:util";
 import vm from "node:vm";
+import { REALM_RANDOM_SOURCE, strategyRandomSeed } from "../engine/prng.js";
+import { getCpuNormalizationScale, readThreadCpuUs } from "./cpuCalibration.js";
 
 /**
- * Calibration & fair thread-CPU measurement for the Generic Strategy Match Driver.
- *
- * Uses Linux `CLOCK_THREAD_CPUTIME_ID` via Node.js `process.threadCpuUsage()` so OS scheduling
- * preemption and concurrent containers/workers NEVER inflate a strategy's measured compute cost.
- *
- * Also runs a deterministic 15ms micro-benchmark once per process/worker to normalize CPU clock
- * speed across heterogeneous hosts (e.g. ailearn 2.1GHz vs feng-learn 2.7GHz).
+ * Fair thread-CPU measurement for the Generic Strategy Match Driver: `process.threadCpuUsage()` (Linux thread CPU
+ * time), so preemption by other threads and containers never inflates a strategy's measured compute cost, scaled to
+ * a reference CPU by `cpuCalibration.ts`.
  */
-
-const CALIBRATION_ITERS = 250_000;
-// Reference duration (ms) for CALIBRATION_ITERS of 2D geometry math on a ~2.5GHz Xeon core
-const REFERENCE_MS = 12.0;
-
-/** Slowest host the CPU normalization accounts for; slower readings are clamped. */
-export const MIN_CPU_SCALE = 0.5;
-
-let cachedCpuScale: number | null = null;
-let threadCpuClockForTest: (() => number) | null = null;
-
-function readThreadCpuUs(): number | null {
-  if (threadCpuClockForTest) return threadCpuClockForTest();
-  const fn = (process as unknown as { threadCpuUsage?: () => { user: number; system: number } }).threadCpuUsage;
-  if (typeof fn !== "function") return null;
-  const u = fn();
-  return u.user + u.system;
-}
-
-/** Test hook: pin `cpuScale` (or clear it with null) so timing-dependent outcomes are deterministic. */
-export function setCpuNormalizationScaleForTest(scale: number | null): void {
-  cachedCpuScale = scale;
-}
 
 // Windows thread CPU clocks advance in ~15.6 ms steps, so only Linux judges the hard caps on them.
 const THREAD_CPU_CAPS = process.platform === "linux" && readThreadCpuUs() !== null;
@@ -48,11 +23,6 @@ export function setThreadCpuCapsForTest(on: boolean | null): void {
   threadCpuCapsForTest = on;
 }
 
-/** Test hook: read this thread's CPU time (µs) from `clock`; null restores the OS clock. */
-export function setThreadCpuClockForTest(clock: (() => number) | null): void {
-  threadCpuClockForTest = clock;
-}
-
 /** Wall-clock time a call judged on CPU may run before it is stopped: far beyond any call under its cap, even when starved. */
 export function wallLimitMs(capMs: number): number {
   return Math.max(5 * capMs, 2_000);
@@ -61,29 +31,6 @@ export function wallLimitMs(capMs: number): number {
 /** The vm timeout a call under `capMs` gets. */
 export function callTimeoutMs(capMs: number): number {
   return threadCpuCaps() ? wallLimitMs(capMs) : capMs;
-}
-
-/**
- * Returns `cpuScale` such that `normalizedMs = rawThreadCpuMs * cpuScale`.
- * Faster CPUs get `cpuScale > 1` (not rewarded with extra ticks); slower CPUs get `cpuScale < 1`.
- */
-export function getCpuNormalizationScale(): number {
-  if (cachedCpuScale !== null) return cachedCpuScale;
-  const t0Us = readThreadCpuUs();
-  const t0Wall = performance.now();
-  let acc = 0.123456;
-  for (let i = 1; i <= CALIBRATION_ITERS; i++) {
-    const x = (i & 1023) * 0.001 + acc * 1e-6;
-    const y = ((i * 7) & 1023) * 0.001;
-    acc += Math.sqrt(x * x + y * y) * 0.0001;
-  }
-  const t1Us = readThreadCpuUs();
-  const elapsedMs = t0Us !== null && t1Us !== null ? (t1Us - t0Us) / 1000 : performance.now() - t0Wall;
-  // Clamp scale to [0.5, 2.0] to guard against degenerate readings
-  const rawScale = elapsedMs > 0.2 ? REFERENCE_MS / elapsedMs : 1.0;
-  cachedCpuScale = Math.max(MIN_CPU_SCALE, Math.min(2.0, Number(rawScale.toFixed(3))));
-  if (acc < 0) cachedCpuScale = 1.0; // prevent dead-code elimination
-  return cachedCpuScale;
 }
 
 export interface ThinkingLatencyConfig {
@@ -151,6 +98,8 @@ export interface ActorTickTelemetry {
 
 export interface StrategyGameAdapter<TState, TAction, TEvent, TFrame> {
   readonly variant: string;
+  /** The match seed; with the actor index it seeds each realm's `Math.random`. */
+  readonly seed: number;
   readonly actorCount: number;
   readonly maxTicks: number;
   readonly thinkingConfig: ThinkingLatencyConfig;
@@ -191,7 +140,7 @@ export interface ActorRunMetrics {
 
 const INVOKE_INIT_SCRIPT = new vm.Script("__invokeInit(__argJson)", { filename: "driver-init.js" });
 const INVOKE_DECIDE_SCRIPT = new vm.Script("__invokeDecide(__argJson)", { filename: "driver-tick.js" });
-const SET_STATIC_SCRIPT = new vm.Script("__setStatic(__argJson)", { filename: "driver-static.js" });
+const SETUP_SCRIPT = new vm.Script("__setup(__argJson)", { filename: "driver-setup.js" });
 
 const MAX_REASON_CHARS = 500;
 
@@ -245,8 +194,9 @@ function setArg(ctx: vm.Context, json: string): void {
  * Creates a strictly isolated VM Realm with ZERO host-realm object references
  * and pre-injected static arena/rules merged inside the sandbox on each tick
  * (eliminating redundant per-tick serialization of static walls/bushes/rules).
+ * Its `Math.random` draws the stream `randomSeed` fixes (see `strategyRandomSeed`).
  */
-export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Context {
+export function createDriverRealm(staticPayload: Record<string, unknown>, randomSeed = 0): vm.Context {
   // afterEvaluate drains promise jobs inside each timed call, not later on the host's queue.
   const ctx = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
@@ -261,12 +211,15 @@ export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Co
      // Blocking without CPU would dodge both thinking latency and the CPU budget.
      delete Atomics.wait;
      delete Atomics.waitAsync;
+     ${REALM_RANDOM_SOURCE}
      const __mem = Object.create(null);
      let __decideFn = null;
      let __initFn = null;
      let __staticData = Object.create(null);
-     function __setStatic(staticJson) {
-       __staticData = JSON.parse(staticJson);
+     function __setup(setupJson) {
+       const setup = JSON.parse(setupJson);
+       __staticData = setup.staticData;
+       __seedRandom(setup.randomSeed);
      }
      function __invokeInit(metaJson) {
        if (typeof __initFn === "function") {
@@ -284,9 +237,9 @@ export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Co
     ctx,
     { timeout: HARNESS_TIMEOUT_MS }
   );
-  setArg(ctx, JSON.stringify(staticPayload));
+  setArg(ctx, JSON.stringify({ staticData: staticPayload, randomSeed }));
   try {
-    SET_STATIC_SCRIPT.runInContext(ctx, { timeout: HARNESS_TIMEOUT_MS });
+    SETUP_SCRIPT.runInContext(ctx, { timeout: HARNESS_TIMEOUT_MS });
   } finally {
     setArg(ctx, "");
   }
@@ -412,7 +365,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
     if (!reason) {
       markActor(i);
       try {
-        const ctx = createDriverRealm(adapter.staticPayload);
+        const ctx = createDriverRealm(adapter.staticPayload, strategyRandomSeed(adapter.seed, i));
         const load = runCappedCall(
           (timeout) => compiledScripts[i].script.runInContext(ctx, { timeout }), initTimeoutMs, cpuScale, "Loading the strategy"
         );

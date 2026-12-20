@@ -1,6 +1,7 @@
 import vm from "node:vm";
 import { parentPort, workerData } from "node:worker_threads";
 import type { StrategyRecord } from "../shared/types.js";
+import { adoptCpuScale } from "./cpuCalibration.js";
 import { setActorProbe } from "./genericDriver.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
@@ -14,11 +15,13 @@ interface RunMatchMsg {
   seed: number;
   maxTicks?: number;
   forfeits?: Array<string | null>;
+  cpuScale?: number;
 }
 
 if (parentPort) {
   parentPort.on("message", (msg: RunMatchMsg) => {
     try {
+      if (typeof msg.cpuScale === "number") adoptCpuScale(msg.cpuScale);
       const isTactical = msg.strategies[0]?.gameVariant === "tactical-fog";
       const cpu = process.threadCpuUsage?.();
       const result = isTactical

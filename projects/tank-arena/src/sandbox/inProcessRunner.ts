@@ -79,6 +79,7 @@ export function executeMatchInProcess(
 
   const adapter: StrategyGameAdapter<Record<string, unknown>, StrategyAction, MatchEvent, ReplayFrame> = {
     variant: "classic",
+    seed,
     actorCount: strategies.length,
     maxTicks: sim.rules.maxTicks,
     thinkingConfig: CLASSIC_THINKING_CONFIG,

@@ -154,7 +154,7 @@ const summary = Object.fromEntries(Object.entries(totals).map(([key, t]) => [key
 const clock = typeof process.threadCpuUsage === "function" ? "thread-cpu" : "wall-clock";
 const caps = arena.threadCpuCaps() ? "thread-cpu" : "wall-clock";
 const warnings = [];
-for (const [key, side] of Object.entries(sides)) {
+for (const key of Object.keys(sides)) {
   const t = totals[key];
   const s = summary[key];
   if (s.maxTickMs > unitMs) {
@@ -166,9 +166,6 @@ for (const [key, side] of Object.entries(sides)) {
   }
   if (t.disqualified) warnings.push(`${key}: disqualified in ${t.disqualified} of ${n} games (${t.firstDisqualification}).`);
   if (t.faults > t.disqualified) warnings.push(`${key}: ${t.faults} faults (first: ${t.firstFault}).`);
-  if (/\bMath\s*\.\s*random\b/.test(side.code)) {
-    warnings.push(`${key}: uses Math.random, which official matches do not seed either; results vary between runs.`);
-  }
 }
 if (clock === "wall-clock") warnings.push("This Node has no process.threadCpuUsage, so decision times are wall-clock; official workers measure thread CPU.");
 if (caps === "wall-clock") warnings.push("decisionHardCapMs and initTimeoutMs use the wall clock here, so a busy machine can fault decisions that official Linux workers, which judge them on thread CPU, would not.");

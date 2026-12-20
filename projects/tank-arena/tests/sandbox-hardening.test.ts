@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
+import { MIN_CPU_SCALE, setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
@@ -94,11 +94,17 @@ describe("strategy faults stay inside the faulting seat", () => {
 
   it("describes a timeout without calling the strategy's toString", () => {
     const hostile = turnsHostile("timeout-tostring", `Error.prototype.toString = function () { throw "host ran realm code"; }; for (;;) {}`);
-    const { replay } = executeMatchInProcess([hostile, idle], 101, 200);
-    expect(replay.participants[0].disqualifiedReason).toMatch(/timed out/);
-    // Still recognised as a timeout: the restart stall spaces the faults 11 ticks apart.
-    const faultTicks = replay.actionTape!.faults.filter((f) => f.seat === 0).map((f) => f.tick);
-    expect(faultTicks[1] - faultTicks[0]).toBe(11);
+    // Three timeouts stay under the match CPU budget whatever this host's scale.
+    setCpuNormalizationScaleForTest(MIN_CPU_SCALE);
+    try {
+      const { replay } = executeMatchInProcess([hostile, idle], 101, 200);
+      expect(replay.participants[0].disqualifiedReason).toMatch(/timed out/);
+      // Still recognised as a timeout: the restart stall spaces the faults 11 ticks apart.
+      const faultTicks = replay.actionTape!.faults.filter((f) => f.seat === 0).map((f) => f.tick);
+      expect(faultTicks[1] - faultTicks[0]).toBe(11);
+    } finally {
+      setCpuNormalizationScaleForTest(null);
+    }
   });
 
   it("describes a thrown proxy without running its traps", () => {

@@ -13,6 +13,8 @@ const WALL_CLOCK_FILES = [
 export default defineConfig({
   test: {
     environment: "node",
+    // Timing-dependent outcomes then do not depend on how fast the test host is; cpu-calibration.test.ts measures.
+    env: { CPU_SCALE: "1" },
     testTimeout: 30000,
     projects: [
       { extends: true, test: { name: "suite", include: ["tests/**/*.test.ts"], exclude: [...configDefaults.exclude, ...WALL_CLOCK_FILES] } },

@@ -6,7 +6,8 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildDefaultPromptContent, strategyLimits } from "../src/builtins/prompts.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../src/engine/index.js";
-import { actorDecisionBudgetMs, CLASSIC_THINKING_CONFIG, FIRST_CALL_CPU_WEIGHT, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG, setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
+import { setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.js";
+import { actorDecisionBudgetMs, CLASSIC_THINKING_CONFIG, FIRST_CALL_CPU_WEIGHT, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG } from "../src/sandbox/genericDriver.js";
 import {
   MAX_STRATEGY_BYTES,
   VALIDATION_DECISION_BUDGET_MS,

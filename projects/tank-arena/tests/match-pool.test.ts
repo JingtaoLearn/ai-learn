@@ -6,6 +6,8 @@ import path from "node:path";
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compactReplayForStorage } from "../src/engine/hydrateReplay.js";
+import { setCpuNormalizationScaleForTest, setThreadCpuClockForTest } from "../src/sandbox/cpuCalibration.js";
+import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import type { MatchWorkerPool as Pool } from "../src/sandbox/matchPool.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { renderFullReplay } from "../src/server/replayRender.js";
@@ -89,6 +91,40 @@ describe("compiled match worker pool", () => {
     const next = await pool.runMatch([idle, idle2], 202, 60);
     expect(next.replay.totalTicks).toBe(60);
   }, 90_000);
+
+  it("seeds Math.random in match threads as the in-process runner does", async () => {
+    const random = strat("random", `function decide() { return { drive: Math.random() * 2 - 1, turn: Math.random() * 2 - 1, fire: Math.random() < 0.1 }; }`);
+    const twin = strat("random-twin", random.code);
+    // At the lowest scale a coarse (Windows) clock step still charges one tick, so only Math.random can vary.
+    const calibration = await import(/* @vite-ignore */ new URL(`../${outDir}/sandbox/cpuCalibration.js`, import.meta.url).href);
+    calibration.setCpuNormalizationScaleForTest(calibration.MIN_CPU_SCALE);
+    setThreadCpuClockForTest(() => 0);
+    setCpuNormalizationScaleForTest(1);
+    try {
+      const viaWorker = await pool.runMatch([random, twin], 101, 120);
+      expect(viaWorker.replay.actionTape).toEqual(executeMatchInProcess([random, twin], 101, 120).replay.actionTape);
+      expect((await pool.runMatch([random, twin], 101, 120)).replay.actionTape).toEqual(viaWorker.replay.actionTape);
+    } finally {
+      setThreadCpuClockForTest(null);
+      setCpuNormalizationScaleForTest(null);
+      calibration.setCpuNormalizationScaleForTest(null);
+    }
+  }, 60_000);
+
+  it("charges match threads with the scale their process measured", async () => {
+    // Fixed work of more than one 15.6 ms Windows clock step, so every decision reads above zero.
+    const busy = strat("busy", `function decide() { let x = 0; for (let i = 0; i < 3e7; i++) x += i % 7; return { drive: x > 0 ? 0 : 1, turn: 0, fire: false }; }`);
+    const calibration = await import(/* @vite-ignore */ new URL(`../${outDir}/sandbox/cpuCalibration.js`, import.meta.url).href);
+    const peak = async (scale: number) => {
+      calibration.setCpuNormalizationScaleForTest(scale);
+      return (await pool.runMatch([busy, idle], 101, 30)).replay.participants[0].maxTickMs;
+    };
+    try {
+      expect(await peak(calibration.MAX_CPU_SCALE)).toBeGreaterThan(4 * await peak(calibration.MIN_CPU_SCALE));
+    } finally {
+      calibration.setCpuNormalizationScaleForTest(null);
+    }
+  }, 60_000);
 
   it("renders a full replay in a worker byte-for-byte like the inline path", async () => {
     const squad = "function decideSquad(s) { const a = {}; for (const t of s.allies) a[t.id] = { drive: 0, turn: 0.2, turretTurn: 0.3, fire: false }; return a; }";

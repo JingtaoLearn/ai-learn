@@ -43,6 +43,7 @@ import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { hostThreadBudget } from "../sandbox/threadBudget.js";
+import { cpuCalibration } from "../sandbox/cpuCalibration.js";
 import {
   MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, normalizeSparringSeeds, SPARRING_TIME_BUDGET_MS, sparringMaxTicks,
   validateSparringCode
@@ -2036,6 +2037,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       session?: string;
       platform?: string;
       cpuScale?: number;
+      cpuCalibration?: unknown;
       slots?: number;
       threadBudget?: unknown;
     };
@@ -2057,6 +2059,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       session: body.session,
       platform: body.platform,
       cpuScale: body.cpuScale,
+      cpuCalibration: body.cpuCalibration,
       slots: body.slots,
       threadBudget: body.threadBudget
     });
@@ -2272,6 +2275,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Measured before the server takes any work; every match it runs uses this value.
+  const cal = cpuCalibration();
+  console.log(`CPU calibration: scale ${cal.scale} (${cal.source}${cal.spreadPct !== undefined ? `, ${cal.trials} trials, spread ${cal.spreadPct}%` : ""})`);
   const app = await createServer();
   await app.listen({ port: PORT, host: "0.0.0.0" });
   console.log(`Tank Arena server listening on http://0.0.0.0:${PORT}`);
