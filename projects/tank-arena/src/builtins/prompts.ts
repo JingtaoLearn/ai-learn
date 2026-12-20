@@ -1,12 +1,13 @@
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import {
+  actorDecisionBudgetMs,
   CLASSIC_THINKING_CONFIG,
   FIRST_CALL_CPU_WEIGHT,
   INIT_TIMEOUT_MS,
   TACTICAL_THINKING_CONFIG
 } from "../sandbox/genericDriver.js";
 import { MAX_SPARRING_SEEDS, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
-import { MAX_STRATEGY_BYTES } from "../sandbox/validator.js";
+import { MAX_STRATEGY_BYTES, VALIDATION_DECISION_BUDGET_MS } from "../sandbox/validator.js";
 import type { GameVariant, PromptKind } from "../shared/types.js";
 import { ENV_ID_PUBLIC, getGameVariantMeta } from "../shared/variants.js";
 
@@ -17,25 +18,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261219-150000";
+export const DEFAULT_PROMPT_VERSION = "20261219-220000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "State the 35 s sparring budget, partial reports and one request at a time; headless runs use only their environment's API.";
+  "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261219-150001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261219-220001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "Spar against a model of the strongest rival seen in replays; state the sparring budget; prune obsolete code to stay under the size limit.";
+  "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261219-150002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261219-220002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "State the 35 s sparring budget, partial reports and one request at a time; visibleEnemies has no alive field.";
+  "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261219-150003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261219-220003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Spar against a model of the strongest rival seen in replays; state the sparring budget; prune obsolete code to stay under the size limit.";
+  "State the match time budget, the validation decision budget and that crashing the match process forfeits.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -46,17 +47,24 @@ export interface StrategyLimits {
   maxThinkingTicks: number;
   maxConsecutiveFaults: number;
   initTimeoutMs: number;
+  /** Normalized thinking CPU all decisions of one strategy may use in a full-length match; more disqualifies. */
+  matchDecisionCpuBudgetMs: number;
+  /** Wall-clock the validation smoke test's decisions may take in total. */
+  validationDecisionBudgetMs: number;
 }
 
 export function strategyLimits(variant: GameVariant): StrategyLimits {
   const cfg = variant === "tactical-fog" ? TACTICAL_THINKING_CONFIG : CLASSIC_THINKING_CONFIG;
+  const rules = variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES;
   return {
     maxCodeBytes: MAX_STRATEGY_BYTES,
     thinkingUnitMs: cfg.unitCpuMs,
     decisionHardCapMs: cfg.hardTimeoutMs,
     maxThinkingTicks: cfg.maxStallTicks,
     maxConsecutiveFaults: cfg.maxConsecutiveFaults,
-    initTimeoutMs: INIT_TIMEOUT_MS
+    initTimeoutMs: INIT_TIMEOUT_MS,
+    matchDecisionCpuBudgetMs: actorDecisionBudgetMs(rules.maxTicks, cfg),
+    validationDecisionBudgetMs: VALIDATION_DECISION_BUDGET_MS
   };
 }
 
@@ -122,7 +130,7 @@ ${tactical ? TACTICAL_EXAMPLE : CLASSIC_EXAMPLE}
   return `${tactical ? tacticalGame() : classicGame()}
 
 ## Strategy contract
-Use synchronous, self-contained ES2022 JavaScript (at most ${limits.maxCodeBytes} UTF-8 bytes). No imports, require, network (fetch, WebSocket, XMLHttpRequest), process/globalThis, timers, eval, Function or \`__proto__\`. The security scan matches these names anywhere outside comments, including your own identifiers and strings. Optional \`init(meta, memory)\` runs once per match; \`memory\` persists across decisions in that match.
+Use synchronous, self-contained ES2022 JavaScript (at most ${limits.maxCodeBytes} UTF-8 bytes). No imports, require, network (fetch, WebSocket, XMLHttpRequest), process/globalThis, timers, eval, Function or \`__proto__\`. The security scan matches these names anywhere outside comments, including your own identifiers and strings. \`Atomics.wait\`, \`Atomics.waitAsync\` and \`FinalizationRegistry\` do not exist. Optional \`init(meta, memory)\` runs once per match; \`memory\` persists across decisions in that match.
 Use finite numbers in [-1, 1] for movement and rotation, a boolean for \`fire\`. Positive drive is forward. Coordinates are pixels (+x right, +y down), angles are radians from +x, positive turn is clockwise. Speeds are per second.${example}
 
 Every decision receives \`state.tick\`, \`dt\` (seconds), \`time\`, \`rules\` and \`telemetry { lastCpuMs, lastThinkTicks, totalStalledTicks, unitCpuMs }\` in addition to the fields above. Use the live \`state.rules\` for the current match. Defaults from \`GET {{ENV_API_BASE}}/games/${variant}/spec\`:
@@ -135,7 +143,8 @@ Values below are also in \`limits\` of the spec.
 - Thinking unit ${limits.thinkingUnitMs} ms: each decision's normalized CPU time (first call weighted by ${FIRST_CALL_CPU_WEIGHT}) costs \`ceil(ms / ${limits.thinkingUnitMs})\` ticks, at least 1 and at most ${limits.maxThinkingTicks}. A slower decision stalls the tank: for the first N-1 ticks the previous drive and turn continue with fire off${tactical ? " and turretTurn zero" : ""}, then the queued action executes, with no new decision meanwhile. Every slow decision costs ticks, so keep each one, not just the average, under the unit; \`telemetry.totalStalledTicks\` counts the loss.
 - Hard cap ${limits.decisionHardCapMs} ms: a decision still running then is interrupted and counts as a fault; the tank coasts while it restarts. An exception or invalid action is also a fault. A single fault is not fatal; ${limits.maxConsecutiveFaults} consecutive faults disqualify the strategy.
 - Init timeout ${limits.initTimeoutMs} ms: loading the code and running \`init\` happen once at boot. A boot failure (missing entry function, exception or timeout) disqualifies immediately.
-- Validation checks syntax, sandbox security, the interface and a 120-tick smoke test from both sides. It rejects only failures, not slow decisions under the hard cap; its report shows decision timings and estimated stalled ticks, not a promise of one decision per tick.`;
+- Match CPU budget ${limits.matchDecisionCpuBudgetMs / 1000} s: once a strategy's decisions have used that much normalized CPU time (as charged above) in one ${rules.maxTicks}-tick match (proportionally less in shorter matches), it is disqualified. Thinking latency charges at most half of it; only repeated slow faults (exceptions, invalid actions or hard-cap timeouts) can reach it. Code that crashes or exhausts the memory of the shared match process forfeits its seat.
+- Validation checks syntax, sandbox security, the interface and a 120-tick smoke test from both sides. It rejects failures and a smoke test whose decisions take more than ${limits.validationDecisionBudgetMs / 1000} s in total (wall-clock), not otherwise slow decisions under the hard cap; its report shows decision timings and estimated stalled ticks, not a promise of one decision per tick.`;
 }
 
 function iterationGuide(variant: GameVariant, headless: boolean): string {

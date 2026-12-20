@@ -2,8 +2,8 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildDefaultPromptContent } from "../src/builtins/prompts.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../src/engine/index.js";
-import { CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG, setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
-import { MAX_STRATEGY_BYTES, validateStrategyCode } from "../src/sandbox/validator.js";
+import { actorDecisionBudgetMs, CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, TACTICAL_THINKING_CONFIG, setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
+import { MAX_STRATEGY_BYTES, VALIDATION_DECISION_BUDGET_MS, validateStrategyCode } from "../src/sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { runSparring } from "../src/sandbox/sparring.js";
@@ -117,6 +117,8 @@ describe("published limits and guides", () => {
         maxThinkingTicks: cfg.maxStallTicks,
         maxConsecutiveFaults: cfg.maxConsecutiveFaults,
         initTimeoutMs: INIT_TIMEOUT_MS,
+        matchDecisionCpuBudgetMs: actorDecisionBudgetMs((variant === "tactical-fog" ? TACTICAL_RULES : DEFAULT_RULES).maxTicks, cfg),
+        validationDecisionBudgetMs: VALIDATION_DECISION_BUDGET_MS,
         avgTickMs: cfg.unitCpuMs,
         maxStrikes: cfg.maxConsecutiveFaults
       });
@@ -136,6 +138,8 @@ describe("published limits and guides", () => {
       expect(num(/Hard cap (\d+) ms/), label).toBe(cfg.hardTimeoutMs);
       expect(num(/(\d+) consecutive faults disqualify/), label).toBe(cfg.maxConsecutiveFaults);
       expect(num(/Init timeout (\d+) ms/), label).toBe(INIT_TIMEOUT_MS);
+      expect(num(/Match CPU budget ([\d.]+) s/), label).toBe(actorDecisionBudgetMs(rules.maxTicks, cfg) / 1000);
+      expect(num(/more than ([\d.]+) s in total/), label).toBe(VALIDATION_DECISION_BUDGET_MS / 1000);
       expect(num(/From tick (\d+)/), label).toBe(rules.shrinkStartTick);
       expect(num(/lasts up to (\d+) ticks/), label).toBe(rules.maxTicks);
       expect(text, label).not.toMatch(/\b25 ms|peak|any (hard )?timeout disqualif/i);
