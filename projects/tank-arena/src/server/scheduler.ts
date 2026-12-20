@@ -104,12 +104,14 @@ export function chooseDynamicConcurrency(input: ConcurrencyInput): {
   concurrency: number;
   reason: string;
 } {
+  const cores = Math.max(1, Math.floor(input.cores || os.cpus().length));
   if (input.overrideConcurrency && input.overrideConcurrency >= 1) {
-    const c = Math.max(1, Math.min(8, Math.floor(input.overrideConcurrency)));
+    // A dedicated worker may use every core it has; the web server stays capped.
+    const cap = input.isPrimaryServer ? 8 : Math.max(8, cores);
+    const c = Math.max(1, Math.min(cap, Math.floor(input.overrideConcurrency)));
     return { concurrency: c, reason: `manual override (${c} slots)` };
   }
 
-  const cores = Math.max(1, Math.floor(input.cores || os.cpus().length));
   const load = Number.isFinite(input.loadAvg1m) ? Math.max(0, input.loadAvg1m) : 0;
   const heavyBot = input.maxBotAvgTickMs >= 1.3;
   const isFfa = input.tanksPerMatch >= 3;

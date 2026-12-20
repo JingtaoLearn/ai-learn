@@ -326,6 +326,9 @@ export class ArenaDatabase {
     if (!matchCols.some((column) => column.name === "highlights_json")) {
       this.db.exec("ALTER TABLE matches ADD COLUMN highlights_json TEXT;");
     }
+    if (!matchCols.some((column) => column.name === "worker_id")) {
+      this.db.exec("ALTER TABLE matches ADD COLUMN worker_id TEXT;");
+    }
     // highlights_json follows the large replay column, so finding missing rows needs this index.
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_matches_missing_highlights ON matches(created_at) WHERE highlights_json IS NULL;"
@@ -977,6 +980,7 @@ export class ArenaDatabase {
     durationMs: number;
     /** Computed by the producer from the full replay; a compact replay without them is backfilled later. */
     highlights?: MatchHighlights | null;
+    workerId?: string | null;
   }): MatchSummary {
     const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant =
@@ -999,8 +1003,8 @@ export class ArenaDatabase {
     const storedReplay = compactReplayForStorage(input.replay);
     this.db
       .prepare(
-        `INSERT INTO matches (id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, replay_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO matches (id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, worker_id, replay_json, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1016,6 +1020,7 @@ export class ArenaDatabase {
         input.replay.totalTicks,
         input.durationMs,
         highlights ? JSON.stringify(highlights) : null,
+        input.workerId ?? null,
         JSON.stringify(storedReplay),
         createdAt
       );
@@ -1035,6 +1040,7 @@ export class ArenaDatabase {
       totalTicks: input.replay.totalTicks,
       durationMs: input.durationMs,
       ...(highlights ? { highlights } : {}),
+      ...(input.workerId ? { workerId: input.workerId } : {}),
       createdAt
     };
   }
@@ -1096,13 +1102,13 @@ export class ArenaDatabase {
     const rows = envId
       ? (this.db
           .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, worker_id, created_at
              FROM matches WHERE env_id = ? AND tournament_id = ? ORDER BY created_at ASC`
           )
           .all(normalizeEnvId(envId), tournamentId) as Array<Record<string, unknown>>)
       : (this.db
           .prepare(
-            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, created_at
+            `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, worker_id, created_at
              FROM matches WHERE tournament_id = ? ORDER BY created_at ASC`
           )
           .all(tournamentId) as Array<Record<string, unknown>>);
@@ -1157,7 +1163,7 @@ export class ArenaDatabase {
   getMatch(id: string, envId?: string): { summary: MatchSummary; replay: MatchReplay } | null {
     const row = this.db
       .prepare(
-        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, replay_json, created_at
+        `SELECT id, env_id, game_variant, tournament_id, seed, mode, participants_json, winner_strategy_id, winner_name, outcome, total_ticks, duration_ms, highlights_json, worker_id, replay_json, created_at
          FROM matches WHERE id = ?`
       )
       .get(id) as Record<string, unknown> | undefined;
@@ -1591,7 +1597,8 @@ export class ArenaDatabase {
       envId: normalizeEnvId(t.envId),
       gameVariant: t.gameVariant === "tactical-fog" ? "tactical-fog" : "classic",
       completedMatches: typeof t.completedMatches === "number" ? t.completedMatches : t.totalMatches,
-      computeTarget: t.computeTarget || "local",
+      // Rows from before chunked leasing name the single remote host ("feng-learn").
+      computeTarget: !t.computeTarget || t.computeTarget === "local" ? "local" : "remote",
       workerId: t.workerId ?? null,
       errorMessage: t.errorMessage ?? null,
       updatedAt: t.updatedAt || t.createdAt
@@ -1666,6 +1673,7 @@ export class ArenaDatabase {
       totalTicks: Number(r.total_ticks),
       durationMs: Number(r.duration_ms),
       ...(highlights ? { highlights } : {}),
+      ...(r.worker_id ? { workerId: String(r.worker_id) } : {}),
       createdAt: String(r.created_at)
     };
   }

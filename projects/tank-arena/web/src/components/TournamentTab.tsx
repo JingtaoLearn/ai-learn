@@ -261,7 +261,8 @@ export const TournamentTab: React.FC<Props> = ({
       ? Math.min(100, Math.round((activeTour.completedMatches / activeTour.totalMatches) * 100))
       : 0;
 
-  const onlineWorker = computeStatus?.workers.find((w) => w.online);
+  const onlineWorkers = computeStatus?.workers.filter((w) => w.online && !w.ineligibleReason) ?? [];
+  const workerMatches = Object.entries(activeTour?.workerMatches ?? {}).sort((a, b) => b[1] - a[1]);
 
   return (
     <div>
@@ -271,10 +272,10 @@ export const TournamentTab: React.FC<Props> = ({
           <div className="row" style={{ gap: 6 }}>
             {computeStatus?.remoteOnline ? (
               <span className="badge badge-green">
-                feng-learn online ({onlineWorker?.cores ?? "?"}c · load {onlineWorker?.loadAvg1m ?? 0})
+                Remote: {onlineWorkers.map((w) => `${w.workerId} (${w.cores}c · load ${w.loadAvg1m ?? 0})`).join(", ")}
               </span>
             ) : (
-              <span className="badge badge-neutral">{computeStatus ? "feng-learn offline" : "Checking workers…"}</span>
+              <span className="badge badge-neutral">{computeStatus ? "No remote worker online" : "Checking workers…"}</span>
             )}
             <span className="badge badge-blue mono">
               Est. {validSelection ? estimatedGames : 0} matches · {remoteByCount ? "remote eligible" : "server decides"}
@@ -285,11 +286,11 @@ export const TournamentTab: React.FC<Props> = ({
         <p style={{ marginTop: 0, fontSize: 12.5, color: "var(--ink-muted)" }}>
           Tournaments run asynchronously with live progress.{" "}
           {computeStatus && (
-            <>When online, <code>feng-learn</code> handles cups with more than {computeStatus.heavyThreshold} matches or{" "}
+            <>When online, remote workers share cups with more than {computeStatus.heavyThreshold} matches or{" "}
               {computeStatus.heavyCpuSecThreshold != null
                 ? `at least ${computeStatus.heavyCpuSecThreshold} CPU seconds`
-                : "a CPU estimate at or above the server threshold"}. The server estimates CPU time at queueing;
-              other cups and offline fallback run locally.</>
+                : "a CPU estimate at or above the server threshold"}, each leasing chunks of matches for its free slots.
+              The server estimates CPU time at queueing; other cups, and remote cups no worker can take, run locally.</>
           )}
         </p>
 
@@ -483,9 +484,15 @@ export const TournamentTab: React.FC<Props> = ({
                 >
                   {activeTour.status.toUpperCase()} · {activeTour.completedMatches}/{activeTour.totalMatches}
                 </span>
-                <span className="badge badge-blue mono">
-                  {activeTour.computeTarget === "feng-learn" ? "feng-learn" : "local"}
-                </span>
+                <span className="badge badge-blue mono">{activeTour.computeTarget}</span>
+                {activeTour.uncalibratedWorkers?.length ? (
+                  <span
+                    className="badge badge-amber"
+                    title="These workers reported no platform or CPU calibration, so their thinking-latency timing is unverified."
+                  >
+                    Uncalibrated: {activeTour.uncalibratedWorkers.join(", ")}
+                  </span>
+                ) : null}
                 <button className="btn btn-sm" onClick={handleCopyTourLink}>
                   {copiedLink ? "Link Copied!" : "Copy Link"}
                 </button>
@@ -497,7 +504,11 @@ export const TournamentTab: React.FC<Props> = ({
                 <div>
                   <strong>
                     {activeTour.status === "queued" ? "Queued" : "Running"} on{" "}
-                    <code>{activeTour.workerId || activeTour.computeTarget}</code>
+                    <code>
+                      {activeTour.activeWorkers?.length
+                        ? activeTour.activeWorkers.join(", ")
+                        : activeTour.workerId || activeTour.computeTarget}
+                    </code>
                   </strong>{" "}
                   — {activeTour.completedMatches} of {activeTour.totalMatches} matches completed ({progressPct}%).
                   Wave-first schedule updates all competitors&apos; standings live.
@@ -514,6 +525,12 @@ export const TournamentTab: React.FC<Props> = ({
             {activeTour.errorMessage && (
               <div className={`alert ${activeTour.status === "failed" ? "alert-err" : "alert-info"}`}>
                 {activeTour.errorMessage}
+              </div>
+            )}
+
+            {workerMatches.length > 0 && (
+              <div className="mono" style={{ fontSize: 12, color: "var(--ink-muted)", marginBottom: 8 }}>
+                Matches by worker: {workerMatches.map(([id, n]) => `${id} ${n}`).join(" · ")}
               </div>
             )}
 
@@ -734,6 +751,7 @@ export const TournamentTab: React.FC<Props> = ({
                                   #{m.seed}
                                 </button>
                                 <span>· {m.totalTicks}t · {m.outcome === "win" ? `Won by ${cleanWin}` : "Draw"}</span>
+                                {m.workerId && <span title="Worker that ran this match">· {m.workerId}</span>}
                                 {Array.from(new Set(m.participants.map((p) => (p.model || "unknown").trim()))).map(
                                   (model) => {
                                     const selected = matchFilter.models.includes(model);

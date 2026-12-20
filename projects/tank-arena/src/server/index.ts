@@ -42,7 +42,7 @@ import { createAnalysisReader } from "./analysis.js";
 import { startHighlightBackfill } from "./highlightBackfill.js";
 import { createFullReplayRenderer, renderJson, type RenderedJson } from "./replayRender.js";
 import { sanitizeHighlights } from "../engine/matchHighlights.js";
-import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
+import { LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { SparringRelay } from "./sparringRelay.js";
 import { computeRatings } from "./rating.js";
 
@@ -1698,9 +1698,37 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { ok: true, experiment };
   });
 
-  // ---- Elastic Remote Compute Worker API (feng-learn) ----
+  // ---- Remote Compute Worker API ----
 
-  app.get("/api/compute/status", async () => ({ ...coordinator.getComputeStatus(), sparring: sparringRelay.status() }));
+  // Tournament ids span private environments, so per-worker details need worker or console credentials.
+  app.get("/api/compute/status", async (req) => {
+    const details = verifyWorkerAuth(req) || verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""));
+    return { ...coordinator.getComputeStatus(details), sparring: sparringRelay.status() };
+  });
+
+  // Every tournament worker route checks credentials and the id alike; the server's own id is reserved.
+  const tournamentWorker = (
+    req: FastifyRequest<{ Body: { workerId?: unknown } }>,
+    reply: FastifyReply,
+    fallback?: string
+  ): string | null => {
+    if (!verifyWorkerAuth(req)) {
+      void reply.code(401).send({ error: "Unauthorized worker token." });
+      return null;
+    }
+    if (evalRunnerConfigIssue) {
+      void reply.code(409).send({ error: evalRunnerConfigIssue });
+      return null;
+    }
+    const raw = req.body?.workerId;
+    const workerId = (typeof raw === "string" ? raw.trim() : "") || fallback || "";
+    if (!/^[\w.-]{1,64}$/.test(workerId) || workerId === LOCAL_WORKER_ID) {
+      void reply.code(400).send({ error: `workerId must be 1-64 letters, digits, '.', '_' or '-', other than ${LOCAL_WORKER_ID}.` });
+      return null;
+    }
+    return workerId;
+  };
+  const strings = (value: unknown) => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : undefined);
 
   app.post<{
     Body: {
@@ -1712,27 +1740,117 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       loadAvg1m?: number;
       busy?: boolean;
       activeJobId?: string | null;
+      protocol?: number;
+      session?: string;
+      platform?: string;
+      cpuScale?: number;
+      slots?: number;
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
+    // Pre-chunk workers always send an id; the default only keeps their old fallback valid.
+    const workerId = tournamentWorker(req, reply, "feng-learn");
+    if (!workerId) return reply;
+    const body = req.body ?? {};
     const worker = coordinator.recordHeartbeat({
-      workerId: req.body?.workerId || "feng-learn",
-      hostname: req.body?.hostname || "feng-learn",
-      cores: Number(req.body?.cores || 2),
-      memoryMb: Number(req.body?.memoryMb || 4096),
-      freeMemMb: req.body?.freeMemMb !== undefined ? Number(req.body.freeMemMb) : undefined,
-      loadAvg1m: req.body?.loadAvg1m !== undefined ? Number(req.body.loadAvg1m) : undefined,
-      busy: Boolean(req.body?.busy),
-      activeJobId: req.body?.activeJobId ?? null
+      workerId,
+      hostname: typeof body.hostname === "string" ? body.hostname : workerId,
+      cores: Number(body.cores || 2),
+      memoryMb: Number(body.memoryMb || 4096),
+      freeMemMb: body.freeMemMb !== undefined ? Number(body.freeMemMb) : undefined,
+      loadAvg1m: body.loadAvg1m !== undefined ? Number(body.loadAvg1m) : undefined,
+      busy: Boolean(body.busy),
+      activeJobId: body.activeJobId ?? null,
+      protocol: body.protocol,
+      session: body.session,
+      platform: body.platform,
+      cpuScale: body.cpuScale,
+      slots: body.slots
     });
     return { ok: true, worker };
   });
 
+  // Chunk leases (protocol 2): a worker leases part of a tournament plan, reports each match and hands back the rest.
+  app.post<{
+    Body: {
+      workerId?: unknown;
+      session?: unknown;
+      slots?: unknown;
+      platform?: unknown;
+      cpuScale?: unknown;
+      cachedTournamentIds?: unknown;
+      heldLeaseIds?: unknown;
+    };
+  }>("/api/compute/v2/lease", async (req, reply) => {
+    const workerId = tournamentWorker(req, reply);
+    if (!workerId) return reply;
+    const { session, slots, platform, cpuScale } = req.body;
+    const res = coordinator.leaseChunk({
+      workerId,
+      session,
+      slots,
+      platform,
+      cpuScale,
+      cachedTournamentIds: strings(req.body.cachedTournamentIds)?.slice(0, 16),
+      heldLeaseIds: strings(req.body.heldLeaseIds)
+    });
+    if ("refused" in res) return reply.code(403).send({ error: res.refused });
+    return res;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      workerId?: unknown;
+      leaseId?: unknown;
+      planIndex?: unknown;
+      mode?: unknown;
+      replay?: MatchReplay;
+      durationMs?: unknown;
+      highlights?: unknown;
+    };
+  }>("/api/compute/v2/jobs/:id/match", async (req, reply) => {
+    const workerId = tournamentWorker(req, reply);
+    if (!workerId) return reply;
+    const { leaseId, planIndex, mode, replay } = req.body;
+    if (typeof leaseId !== "string" || typeof planIndex !== "number" || typeof mode !== "string" ||
+        !replay || typeof replay !== "object") {
+      return reply.code(400).send({ error: "Fields leaseId, planIndex, mode and replay are required." });
+    }
+    const res = coordinator.recordRemoteMatch(req.params.id, {
+      workerId,
+      leaseId,
+      planIndex,
+      mode,
+      replay,
+      durationMs: Number(req.body.durationMs) || 0,
+      highlights: sanitizeHighlights(req.body.highlights, replay.variant)
+    });
+    if (!res.ok) return reply.code(res.status).send({ error: res.error });
+    const { ok: _ok, ...ack } = res;
+    return ack;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { workerId?: unknown; leaseId?: unknown; error?: unknown; stopping?: unknown };
+  }>("/api/compute/v2/jobs/:id/release", async (req, reply) => {
+    const workerId = tournamentWorker(req, reply);
+    if (!workerId) return reply;
+    if (typeof req.body.leaseId !== "string") return reply.code(400).send({ error: "leaseId is required." });
+    const released = coordinator.releaseLease(req.params.id, {
+      workerId,
+      leaseId: req.body.leaseId,
+      error: typeof req.body.error === "string" && req.body.error ? req.body.error.slice(0, 500) : undefined,
+      stopping: req.body.stopping === true
+    });
+    return { ok: true, ...released };
+  });
+
+  // Whole-tournament claims (protocol 1): pre-chunk workers are served one chunk per claim.
+
   app.post<{ Body: { workerId?: string } }>("/api/compute/claim", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
-    const workerId = (req.body?.workerId || "feng-learn").trim();
+    const workerId = tournamentWorker(req, reply, "feng-learn");
+    if (!workerId) return reply;
     return coordinator.claimRemoteJob(workerId);
   });
 
@@ -1747,19 +1865,20 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       highlights?: unknown;
     };
   }>("/api/compute/jobs/:id/match", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
-    if (typeof req.body?.planIndex !== "number" || !req.body?.replay) {
+    const workerId = tournamentWorker(req, reply, "feng-learn");
+    if (!workerId) return reply;
+    if (typeof req.body?.planIndex !== "number" || !req.body.replay || typeof req.body.replay !== "object") {
       return reply.code(400).send({ error: "Fields planIndex and replay are required." });
     }
     const res = coordinator.recordRemoteMatch(req.params.id, {
-      workerId: (req.body.workerId || "feng-learn").trim(),
+      workerId,
       planIndex: req.body.planIndex,
       mode: req.body.mode || "1v1",
       replay: req.body.replay,
       durationMs: Number(req.body.durationMs || 0),
       highlights: sanitizeHighlights(req.body.highlights, req.body.replay.variant)
     });
+    // A pre-chunk worker ends its job on any refusal, as it always has.
     if (!res.ok) return reply.code(404).send({ error: res.error });
     return res;
   });
@@ -1768,10 +1887,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     Params: { id: string };
     Body: { workerId?: string; errorMessage?: string };
   }>("/api/compute/jobs/:id/complete", async (req, reply) => {
-    if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
-    if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
-    const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.trim() : "";
-    if (!workerId) return reply.code(400).send({ error: "workerId is required to complete a job." });
+    const workerId = tournamentWorker(req, reply);
+    if (!workerId) return reply;
     const tournament = coordinator.completeRemoteJob(req.params.id, req.body?.errorMessage, workerId);
     if (!tournament) return reply.code(404).send({ error: "Tournament not found." });
     return { ok: true, tournament };
