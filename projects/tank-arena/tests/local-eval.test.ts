@@ -7,8 +7,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const portal = `/api/console/${"b".repeat(64)}`;
-const cloud = "fixture-cloud";
-const local = "fixture-local";
+const cloud = "fixture-cloud".padEnd(32, "-");
+const local = "fixture-local".padEnd(32, "-");
 
 // A sandboxed CLI reaches the arena only through its game socket.
 function seatPost(socketPath: string, path: string, body: object) {

@@ -714,6 +714,8 @@ export interface StrategyRecord {
   telemetry?: StrategyTelemetry | null;
   /** Auto Eval seat that registered it; null for submissions without a seat key. */
   seatId?: string | null;
+  /** Latest submission of this record; resubmitting the same code under the same identity refreshes it. */
+  submittedAt?: string;
   createdAt: string;
 }
 

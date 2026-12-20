@@ -5,7 +5,7 @@ import { requestPrincipal } from "../src/server/seats.js";
 import type { EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
 
 const consoleToken = "c".repeat(64);
-const workerSecret = "seat-test-worker";
+const workerSecret = "seat-test-worker".padEnd(32, "-");
 const worker = { authorization: `Bearer ${workerSecret}` };
 const portal = `/api/console/${consoleToken}`;
 const code = (turn: number) => `function decide() { return { drive: 1, turn: ${turn}, fire: true }; }`;
@@ -180,6 +180,13 @@ describe("Auto Eval seat keys", () => {
       parentStrategyId: parent, basedOnTournamentId: tournamentId, iterationRound: 2,
       promptVersion: w.exp().promptVersions!.iterate
     });
+    // The seat's analysis defaults to the round it iterates on and omits this round's records.
+    const scoped = (await w.as(key, "GET", `${w.env}/strategies/${parent}/analysis`)).json().analysis;
+    expect(scoped.scope.tournamentId).toBe(tournamentId);
+    expect(scoped.lineage.map((entry: { id: string }) => entry.id)).toEqual([parent]);
+    expect(scoped.tournaments.map((entry: { id: string }) => entry.id)).toEqual([tournamentId]);
+    const owner = (await w.arena.inject(`${w.env}/strategies/${parent}/analysis`)).json().analysis;
+    expect(owner.lineage.map((entry: { id: string }) => entry.id)).toContain(child.json().strategy.id);
   });
 
   it("returns 401 for an unknown, rotated, revoked or expired key and when the experiment stops running", async ({ onTestFinished }) => {
@@ -191,7 +198,11 @@ describe("Auto Eval seat keys", () => {
     expect(rotated.seat.id).toBe(first.seat.id);
     expect((await w.as(first.key, "GET", spec)).statusCode).toBe(401);
     expect((await w.as(rotated.key, "GET", spec)).statusCode).toBe(200);
-    expect((await w.runner(`/api/eval/runner/${w.exp().id}/seats/${rotated.seat.id}/revoke`, {})).statusCode).toBe(200);
+    const revoke = `/api/eval/runner/${w.exp().id}/seats/${rotated.seat.id}/revoke`;
+    expect((await w.runner(revoke, { runnerId: "other", claimGeneration: 0 })).statusCode).toBe(409);
+    expect((await w.runner(`/api/eval/runner/${w.exp().id}/seats/seat-missing/revoke`, w.claim())).statusCode).toBe(404);
+    expect((await w.as(rotated.key, "GET", spec)).statusCode).toBe(200);
+    expect((await w.runner(revoke, w.claim())).statusCode).toBe(200);
     expect((await w.as(rotated.key, "GET", spec)).statusCode).toBe(401);
     const timed = await w.seat(1, "b");
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -244,7 +255,7 @@ describe("Auto Eval seat keys", () => {
       expect((await w.runner(url, { ...w.claim(), ...body, ...bad })).statusCode, JSON.stringify(bad)).toBe(400);
     }
     const { seat, key } = await w.seat(1, "a");
-    await w.runner(`${url}/${seat.id}/revoke`, {});
+    await w.runner(`${url}/${seat.id}/revoke`, w.claim());
     const fallback = `${url}/${seat.id}/strategies`;
     expect((await w.runner(fallback, { runnerId: "other", claimGeneration: 0, code: code(0) })).statusCode).toBe(409);
     expect((await w.runner(`${url}/seat-missing/strategies`, { ...w.claim(), code: code(0) })).statusCode).toBe(404);
@@ -254,8 +265,11 @@ describe("Auto Eval seat keys", () => {
       name: w.exp().rounds[0].tasks[0].strategyName, seatId: seat.id, author: "AutoEval", description: "draft"
     });
     expect((await w.as(key, "POST", `${w.env}/strategies`, { code: code(0.7) })).statusCode).toBe(401);
+    const other = await w.seat(1, "b");
     await w.report(exp => { exp.rounds[0].tasks[0].status = "submitted"; });
     expect((await w.runner(url, { ...w.claim(), ...body, attempt: 2 })).statusCode).toBe(400);
+    expect((await w.runner(fallback, { ...w.claim(), code: code(0.8) })).statusCode).toBe(409);
+    expect((await w.runner(`${url}/${other.seat.id}/strategies`, { ...w.claim(), code: code(0.8) })).statusCode).toBe(201);
   });
 
   it("leaves owner and public submissions unchanged", async ({ onTestFinished }) => {
@@ -309,6 +323,76 @@ describe("runner and worker routes without COMPUTE_WORKER_TOKEN", () => {
       method: "POST", url: "/api/eval/experiments", payload: { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
     });
     expect(created.statusCode).toBe(409);
-    expect(created.json().error).toMatch(/COMPUTE_WORKER_TOKEN/);
+    expect(created.json().error).toMatch(/EVAL_CONSOLE_TOKEN or EVAL_TRIGGER_PASSCODE/);
+  });
+});
+
+describe("seat submissions, prompt counts and trigger credentials", () => {
+  it("hides prompt usage counts from seats", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const { key } = await w.seat(1, "a");
+    const pv = w.exp().promptVersions!.initial;
+    for (const [url, pick] of [
+      [`${w.env}/games/classic/prompts`, (body: { prompts: object[] }) => body.prompts[0]],
+      [`${w.env}/prompts/latest`, (body: { prompt: object }) => body.prompt],
+      [`${w.env}/prompts/${pv}`, (body: { prompt: object }) => body.prompt]
+    ] as const) {
+      expect(pick((await w.as(key, "GET", url)).json()), url).not.toHaveProperty("strategyCount");
+      expect(pick((await w.arena.inject(url)).json()), url).toHaveProperty("strategyCount");
+    }
+  });
+
+  it("refuses a submission whose seat was revoked while it was validated", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const { seat, key } = await w.seat(1, "a");
+    // About 120 slow decisions keep validation running after the request passed the seat check.
+    const slow = "function decide() { const t = Date.now(); while (Date.now() - t < 3); return { drive: 1, turn: 0, fire: false }; }";
+    const pending = w.as(key, "POST", `${w.env}/strategies`, { gameVariant: "classic", code: slow });
+    await new Promise(resolve => setTimeout(resolve, 100));
+    await w.runner(`/api/eval/runner/${w.exp().id}/seats/${seat.id}/revoke`, w.claim());
+    expect((await pending).statusCode).toBe(401);
+    const list = (await w.arena.inject(`${w.env}/games/classic/strategies`)).json().strategies;
+    expect(list.filter((s: { seatId: string | null }) => s.seatId === seat.id)).toEqual([]);
+  });
+
+  it("makes a resubmission of earlier code the latest submission", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const { key } = await w.seat(1, "a");
+    const submit = async (turn: number) => (await w.as(key, "POST", `${w.env}/strategies`, { gameVariant: "classic", code: code(turn) })).json();
+    const a = await submit(0.1);
+    const b = await submit(0.2);
+    const again = await submit(0.1);
+    expect(again).toMatchObject({ duplicate: true, strategy: { id: a.strategy.id } });
+    expect(again.strategy.submittedAt > b.strategy.submittedAt).toBe(true);
+    const list = (await w.arena.inject(`${w.env}/games/classic/strategies`)).json().strategies;
+    expect(list.find((s: { id: string }) => s.id === a.strategy.id).submittedAt).toBe(again.strategy.submittedAt);
+  });
+
+  it("never creates experiments without an operator credential and refuses short secrets at startup", async ({ onTestFinished }) => {
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+    vi.stubEnv("EVAL_CONSOLE_TOKEN", "");
+    vi.stubEnv("EVAL_TRIGGER_PASSCODE", "");
+    const open = await createServer(":memory:").finally(() => vi.unstubAllEnvs());
+    onTestFinished(() => open.close());
+    const payload = { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) };
+    for (const headers of [{}, worker]) {
+      const created = await open.inject({ method: "POST", url: "/api/eval/experiments", headers, payload });
+      expect(created.statusCode).toBe(409);
+      expect(created.json().error).toMatch(/EVAL_CONSOLE_TOKEN or EVAL_TRIGGER_PASSCODE/);
+    }
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+    vi.stubEnv("EVAL_TRIGGER_PASSCODE", "fixture-passcode");
+    const gated = await createServer(":memory:").finally(() => vi.unstubAllEnvs());
+    onTestFinished(() => gated.close());
+    expect((await gated.inject({ method: "POST", url: "/api/eval/experiments", payload })).statusCode).toBe(401);
+    const created = await gated.inject({ method: "POST", url: "/api/eval/experiments", headers: { "x-eval-passcode": "fixture-passcode" }, payload });
+    expect(created.statusCode).toBe(201);
+    const cancel = `/api/env/${created.json().experiment.envId}/eval/cancel`;
+    expect((await gated.inject({ method: "POST", url: cancel })).statusCode).toBe(401);
+    for (const name of ["COMPUTE_WORKER_TOKEN", "EVAL_CONSOLE_TOKEN"]) {
+      vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+      vi.stubEnv(name, "x".repeat(31));
+      await expect(createServer(":memory:").finally(() => vi.unstubAllEnvs())).rejects.toThrow(`${name} must be at least 32 characters`);
+    }
   });
 });

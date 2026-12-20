@@ -6,12 +6,12 @@ AI strategy competition platform built with TypeScript, React, Vite, Fastify, an
 
 - The canonical routes are `/env/<envId>/games/<variant>/...` and `/api/env/<envId>/...`. The legacy routes below select `public`. Variants are `classic` and `tactical-fog`.
 - Set `EVAL_CONSOLE_TOKEN` to a private random 64-character hexadecimal value. Bookmark `/console/<token>` for management. `/env/<envId>/eval` shares a single experiment using its own independent 64-hex ID. No additional interactive password is required.
-- Leaving `EVAL_CONSOLE_TOKEN` empty disables Portal management, including budget top-ups. The separate CLI trigger and its optional `EVAL_TRIGGER_PASSCODE` continue to work independently.
+- Leaving `EVAL_CONSOLE_TOKEN` empty disables Portal management, including budget top-ups. The separate CLI trigger then needs `EVAL_TRIGGER_PASSCODE`; with neither set, the server creates no experiments (HTTP 409). Management calls on an experiment's environment always need a credential.
 - **Cloud** is the default, including for existing experiments. Run `node scripts/eval-runner.mjs` on the host alongside the matching [AI Sandbox](../ai-sandbox/) revision. Keep the Runner and server on the same release and upgrade the server first.
 - **Local** is optional and selected in the private Console. The entire experiment stays on its assigned Runner. [Configure the production server, manual WSL Runner or isolated Preview](deploy/local-runner/). Local does not poll the Cloud queue, expose a model endpoint or require a workstation port.
-- Auto Eval and the remote worker require the same `COMPUTE_WORKER_TOKEN` on the server, the Cloud Runner and the worker. Runner and worker routes have no open mode: without the token the server refuses to queue experiments and answers runner calls with HTTP 409 and worker calls with HTTP 401, before any AI spend. Never provide that token to Local. Each Runner creates its round's blind tournament through `POST /api/eval/runner/<experimentId>/tournaments` using its own credential, claim generation and the experiment's recorded submissions. Agents still cannot run rival matches.
+- Auto Eval and the remote worker require the same `COMPUTE_WORKER_TOKEN` on the server, the Cloud Runner and the worker. The server refuses to start if it, `EVAL_CONSOLE_TOKEN` or `EVAL_LOCAL_RUNNER_TOKEN` is set but shorter than 32 characters. Runner and worker routes have no open mode: without the token the server refuses to queue experiments and answers runner calls with HTTP 409 and worker calls with HTTP 401, before any AI spend. Never provide that token to Local. Each Runner creates its round's blind tournament through `POST /api/eval/runner/<experimentId>/tournaments` using its own credential, claim generation and the experiment's recorded submissions. Agents still cannot run rival matches.
 - Each experiment pins its initial and iteration guide revisions (`promptVersions`) at creation. Every competitor, retry and resume uses them, even if another guide is activated later. Experiments created before pinning have no `promptVersions`; their unstarted tasks use the active guide and each task records its `promptVersion`.
-- A submission counts only if it was recorded under one of its task's own [seats](#agent-access-seat-keys). Other records with the same name, including the environment owner's, are ignored. The registry treats a submission as a duplicate only when name, code, provenance (model, harness, guide, parent, tournament) and seat all match. If an agent fixes and resubmits, its newest record counts.
+- A submission counts only if it was recorded under one of its task's own [seats](#agent-access-seat-keys). Other records with the same name, including the environment owner's, are ignored. The registry treats a submission as a duplicate only when name, code, provenance (model, harness, guide, parent, tournament) and seat all match. If an agent fixes and resubmits, its latest submission counts, even when it repeats earlier code.
 - A task retries once, in its kept workspace, only after an explicit transport failure (stream error, transport timeout, an upstream 429/5xx as the proxy's last inference status, or an explicit HTTP status on the CLI's stderr) with no submission under its seats. A thrown Sandbox error never publishes a draft.
 - The Cloud Runner uses its configured LiteLLM endpoint directly. A missing image or model in the selected Runner's catalog stops dispatch, interrupts the affected model and saves `awaiting_provider` after peers settle. Only a Console operator can resume after all original combinations are advertised again. Reconnecting alone never resumes work.
 - Use **Pause experiment** on the experiment page as a Console operator. A queued experiment pauses immediately. A running experiment shows `pausing` until the Runner receives the request on its next heartbeat or progress update, interrupts active sandboxes, checks for submissions and accounts for spend. Wait for `paused` before changing resources. A lost Runner lease leaves the experiment paused, not automatically requeued; interrupted costs may be unknown.
@@ -50,14 +50,16 @@ environment URL. Build the AI Sandbox base and harness images from this release 
   never reaches the CLI.
 - A key stops working when its attempt ends (the Runner revokes it), when the experiment pauses, is cancelled,
   parks or ends, when recovery requeues it and when a new claim replaces the one that issued it. An unknown,
-  revoked or expired key gets HTTP 401.
+  revoked or expired key gets HTTP 401, and a submission whose key stops working during validation is not recorded.
+- Each game socket serves at most 8 requests at once and holds at most 8 MiB per request body and 16 MiB in total.
+  Responses stream through, so a large replay is never held whole.
 
 | A seat key may | Only for |
 |---|---|
-| Read guides, prompts and the game spec | its experiment's environment |
+| Read guides, prompts and the game spec | its experiment's environment; prompts omit their usage counts |
 | Validate and spar | built-ins, inline `baselineCode` or `selfPlay` |
 | Submit with `POST .../strategies` | the server sets name, model, harness, author `AutoEval`, guide, parent, iteration round and previous tournament from the seat, and records the seat |
-| Read a strategy and its analysis | its own parent, with code; an analysis scope must be an earlier round's tournament |
+| Read a strategy and its analysis | its own parent, with code; the analysis covers an earlier round's tournament (by default the one it iterates on), and its lineage and tournaments only earlier rounds |
 | Read tournaments, matches and replays | earlier rounds' tournaments of its experiment |
 
 Everything else returns HTTP 403, including `/eval`, strategy lists, leaderboards, other seats' records,

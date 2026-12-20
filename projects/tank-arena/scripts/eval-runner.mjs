@@ -612,8 +612,9 @@ async function executeExperiment(exp, runner) {
       // Only this task's seats can submit for it: a namesake from anyone else never counts.
       const reconcile = async () => {
         const { strategies } = await apiJson(listPath);
-        const own = strategies.filter((s) => s.seatId && task.seatIds?.includes(s.seatId));
-        // The list is newest first: a verified resubmission after a fix supersedes the earlier one.
+        // The latest submission wins, including a resubmission of an earlier record.
+        const own = strategies.filter((s) => s.seatId && task.seatIds?.includes(s.seatId))
+          .sort((a, b) => String(b.submittedAt ?? b.createdAt).localeCompare(String(a.submittedAt ?? a.createdAt)));
         const verified = own.filter((s) => !receiptMismatch(s, expected));
         if (verified.length) return { receipt: verified[0] };
         const rejected = own.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
@@ -638,7 +639,10 @@ async function executeExperiment(exp, runner) {
       };
       // The server already revoked the seats of an experiment that stopped running.
       const closeSeat = (seat) => seat && exp.status === "running" && apiJson(
-        `/api/eval/runner/${exp.id}/seats/${seat.seat.id}/revoke`, { method: "POST", replayable: true, body: "{}" }
+        `/api/eval/runner/${exp.id}/seats/${seat.seat.id}/revoke`, {
+          method: "POST", replayable: true,
+          body: JSON.stringify({ runnerId: runner.runnerId, claimGeneration: exp.claimGeneration })
+        }
       ).catch(err => logger.error(`[eval-runner] Could not revoke seat ${seat.seat.id}:`, err.message));
       // A draft from before seats existed relaunches in its workspace instead of registering without one.
       if (!task.seatIds?.length) delete task.fallbackPending;
@@ -668,28 +672,28 @@ async function executeExperiment(exp, runner) {
       const priorSec = retrying ? task.durationSec ?? 0 : 0;
       let t0 = null;
       let last = { runResult: null, thrown: null };
+      const requeue = async () => {
+        delete task.pendingBill;
+        delete task.runningSince;
+        task.status = "queued";
+        if (task.attempts) {
+          task.retryPending = true;
+          task.summary = pause.signal.aborted
+            ? "Paused by operator. Workspace kept for resume."
+            : shutdown.aborted
+              ? "Interrupted by a runner shutdown. Workspace kept for resume."
+              : unavailable.size
+              ? "Provider unavailable. Workspace kept for manual resume."
+              : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
+        }
+        await pushState();
+        if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
+      };
       while (!found.receipt && !task.fallbackPending) {
         if (terminal) {
           if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
           return;
         }
-        const requeue = async () => {
-          delete task.pendingBill;
-          delete task.runningSince;
-          task.status = "queued";
-          if (task.attempts) {
-            task.retryPending = true;
-            task.summary = pause.signal.aborted
-              ? "Paused by operator. Workspace kept for resume."
-              : shutdown.aborted
-                ? "Interrupted by a runner shutdown. Workspace kept for resume."
-                : unavailable.size
-                ? "Provider unavailable. Workspace kept for manual resume."
-                : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
-          }
-          await pushState();
-          if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
-        };
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
         if (halted() || unavailable.size || budget.exhausted()) return requeue();
         const attempt = (task.attempts ?? 0) + 1;
@@ -821,9 +825,16 @@ async function executeExperiment(exp, runner) {
       } else if (!receipt) {
         try {
           const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
+          // Rebind the attempt's seat to this claim (the draft may predate a restart) and drop its fresh key.
+          const seat = localCode ? await openSeat(task.attempts ?? 1) : null;
+          await closeSeat(seat);
+          if (localCode && !seat) {
+            if (!terminal) await requeue();
+            return;
+          }
           if (localCode) {
             // Registration is not keyed. Never retry an ambiguous create. The server stamps the seat's metadata.
-            const sub = await apiJson(`/api/eval/runner/${exp.id}/seats/${task.seatIds.at(-1)}/strategies`, {
+            const sub = await apiJson(`/api/eval/runner/${exp.id}/seats/${seat.seat.id}/strategies`, {
               method: "POST",
               body: JSON.stringify({
                 runnerId: runner.runnerId,
@@ -1063,6 +1074,7 @@ export class Runner {
     this.target = target;
     if (!["local", "cloud"].includes(target)) throw new Error("Invalid Runner target.");
     if (!isArenaOrigin(serverUrl)) throw new Error("TANK_ARENA_URL must be an HTTPS origin, or HTTP on loopback.");
+    if (token && token.length < 32) throw new Error("The Runner token must be at least 32 characters.");
     if (target === "local") {
       const server = new URL(serverUrl);
       if (!token || !runnerId || server.protocol !== "https:" || server.origin !== serverUrl) {
@@ -1258,6 +1270,9 @@ export class Runner {
 }
 
 async function main() {
+  if ((process.env.COMPUTE_WORKER_TOKEN || "").trim().length < 32) {
+    throw new Error("Set COMPUTE_WORKER_TOKEN (at least 32 characters) to the server's value.");
+  }
   const runner = new Runner({
     sandbox: await loadSandboxModule(),
     serverUrl: (process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun").replace(/\/+$/, ""),

@@ -192,11 +192,15 @@ export const MAX_EVAL_AUTO_RESUMES = 2;
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
   parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes,
-  description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, created_at
+  description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, submitted_at, created_at
 `;
+
+
 
 export class ArenaDatabase {
   private db: DatabaseSync;
+  /** Submission times strictly increase, so the latest resubmission is never a tie. */
+  private lastSubmittedMs = 0;
   /** Called after a match is stored without highlights, so the backfill can pick it up. */
   onHighlightsMissing: (() => void) | null = null;
 
@@ -276,6 +280,7 @@ export class ArenaDatabase {
         validation_json TEXT NOT NULL,
         telemetry_json TEXT,
         seat_id TEXT,
+        submitted_at TEXT,
         created_at TEXT NOT NULL
       );
 
@@ -434,6 +439,11 @@ export class ArenaDatabase {
     if (!colNames.has("seat_id")) {
       this.db.exec("ALTER TABLE strategies ADD COLUMN seat_id TEXT;");
     }
+    if (!colNames.has("submitted_at")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN submitted_at TEXT;");
+    }
+    const latest = this.db.prepare("SELECT max(coalesce(submitted_at, created_at)) AS at FROM strategies").get() as { at: string | null };
+    this.lastSubmittedMs = Date.parse(latest.at ?? "") || 0;
 
     // Safe forward migration for matches & tournaments env_id + game_variant
     const mCols = new Set(
@@ -853,7 +863,10 @@ export class ArenaDatabase {
       ) as Record<string, unknown> | undefined;
 
     if (existingSame) {
-      return { record: this.mapStrategy(existingSame), duplicate: true };
+      // A resubmission is the newest submission even when it repeats an earlier record.
+      const submittedAt = this.submissionTime();
+      this.db.prepare("UPDATE strategies SET submitted_at = ? WHERE id = ?").run(submittedAt, existingSame.id as string);
+      return { record: { ...this.mapStrategy(existingSame), submittedAt }, duplicate: true };
     }
 
     const iterationRound = input.iterationRound ?? (parent ? parent.iterationRound + 1 : 1);
@@ -864,7 +877,7 @@ export class ArenaDatabase {
     const version = nextUniqueVersion(new Set(existingVersions.map((r) => String(r.version))));
 
     const id = `strat-${crypto.randomUUID()}`;
-    const createdAt = new Date().toISOString();
+    const createdAt = this.submissionTime();
     const cleanAuthor = input.author.trim() || "Anonymous";
     const cleanDesc = input.description.trim();
     const cleanIterNotes = (input.iterationNotes || "").trim();
@@ -872,8 +885,8 @@ export class ArenaDatabase {
 
     this.db
       .prepare(
-        `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
+        `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, submitted_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -895,6 +908,7 @@ export class ArenaDatabase {
         JSON.stringify(input.validation),
         telemetryJson,
         seatId,
+        createdAt,
         createdAt
       );
 
@@ -920,6 +934,7 @@ export class ArenaDatabase {
         validation: input.validation,
         telemetry: input.telemetry ?? null,
         seatId,
+        submittedAt: createdAt,
         createdAt
       },
       duplicate: false
@@ -1651,6 +1666,11 @@ export class ArenaDatabase {
     return row ? this.mapEvalSeat(row) : null;
   }
 
+  private submissionTime(): string {
+    this.lastSubmittedMs = Math.max(Date.now(), this.lastSubmittedMs + 1);
+    return new Date(this.lastSubmittedMs).toISOString();
+  }
+
   getEvalSeat(id: string): EvalSeat | null {
     const row = this.db.prepare("SELECT * FROM eval_seats WHERE id = ?").get(id) as Record<string, unknown> | undefined;
     return row ? this.mapEvalSeat(row) : null;
@@ -1733,6 +1753,7 @@ export class ArenaDatabase {
       validation: JSON.parse(String(r.validation_json)) as ValidationReport,
       telemetry: r.telemetry_json ? (JSON.parse(String(r.telemetry_json)) as StrategyTelemetry) : null,
       seatId: r.seat_id ? String(r.seat_id) : null,
+      submittedAt: String(r.submitted_at ?? r.created_at),
       createdAt: String(r.created_at)
     };
   }

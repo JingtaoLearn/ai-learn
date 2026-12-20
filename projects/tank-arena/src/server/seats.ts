@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
-import type { EvalExperimentRecord, EvalSeat, EvalTarget } from "../shared/types.js";
+import type { EvalExperimentRecord, EvalSeat, EvalTarget, PromptRecord } from "../shared/types.js";
 import type { ArenaDatabase } from "./db.js";
 
 declare module "fastify" {
@@ -50,6 +50,14 @@ export const seatSeesTournament = (seat: EvalSeat, tournamentId: string | null |
 
 export const denySeat = (reply: FastifyReply) => reply.code(403).send({ error: "Outside this seat's scope." });
 
+/** The request's own key is still usable; it may have been revoked or replaced since the request began. */
+export const seatKeyStillValid = (req: FastifyRequest, db: ArenaDatabase) =>
+  db.getActiveEvalSeat(hashSeatKey(req.headers.authorization?.slice("Bearer ".length) ?? ""))?.id === req.seat?.id;
+
+/** A prompt's usage count rises as rivals submit, so a seat never sees it. */
+export const seatSafePrompt = (req: FastifyRequest, prompt: PromptRecord) =>
+  req.seat ? { ...prompt, strategyCount: undefined } : prompt;
+
 export function registerSeatAuth(app: FastifyInstance, db: ArenaDatabase) {
   app.decorateRequest("seat", null);
   app.addHook("onRequest", async (req, reply) => {
@@ -68,7 +76,10 @@ interface SeatRouteDeps {
   db: ArenaDatabase;
   authorizeRunner: (req: FastifyRequest, reply: FastifyReply) => EvalTarget | null;
   assigned: (exp: EvalExperimentRecord, target: EvalTarget) => boolean;
-  registerStrategy: (req: FastifyRequest, reply: FastifyReply, envId: string, seat: EvalSeat) => Promise<unknown>;
+  registerStrategy: (
+    req: FastifyRequest, reply: FastifyReply, envId: string, seat: EvalSeat,
+    refusal: () => { status: number; error: string } | null
+  ) => Promise<unknown>;
 }
 
 interface ClaimBody {
@@ -94,6 +105,22 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
   };
   const claimedBy = (exp: EvalExperimentRecord, body?: ClaimBody) =>
     Boolean(body?.runnerId) && exp.runnerId === body!.runnerId && (exp.claimGeneration ?? 0) === (body!.claimGeneration ?? 0);
+  const unfinishedTask = (exp: EvalExperimentRecord, round: number, competitorKey?: string) =>
+    round === exp.currentRound && exp.rounds.find(r => r.round === round)?.tasks
+      .find(t => t.competitorKey === competitorKey && ["queued", "coding"].includes(t.status));
+  // A fallback registers only under a seat of this claim for a task still in progress.
+  const fallbackRefusal = (experimentId: string, seatId: string, body?: ClaimBody) => {
+    const exp = db.getEvalExperiment(experimentId);
+    const seat = db.getEvalSeat(seatId);
+    if (!exp || !["running", "pausing"].includes(exp.status) || !claimedBy(exp, body)) {
+      return { status: 409, error: "Experiment is not claimed by this runner." };
+    }
+    if (seat?.experimentId !== exp.id) return { status: 404, error: "Seat not found." };
+    if (seat.claimGeneration !== (exp.claimGeneration ?? 0) || !unfinishedTask(exp, seat.round, seat.competitorKey)) {
+      return { status: 409, error: "Seat does not belong to a task of this claim." };
+    }
+    return null;
+  };
 
   app.post<{
     Params: { id: string };
@@ -105,8 +132,8 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
     // The Runner observes a pause or an end here instead of launching.
     if (exp.status !== "running") return { experiment: exp };
     const { round = 0, competitorKey, attempt = 0 } = req.body;
-    const task = exp.rounds.find(r => r.round === round)?.tasks.find(t => t.competitorKey === competitorKey);
-    if (!task || !["queued", "coding"].includes(task.status) || !Number.isSafeInteger(attempt) || attempt < 1) {
+    const task = unfinishedTask(exp, round, competitorKey);
+    if (!task || !Number.isSafeInteger(attempt) || attempt < 1) {
       return reply.code(400).send({ error: "No unfinished task for this seat." });
     }
     // Experiments created before pinning use the guide the Runner assigned at the first launch.
@@ -142,24 +169,26 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
     return { seat: { id: seat.id, expiresAt: seat.expiresAt }, key };
   });
 
-  app.post<{ Params: { id: string; seatId: string } }>("/api/eval/runner/:id/seats/:seatId/revoke", async (req, reply) => {
-    const exp = ownExperiment(req, reply);
-    if (!exp) return reply;
-    db.revokeEvalSeats(exp.id, req.params.seatId);
-    return { ok: true };
-  });
+  app.post<{ Params: { id: string; seatId: string }; Body: ClaimBody }>(
+    "/api/eval/runner/:id/seats/:seatId/revoke", async (req, reply) => {
+      const exp = ownExperiment(req, reply);
+      if (!exp) return reply;
+      if (!claimedBy(exp, req.body)) return reply.code(409).send({ error: "Experiment is not claimed by this runner." });
+      if (db.getEvalSeat(req.params.seatId)?.experimentId !== exp.id) return reply.code(404).send({ error: "Seat not found." });
+      db.revokeEvalSeats(exp.id, req.params.seatId);
+      return { ok: true };
+    }
+  );
 
   // The Runner registers a workspace draft under the attempt's seat, even after the key is revoked.
   app.post<{ Params: { id: string; seatId: string }; Body: ClaimBody }>(
     "/api/eval/runner/:id/seats/:seatId/strategies", async (req, reply) => {
       const exp = ownExperiment(req, reply);
       if (!exp) return reply;
-      if (!["running", "pausing"].includes(exp.status) || !claimedBy(exp, req.body)) {
-        return reply.code(409).send({ error: "Experiment is not claimed by this runner." });
-      }
-      const seat = db.getEvalSeat(req.params.seatId);
-      if (seat?.experimentId !== exp.id) return reply.code(404).send({ error: "Seat not found." });
-      return registerStrategy(req, reply, exp.envId, seat);
+      const refusal = () => fallbackRefusal(exp.id, req.params.seatId, req.body);
+      const refused = refusal();
+      if (refused) return reply.code(refused.status).send({ error: refused.error });
+      return registerStrategy(req, reply, exp.envId, db.getEvalSeat(req.params.seatId)!, refusal);
     }
   );
 }

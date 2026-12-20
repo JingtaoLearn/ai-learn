@@ -46,7 +46,9 @@ import { sanitizeHighlights } from "../engine/matchHighlights.js";
 import { LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { SparringRelay } from "./sparringRelay.js";
 import { computeRatings } from "./rating.js";
-import { denySeat, registerSeatAuth, registerSeatRoutes, seatSeesTournament } from "./seats.js";
+import {
+  denySeat, registerSeatAuth, registerSeatRoutes, seatKeyStillValid, seatSafePrompt, seatSeesTournament
+} from "./seats.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -96,6 +98,7 @@ function parseBefore(createdAt: string | undefined, id: string | undefined): { c
   return { createdAt: new Date(createdAt).toISOString(), id };
 }
 const PORT = Number(process.env.PORT || 3000);
+const MIN_TOKEN_LENGTH = 32;
 const DB_PATH = process.env.DB_PATH || path.resolve(process.cwd(), "data/tank-arena.db");
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
 
@@ -152,6 +155,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const evalConsoleToken = (process.env.EVAL_CONSOLE_TOKEN || "").trim().toLowerCase();
   const localToken = (process.env.EVAL_LOCAL_RUNNER_TOKEN || "").trim();
   const localId = (process.env.EVAL_LOCAL_RUNNER_ID || "local").trim();
+  // Short secrets are guessable: refuse to start rather than run with one.
+  for (const [name, value] of Object.entries({
+    COMPUTE_WORKER_TOKEN: workerToken, EVAL_CONSOLE_TOKEN: evalConsoleToken, EVAL_LOCAL_RUNNER_TOKEN: localToken
+  })) {
+    if (value && value.length < MIN_TOKEN_LENGTH) throw new Error(`${name} must be at least ${MIN_TOKEN_LENGTH} characters.`);
+  }
   if (localToken && (!workerToken || !evalConsoleToken || !/^[\w.-]{1,64}$/.test(localId) ||
       localToken.toLowerCase() === evalConsoleToken || [workerToken, evalTriggerPasscode].includes(localToken))) {
     throw new Error("Local evaluation requires a dedicated token, a runner ID and protected worker and console access.");
@@ -160,6 +169,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const evalRunnerConfigIssue = workerToken
     ? null
     : "Auto Eval is disabled: set the same COMPUTE_WORKER_TOKEN on the server and the eval Runner.";
+  // Creating an experiment spends money, so it always needs an operator credential.
+  const evalTriggerConfigIssue = evalConsoleToken || evalTriggerPasscode
+    ? null
+    : "Auto Eval is disabled: set EVAL_CONSOLE_TOKEN or EVAL_TRIGGER_PASSCODE to create experiments.";
 
   const timingSafeEq = (a: string, b: string): boolean => {
     if (!a || !b) return false;
@@ -186,7 +199,6 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (evalConsoleToken && timingSafeEq(headerConsole, evalConsoleToken)) {
       return true;
     }
-    if (!evalTriggerPasscode && !evalConsoleToken) return true;
     if (evalTriggerPasscode) {
       const supplied = String(req.headers["x-eval-passcode"] || "").trim();
       if (timingSafeEq(supplied, evalTriggerPasscode)) return true;
@@ -418,8 +430,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return reply.code(202).send({ tournament: summary, matches: [] });
   };
 
-  // Shared by the env route and the Runner's seat fallback.
-  const registerStrategy = async (req: FastifyRequest, reply: FastifyReply, envId: string, seat: EvalSeat | null) => {
+  // Shared by the env route and the Runner's seat fallback. `refusal` re-checks the seat or claim after validation.
+  const registerStrategy = async (
+    req: FastifyRequest, reply: FastifyReply, envId: string, seat: EvalSeat | null,
+    refusal: () => { status: number; error: string } | null = () => null
+  ) => {
     const body = (req.body || {}) as {
       gameVariant?: GameVariant;
       name?: string;
@@ -498,6 +513,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         report
       });
     }
+    // No await from here to the write, so a revocation or claim change during validation still applies.
+    const refused = refusal();
+    if (refused) return reply.code(refused.status).send({ error: refused.error });
 
     const { record, duplicate } = db.createStrategy({
       envId,
@@ -664,7 +682,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms.txt`,
         llmsIterateTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/llms-iterate.txt`,
         bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId, kindFilter),
-        prompts
+        prompts: prompts.map(prompt => seatSafePrompt(req, prompt))
       };
     };
 
@@ -692,7 +710,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         return reply.type("text/plain; charset=utf-8").send(renderedContent);
       }
       return {
-        prompt: active,
+        prompt: seatSafePrompt(req, active),
         renderedContent,
         llmsTxtUrl: `${baseUrl}/api/env/${envId}/games/${variant}/${kind === "iterate" ? "llms-iterate.txt" : "llms.txt"}`,
         bootstrapPrompt: buildBootstrapInstruction(baseUrl, variant, envId, kind)
@@ -710,7 +728,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (q.format === "text") {
         return reply.type("text/plain; charset=utf-8").send(renderedContent);
       }
-      return { prompt: found, renderedContent };
+      return { prompt: seatSafePrompt(req, found), renderedContent };
     });
 
     app.post(`${prefix}/prompts`, async (req, reply) => {
@@ -808,11 +826,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const id = (req.params as { id: string }).id;
       const q = req.query as { tournamentId?: string };
-      const tournamentId = q.tournamentId?.trim() || undefined;
-      // Rivals' analyses list their current-round children, so a seat analyzes only its parent.
-      if (req.seat && (id !== req.seat.stamp.parentStrategyId || (tournamentId && !seatSeesTournament(req.seat, tournamentId)))) {
-        return denySeat(reply);
-      }
+      const seat = req.seat;
+      // A seat analyzes only its parent, by default in the tournament it iterates on.
+      const tournamentId = q.tournamentId?.trim() || seat?.stamp.basedOnTournamentId || undefined;
+      if (seat && (id !== seat.stamp.parentStrategyId || !seatSeesTournament(seat, tournamentId))) return denySeat(reply);
       const strategy = db.getStrategy(id, envId);
       if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
       const baseUrl = resolveBaseUrl(req);
@@ -821,6 +838,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         return reply.code(404).send({ error: "No matching tournament for this strategy." });
       }
       const analysis = await analyze(strategy, baseUrl, envId, tournamentId);
+      if (seat) {
+        // The parent's children are this round's submissions, and later tournaments are not the seat's to see.
+        analysis.lineage = analysis.lineage.filter(entry => entry.iterationRound < seat.round);
+        analysis.tournaments = analysis.tournaments.filter(entry => seatSeesTournament(seat, entry.id));
+      }
       return {
         analysis,
         iterateBootstrapPrompt: buildIterateBootstrapInstruction(
@@ -1017,7 +1039,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.post(`${prefix}/strategies`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      return registerStrategy(req, reply, envId, req.seat);
+      const seat = req.seat;
+      return registerStrategy(req, reply, envId, seat, () =>
+        !seat || seatKeyStillValid(req, db) ? null : { status: 401, error: "Invalid, expired or revoked seat key." });
     });
 
     app.patch(`${prefix}/strategies/:id`, async (req, reply) => {
@@ -1675,6 +1699,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // Web UI / CLI Trigger: Create a new 64-hex isolated environment + queue automated multi-round experiment
   app.post("/api/eval/experiments", async (req, reply) => {
+    if (evalTriggerConfigIssue) return reply.code(409).send({ error: evalTriggerConfigIssue });
     if (!verifyEvalTriggerAuth(req)) {
       return reply.code(401).send({ error: "Unauthorized — use your private 64-hex console URL or valid auth token." });
     }

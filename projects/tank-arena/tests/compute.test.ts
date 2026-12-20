@@ -294,7 +294,7 @@ describe("Tournament execution and recovery", () => {
 describe("Async Tournament Routing, Wave-First Plan & Remote Workers", () => {
   let app: FastifyInstance;
   let baseUrl = "";
-  const token = "test-worker-token";
+  const token = "test-worker-token".padEnd(32, "-");
 
   beforeAll(async () => {
     // Worker routes exist only with a configured token.

@@ -113,7 +113,7 @@ describe("sparring offload through a remote worker", () => {
   let app: FastifyInstance;
   let baseUrl = "";
 
-  const token = "test-worker-token";
+  const token = "test-worker-token".padEnd(32, "-");
 
   beforeAll(async () => {
     vi.stubEnv("COMPUTE_WORKER_TOKEN", token);

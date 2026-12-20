@@ -105,7 +105,7 @@ test("Local catalog mode reads a host key, advertises eligible models and observ
   const file = path.join(root, "model.key");
   fsReal.writeFileSync(file, "fixture-inference\r\n", { mode: 0o600 });
   const config = {
-    EVAL_LOCAL_RUNNER_TOKEN: "fixture-runner", LITELLM_BASE_URL: "https://model-catalog.invalid",
+    EVAL_LOCAL_RUNNER_TOKEN: "fixture-runner".padEnd(32, "-"), LITELLM_BASE_URL: "https://model-catalog.invalid",
     LITELLM_API_KEY_FILE: file, AI_SANDBOX_IMAGE_TAG: "offline"
   };
   let ids = ["alpha", "beta-chat", "gemini-test", "voice-tts", "embed", "*", "a,b", "x".repeat(65)];
@@ -126,7 +126,7 @@ test("Local catalog mode reads a host key, advertises eligible models and observ
     },
     async fetch(url, { body, headers }) {
       assert.equal(url, "https://arena.invalid/api/eval/runner/heartbeat");
-      assert.equal(headers.Authorization, "Bearer fixture-runner");
+      assert.equal(headers.Authorization, `Bearer ${config.EVAL_LOCAL_RUNNER_TOKEN}`);
       assert.ok(!body.includes("fixture-inference"));
       beats.push(JSON.parse(body));
       return Response.json({ ok: true });
@@ -322,6 +322,9 @@ function jobHost({
   const strategies = [];
   const seats = new Map();
   const seatByName = new Map();
+  let keys = 0;
+  let clock = 0;
+  const submittedAt = () => new Date(Date.UTC(2026, 0, 1) + ++clock).toISOString();
   setup?.({ experiment, strategies });
   const files = new Map();
   const fs = {
@@ -360,14 +363,17 @@ function jobHost({
       s.agentHarness === fields.agentHarness && s.promptVersion === fields.promptVersion &&
       s.parentStrategyId === (parent?.id ?? null) && s.basedOnTournamentId === (fields.basedOnTournamentId || null) &&
       s.seatId === (seat?.id ?? null));
-    if (dup) return dup;
+    if (dup) {
+      dup.submittedAt = submittedAt();
+      return dup;
+    }
     let id = `s-${name}`;
     for (let n = 2; strategies.some((s) => s.id === id); n++) id = `s-${name}-${n}`;
     const strategy = {
       id, envId: jobEnv, gameVariant: fields.gameVariant || gameVariant, name, code: fields.code, isBuiltin: false,
       model: fields.model, agentHarness: fields.agentHarness, promptVersion: fields.promptVersion,
       parentStrategyId: parent?.id ?? null, iterationRound: seat?.stamp.iterationRound ?? (parent ? parent.iterationRound + 1 : 1),
-      basedOnTournamentId: fields.basedOnTournamentId || null, seatId: seat?.id ?? null
+      basedOnTournamentId: fields.basedOnTournamentId || null, seatId: seat?.id ?? null, submittedAt: submittedAt()
     };
     strategies.unshift(strategy);
     return strategy;
@@ -377,7 +383,7 @@ function jobHost({
     const previous = current.rounds[round - 2];
     const id = `seat-${round}-${competitorKey}-${attempt}`;
     const seat = {
-      id, key: `seat_${String(seats.size + 1).padStart(43, "0")}`, revoked: false,
+      id, key: `seat_${String(++keys).padStart(43, "0")}`, revoked: false,
       stamp: {
         gameVariant: current.gameVariant, name: task.strategyName, model: task.model, agentHarness: task.cli,
         promptVersion: current.promptVersions?.[round === 1 ? "initial" : "iterate"] ?? promptVersion,
@@ -2125,10 +2131,77 @@ test("a task interrupted before seats existed relaunches instead of trusting a s
   assert.deepEqual([task.strategyId, task.seatIds, task.attempts], ["s-a-R1", ["seat-1-a-2"], 2]);
 });
 
-test("a Runner refuses an arena origin that would expose seat keys in transit", () => {
-  const make = serverUrl => new Runner({ serverUrl, runnerId: "r", workspaceRoot: "memory", sandbox: {} });
+test("a Runner refuses an arena origin that would expose seat keys in transit, and a short credential", () => {
+  const make = (serverUrl, token = "") => new Runner({ serverUrl, token, runnerId: "r", workspaceRoot: "memory", sandbox: {} });
+  assert.throws(() => make("https://tank.example.org", "short-token"), /at least 32/);
   for (const url of ["http://tank.example.org", "https://tank.example.org/", "https://tank.example.org/arena"]) {
     assert.throws(() => make(url), /TANK_ARENA_URL/, url);
   }
   for (const url of ["https://tank.example.org", "http://localhost:3000", "http://127.0.0.1:3000"]) assert.ok(make(url), url);
+});
+
+test("the game socket bounds what one sandbox can hold and rewrites streamed responses across chunk boundaries", async () => {
+  const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
+  const envId = "c".repeat(64);
+  const origin = "https://arena.invalid";
+  const key = `seat_${"q".repeat(43)}`;
+  const text = `{"url":"${origin}/api/env/${envId}/x","key":"${key}","envId":"${envId}"}`.repeat(50);
+  const gate = Promise.withResolvers();
+  let calls = 0;
+  const fetch = async (url, init) => {
+    calls++;
+    if (init.method === "POST") await gate.promise;
+    if (url.endsWith("/hang")) await gate.promise;
+    // Seven-byte chunks split every literal somewhere.
+    const bytes = Buffer.from(text);
+    return new Response(new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.subarray(i, i + 7));
+        controller.close();
+      }
+    }), { headers: { "content-type": "application/json" } });
+  };
+  await withSeatApi({ envId, origin, key, fetch }, async ({ socketPath }) => {
+    const raw = (method, path, { length, body } = {}) => new Promise((resolve, reject) => {
+      const req = http.request({ socketPath, method, path, headers: length === undefined ? {} : { "content-length": length } }, res => {
+        let data = "";
+        res.on("data", chunk => data += chunk);
+        res.on("end", () => resolve({ status: res.statusCode, data }));
+      });
+      req.once("error", reject);
+      req.end(body);
+    });
+    const relayed = await raw("GET", "/api/env/local/prompts/x");
+    assert.equal(relayed.status, 200);
+    assert.equal(relayed.data, text.replaceAll(origin, "http://127.0.0.1:4142").replaceAll(envId, "local").replaceAll(key, "[seat key]"));
+
+    const before = calls;
+    assert.equal((await raw("POST", "/api/env/local/strategies", { length: 8 * 1024 * 1024 + 1, body: "" })).status, 413);
+    assert.equal(calls, before);
+    // Two held bodies fit the socket's budget; a third would not.
+    const big = Buffer.alloc(6 * 1024 * 1024, 32);
+    const held = [raw("POST", "/api/env/local/strategies", { body: big }), raw("POST", "/api/env/local/strategies", { body: big })];
+    while (calls < before + 2) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal((await raw("POST", "/api/env/local/strategies", { length: big.length, body: big })).status, 429);
+    const waiting = Array.from({ length: 6 }, () => raw("GET", "/api/env/local/prompts/hang"));
+    while (calls < before + 8) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal((await raw("GET", "/api/env/local/prompts/x")).status, 429);
+    gate.resolve();
+    assert.deepEqual((await Promise.all([...held, ...waiting])).map(r => r.status), Array(8).fill(200));
+    assert.equal((await raw("GET", "/api/env/local/prompts/x")).status, 200);
+  });
+});
+
+test("the latest submission counts even when it repeats an earlier record", async () => {
+  const { runner, strategies } = jobHost({
+    run({ name, submit }) {
+      for (const version of ["A", "B", "A"]) submit(name, `${version} ${name}`);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "completed");
+  // A, B and A again: B is the newer record, but A is the latest submission.
+  assert.deepEqual(strategies.filter((s) => s.name === "a-R1").map((s) => [s.id, s.code]), [["s-a-R1-2", "B a-R1"], ["s-a-R1", "A a-R1"]]);
+  assert.deepEqual(result.rounds[0].tasks.map((t) => t.strategyId), ["s-a-R1", "s-b-R1"]);
 });
