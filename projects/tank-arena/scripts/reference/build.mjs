@@ -18,7 +18,8 @@ const COMMON = [
   "src/engine/maze.ts",
   "src/engine/physics.ts",
   "src/sandbox/genericDriver.ts",
-  "src/server/rating.ts"
+  "src/server/rating.ts",
+  "src/server/scoring.ts"
 ];
 
 export const VARIANTS = {
