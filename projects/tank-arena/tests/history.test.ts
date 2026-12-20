@@ -96,6 +96,21 @@ const RELEASES = {
     ["tactical-fog", "iterate", "20261220-130003",
       "870aa2fcd7fa8e33d46fa427717bcd24b45398eeeaa44de1679e6aa9e986a6e6",
       "2076f8edc1d9a3a197b3485c31032a1b97d0b0c873453dab6d9bd8831ed664db"]
+  ],
+  // The last guides that faulted decisions still running at the cap on the wall clock.
+  "20261220-18000x": [
+    ["classic", "initial", "20261220-180000",
+      "e273bd23995372f7ee1defd28631168ce4a43379e02206e77e573db91924d658",
+      "88f7de64fa3b1eff63eda4b12d2fda40ff86640ddb8f77865965493a3454281e"],
+    ["classic", "iterate", "20261220-180001",
+      "0e7a27396e8d6b0130e28673ebef0035fb6f2433d43c8b1616e43bab0d948511",
+      "919abda7d24efc4d5cc1647b3a176aa78e21fa606af0e08f519d766f1a1bc34f"],
+    ["tactical-fog", "initial", "20261220-180002",
+      "d18406a52fa6146c01f0c313dce5601fca9cb589ee0a4e33bf6757da5ab4036e",
+      "7a4ffa860ec59065dd580641762710fc4d854d1218549de2a885182b4423ef0d"],
+    ["tactical-fog", "iterate", "20261220-180003",
+      "6ce955a5bd5f7aa5d56597e0dbc44db6005c38e4462e6d3f2b79e58c5b4ce200",
+      "50be92f722594dbc46a49697bfcdc4749154f2f2fdfe81270e66c12eb76c1d86"]
   ]
 } as const;
 

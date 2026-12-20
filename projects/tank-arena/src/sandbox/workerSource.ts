@@ -9,7 +9,10 @@ export const STRATEGY_WORKER_SOURCE = `
 const { parentPort, workerData } = require("node:worker_threads");
 const vm = require("node:vm");
 
-const { code, mode = "classic", tickTimeoutMs = 25, initTimeoutMs, threadCpu = false, cpuScale = 1 } = workerData;
+const {
+  code, mode = "classic", tickTimeoutMs = 25, initTimeoutMs, threadCpu = false, cpuScale = 1,
+  tickWallMs = tickTimeoutMs, initWallMs = initTimeoutMs
+} = workerData;
 
 // Guards the harness setup against hangs; not a strategy budget, so it must survive a saturated host.
 const HARNESS_TIMEOUT_MS = 1000;
@@ -17,6 +20,30 @@ const HARNESS_TIMEOUT_MS = 1000;
 const readCpuUs = threadCpu && typeof process.threadCpuUsage === "function"
   ? () => { const u = process.threadCpuUsage(); return u.user + u.system; }
   : null;
+
+// Same rule as genericDriver.runCappedCall: on thread CPU a call runs on to its wall-clock limit and faults only if
+// its normalized CPU exceeded the cap; otherwise the cap is the call's wall-clock vm timeout.
+function runCapped(run, capMs, wallMs, label) {
+  const t0 = performance.now();
+  const c0 = readCpuUs ? readCpuUs() : 0;
+  let value;
+  let error;
+  try {
+    value = run(readCpuUs ? wallMs : capMs);
+  } catch (err) {
+    error = err && err.message ? String(err.message) : String(err);
+  }
+  const elapsedMs = performance.now() - t0;
+  const cpuMs = (readCpuUs ? (readCpuUs() - c0) / 1000 : elapsedMs) * cpuScale;
+  const stopped = error !== undefined && error.startsWith("Script execution timed out");
+  if (readCpuUs && (stopped || cpuMs > capMs)) {
+    const why = stopped
+      ? "still running after " + wallMs + " ms of wall-clock time"
+      : Math.round(cpuMs) + " ms of normalized CPU is over the " + capMs + " ms hard cap";
+    return { error: label + " timed out: " + why + ".", timedOut: true, elapsedMs, cpuMs };
+  }
+  return { value, error, timedOut: error !== undefined && error.includes("timed out"), elapsedMs, cpuMs };
+}
 
 // Same realm hardening as genericDriver.createDriverRealm, so validation sees the match environment.
 function buildIsolatedRealm() {
@@ -97,8 +124,9 @@ try {
       JSON.stringify({ hasDecide: typeof __decideFn === "function", hasInit: typeof __initFn === "function" });
     \`;
   strategyScript = new vm.Script(wrapper, { filename: "strategy.js" });
-  const rawLoaded = strategyScript.runInContext(ctx, { timeout: initTimeoutMs });
-  const loaded = typeof rawLoaded === "string" ? JSON.parse(rawLoaded) : null;
+  const load = runCapped((timeout) => strategyScript.runInContext(ctx, { timeout }), initTimeoutMs, initWallMs, "Loading the strategy");
+  if (load.error !== undefined) throw new Error(load.error);
+  const loaded = typeof load.value === "string" ? JSON.parse(load.value) : null;
   if (!loaded || !loaded.hasDecide) {
     parentPort.postMessage({
       type: "ready",
@@ -127,11 +155,13 @@ parentPort.on("message", (msg) => {
     try {
       // Rebuild a fresh vm.Context per match/seat just like GenericMatchDriver so module-level state never leaks across seats.
       ctx = buildIsolatedRealm();
-      strategyScript.runInContext(ctx, { timeout: initTimeoutMs });
+      const load = runCapped((timeout) => strategyScript.runInContext(ctx, { timeout }), initTimeoutMs, initWallMs, "Loading the strategy");
+      if (load.error !== undefined) throw new Error(load.error);
       if (hasInit) {
         ctx.__argJson = JSON.stringify(msg.meta || {});
-        initScript.runInContext(ctx, { timeout: initTimeoutMs });
+        const init = runCapped((timeout) => initScript.runInContext(ctx, { timeout }), initTimeoutMs, initWallMs, "init()");
         ctx.__argJson = "";
+        if (init.error !== undefined) throw new Error(init.error);
       }
       parentPort.postMessage({ type: "reset_done", id: msg.id, ok: true });
     } catch (err) {
@@ -149,13 +179,15 @@ parentPort.on("message", (msg) => {
   if (msg.type === "tick") {
     // Like the match driver: serialize outside the measured window, then time parse + decide.
     ctx.__argJson = JSON.stringify(msg.state);
-    const t0 = performance.now();
-    const c0 = readCpuUs ? readCpuUs() : 0;
+    const call = runCapped((timeout) => decideScript.runInContext(ctx, { timeout }), tickTimeoutMs, tickWallMs, "Decision");
+    ctx.__argJson = "";
+    const { elapsedMs, cpuMs } = call;
+    if (call.error !== undefined) {
+      parentPort.postMessage({ type: "action", id: msg.id, ok: false, elapsedMs, cpuMs, timedOut: call.timedOut, error: call.error });
+      return;
+    }
     try {
-      const rawJson = decideScript.runInContext(ctx, { timeout: tickTimeoutMs });
-      ctx.__argJson = "";
-      const elapsedMs = performance.now() - t0;
-      const cpuMs = (readCpuUs ? (readCpuUs() - c0) / 1000 : elapsedMs) * cpuScale;
+      const rawJson = call.value;
 
       if (typeof rawJson !== "string") {
         parentPort.postMessage({
@@ -220,16 +252,13 @@ parentPort.on("message", (msg) => {
         }
       });
     } catch (err) {
-      ctx.__argJson = "";
-      const elapsedMs = performance.now() - t0;
-      const message = err && err.message ? String(err.message) : String(err);
       parentPort.postMessage({
         type: "action",
         id: msg.id,
         ok: false,
         elapsedMs,
-        timedOut: message.includes("timed out"),
-        error: message
+        cpuMs,
+        error: err && err.message ? String(err.message) : String(err)
       });
     }
   }

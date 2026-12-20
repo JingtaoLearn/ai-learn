@@ -10,7 +10,8 @@ import {
   CLASSIC_THINKING_CONFIG,
   INIT_TIMEOUT_MS,
   MIN_CPU_SCALE,
-  TACTICAL_THINKING_CONFIG
+  TACTICAL_THINKING_CONFIG,
+  wallLimitMs
 } from "./genericDriver.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
@@ -24,8 +25,8 @@ const MAX_MATCH_ACTORS = 4;
 const ENGINE_MS_PER_TICK = 10;
 
 /**
- * Exceeds all seats' CPU budgets in raw CPU on the slowest normalized host, plus one last hard-capped call,
- * so it only fires for a hung worker (or contention beyond that headroom on a faster host).
+ * Exceeds all seats' CPU budgets in raw CPU on the slowest normalized host, plus one last call and the boot at their
+ * wall-clock limits, so it only fires for a hung worker (or contention beyond that headroom on a faster host).
  */
 export function matchHardTimeoutMs(
   maxTicks = DEFAULT_RULES.maxTicks,
@@ -33,7 +34,8 @@ export function matchHardTimeoutMs(
   variant: GameVariant = "classic"
 ): number {
   const cfg = variant === "tactical-fog" ? TACTICAL_THINKING_CONFIG : CLASSIC_THINKING_CONFIG;
-  const perActorMs = actorDecisionBudgetMs(maxTicks, cfg) / MIN_CPU_SCALE + cfg.hardTimeoutMs + 2 * INIT_TIMEOUT_MS;
+  const perActorMs = actorDecisionBudgetMs(maxTicks, cfg) / MIN_CPU_SCALE + wallLimitMs(cfg.hardTimeoutMs) +
+    2 * wallLimitMs(INIT_TIMEOUT_MS);
   return Math.max(30_000, actorCount * perActorMs + maxTicks * ENGINE_MS_PER_TICK);
 }
 

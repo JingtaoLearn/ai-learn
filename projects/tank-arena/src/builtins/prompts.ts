@@ -36,34 +36,35 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261220-180000";
+export const DEFAULT_PROMPT_VERSION = "20261220-230000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "Rules are the reference code; the goal is the official final-evaluation score; testing is unrestricted; no round numbers or prescribed method.";
+  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261220-180001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261220-230001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "Rules are the reference code; the goal is the official final-evaluation score; testing is unrestricted; no round numbers or prescribed method.";
+  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261220-180002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261220-230002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "Rules are the reference code; the goal is the official final-evaluation score; testing is unrestricted; no round numbers or prescribed method.";
+  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261220-180003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261220-230003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Rules are the reference code; the goal is the official final-evaluation score; testing is unrestricted; no round numbers or prescribed method.";
+  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
   /** Normalized CPU ms charged as one game tick. */
   thinkingUnitMs: number;
-  /** Wall-clock cap for one decision; exceeding it is a fault. */
+  /** Normalized CPU one decision may use; more is a fault. */
   decisionHardCapMs: number;
   maxThinkingTicks: number;
   maxConsecutiveFaults: number;
+  /** Normalized CPU loading the strategy, and its init(), may each use; more fails the boot. */
   initTimeoutMs: number;
   /** Normalized thinking CPU all decisions of one strategy may use in a full-length match; more disqualifies. */
   matchDecisionCpuBudgetMs: number;
@@ -213,7 +214,7 @@ function contractSection(variant: GameVariant, kind: PromptKind): string {
 - ${entry} Optional \`function init(meta, memory)\` runs once per match; \`memory\` persists across that match's decisions.
 - ${types} Every state also carries \`telemetry\` (\`ActorTickTelemetry\`, \`src/sandbox/genericDriver.ts\`).
 - Limits: \`limits.json\`, also the spec's \`limits\` (\`GET ${API}/games/${variant}/spec\`).
-- Thinking latency: a decision's normalized CPU time \`ms\` occupies \`ceil(ms / thinkingUnitMs)\` ticks (at least 1, at most \`maxThinkingTicks\`; a match's first decision counts ${FIRST_CALL_CPU_WEIGHT} of its time), and \`thinkingUnitMs\` is ${limits.thinkingUnitMs} ms. Until the action executes on the last of these ticks, ${coast}. Faults are exceptions, invalid actions and decisions still running at \`decisionHardCapMs\`. A strategy is disqualified by \`maxConsecutiveFaults\` faults in a row, by normalized CPU beyond \`matchDecisionCpuBudgetMs\` in a full-length match, or by a failed boot (an exception, a missing entry function, or loading or \`init\` over \`initTimeoutMs\`). \`runGenericMatch\` (\`src/sandbox/genericDriver.ts\`) is the exact rule.
+- Thinking latency: a decision's normalized CPU time \`ms\` occupies \`ceil(ms / thinkingUnitMs)\` ticks (at least 1, at most \`maxThinkingTicks\`; a match's first decision counts ${FIRST_CALL_CPU_WEIGHT} of its time), and \`thinkingUnitMs\` is ${limits.thinkingUnitMs} ms. Until the action executes on the last of these ticks, ${coast}. Faults are exceptions, invalid actions and decisions over \`decisionHardCapMs\` of normalized CPU time. A strategy is disqualified by \`maxConsecutiveFaults\` faults in a row, by normalized CPU beyond \`matchDecisionCpuBudgetMs\` in a full-length match, or by a failed boot (an exception, a missing entry function, or loading or \`init\` over \`initTimeoutMs\` of normalized CPU time). \`runGenericMatch\` (\`src/sandbox/genericDriver.ts\`) is the exact rule.
 - Code: one synchronous, self-contained ES2022 script of at most ${limits.maxCodeBytes} UTF-8 bytes. No imports, require, network (fetch, WebSocket, XMLHttpRequest), process/globalThis, timers, eval, Function or \`__proto__\`: the security scan matches these names anywhere outside comments, including your own identifiers and strings. \`Atomics.wait\`, \`Atomics.waitAsync\` and \`FinalizationRegistry\` do not exist. Code that crashes or exhausts the memory of the server's match process forfeits its seat.${example}`;
 }
 

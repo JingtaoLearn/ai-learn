@@ -19,8 +19,10 @@ const REFERENCE_MS = 12.0;
 export const MIN_CPU_SCALE = 0.5;
 
 let cachedCpuScale: number | null = null;
+let threadCpuClockForTest: (() => number) | null = null;
 
 function readThreadCpuUs(): number | null {
+  if (threadCpuClockForTest) return threadCpuClockForTest();
   const fn = (process as unknown as { threadCpuUsage?: () => { user: number; system: number } }).threadCpuUsage;
   if (typeof fn !== "function") return null;
   const u = fn();
@@ -30,6 +32,35 @@ function readThreadCpuUs(): number | null {
 /** Test hook: pin `cpuScale` (or clear it with null) so timing-dependent outcomes are deterministic. */
 export function setCpuNormalizationScaleForTest(scale: number | null): void {
   cachedCpuScale = scale;
+}
+
+// Windows thread CPU clocks advance in ~15.6 ms steps, so only Linux judges the hard caps on them.
+const THREAD_CPU_CAPS = process.platform === "linux" && readThreadCpuUs() !== null;
+let threadCpuCapsForTest: boolean | null = null;
+
+/** Whether the hard caps judge normalized thread CPU; otherwise they are wall-clock vm timeouts. */
+export function threadCpuCaps(): boolean {
+  return threadCpuCapsForTest ?? THREAD_CPU_CAPS;
+}
+
+/** Test hook: judge the hard caps on thread CPU (true) or the wall clock (false); null restores the platform's choice. */
+export function setThreadCpuCapsForTest(on: boolean | null): void {
+  threadCpuCapsForTest = on;
+}
+
+/** Test hook: read this thread's CPU time (µs) from `clock`; null restores the OS clock. */
+export function setThreadCpuClockForTest(clock: (() => number) | null): void {
+  threadCpuClockForTest = clock;
+}
+
+/** Wall-clock time a call judged on CPU may run before it is stopped: far beyond any call under its cap, even when starved. */
+export function wallLimitMs(capMs: number): number {
+  return Math.max(5 * capMs, 2_000);
+}
+
+/** The vm timeout a call under `capMs` gets. */
+export function callTimeoutMs(capMs: number): number {
+  return threadCpuCaps() ? wallLimitMs(capMs) : capMs;
 }
 
 /**
@@ -60,7 +91,7 @@ export interface ThinkingLatencyConfig {
   unitCpuMs: number;
   /** Maximum game ticks a single decision may stall before hard-interrupt (10s = 200 ticks). */
   maxStallTicks: number;
-  /** Hard wall-clock safety cap (ms) against infinite loops (`while(true){}`). */
+  /** Hard cap (ms) on one decision: normalized thread CPU where `threadCpuCaps()`, else wall-clock. */
   hardTimeoutMs: number;
   /** Consecutive hard-timeout / runtime-crash strikes before DQ. */
   maxConsecutiveFaults: number;
@@ -83,7 +114,7 @@ export const TACTICAL_THINKING_CONFIG: ThinkingLatencyConfig = {
 /** Cap for the sandbox's own setup scripts: a guard against hangs, not a strategy budget, so it must survive a saturated host. */
 const HARNESS_TIMEOUT_MS = 1_000;
 
-/** Wall-clock cap (ms) for loading a strategy and running its optional init() in a match. */
+/** Hard cap (ms), measured like a decision's, on loading a strategy and on its optional init(), each. */
 export const INIT_TIMEOUT_MS = 150;
 
 /** First decision of a match is charged at this weight to discount V8 JIT cold start. */
@@ -262,6 +293,47 @@ export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Co
   return ctx;
 }
 
+export interface CappedCall {
+  value?: unknown;
+  /** Normalized thread CPU, or wall-clock where the platform has no thread clock. */
+  cpuMs: number;
+  error?: string;
+  timedOut?: boolean;
+}
+
+/**
+ * Runs one strategy call under `capMs`. With thread-CPU caps the call may run on until the wall-clock limit and then
+ * faults only if its normalized CPU exceeded the cap, so preemption on a busy host does not count. Otherwise the cap
+ * is the call's wall-clock vm timeout.
+ */
+export function runCappedCall(run: (timeoutMs: number) => unknown, capMs: number, cpuScale: number, label: string): CappedCall {
+  const onCpu = threadCpuCaps();
+  const timeoutMs = onCpu ? wallLimitMs(capMs) : capMs;
+  const cpuStartUs = readThreadCpuUs();
+  const wallStart = performance.now();
+  let value: unknown;
+  let error: string | undefined;
+  let timedOut = false;
+  try {
+    value = run(timeoutMs);
+  } catch (err) {
+    ({ message: error, timedOut } = describeThrown(err));
+  }
+  const cpuEndUs = readThreadCpuUs();
+  const rawMs =
+    cpuStartUs !== null && cpuEndUs !== null
+      ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000)
+      : Math.max(0, performance.now() - wallStart);
+  const cpuMs = rawMs * cpuScale;
+  if (onCpu && (timedOut || cpuMs > capMs)) {
+    const why = timedOut
+      ? `still running after ${timeoutMs} ms of wall-clock time`
+      : `${Math.round(cpuMs)} ms of normalized CPU is over the ${capMs} ms hard cap`;
+    return { cpuMs, error: `${label} timed out: ${why}.`, timedOut: true };
+  }
+  return { value, cpuMs, error, timedOut };
+}
+
 /**
  * Executes a single decision call inside an isolated Realm and measures fair thread-CPU time.
  * Only a returned string primitive is read back; anything else the realm returns or throws is untrusted.
@@ -274,29 +346,16 @@ function measureDecideCall(
   cpuScale: number
 ): { raw?: unknown; cpuMs: number; error?: string; timedOut?: boolean } {
   setArg(ctx, dynStateJson);
-  const cpuStartUs = readThreadCpuUs();
-  const wallStart = performance.now();
-  let rawJson: unknown;
-  let error: string | undefined;
-  let timedOut = false;
-
+  let call: CappedCall;
   markActor(actor);
   try {
-    rawJson = INVOKE_DECIDE_SCRIPT.runInContext(ctx, { timeout: hardTimeoutMs });
-  } catch (err) {
-    ({ message: error, timedOut } = describeThrown(err));
+    call = runCappedCall((timeout) => INVOKE_DECIDE_SCRIPT.runInContext(ctx, { timeout }), hardTimeoutMs, cpuScale, "Decision");
   } finally {
     markActor(-1);
     setArg(ctx, "");
   }
 
-  const cpuEndUs = readThreadCpuUs();
-  const rawMs =
-    cpuStartUs !== null && cpuEndUs !== null
-      ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000)
-      : Math.max(0, performance.now() - wallStart);
-  const cpuMs = rawMs * cpuScale;
-
+  const { value: rawJson, cpuMs, error, timedOut } = call;
   if (error !== undefined) return { cpuMs, error, timedOut };
   if (typeof rawJson !== "string") return { raw: undefined, cpuMs };
   try {
@@ -314,7 +373,7 @@ function measureDecideCall(
  * - Each decision consumes `thinkTicks = max(1, ceil(normCpuMs / unitCpuMs))` game ticks.
  * - While thinking (ticks 1 .. thinkTicks - 1), the chassis coasts with its last drive/turn and fire=false.
  * - On tick `thinkTicks`, the computed action executes.
- * - Only true infinite loops (> hardTimeoutMs) or 3 consecutive runtime crashes trigger reboot/DQ.
+ * - Only decisions over hardTimeoutMs (`runCappedCall`) or 3 consecutive runtime crashes trigger reboot/DQ.
  */
 export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   adapter: StrategyGameAdapter<TState, TAction, TEvent, TFrame>,
@@ -354,10 +413,13 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
       markActor(i);
       try {
         const ctx = createDriverRealm(adapter.staticPayload);
-        const rawLoaded = compiledScripts[i].script.runInContext(ctx, { timeout: initTimeoutMs });
+        const load = runCappedCall(
+          (timeout) => compiledScripts[i].script.runInContext(ctx, { timeout }), initTimeoutMs, cpuScale, "Loading the strategy"
+        );
+        if (load.error !== undefined) throw new Error(load.error);
         const loaded =
-          typeof rawLoaded === "string"
-            ? (JSON.parse(rawLoaded) as { hasDecide: boolean; hasInit: boolean })
+          typeof load.value === "string"
+            ? (JSON.parse(load.value) as { hasDecide: boolean; hasInit: boolean })
             : null;
 
         if (!loaded || !loaded.hasDecide) {
@@ -366,11 +428,13 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
 
         if (loaded.hasInit) {
           setArg(ctx, JSON.stringify(adapter.buildInitMeta(i)));
+          let init: CappedCall;
           try {
-            INVOKE_INIT_SCRIPT.runInContext(ctx, { timeout: initTimeoutMs });
+            init = runCappedCall((timeout) => INVOKE_INIT_SCRIPT.runInContext(ctx, { timeout }), initTimeoutMs, cpuScale, "init()");
           } finally {
             setArg(ctx, "");
           }
+          if (init.error !== undefined) throw new Error(init.error);
         }
 
         contexts[i] = ctx;

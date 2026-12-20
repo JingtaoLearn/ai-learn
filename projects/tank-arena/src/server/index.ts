@@ -705,7 +705,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         maxStrikes: limits.maxConsecutiveFaults,
         deprecated: {
           avgTickMs: "Alias of thinkingUnitMs: a one-tick target, not a limit.",
-          peakTickMs: "Retired and not enforced; decisions are only interrupted at decisionHardCapMs.",
+          peakTickMs: "Retired and not enforced; only decisionHardCapMs faults a slow decision.",
           maxStrikes: "Alias of maxConsecutiveFaults."
         }
       };
