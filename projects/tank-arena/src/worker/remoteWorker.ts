@@ -6,6 +6,7 @@ import type { ComputeLease, ComputeMatchAck, MatchReplay, StrategyRecord, Tourna
 import { runMatch } from "../sandbox/runner.js";
 import { runSparring, type SparringJob } from "../sandbox/sparring.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { hostThreadBudget } from "../sandbox/threadBudget.js";
 import { getCpuNormalizationScale } from "../sandbox/genericDriver.js";
 import { compactReplayForStorage } from "../engine/hydrateReplay.js";
 import { extractMatchHighlights } from "../engine/matchHighlights.js";
@@ -110,6 +111,7 @@ export class RemoteComputeWorker {
         loadAvg1m: Number((os.loadavg()[0] || 0).toFixed(2)),
         busy: Boolean(this.activeJobId),
         activeJobId: this.activeJobId,
+        threadBudget: hostThreadBudget().status(),
         ...this.capabilities()
       },
       this.token
@@ -167,7 +169,7 @@ export class RemoteComputeWorker {
 
     try {
       await runTournamentSlots(job.remainingItems, job.strategies, chosen.concurrency, async (item, participants) => {
-        const { replay, durationMs } = await runMatch(participants, item.seed);
+        const { replay, durationMs } = await runMatch(participants, item.seed, undefined, undefined, "tournament");
         await postJson(
           `${this.baseUrl}/api/compute/jobs/${encodeURIComponent(job.tournamentId)}/match`,
           {
@@ -305,7 +307,7 @@ export class RemoteComputeWorker {
         if (!strategy) throw new Error(`Missing tournament strategy: ${id}.`);
         return strategy;
       });
-      const { replay, durationMs } = await runMatch(participants, item.seed);
+      const { replay, durationMs } = await runMatch(participants, item.seed, undefined, undefined, "tournament");
       const ack = await this.report(lease, item, replay, durationMs);
       // An ended tournament stops all its chunks here; a chunk the server moved on stops alone.
       if (ack === "ended" || (ack !== "refused" && ack.done)) this.dropTournament(lease.tournamentId);
@@ -496,7 +498,7 @@ export class RemoteComputeWorker {
     this.running = true;
     if (this.halt.signal.aborted) this.halt = new AbortController();
     console.log(
-      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, sparringSlots=${this.sparringSlots}, mode=dynamic-warm-pool)`
+      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, threadBudget=${hostThreadBudget().size}, sparringSlots=${this.sparringSlots}, mode=dynamic-warm-pool)`
     );
     const lanes = Array.from({ length: this.sparringSlots }, () => this.sparringLane(pollIntervalMs));
 

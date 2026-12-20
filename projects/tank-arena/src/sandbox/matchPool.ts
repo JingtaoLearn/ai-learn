@@ -14,6 +14,7 @@ import {
 } from "./genericDriver.js";
 import { executeMatchInProcess } from "./inProcessRunner.js";
 import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
+import { hostThreadBudget } from "./threadBudget.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_JS_PATH = path.resolve(__dirname, "matchWorker.js");
@@ -292,9 +293,9 @@ export class MatchWorkerPool {
 
 let sharedPool: MatchWorkerPool | null = null;
 
-/** Runs on the request thread for every match, and `os.cpus()` can take 100 ms on Windows, so the size is read once. */
+/** As many threads as the host's thread budget, which decides when a match may start. */
 export function getSharedMatchPool(minSlots?: number): MatchWorkerPool {
-  sharedPool ??= new MatchWorkerPool(minSlots ?? Math.max(2, os.cpus().length));
+  sharedPool ??= new MatchWorkerPool(minSlots ?? hostThreadBudget().size);
   return sharedPool;
 }
 

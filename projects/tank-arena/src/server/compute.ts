@@ -10,11 +10,14 @@ import type {
   MatchReplay,
   MatchSummary,
   StrategyRecord,
+  ThreadBudgetStatus,
+  ThreadClass,
   TournamentPlanItem,
   TournamentSummary
 } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { matchHardTimeoutMs } from "../sandbox/matchPool.js";
+import { hostThreadBudget } from "../sandbox/threadBudget.js";
 import { MIN_CPU_SCALE } from "../sandbox/genericDriver.js";
 import type { ArenaDatabase } from "./db.js";
 import { BT_LIVE_STEPS, computeRatings, RatingAccumulator } from "./rating.js";
@@ -27,6 +30,8 @@ export const CHUNK_MATCHES_PER_SLOT = 4;
 // Pre-chunk workers neither prefetch nor fill slots at a chunk's tail, so they get longer chunks.
 const LEGACY_CHUNK_MATCHES_PER_SLOT = 8;
 const MAX_WORKER_SLOTS = 64;
+/** A cup heavy only by its CPU estimate stays on the server when every remote slot is busy and it would finish here this fast. */
+const LOCAL_SHORTCUT_SEC = 60;
 
 /**
  * How long a chunk may go without a new result: a match's worst case, where every seat crashes the
@@ -51,6 +56,8 @@ export interface CoordinatorOptions {
   /** Tournaments with more planned matches write their summary at most every `progressWriteMs`, plus on status changes. */
   largeTournamentMatches?: number;
   progressWriteMs?: number;
+  /** Lend the server's idle slots to remote tournaments while every remote slot is leased (default true). */
+  localAssist?: boolean;
 }
 
 interface InternalWorkerState {
@@ -74,6 +81,7 @@ interface InternalWorkerState {
   lastProgressMs: number;
   stopping: boolean;
   matchesRecorded: number;
+  threadBudget: ThreadBudgetStatus | null;
 }
 
 interface Lease {
@@ -114,6 +122,8 @@ interface JobRuntimeState {
   uncalibrated: Set<string>;
   /** Worker -> time before which it may not lease this tournament again. */
   retryAfter: Map<string, number>;
+  /** Fair-share tag: where its granted matches reach on the clock shared by all remote tournaments. */
+  serviceTag: number;
   localRunning: boolean;
   /** After a restart the server cannot know who held chunks, so any worker may report. */
   resumed: boolean;
@@ -248,6 +258,24 @@ const cleanScale = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value >= MIN_CPU_SCALE && value <= 2 ? value : null;
 const cleanSlots = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) && value >= 1 ? Math.min(MAX_WORKER_SLOTS, Math.floor(value)) : null;
+const cleanCount = (value: unknown) =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.min(1024, Math.floor(value)) : 0;
+
+/** Counts only, so a worker cannot put anything else into the public status. */
+function cleanBudget(value: unknown): ThreadBudgetStatus | null {
+  if (!value || typeof value !== "object") return null;
+  const budget = value as Record<string, unknown>;
+  const size = cleanCount(budget.size);
+  if (size < 1) return null;
+  const perClass = (raw: unknown) => {
+    const counts: Record<ThreadClass, number> = { tournament: 0, sparring: 0, validation: 0, match: 0 };
+    if (raw && typeof raw === "object") {
+      for (const key of Object.keys(counts) as ThreadClass[]) counts[key] = cleanCount((raw as Record<string, unknown>)[key]);
+    }
+    return counts;
+  };
+  return { size, inUse: cleanCount(budget.inUse), running: perClass(budget.running), waiting: perClass(budget.waiting) };
+}
 
 /**
  * Runs tournaments on the server or splits them into chunks that every eligible remote worker leases
@@ -264,6 +292,7 @@ export class TournamentCoordinator {
   readonly allowUncalibratedWorkers: boolean;
   readonly largeTournamentMatches: number;
   readonly progressWriteMs: number;
+  readonly localAssist: boolean;
 
   private db: ArenaDatabase;
   private workers = new Map<string, InternalWorkerState>();
@@ -272,6 +301,10 @@ export class TournamentCoordinator {
   private localPumpActive = false;
   private watchdogTimer: NodeJS.Timeout | null = null;
   private closed = false;
+  /** Start tag of the latest grant; a tournament behind it (new, or one that had nothing to lease) rejoins here. */
+  private fairClock = 0;
+  /** Server slots the coordinator may lend to remote tournaments; the server keeps sparring's share out of it. */
+  localAssistSlots: () => number = () => Number.POSITIVE_INFINITY;
   /** Leased matches left a worker, so sparring waiting for its free slots can be handed out. */
   onSlotsFreed: (() => void) | null = null;
 
@@ -290,6 +323,7 @@ export class TournamentCoordinator {
     this.allowUncalibratedWorkers = options.allowUncalibratedWorkers ?? false;
     this.largeTournamentMatches = options.largeTournamentMatches ?? 400;
     this.progressWriteMs = options.progressWriteMs ?? 2_000;
+    this.localAssist = options.localAssist ?? true;
 
     const watchdogMs = options.watchdogIntervalMs ?? 15_000;
     if (watchdogMs > 0) {
@@ -372,6 +406,7 @@ export class TournamentCoordinator {
     platform?: string | null;
     cpuScale?: number | null;
     slots?: number | null;
+    threadBudget?: unknown;
   }): ComputeWorkerInfo {
     const now = Date.now();
     const w = this.workerState(input.workerId.trim() || "feng-learn", now);
@@ -389,7 +424,8 @@ export class TournamentCoordinator {
       protocol: chunked ? 2 : 1,
       platform: chunked ? cleanPlatform(input.platform) : null,
       cpuScale: chunked ? cleanScale(input.cpuScale) : null,
-      slots: chunked ? cleanSlots(input.slots) : null
+      slots: chunked ? cleanSlots(input.slots) : null,
+      threadBudget: cleanBudget(input.threadBudget)
     });
     if (chunked) this.noteSession(w, input.session);
     return this.toWorkerInfo(w, now);
@@ -409,7 +445,8 @@ export class TournamentCoordinator {
       local: {
         cores: os.cpus().length,
         loadAvg1m: Number((os.loadavg()[0] || 0).toFixed(2)),
-        freeMemMb: Math.round(os.freemem() / (1024 * 1024))
+        freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
+        threadBudget: hostThreadBudget().status()
       },
       workers: list.sort((a, b) => Number(b.online) - Number(a.online))
     };
@@ -441,7 +478,8 @@ export class TournamentCoordinator {
     const strategyIds = input.strategies.map((s) => s.id);
     const plan = buildTournamentPlan(input.mode, strategyIds, input.seeds, input.swapSeats);
     const workload = estimateTournamentCost(plan, input.strategies);
-    const isHeavy = plan.length > this.heavyThreshold || workload.estTotalCpuSec >= this.heavyCpuSecThreshold;
+    const heavyByCount = plan.length > this.heavyThreshold;
+    const isHeavy = heavyByCount || workload.estTotalCpuSec >= this.heavyCpuSecThreshold;
     const now = Date.now();
     // Only the size decides: light cups stay local however many workers are online.
     const pool = isHeavy
@@ -449,14 +487,19 @@ export class TournamentCoordinator {
           .filter((w) => this.isOnline(w, now) && !w.stopping && !this.ineligibleReason(w))
           .map((w) => ({ id: w.workerId, slots: this.workerSlots(w, workload) }))
       : [];
-    const remote = pool.length > 0;
+    const local = this.localConcurrency(workload);
+    const localSec = Math.ceil(workload.estTotalCpuSec / local.concurrency);
+    // A few games would only wait behind other tournaments' chunks, while the server could finish them at once.
+    const shortcut = pool.length > 0 && !heavyByCount && localSec <= LOCAL_SHORTCUT_SEC && this.remoteSaturated(now);
+    const remote = pool.length > 0 && !shortcut;
     const size = `${plan.length} games, est ${workload.estTotalCpuSec}s CPU`;
-    const local = remote ? null : this.localConcurrency(workload);
     const routingReason = remote
       ? `Heavy workload (${size}) -> remote workers ${pool.map((w) => `${w.id} (${w.slots} slots)`).join(", ")}`
-      : isHeavy
-        ? `Heavy workload (${size}) -> local async (no remote worker online; ${local!.reason})`
-        : `Light workload (${size}) -> local (${local!.reason})`;
+      : shortcut
+        ? `Heavy workload (${size}) -> local, about ${localSec}s here (every remote slot is busy; ${local.reason})`
+        : isHeavy
+          ? `Heavy workload (${size}) -> local async (no remote worker online; ${local.reason})`
+          : `Light workload (${size}) -> local (${local.reason})`;
 
     const nowIso = new Date(now).toISOString();
     const { standings, matrix } = computeRatings(input.strategies, []);
@@ -478,7 +521,7 @@ export class TournamentCoordinator {
       workerMatches: {},
       activeWorkers: [],
       estTotalCpuSec: workload.estTotalCpuSec,
-      effectiveConcurrency: remote ? pool.reduce((sum, w) => sum + w.slots, 0) : local!.concurrency,
+      effectiveConcurrency: remote ? pool.reduce((sum, w) => sum + w.slots, 0) : local.concurrency,
       routingReason,
       errorMessage: null,
       standings,
@@ -491,9 +534,8 @@ export class TournamentCoordinator {
     this.db.saveTournament(summary);
     this.jobs.set(summary.id, this.newRuntime(summary, plan, remote, workload, input.strategies));
 
-    if (!remote) {
-      this.scheduleLocal(summary.id);
-    }
+    if (remote) this.kickLocal();
+    else this.scheduleLocal(summary.id);
 
     return summary;
   }
@@ -523,6 +565,7 @@ export class TournamentCoordinator {
       workerMatches: new Map(),
       uncalibrated: new Set(summary.uncalibratedWorkers ?? []),
       retryAfter: new Map(),
+      serviceTag: 0,
       localRunning: false,
       resumed: false,
       fallbackAfter: 0,
@@ -565,7 +608,7 @@ export class TournamentCoordinator {
     const chunk = w.slots * CHUNK_MATCHES_PER_SLOT;
     // A worker keeps about one chunk queued behind its slots; more would starve the other workers.
     if (this.leasedCount(w.workerId) >= 2 * chunk) return { lease: null };
-    const granted = this.grant(w, 2, () => ({ slots: w.slots!, size: chunk }), now);
+    const granted = this.grant({ workerId: w.workerId, uncalibrated: w.cpuScale === null }, 2, () => ({ slots: w.slots!, size: chunk }), now);
     if (!granted) return { lease: null };
     const { rt, lease, strategies } = granted;
     const cached = input.cachedTournamentIds?.includes(rt.summary.id);
@@ -616,7 +659,7 @@ export class TournamentCoordinator {
     this.returnWorkerLeases(workerId, 1);
     if (this.ineligibleReason(w)) return { job: null };
 
-    const granted = this.grant(w, 1, (rt) => {
+    const granted = this.grant({ workerId: w.workerId, uncalibrated: w.cpuScale === null }, 1, (rt) => {
       const slots = this.workerSlots(w, rt.workload);
       return { slots, size: slots * LEGACY_CHUNK_MATCHES_PER_SLOT };
     }, now);
@@ -702,6 +745,7 @@ export class TournamentCoordinator {
     const now = Date.now();
     this.expireStaleLeases(now);
     this.fallBackWhereNeeded(now);
+    this.kickLocal();
   }
 
   /**
@@ -777,22 +821,67 @@ export class TournamentCoordinator {
     if (!this.localQueue.includes(tournamentId)) {
       this.localQueue.push(tournamentId);
     }
-    if (!this.localPumpActive) {
-      this.localPumpActive = true;
-      void this.pumpLocalQueue();
-    }
+    this.kickLocal();
   }
 
+  private kickLocal(): void {
+    if (this.closed || this.localPumpActive) return;
+    this.localPumpActive = true;
+    void this.pumpLocalQueue();
+  }
+
+  /**
+   * The server's own runs go one at a time: queued tournaments first, then chunks lent to saturated remote
+   * workers. It only waits while something runs, so work queued meanwhile is picked up as soon as it can be.
+   */
   private async pumpLocalQueue(): Promise<void> {
     try {
-      while (!this.closed && this.localQueue.length > 0) {
-        const tourId = this.localQueue.shift()!;
-        // A failed write must not stop the queue or surface as an unhandled rejection.
-        await this.executeLocally(tourId).catch((err) => console.error(`[compute] Local run of ${tourId} failed: ${errorText(err)}`));
+      while (!this.closed) {
+        const tourId = this.localQueue.shift();
+        if (tourId) {
+          // A failed write must not stop the queue or surface as an unhandled rejection.
+          await this.executeLocally(tourId).catch((err) => console.error(`[compute] Local run of ${tourId} failed: ${errorText(err)}`));
+          continue;
+        }
+        const assist = this.startAssist();
+        if (!assist) break;
+        await assist;
       }
     } finally {
       this.localPumpActive = false;
     }
+  }
+
+  /** Leases one chunk to the server while every remote slot is leased and runs it; null when there is nothing to help with. */
+  private startAssist(): Promise<void> | null {
+    const now = Date.now();
+    if (!this.localAssist || !this.remoteSaturated(now)) return null;
+    const cap = Math.floor(this.localAssistSlots());
+    if (cap < 1) return null;
+    const granted = this.grant({ workerId: LOCAL_WORKER_ID, uncalibrated: false }, 0, (rt) => {
+      const slots = Math.min(this.localConcurrency(rt.workload).concurrency, cap);
+      return { slots, size: slots * CHUNK_MATCHES_PER_SLOT };
+    }, now);
+    if (!granted) return null;
+    const { rt, lease, strategies } = granted;
+    return runTournamentSlots(
+      [...lease.items].map((index) => rt.plan[index]),
+      strategies,
+      lease.slots,
+      async (item, participants) => {
+        const { replay, durationMs } = await runMatch(participants, item.seed, undefined, undefined, "tournament");
+        if (this.closed || this.jobs.get(rt.summary.id) !== rt) return;
+        this.record(rt, LOCAL_WORKER_ID, item, replay, durationMs, null);
+      },
+      // The server's own queue comes first: a lent chunk stops at the next match and hands the rest back.
+      () => this.closed || rt.ending !== null || this.localQueue.length > 0
+    ).catch((err) => {
+      // Remote workers can still finish it, so the server only stops helping with this tournament for a while.
+      rt.retryAfter.set(LOCAL_WORKER_ID, Date.now() + this.workerRetryDelayMs);
+      console.error(`[compute] Server chunk of ${rt.summary.id} failed: ${errorText(err)}`);
+    }).finally(() => {
+      this.returnLease(rt, lease);
+    });
   }
 
   private async executeLocally(tournamentId: string): Promise<void> {
@@ -817,7 +906,7 @@ export class TournamentCoordinator {
           strategyList,
           chosen.concurrency,
           async (item, participants) => {
-            const { replay, durationMs } = await runMatch(participants, item.seed);
+            const { replay, durationMs } = await runMatch(participants, item.seed, undefined, undefined, "tournament");
             if (this.closed || this.jobs.get(tournamentId) !== rt) return;
             this.record(rt, LOCAL_WORKER_ID, item, replay, durationMs, null);
           },
@@ -838,25 +927,59 @@ export class TournamentCoordinator {
 
   // ---- Lease Bookkeeping ----
 
+  /**
+   * Fair share (start-time fair queuing by matches): the next chunk goes to the tournament with the lowest tag,
+   * counted from the clock for one that fell behind it, so a newly queued cup is served next and two large ones
+   * split the matches evenly. Ties go to fewer matches left to hand out, then the older tournament.
+   */
   private grant(
-    w: InternalWorkerState,
-    protocol: 1 | 2,
+    lessee: { workerId: string; uncalibrated: boolean },
+    protocol: 0 | 1 | 2,
     sizeFor: (rt: JobRuntimeState) => { slots: number; size: number },
     now: number
   ): { rt: JobRuntimeState; lease: Lease; strategies: StrategyRecord[] } | null {
     this.expireStaleLeases(now);
-    // Oldest tournament first, so the earliest request finishes first.
-    for (const rt of this.jobs.values()) {
-      if (!rt.remote || rt.ending || (rt.retryAfter.get(w.workerId) ?? 0) > now || !this.hasFreeItems(rt)) continue;
-      const strategies = this.participants(rt);
+    for (;;) {
+      let best: JobRuntimeState | null = null;
+      let bestTag = 0;
+      for (const rt of this.jobs.values()) {
+        if (!rt.remote || rt.ending || (rt.retryAfter.get(lessee.workerId) ?? 0) > now || !this.hasFreeItems(rt)) continue;
+        const tag = Math.max(rt.serviceTag, this.fairClock);
+        if (!best || tag < bestTag || (tag === bestTag && this.freeCount(rt) < this.freeCount(best))) {
+          best = rt;
+          bestTag = tag;
+        }
+      }
+      if (!best) return null;
+      // A tournament whose strategy vanished fails here, and the next one is considered.
+      const strategies = this.participants(best);
       if (!strategies) continue;
-      const { slots, size } = sizeFor(rt);
-      const lease = this.addLease(rt, w.workerId, protocol, slots, this.freeItems(rt, size), now);
-      if (w.cpuScale === null) rt.uncalibrated.add(w.workerId);
-      this.save(rt, { status: "running", workerId: w.workerId }, rt.summary.status !== "running");
-      return { rt, lease, strategies };
+      const { slots, size } = sizeFor(best);
+      const lease = this.addLease(best, lessee.workerId, protocol, slots, this.freeItems(best, size), now);
+      this.fairClock = bestTag;
+      best.serviceTag = bestTag + lease.items.size;
+      if (lessee.uncalibrated) best.uncalibrated.add(lessee.workerId);
+      this.save(best, { status: "running", workerId: lessee.workerId }, best.summary.status !== "running");
+      // A remote lease may have just filled the last remote slot; the server checks after this request.
+      if (protocol !== 0) queueMicrotask(() => this.kickLocal());
+      return { rt: best, lease, strategies };
     }
-    return null;
+  }
+
+  private freeCount(rt: JobRuntimeState): number {
+    return rt.plan.length - rt.completedIndices.size - rt.leaseByIndex.size;
+  }
+
+  /** At least one remote worker can take work, and every such worker has all its slots leased. */
+  private remoteSaturated(now: number): boolean {
+    let serving = 0;
+    for (const w of this.workers.values()) {
+      if (!this.isOnline(w, now) || w.stopping || this.ineligibleReason(w)) continue;
+      if (now - w.lastPollMs > this.workerOnlineTtlMs && this.leasesOf(w.workerId).length === 0) continue;
+      serving++;
+      if (!this.isRunningRemoteJob(w.workerId)) return false;
+    }
+    return serving > 0;
   }
 
   private addLease(rt: JobRuntimeState, workerId: string, protocol: 0 | 1 | 2, slots: number, indices: number[], now: number): Lease {
@@ -979,7 +1102,8 @@ export class TournamentCoordinator {
         lastPollMs: now,
         lastProgressMs: 0,
         stopping: false,
-        matchesRecorded: 0
+        matchesRecorded: 0,
+        threadBudget: null
       };
       this.workers.set(workerId, w);
     }
@@ -1214,7 +1338,8 @@ export class TournamentCoordinator {
       leasedMatches: held.reduce((sum, { lease }) => sum + lease.items.size, 0),
       tournamentCount: tournamentIds.length,
       ...(details ? { tournamentIds } : {}),
-      matchesRecorded: w.matchesRecorded
+      matchesRecorded: w.matchesRecorded,
+      threadBudget: w.threadBudget
     };
   }
 }

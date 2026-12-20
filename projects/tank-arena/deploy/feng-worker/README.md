@@ -10,6 +10,11 @@ Workers need a Node release with `process.threadCpuUsage`: Node 22.x as on `feng
 
 - **Light tournaments** run on the server: at most `HEAVY_TOURNAMENT_THRESHOLD` matches (default 8) and an estimated CPU cost below `HEAVY_CPU_SEC_THRESHOLD` seconds (default 5). This holds however many workers are online.
 - **Heavy tournaments** go to the remote pool (`computeTarget: "remote"`) when at least one eligible worker has sent a heartbeat in the last 35 seconds. The routing reason names the workers and their slots. Older rows stored as `feng-learn` read as `remote`.
+  - A cup that is heavy only by its CPU estimate (at most `HEAVY_TOURNAMENT_THRESHOLD` matches) stays on the server when every remote slot is leased and the server's slots would finish it within 60 s. The routing reason then gives that estimate.
+- **Fair share**: while several remote tournaments are active, each lease goes to the one with the lowest share tag, the matches leased to it so far (start-time fair queuing). A tournament below the tag of the latest lease, such as a newly queued one or one whose chunks all came back, rejoins at that tag: it is served next but cannot claim the turns it missed. Ties go to the tournament with fewer matches left to hand out, then the older one.
+  - Two large tournaments split the workers' matches evenly. A 4-game cup queued behind a 4,416-game final gets the next lease, one chunk of all 4 games.
+  - After a server restart, every resumed tournament starts at the same tag, so the oldest of equal ones goes first.
+- **Server help**: while every slot of every worker that is taking work is leased, the server leases chunks to itself and runs them like a worker, recorded as `ailearn-local` under the same result rules. It runs one chunk at a time on at most its thread budget minus the sparring slots it keeps (`LOCAL_SPARRING_SLOTS`), and never more than its own tournament slots. Its own queued tournaments come first: a lent chunk stops at the next match and hands the rest back.
 - **Chunks**: a lease holds `slots × 4` matches in plan order, so earlier waves finish first. A worker leases its next chunk while its slots still have a round of work.
   - Each new result renews every chunk the worker holds.
   - A chunk expires when its worker has been offline for 35 s, or has recorded nothing for the plan's worst-case match time plus a minute. That worst case lets every seat crash its match thread once, each crash restarting the hard timeout: about 10 minutes for a Classic duel and 29 minutes for a four-tank free-for-all. Only the chunk's unfinished matches go back to the pool.
@@ -28,8 +33,11 @@ Workers need a Node release with `process.threadCpuUsage`: Node 22.x as on `feng
   - The worker plays the batch within its share of the job's remaining budget, pings every 2 s and reports how long the batch took, which is what the job is charged. On a worker error, a stopping worker, 6 s without a ping, or a batch that outlasts its share by more than one game's hard timeout, the server plays the batch itself. A worker that vanishes without closing its connections (power loss, network cut) can therefore delay up to `WORKER_SPARRING_SLOTS` batches 6 s each.
   - A cancelled or stopped job is passed to the worker on its next ping, which starts no further games.
   - A worker older than the job queue validates every batch again and keeps 2 sparring slots until it is upgraded.
+- **Thread budget**: the server and every worker cap their CPU-bound threads with one budget per host, `MATCH_THREAD_BUDGET` (default: the cores the process may use). Tournament games, sparring games, single matches and strategy validations all count against it; the slots above decide how much work is asked for, the budget how much of it runs at once.
+  - A freed thread goes to the waiting class that runs the fewest threads, so tournament chunks and sparring both keep moving when they compete. Within a class, requests are served in order.
+  - The server's scoring, analysis, highlight and replay workers are not matches and stay outside the budget.
 
-`GET /api/compute/status` lists each worker's protocol, platform, calibration, slots and leased matches, with a count of its tournaments. Their ids are included only with the worker token or the Console token (`x-eval-console-token`), because they span private environments.
+`GET /api/compute/status` lists each worker's protocol, platform, calibration, slots and leased matches, with a count of its tournaments. Their ids are included only with the worker token or the Console token (`x-eval-console-token`), because they span private environments. `threadBudget` gives a host's budget size, threads in use, and threads running and requests waiting per class: the server's under `local`, each worker's as of its last heartbeat (`null` for a worker older than the budget).
 
 Leave `LOCAL_TOURNAMENT_CONCURRENCY` empty on the server for automatic scheduling of its own slots.
 
@@ -48,7 +56,8 @@ Set these in `~/tank-arena-worker/.env` (mode 600). The file overrides the unit'
 | `WORKER_ID` | Unique name for this worker (default: the hostname). Chunks, retries and per-match records use it. Two processes with the same ID keep returning each other's chunks. |
 | `COMPUTE_WORKER_TOKEN` | The server's `COMPUTE_WORKER_TOKEN`, at least 32 characters. Without it the server rejects worker calls. |
 | `WORKER_CONCURRENCY` | Tournament slots, at most 8 or the number of cores, whichever is larger. Empty sizes them from the cores and the load when the worker starts a run of chunks. |
-| `WORKER_SPARRING_SLOTS` | Sparring requests served at once (default 2; 0 leaves sparring to the server). |
+| `WORKER_SPARRING_SLOTS` | Sparring requests served at once (default: the core count, at least 2; 0 leaves sparring to the server). |
+| `MATCH_THREAD_BUDGET` | Tournament games, sparring games and validations that run at once on this host, all together (default: the cores the process may use). The server reads it too. |
 
 `COMPUTE_WORKER_TOKEN` also authorizes the Cloud eval Runner's routes. Keep it in this file only, never in the repository, a Local Runner profile or anywhere an agent sandbox can read.
 
@@ -97,7 +106,7 @@ Check that `GET /api/compute/status` shows the worker online with platform `linu
 
 The Auto Eval runner on the same machine needs CPU for its sandboxes (each has its own CPU ceiling, 1 vCPU by default) and for the agent CLIs.
 
-- Set `WORKER_CONCURRENCY` to the cores you can spare. On a 16-core workstation that also runs up to four sandboxes, 8 to 10 slots leave room. Adaptive sizing reads the load only when a run of chunks starts and may take 15 or 16 slots on an idle machine.
+- Set `MATCH_THREAD_BUDGET` to the cores you can spare; it caps tournament and sparring games together. On a 16-core workstation that also runs up to four sandboxes, 8 to 10 leave room. Set `WORKER_CONCURRENCY` no higher, since adaptive sizing reads the load only when a run of chunks starts and may take 15 or 16 tournament slots on an idle machine.
 - Do not oversubscribe the host. A busy host does not charge strategies more thinking time, because latency is measured in thread CPU time. Each decision still has a wall-clock cap of 400 to 500 ms, and a saturated host can hit it.
 - Sparring requests from agents run on this worker only while a tournament slot is idle. Set `WORKER_SPARRING_SLOTS=0` to keep them all on the server.
 - To free the machine for other work, stop the unit. The worker finishes its running matches and the server takes back the rest immediately.

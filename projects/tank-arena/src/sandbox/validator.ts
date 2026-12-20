@@ -11,6 +11,7 @@ import type {
 import { TankSimulation } from "../engine/index.js";
 import { CLASSIC_THINKING_CONFIG, getCpuNormalizationScale, INIT_TIMEOUT_MS } from "./genericDriver.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
+import { hostThreadBudget } from "./threadBudget.js";
 import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
 
 export const MAX_STRATEGY_BYTES = 64 * 1024;
@@ -146,7 +147,7 @@ export class StrategyWorkerClient {
     this.worker = worker;
   }
 
-  /** Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, held until dispose(). */
+  /** Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, then a host thread; both are held until dispose(). */
   static async create(
     code: string,
     tickTimeoutMs = TICK_TIMEOUT_MS,
@@ -157,7 +158,18 @@ export class StrategyWorkerClient {
     error?: string;
     hasInit?: boolean;
   }> {
-    const release = await acquireValidationSlot(signal);
+    const releaseSlot = await acquireValidationSlot(signal);
+    let releaseThread: () => void;
+    try {
+      releaseThread = await hostThreadBudget().acquire("validation", signal, () => new ValidationCancelledError());
+    } catch (err) {
+      releaseSlot();
+      throw err;
+    }
+    const release = () => {
+      releaseThread();
+      releaseSlot();
+    };
     const created = await new Promise<{ client: StrategyWorkerClient | null; error?: string; hasInit?: boolean }>((resolve) => {
       const worker = new Worker(STRATEGY_WORKER_SOURCE, {
         eval: true,
