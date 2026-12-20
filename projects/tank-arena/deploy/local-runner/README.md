@@ -103,9 +103,9 @@ executable; reinstall after changing Node versions.
 Only if authorized for a **paid** run, stop the unit and set `EVAL_LOCAL_MODE=litellm`,
 `LITELLM_BASE_URL`, a separate `LITELLM_API_KEY`, and `EVAL_LOCAL_MODELS` (comma-separated
 exact IDs from that endpoint). Use HTTPS or a local loopback LiteLLM instance. Set the image
-prefix and tag for your installed releases as needed. This mode uses the standard networked
-AI Sandbox for guide retrieval, sparring and direct submission. It never adds these models
-to the Cloud Runner. To revert to the fixture, stop, restore fixture mode and restart.
+prefix and tag for your installed releases as needed. As in every mode, the containers have no
+external network: they reach the model through a per-run socket and the arena through the game socket
+described below. It never adds these models to the Cloud Runner. To revert to the fixture, stop, restore fixture mode and restart.
 
 For a single foreground session using **all eligible coding models** visible to a dedicated
 Virtual Key, keep the default configuration in fixture mode and run the following from a
@@ -145,6 +145,8 @@ Pi use this native route. Each seat is pinned to one model. A missing provider d
 to another provider. Charges not reported by the provider remain unknown, not free; the
 start threshold cannot bound unreported spend. Set a time limit.
 
-Mixed-mode containers have no external network. They see a per-run model socket and a separate
-game socket for the assigned guide, strategy validation, sparring, submission and replay data.
-The host supplies the private environment URL and keeps operator credentials outside the container.
+Local containers, like Cloud ones, have no external network. They see a per-run model socket and a
+separate game socket for the assigned guide, strategy validation, sparring, submission and replay data.
+The host supplies the private environment URL and the attempt's
+[seat key](../../README.md#agent-access-seat-keys), and keeps both and the operator credentials outside
+the container. Build the AI Sandbox images from this release or later: older entrypoints lack the game socket relay.

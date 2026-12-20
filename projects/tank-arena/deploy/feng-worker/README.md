@@ -45,7 +45,7 @@ Set these in `~/tank-arena-worker/.env` (mode 600). The file overrides the unit'
 |----------|---------|
 | `TANK_ARENA_URL` | Server origin, for example `https://tank.example.org`. |
 | `WORKER_ID` | Unique name for this worker (default: the hostname). Chunks, retries and per-match records use it. Two processes with the same ID keep returning each other's chunks. |
-| `COMPUTE_WORKER_TOKEN` | The server's `COMPUTE_WORKER_TOKEN`. It is required whenever the server sets `EVAL_CONSOLE_TOKEN` or `EVAL_TRIGGER_PASSCODE`. |
+| `COMPUTE_WORKER_TOKEN` | The server's `COMPUTE_WORKER_TOKEN`, at least 32 characters. Without it the server rejects worker calls. |
 | `WORKER_CONCURRENCY` | Tournament slots, at most 8 or the number of cores, whichever is larger. Empty sizes them from the cores and the load when the worker starts a run of chunks. |
 | `WORKER_SPARRING_SLOTS` | Sparring requests served at once (default 2; 0 leaves sparring to the server). |
 

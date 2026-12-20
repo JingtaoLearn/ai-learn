@@ -10,7 +10,8 @@ import { createServer } from "../src/server/index.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../src/builtins/tacticalStrategies.js";
 
 const portalToken = "a".repeat(64);
-const workerSecret = "test-worker-secret";
+const workerSecret = "test-worker-secret".padEnd(32, "-");
+const trigger = { "x-eval-passcode": "fixture-trigger" };
 const portal = `/api/console/${portalToken}`;
 const worker = { authorization: `Bearer ${workerSecret}` };
 
@@ -28,7 +29,13 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
   let app: FastifyInstance;
 
   beforeAll(async () => {
-    app = await createServer(":memory:");
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+    vi.stubEnv("EVAL_TRIGGER_PASSCODE", trigger["x-eval-passcode"]);
+    try {
+      app = await createServer(":memory:");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   afterAll(async () => {
@@ -38,6 +45,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
   it("rejects invalid budgets and matrices whose R2+ tournaments would exceed 48 entries", async () => {
     const create = (count: number, totalRounds: number, maxTotalCostUsd = 5) =>
       app.inject({
+        headers: trigger,
         method: "POST",
         url: "/api/eval/experiments",
         payload: {
@@ -56,12 +64,13 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const { experiment } = reply.json();
       expect(experiment.competitors).toHaveLength(count);
       expect(experiment.promptVersions.iterate).toBe(DEFAULT_ITERATE_PROMPT_VERSION);
-      await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+      await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
     }
   });
 
   it("rejects competitor keys that are not a plain folder name", async () => {
     const create = (key: string) => app.inject({
+      headers: trigger,
       method: "POST",
       url: "/api/eval/experiments",
       payload: { competitors: [{ key, cli: "pi", model: "A" }, { key: "b", cli: "pi", model: "B" }] }
@@ -70,7 +79,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const reply = await create("pi a/b");
     expect(reply.statusCode).toBe(201);
     expect(reply.json().experiment.competitors.map((c: { key: string }) => c.key)).toEqual(["pi_a_b", "b"]);
-    await app.inject({ method: "POST", url: `/api/env/${reply.json().experiment.envId}/eval/cancel` });
+    await app.inject({ headers: trigger, method: "POST", url: `/api/env/${reply.json().experiment.envId}/eval/cancel` });
   });
 
   it("isolates strategies, prompts, matches, and tournaments across environments and enforces blindMode", async () => {
@@ -181,6 +190,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
   it("creates, claims, updates, and cancels an Automated Eval Experiment with a fresh 64-hex env", async () => {
     const createRes = await app.inject({
+      headers: trigger,
       method: "POST",
       url: "/api/eval/experiments",
       payload: {
@@ -208,6 +218,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
     // Host runner claims the queued experiment
     const claimRes = await app.inject({
+      headers: worker,
       method: "POST",
       url: "/api/eval/runner/claim",
       payload: { runnerId: "test-runner" }
@@ -226,6 +237,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
     // Cancel experiment
     const cancelRes = await app.inject({
+      headers: trigger,
       method: "POST",
       url: `/api/env/${experiment.envId}/eval/cancel`
     });
@@ -588,21 +600,24 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
   it("replays a lost claim response and preserves cancellation even when final usage arrives late", async () => {
     const { experiment } = (await app.inject({
+      headers: trigger,
       method: "POST", url: "/api/eval/experiments",
       payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
     })).json();
     const claim = () => app.inject({
       method: "POST", url: "/api/eval/runner/claim",
-      headers: { "idempotency-key": "claim-1" }, payload: { runnerId: "runner-a" }
+      headers: { ...worker, "idempotency-key": "claim-1" }, payload: { runnerId: "runner-a" }
     });
     const running = (await claim()).json().experiment;
     expect((await claim()).json().experiment?.id).toBe(experiment.id);
     const recovery = await app.inject({
+      headers: worker,
       method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "runner-b" }
     });
     expect(recovery.json().recovered).toBe(0);
-    await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+    await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
     const report = await app.inject({
+      headers: worker,
       method: "POST", url: `/api/eval/runner/${experiment.id}/state`,
       payload: { experiment: { ...running, status: "failed", totalCostUsd: 0.5 } }
     });
@@ -640,13 +655,16 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
   it.each(["cancelled", "failed"])("keeps the subtotal incomplete until both in-flight tasks settle after %s", async (status) => {
     await app.inject({
+      headers: trigger,
       method: "POST", url: "/api/eval/experiments",
       payload: { competitors: ["A", "B", "C"].map(model => ({ cli: "pi", model })) }
     });
     const { experiment } = (await app.inject({
+      headers: worker,
       method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "parallel" }
     })).json();
     const report = async () => (await app.inject({
+      headers: worker,
       method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment }
     })).json().experiment;
     const [first, second] = experiment.rounds[0].tasks;
@@ -656,12 +674,12 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     experiment.autoResumes = MAX_EVAL_AUTO_RESUMES;
     await report();
     if (status === "cancelled") {
-      await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+      await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
     } else {
       vi.useFakeTimers({ toFake: ["Date"] });
       try {
         vi.setSystemTime(Date.now() + 120_000);
-        await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "parallel" } });
+        await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "parallel" } });
       } finally {
         vi.useRealTimers();
       }
@@ -731,24 +749,25 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
   it("never auto-resumes if the runner restarts while draining a provider outage", async () => {
     await app.inject({
+      headers: trigger,
       method: "POST", url: "/api/eval/experiments",
       payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
     });
-    const claim = () => app.inject({ method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "test" } });
+    const claim = () => app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/claim", payload: { runnerId: "test" } });
     const { experiment } = (await claim()).json();
     experiment.rounds[0].status = "coding";
     experiment.rounds[0].tasks[0].status = "coding";
     experiment.unavailableModels = ["A"];
-    await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
+    await app.inject({ headers: worker, method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(Date.now() + 120_000);
-      await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
+      await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
       expect((await claim()).json().experiment).toBeNull();
       const view = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
       expect(view.status).toBe("awaiting_provider");
       expect(view.rounds[0].tasks[0]).toMatchObject({ status: "queued", retryPending: true, costIncomplete: true });
-      const ended = await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+      const ended = await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
       expect(ended.json().experiment.status).toBe("cancelled");
     } finally {
       vi.useRealTimers();
@@ -776,16 +795,18 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
 
   it("requeues an interrupted experiment so its tasks resume, until the automatic resumes run out", async () => {
     await app.inject({
+      headers: trigger,
       method: "POST", url: "/api/eval/experiments",
       payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
     });
     const claim = async (runnerId: string) => (await app.inject({
+      headers: worker,
       method: "POST", url: "/api/eval/runner/claim", payload: { runnerId }
     })).json().experiment;
     // The owner stopped heartbeating; any runner's sweep finds the expired lease.
     const sweep = async () => {
       vi.setSystemTime(Date.now() + 120_000);
-      return app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
+      return app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
     };
     vi.useFakeTimers({ toFake: ["Date"] });
     onTestFinished(() => vi.useRealTimers());
@@ -800,9 +821,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       second.status = "coding";
       second.attempts = resumes;
       second.costUsd = resumes > 1 ? 0.1 : null;
-      await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
+      await app.inject({ headers: worker, method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
       // A live owner keeps its lease: only the expired one is requeued.
-      expect((await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } })).json().recovered).toBe(0);
+      expect((await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } })).json().recovered).toBe(0);
       expect((await sweep()).json().recovered).toBe(1);
       const view = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
       expect(view).toMatchObject({ status: "queued", runnerId: null, autoResumes: resumes, costIncomplete: true, errorMessage: null });
@@ -813,7 +834,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(experiment).toMatchObject({ id: view.id, status: "running", runnerId: "restarting" });
     }
     experiment.rounds[0].tasks[1].status = "coding";
-    await app.inject({ method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
+    await app.inject({ headers: worker, method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
     await sweep();
     const final = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
     expect(final.status).toBe("failed");
@@ -824,13 +845,16 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
   it("records a late provider bill after lease expiry without reviving the experiment", async () => {
     const runner = { runnerId: "delayed" };
     await app.inject({
+      headers: trigger,
       method: "POST", url: "/api/eval/experiments",
       payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
     });
     const { experiment } = (await app.inject({
+      headers: worker,
       method: "POST", url: "/api/eval/runner/claim", payload: runner
     })).json();
     const state = () => app.inject({
+      headers: worker,
       method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment }
     });
     const task = experiment.rounds[0].tasks[0];
@@ -840,7 +864,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
       vi.setSystemTime(Date.now() + 120_000);
-      await app.inject({ method: "POST", url: "/api/eval/runner/recover", payload: runner });
+      await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: runner });
       const view = await app.inject(`/api/env/${experiment.envId}/eval`);
       expect(view.json().experiment).toMatchObject({ status: "failed", costIncomplete: true });
       experiment.totalCostUsd = task.costUsd = 0.37;

@@ -99,8 +99,9 @@ Switch `--cli` to `codex`, `copilot`, `pi`, `antigravity` or `grok` with the **e
 
 ### 4. Network & State Modes
 
-- `--network open` *(default)*: Container has normal outbound network access (e.g., calling Tank Arena APIs, fetching docs, installing packages) plus access to the host LLM proxy bound strictly to the Docker bridge gateway IP.
-- `--network llm-only`: Container runs with `--network none` (zero internet or LAN access) and reaches the host LLM proxy exclusively through an ephemeral Unix domain socket relay.
+- `--network open` *(default)*: Container has normal outbound network access (e.g., fetching docs, installing packages) plus access to the host LLM proxy bound strictly to the Docker bridge gateway IP.
+- `--network llm-only`: Container runs with `--network none` (zero internet or LAN access) and reaches the host LLM proxy exclusively through an ephemeral Unix domain socket relay. Tank Arena Auto Eval runs every harness (Claude Code, Codex, Copilot, Pi, Antigravity, Grok) this way. Programmatic callers may add `seatSocketPath`, a host Unix socket relayed to `127.0.0.1:4142` inside the container; it requires `llm-only`.
+- In every mode the proxy forwards only tools the CLI runs itself: Anthropic custom tools and OpenAI `function`/`custom` tools, including Codex's namespaces of them. Provider-run tools (Anthropic web search, web fetch and code execution, OpenAI hosted search, file search, code interpreter, computer use and MCP tools, Gemini search, URL context and code execution), `mcp_servers` and `web_search_options` are removed from the request and listed in `summary.proxy.blocked` with reason `tool`, so a model cannot reach the internet on the agent's behalf.
 - `--state-dir <dir>` *(optional)*: Bind-mounts a persistent host directory at `/home/sandbox` instead of ephemeral tmpfs so CLI sessions can `--resume` across timeouts or multi-turn workflows (real LiteLLM keys still never enter the container).
 
 ## Permission Mapping Across CLIs

@@ -2,12 +2,26 @@ import { expect, it, vi } from "vitest";
 import { createServer } from "../src/server/index.js";
 import { Runner } from "../scripts/eval-runner.mjs";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 const portal = `/api/console/${"b".repeat(64)}`;
-const cloud = "fixture-cloud";
-const local = "fixture-local";
+const cloud = "fixture-cloud".padEnd(32, "-");
+const local = "fixture-local".padEnd(32, "-");
+
+// A sandboxed CLI reaches the arena only through its game socket.
+function seatPost(socketPath: string, path: string, body: object) {
+  return new Promise<{ status: number; body: string }>((resolve, reject) => {
+    const req = http.request({ socketPath, method: "POST", path, headers: { "content-type": "application/json" } }, res => {
+      let data = "";
+      res.on("data", chunk => data += chunk);
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body: data }));
+    });
+    req.once("error", reject);
+    req.end(JSON.stringify(body));
+  });
+}
 
 async function fixture() {
   vi.stubEnv("EVAL_CONSOLE_TOKEN", "b".repeat(64));
@@ -108,8 +122,7 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   onTestFinished(async () => { await arena.close(); rmSync(root, { recursive: true, force: true }); });
   const launches: string[] = [];
   const faults = {
-    refuseTimeoutDraft: false, dropSubmission: false, loseTelemetry: false,
-    loseTournament: false, loseParent: false, normalizeName: false
+    refuseTimeoutDraft: false, dropSubmission: false, loseTelemetry: false, loseTournament: false, loseParent: false
   };
   const runner = new Runner({
     runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
@@ -117,13 +130,10 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
     sleep: () => new Promise(resolve => setTimeout(resolve, 20)),
     fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
       const path = new URL(url).pathname;
-      if (!path.startsWith("/api/eval/runner/")) expect(init.headers.Authorization).toBeUndefined();
+      // The Runner credential never leaves the runner routes; the game socket carries only its seat key.
+      if (!path.startsWith("/api/eval/runner/")) expect(JSON.stringify(init.headers ?? {})).not.toContain(local);
       if ((faults.refuseTimeoutDraft && path.endsWith("/strategies") && init.method === "POST") ||
           (faults.loseTelemetry && path.endsWith("/telemetry"))) return new Response("", { status: 502 });
-      if (faults.normalizeName && path.endsWith("/strategies") && init.method === "POST" && init.body) {
-        const submission = JSON.parse(init.body);
-        init.body = JSON.stringify({ ...submission, name: submission.name.toLowerCase() });
-      }
       const r = await arena.inject({ url: path, method: init.method, headers: init.headers, payload: init.body });
       if (faults.dropSubmission && path.endsWith("/strategies") && init.method === "POST" && r.statusCode === 201) {
         throw new TypeError("fetch failed");
@@ -135,7 +145,8 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
     sandbox: {
       SUPPORTED_CLIS: ["pi"], listModels: async () => [{ id: "desk-model", clis: ["pi"] }],
       runDoctor: async () => ({ images: { pi: { present: true } } }),
-      async runSandbox({ workspace, tags, signal }) {
+      async runSandbox({ workspace, tags, signal, network, seatSocketPath }) {
+        expect([network, Boolean(seatSocketPath)]).toEqual(["llm-only", true]);
         launches.push(tags.find((tag: string) => tag.startsWith("round:")));
         if (interrupt) {
           interrupt(signal);
@@ -153,7 +164,7 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   return { arena, post, create, runner, launches, faults };
 }
 
-it("reconciles a direct submission before the receipt was journaled, independent of workstation time", async ({ onTestFinished }) => {
+it("reconciles a seat's direct submission before the receipt was journaled, independent of workstation time", async ({ onTestFinished }) => {
   const { arena, post, runner, launches } = await runnerFixture(onTestFinished);
   const exp = (await post(`${portal}/experiments`, {
     executionTarget: "local", totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 1,
@@ -166,11 +177,12 @@ it("reconciles a direct submission before the receipt was journaled, independent
     const result = await run(opts);
     if (!interrupted) {
       interrupted = true;
-      const sub = await post(`/api/env/${exp.envId}/strategies`, {
-        name: first.strategyName, gameVariant: exp.gameVariant, model: first.model, agentHarness: first.cli,
-        promptVersion: exp.promptVersions.initial, code: "function decide(){return {drive:1,turn:0,fire:false}}"
+      const sub = await seatPost(opts.seatSocketPath, "/api/env/local/strategies", {
+        gameVariant: exp.gameVariant, name: "spoofed", model: "spoofed", code: "function decide(){return {drive:1,turn:0,fire:false}}"
       });
-      expect(sub.statusCode).toBe(201);
+      expect(sub.status).toBe(201);
+      expect(JSON.parse(sub.body).receipt).toMatchObject({ name: first.strategyName, model: first.model, author: "AutoEval" });
+      expect(sub.body).not.toContain(exp.envId);
       await post(`${portal}/env/${exp.envId}/pause`, {});
       return { ...result, exitCode: 143 };
     }
@@ -244,8 +256,7 @@ it("a manual Local stop interrupts active work and checkpoints its spend without
 });
 
 it("only runs the locally approved ID, including parent retrieval, telemetry and both tournaments", async ({ onTestFinished }) => {
-  const { arena, post, create, runner, launches, faults } = await runnerFixture(onTestFinished);
-  faults.normalizeName = true;
+  const { arena, post, create, runner, launches } = await runnerFixture(onTestFinished);
   const waiting = (await create("local", "desk-model")).json().experiment;
   const selected = (await post(`${portal}/experiments`, {
     executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1,

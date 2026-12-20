@@ -5,6 +5,7 @@ import path from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createExperimentBudget } from "./eval-budget.mjs";
+import { isArenaOrigin, withSeatApi } from "./eval-seat-api.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -597,21 +598,6 @@ async function executeExperiment(exp, runner) {
       // Host-only, like the bills: the agent could plant a symlink at any path inside its workspace.
       const logOutPath = path.join(workspaceRoot, ".agent-logs", exp.id, `round-${round}`, `${task.competitorKey}.log`);
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
-
-      const beforeList = await apiJson(listPath);
-      if (terminal) return;
-      // The server and workstation may disagree on time. Journal the namesake IDs before launching
-      // a Local seat so a lost acknowledgment never makes its accepted submission look too old.
-      if (runner.target === "local" && !retrying) {
-        task.priorStrategyIds = beforeList.strategies
-          .filter(s => !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()).map(s => s.id);
-      }
-      const since = retrying ? Date.parse(task.startedAt ?? roundObj.startedAt) : NaN;
-      const beforeIds = new Set(
-        task.priorStrategyIds ?? beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
-      );
-      // A confirmed receipt is stronger than a timestamp comparison across two machines.
-      if (retrying && task.strategyId) beforeIds.delete(task.strategyId);
       const expected = {
         envId: exp.envId,
         gameVariant: exp.gameVariant,
@@ -623,19 +609,43 @@ async function executeExperiment(exp, runner) {
         iterationRound: round,
         basedOnTournamentId: prevTournament?.id ?? null
       };
+      // Only this task's seats can submit for it: a namesake from anyone else never counts.
       const reconcile = async () => {
         const { strategies } = await apiJson(listPath);
-        const named = strategies.filter((s) =>
-          !beforeIds.has(s.id) && !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()
-        );
-        // The list is newest first: a verified resubmission after a fix supersedes the earlier one.
-        const verified = named.filter((s) => !receiptMismatch(s, expected));
+        // The latest submission wins, including a resubmission of an earlier record.
+        const own = strategies.filter((s) => s.seatId && task.seatIds?.includes(s.seatId))
+          .sort((a, b) => String(b.submittedAt ?? b.createdAt).localeCompare(String(a.submittedAt ?? a.createdAt)));
+        const verified = own.filter((s) => !receiptMismatch(s, expected));
         if (verified.length) return { receipt: verified[0] };
-        // Ignore a mislabeled record; the workspace fallback can still register correct metadata.
-        const rejected = named.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
+        const rejected = own.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
         if (rejected.length) logger.error(`[eval-runner] Ignoring mismatched submissions: ${rejected.join("; ")}`);
         return { rejected };
       };
+      const openSeat = async (attempt) => {
+        const res = await apiJson(`/api/eval/runner/${exp.id}/seats`, {
+          method: "POST",
+          replayable: true,
+          body: JSON.stringify({
+            runnerId: runner.runnerId, claimGeneration: exp.claimGeneration, round,
+            competitorKey: task.competitorKey, attempt, promptVersion
+          })
+        });
+        if (!res.seat) {
+          observe(res.experiment);
+          return null;
+        }
+        task.seatIds = [...new Set([...(task.seatIds ?? []), res.seat.id])];
+        return res;
+      };
+      // The server already revoked the seats of an experiment that stopped running.
+      const closeSeat = (seat) => seat && exp.status === "running" && apiJson(
+        `/api/eval/runner/${exp.id}/seats/${seat.seat.id}/revoke`, {
+          method: "POST", replayable: true,
+          body: JSON.stringify({ runnerId: runner.runnerId, claimGeneration: exp.claimGeneration })
+        }
+      ).catch(err => logger.error(`[eval-runner] Could not revoke seat ${seat.seat.id}:`, err.message));
+      // A draft from before seats existed relaunches in its workspace instead of registering without one.
+      if (!task.seatIds?.length) delete task.fallbackPending;
       let found = retrying ? await reconcile() : {};
       if (terminal || (!found.receipt && (halted() || unavailable.size ||
           (!task.fallbackPending && budget.exhausted())))) return;
@@ -662,28 +672,28 @@ async function executeExperiment(exp, runner) {
       const priorSec = retrying ? task.durationSec ?? 0 : 0;
       let t0 = null;
       let last = { runResult: null, thrown: null };
+      const requeue = async () => {
+        delete task.pendingBill;
+        delete task.runningSince;
+        task.status = "queued";
+        if (task.attempts) {
+          task.retryPending = true;
+          task.summary = pause.signal.aborted
+            ? "Paused by operator. Workspace kept for resume."
+            : shutdown.aborted
+              ? "Interrupted by a runner shutdown. Workspace kept for resume."
+              : unavailable.size
+              ? "Provider unavailable. Workspace kept for manual resume."
+              : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
+        }
+        await pushState();
+        if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
+      };
       while (!found.receipt && !task.fallbackPending) {
         if (terminal) {
           if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
           return;
         }
-        const requeue = async () => {
-          delete task.pendingBill;
-          delete task.runningSince;
-          task.status = "queued";
-          if (task.attempts) {
-            task.retryPending = true;
-            task.summary = pause.signal.aborted
-              ? "Paused by operator. Workspace kept for resume."
-              : shutdown.aborted
-                ? "Interrupted by a runner shutdown. Workspace kept for resume."
-                : unavailable.size
-                ? "Provider unavailable. Workspace kept for manual resume."
-                : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
-          }
-          await pushState();
-          if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
-        };
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
         if (halted() || unavailable.size || budget.exhausted()) return requeue();
         const attempt = (task.attempts ?? 0) + 1;
@@ -693,12 +703,17 @@ async function executeExperiment(exp, runner) {
         t0 ??= now();
         // Lets the UI tick a live duration; earlier attempts count, as in durationSec.
         task.runningSince = timestamp(t0 - priorSec * 1000);
+        // Checkpointed with the launch, so a restart still recognizes this attempt's submissions.
+        const seat = await openSeat(attempt);
         await pushState();
         if (terminal) {
           task.costUsd ??= 0;
           return;
         }
-        if (halted() || unavailable.size || budget.exhausted()) return requeue();
+        if (!seat || halted() || unavailable.size || budget.exhausted()) {
+          await closeSeat(seat);
+          return requeue();
+        }
         task.attempts = attempt;
         if (task.retryPending) task.summary = "";
         delete task.retryPending;
@@ -710,7 +725,9 @@ async function executeExperiment(exp, runner) {
         try {
           if (!signals.has(task.model)) signals.set(task.model, new AbortController());
           const cpus = exp.sandboxCpus ?? 2;
-          runResult = await sandboxMod.runSandbox({
+          // No network: the model is reached through the proxy socket and the arena through the seat's socket.
+          const arena = { origin: serverUrl, envId: exp.envId, key: seat.key, fetch: runner.fetch };
+          runResult = await withSeatApi(arena, api => sandboxMod.runSandbox({
             cpus,
             onCpuControl(update) {
               cpuControls.add(update);
@@ -731,8 +748,8 @@ async function executeExperiment(exp, runner) {
             allowedModels: [task.model],
             reasoningEffort: task.reasoningEffort,
             allowAll: true,
-            network: "open",
-            ...(runner.target === "local" && { arena: { origin: serverUrl, envId: exp.envId } }),
+            network: "llm-only",
+            seatSocketPath: api.socketPath,
             workspace: workDir,
             historyDir,
             resumeHistory: Boolean(historyDir && (retrying || attempt > 1)),
@@ -741,10 +758,10 @@ async function executeExperiment(exp, runner) {
             timeoutSec: exp.timeoutSec,
             captureOutput: true,
             quiet: true,
-            prompt: attempt === 1 ? promptText : retryPrompt,
+            prompt: api.localize(attempt === 1 ? promptText : retryPrompt),
             // Final gate after async proxy setup, immediately before the container starts.
             shouldLaunch: () => !terminal && !halted() && !unavailable.size && !budget.exhausted()
-          });
+          }));
         } catch (err) {
           if (err?.code === "SANDBOX_IMAGE_MISSING" || err?.code === "LOCAL_MODEL_UNAVAILABLE") {
             if (err.code === "SANDBOX_IMAGE_MISSING") runner.clis = runner.clis.filter(cli => cli !== task.cli);
@@ -761,6 +778,8 @@ async function executeExperiment(exp, runner) {
           }
           thrown = err instanceof Error ? err.message : String(err);
           logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
+        } finally {
+          await closeSeat(seat);
         }
         if (runResult && (runResult.stdout || runResult.stderr)) {
           const entry = `=== attempt=${attempt} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
@@ -806,25 +825,25 @@ async function executeExperiment(exp, runner) {
       } else if (!receipt) {
         try {
           const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
+          // Rebind the attempt's seat to this claim (the draft may predate a restart) and drop its fresh key.
+          const seat = localCode ? await openSeat(task.attempts ?? 1) : null;
+          await closeSeat(seat);
+          if (localCode && !seat) {
+            if (!terminal) await requeue();
+            return;
+          }
           if (localCode) {
-            // Registration is not keyed. Never retry an ambiguous create.
-            const sub = await apiJson(`${envApi}/strategies`, {
+            // Registration is not keyed. Never retry an ambiguous create. The server stamps the seat's metadata.
+            const sub = await apiJson(`/api/eval/runner/${exp.id}/seats/${seat.seat.id}/strategies`, {
               method: "POST",
               body: JSON.stringify({
-                gameVariant: exp.gameVariant,
-                name: task.strategyName,
-                model: task.model,
-                author: "AutoEval",
-                agentHarness: task.cli,
-                promptVersion,
-                parentStrategyId: task.parentStrategyId || undefined,
-                basedOnTournamentId: prevTournament?.id || undefined,
+                runnerId: runner.runnerId,
+                claimGeneration: exp.claimGeneration,
                 iterationNotes: round > 1 ? `Round ${round} automated iteration` : "",
                 description: `AutoEval R${round} (${task.cli} / ${task.model})`,
                 code: localCode
               })
             });
-            // A duplicate of the same code can resolve to the mislabeled record.
             const mismatch = sub.strategy ? receiptMismatch(sub.strategy, expected) : "no receipt";
             if (mismatch) task.error = `Fallback receipt ${sub.strategy?.id ?? ""} rejected: ${mismatch}.`;
             else receipt = sub.strategy;
@@ -1054,6 +1073,8 @@ export class Runner {
     this.sandbox = sandbox;
     this.target = target;
     if (!["local", "cloud"].includes(target)) throw new Error("Invalid Runner target.");
+    if (!isArenaOrigin(serverUrl)) throw new Error("TANK_ARENA_URL must be an HTTPS origin, or HTTP on loopback.");
+    if (token && token.length < 32) throw new Error("The Runner token must be at least 32 characters.");
     if (target === "local") {
       const server = new URL(serverUrl);
       if (!token || !runnerId || server.protocol !== "https:" || server.origin !== serverUrl) {
@@ -1074,6 +1095,7 @@ export class Runner {
     this.now = now;
     this.logger = logger;
     this.sleep = sleep;
+    this.fetch = fetch;
     this.apiJson = requestJson.bind(null, {
       fetch, serverUrl, token, sleep, target, claim: () => `${this.activeEvalId}:${this.claimGeneration}`
     });
@@ -1248,6 +1270,9 @@ export class Runner {
 }
 
 async function main() {
+  if ((process.env.COMPUTE_WORKER_TOKEN || "").trim().length < 32) {
+    throw new Error("Set COMPUTE_WORKER_TOKEN (at least 32 characters) to the server's value.");
+  }
   const runner = new Runner({
     sandbox: await loadSandboxModule(),
     serverUrl: (process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun").replace(/\/+$/, ""),
