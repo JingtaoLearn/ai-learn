@@ -303,40 +303,78 @@ describe("Final evaluation lifecycle", () => {
     expect((await arena.inject({ method: "POST", url: `/api/env/${envId}/eval/final-evaluation` })).statusCode).toBe(409);
   });
 
-  it("reruns a final evaluation cut short by a restart on the same seeds", { timeout: 120_000 }, async () => {
-    const root = mkdtempSync(join(tmpdir(), "arena-final-"));
-    const dbPath = join(root, "arena.db");
+  /** A file-backed server whose restarts reuse one database; every instance closes before the folder goes. */
+  function restartable(name: string) {
+    const root = mkdtempSync(join(tmpdir(), name));
     const servers: FastifyInstance[] = [];
     onTestFinished(async () => {
       await Promise.allSettled(servers.map((server) => server.close()));
       rmSync(root, { recursive: true, force: true });
     });
-    const first = await arenaServer(dbPath);
-    servers.push(first);
+    const dbPath = join(root, "arena.db");
+    return {
+      dbPath,
+      boot: async (restartGraceMs = 0) => {
+        const server = await arenaServer(dbPath, restartGraceMs);
+        servers.push(server);
+        return server;
+      }
+    };
+  }
+
+  it("keeps waiting while a restart resumes the final tournament from its recorded games", { timeout: 120_000 }, async () => {
+    const { boot } = restartable("arena-resume-");
+    const first = await boot();
     const { envId, reported } = await finishRounds(first, {
       totalRounds: 1, seedCount: 1, swapSeats: false, finalSeedCount: 2,
       competitors: ["A", "B", "C"].map((model) => ({ cli: "pi", model }))
     });
+    const finalId = reported.finalEvaluation!.tournamentId;
+    let early = "";
+    await vi.waitFor(async () => {
+      const { matches } = (await first.inject(`/api/env/${envId}/tournaments/${finalId}`)).json();
+      expect(matches.length).toBeGreaterThan(0);
+      early = matches[0].id;
+    }, { timeout: 60_000, interval: 20 });
+    expect((await view(first, envId)).experiment.status).toBe("evaluating");
     await first.close();
-    // The server died mid-run, whatever the race with its local games left behind.
+
+    const second = await boot();
+    const { experiment, tournaments } = await untilStatus(second, envId, "completed");
+    // The same run continued: no rerun, the same tournament, and the game recorded before the restart counts.
+    expect(experiment.finalEvaluation).toMatchObject({ status: "completed", attempts: 1, tournamentId: finalId });
+    expect(tournaments.filter((t) => t.evalRole === "final").map((t) => t.id)).toEqual([finalId]);
+    const final = (await second.inject(`/api/env/${envId}/tournaments/${finalId}`)).json();
+    expect(final.tournament).toMatchObject({ status: "completed", completedMatches: 12 });
+    expect(final.matches.map((m: { id: string }) => m.id)).toContain(early);
+    expect(experiment.finalEvaluation!.results!.games).toBe(12);
+  });
+
+  it("reruns only a final tournament that really failed, on the same seeds", { timeout: 120_000 }, async () => {
+    const { dbPath, boot } = restartable("arena-rerun-");
+    const first = await boot();
+    const { envId, reported } = await finishRounds(first, {
+      totalRounds: 1, seedCount: 1, swapSeats: false, finalSeedCount: 2,
+      competitors: ["A", "B", "C"].map((model) => ({ cli: "pi", model }))
+    });
+    const failedId = reported.finalEvaluation!.tournamentId;
+    await first.close();
+    // The run failed before the restart, so the coordinator leaves it alone.
     const raw = new DatabaseSync(dbPath);
-    raw.prepare("DELETE FROM matches WHERE tournament_id = ?").run(reported.finalEvaluation!.tournamentId);
-    raw.prepare(`UPDATE tournaments SET status = 'running', summary_json = json_set(summary_json, '$.status', 'running')
-      WHERE id = ?`).run(reported.finalEvaluation!.tournamentId);
+    raw.prepare(`UPDATE tournaments SET status = 'failed',
+      summary_json = json_set(summary_json, '$.status', 'failed', '$.errorMessage', 'Disk full') WHERE id = ?`).run(failedId);
     raw.close();
 
-    const waiting = await arenaServer(dbPath, 60_000);
-    servers.push(waiting);
+    const waiting = await boot(60_000);
     // Remote workers get a grace period to reconnect before a rerun is routed.
-    expect((await view(waiting, envId)).experiment.finalEvaluation).toMatchObject({ attempts: 1, status: "running" });
+    expect((await view(waiting, envId)).experiment.finalEvaluation).toMatchObject({ attempts: 1, status: "running", tournamentId: failedId });
     await waiting.close();
 
-    const second = await arenaServer(dbPath);
-    servers.push(second);
+    const second = await boot();
     const { experiment, tournaments } = await untilStatus(second, envId, "completed");
     expect(experiment.finalEvaluation).toMatchObject({ status: "completed", attempts: 2, seeds: reported.finalEvaluation!.seeds });
-    expect(experiment.finalEvaluation!.tournamentId).not.toBe(reported.finalEvaluation!.tournamentId);
-    expect(tournaments.find((t) => t.id === reported.finalEvaluation!.tournamentId)).toMatchObject({ status: "failed", evalRole: "final" });
+    expect(experiment.finalEvaluation!.tournamentId).not.toBe(failedId);
+    expect(tournaments.find((t) => t.id === failedId)).toMatchObject({ status: "failed", evalRole: "final" });
     expect(experiment.finalEvaluation!.results!.strategies).toHaveLength(3);
   });
 

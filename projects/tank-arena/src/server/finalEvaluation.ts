@@ -12,7 +12,7 @@ import type { TournamentCoordinator } from "./compute.js";
 import type { ArenaDatabase } from "./db.js";
 import { scoreFinalEvaluation, type FinalEntrant } from "./scoring.js";
 
-/** Tournament runs per final evaluation, so a restart or a failed run reruns it on the same seeds. */
+/** Runs per final evaluation: a tournament that ends failed reruns under a new ID on the same seeds. */
 const MAX_FINAL_EVAL_RUNS = 3;
 const FINAL_TOURNAMENT_PREFIX = "tour-final-";
 
@@ -52,7 +52,8 @@ function score(input: ScoringInput): Promise<Omit<EvalFinalResults, "computedAt"
 
 /**
  * The server owns the final evaluation: it needs no LLM work, so it must not depend on a Runner.
- * Polling the stored tournament survives restarts, which fail interrupted tournaments.
+ * It polls the stored tournament. A restart resumes an unfinished tournament from its recorded games,
+ * which this keeps waiting for; only a tournament that ends failed is rerun, so the two never share one.
  */
 export function createFinalEvaluator(
   db: ArenaDatabase,
@@ -60,7 +61,7 @@ export function createFinalEvaluator(
   options: { pollMs?: number; restartGraceMs?: number } = {}
 ) {
   const bootedAt = Date.now();
-  // Workers reconnect within a heartbeat; enqueueing earlier would pin the rerun to this host.
+  // Workers reconnect within a heartbeat; enqueueing a rerun earlier would pin it to this host.
   const restartGraceMs = options.restartGraceMs ?? 20_000;
   const scoring = new Set<string>();
   let closed = false;
@@ -152,7 +153,7 @@ export function createFinalEvaluator(
       .finally(() => scoring.delete(exp.id));
   };
 
-  /** Scores a finished run, reruns a failed or lost one, and otherwise waits. */
+  /** Scores a finished run, waits for a queued, running or resumed one, and reruns a failed or never enqueued one. */
   const advance = (exp: EvalExperimentRecord): EvalExperimentRecord => {
     const fe = exp.finalEvaluation;
     if (closed || exp.status !== "evaluating" || !fe || scoring.has(exp.id)) return exp;

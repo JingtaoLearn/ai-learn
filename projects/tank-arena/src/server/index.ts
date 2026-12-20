@@ -180,7 +180,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
-  // After recovery, so a final evaluation cut short by the restart is rerun.
+  // After recovery resumes interrupted tournaments, so a final evaluation reruns only one that failed.
   const finalEval = createFinalEvaluator(db, coordinator, options.finalEvaluation);
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
   const sparring = new SparringScheduler(sparringRelay, options.sparring);

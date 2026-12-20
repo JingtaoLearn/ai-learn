@@ -776,7 +776,7 @@ export interface EvalFinalEvaluation {
   seeds: number[];
   strategyIds: string[];
   tournamentId: string;
-  /** Tournament runs on these seeds so far, including reruns after a restart or failure. */
+  /** Tournament runs on these seeds so far; only a failed run is rerun, a restart resumes one. */
   attempts: number;
   startedAt: string;
   finishedAt: string | null;
