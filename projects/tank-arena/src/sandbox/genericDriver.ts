@@ -80,6 +80,9 @@ export const TACTICAL_THINKING_CONFIG: ThinkingLatencyConfig = {
   maxConsecutiveFaults: 3
 };
 
+/** Cap for the sandbox's own setup scripts: a guard against hangs, not a strategy budget, so it must survive a saturated host. */
+const HARNESS_TIMEOUT_MS = 1_000;
+
 /** Wall-clock cap (ms) for loading a strategy and running its optional init() in a match. */
 export const INIT_TIMEOUT_MS = 150;
 
@@ -241,11 +244,11 @@ export function createDriverRealm(staticPayload: Record<string, unknown>): vm.Co
        return JSON.stringify(res);
      }`,
     ctx,
-    { timeout: 50 }
+    { timeout: HARNESS_TIMEOUT_MS }
   );
   setArg(ctx, JSON.stringify(staticPayload));
   try {
-    SET_STATIC_SCRIPT.runInContext(ctx, { timeout: 50 });
+    SET_STATIC_SCRIPT.runInContext(ctx, { timeout: HARNESS_TIMEOUT_MS });
   } finally {
     setArg(ctx, "");
   }
