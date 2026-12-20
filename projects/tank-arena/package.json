@@ -7,7 +7,8 @@
   "scripts": {
     "build:server": "tsc -p tsconfig.json",
     "build:web": "vite build",
-    "build": "npm run build:server && npm run build:web",
+    "build:reference": "node scripts/reference/build.mjs",
+    "build": "npm run build:server && npm run build:reference && npm run build:web",
     "start": "node dist/server/index.js",
     "worker": "node dist/worker/remoteWorker.js",
     "dev:web": "vite",

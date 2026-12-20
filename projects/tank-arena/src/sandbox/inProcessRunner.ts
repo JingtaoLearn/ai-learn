@@ -8,7 +8,7 @@ import type {
   StrategyAction,
   StrategyRecord
 } from "../shared/types.js";
-import { DEFAULT_RULES, TankSimulation } from "../engine/index.js";
+import { DEFAULT_RULES, TankSimulation } from "../engine/physics.js";
 import {
   CLASSIC_THINKING_CONFIG,
   runGenericMatch,

@@ -1,0 +1,189 @@
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import type { FastifyInstance } from "fastify";
+import ts from "typescript";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { strategyLimits } from "../src/builtins/prompts.js";
+import { BUILTIN_STRATEGIES } from "../src/builtins/strategies.js";
+import { BUILTIN_TACTICAL_STRATEGIES } from "../src/builtins/tacticalStrategies.js";
+import { setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
+import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
+import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalMatch.js";
+import { createServer } from "../src/server/index.js";
+import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
+
+const ROOT = fileURLToPath(new URL("..", import.meta.url));
+const VARIANTS: GameVariant[] = ["classic", "tactical-fog"];
+const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
+const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+
+interface Manifest {
+  variant: GameVariant;
+  hash: string;
+  files: Array<{ path: string; content: string }>;
+}
+
+let out = "";
+const manifest = (variant: GameVariant): Manifest =>
+  JSON.parse(fs.readFileSync(path.join(out, `${variant}.json`), "utf8"));
+
+beforeAll(() => {
+  out = fs.mkdtempSync(path.join(os.tmpdir(), "tank-reference-"));
+  execFileSync(process.execPath, [path.join(ROOT, "scripts/reference/build.mjs"), out], { cwd: ROOT });
+}, 120_000);
+
+afterAll(() => {
+  fs.rmSync(out, { recursive: true, force: true });
+});
+
+describe("engine reference bundle", () => {
+  it.each(VARIANTS)("%s ships the server's sources verbatim, its limits and nothing from validation, the pool or built-ins", (variant) => {
+    const { hash, files } = manifest(variant);
+    expect(sha256(JSON.stringify(files))).toBe(hash);
+    const byPath = new Map(files.map((f) => [f.path, f.content]));
+    const tactical = variant === "tactical-fog";
+    const verbatim = [
+      "src/engine/prng.ts", "src/engine/maze.ts", "src/engine/physics.ts", "src/sandbox/genericDriver.ts", "src/server/rating.ts",
+      ...(tactical ? ["src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"] : ["src/sandbox/inProcessRunner.ts"])
+    ];
+    const generated = ["README.md", "engine.mjs", "limits.json", "play.mjs", "src/index.ts", "src/server/tournamentPlan.ts", "src/shared/types.ts"];
+    expect([...byPath.keys()]).toEqual([...verbatim, ...generated].sort());
+    for (const rel of verbatim) expect(byPath.get(rel), rel).toBe(read(rel));
+    expect(byPath.get("play.mjs")).toBe(read("scripts/reference/play.mjs"));
+    expect(JSON.parse(byPath.get("limits.json")!)).toEqual(strategyLimits(variant));
+
+    // Every shipped declaration is the server's own text; only what the shipped code uses is included.
+    const types = ts.createSourceFile("types.ts", byPath.get("src/shared/types.ts")!, ts.ScriptTarget.Latest, true);
+    const names = types.statements.map((st) => (st as ts.InterfaceDeclaration).name.text);
+    for (const st of types.statements) expect(read("src/shared/types.ts")).toContain(st.getText(types));
+    expect(names).toContain(tactical ? "TacticalStrategyState" : "StrategyState");
+    expect(names).toContain("TournamentPlanItem");
+    expect(names).not.toContain("EvalExperimentRecord");
+    const plan = byPath.get("src/server/tournamentPlan.ts")!;
+    expect(read("src/server/compute.ts")).toContain(plan.slice(plan.indexOf("/**")));
+
+    const engine = byPath.get("engine.mjs")!;
+    const imports = [...engine.matchAll(/^import .* from "([^"]+)";$/gm)].map((m) => m[1]);
+    expect(imports.length).toBeGreaterThan(0);
+    expect(imports.every((spec) => spec.startsWith("node:"))).toBe(true);
+    const all = files.map((f) => f.content).join("\n");
+    for (const internal of ["FORBIDDEN_RULES", "STRATEGY_WORKER_SOURCE", "resourceLimits", "BUILTIN_STRATEGIES", "BUILTIN_TACTICAL"]) {
+      expect(all).not.toContain(internal);
+    }
+    for (const bot of [...BUILTIN_STRATEGIES, ...BUILTIN_TACTICAL_STRATEGIES]) expect(all).not.toContain(bot.code);
+
+    const kib = files.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0) / 1024;
+    expect(kib).toBeLessThan(tactical ? 240 : 160);
+  });
+
+  it("type-checks the shipped sources on their own", () => {
+    for (const variant of VARIANTS) {
+      const src = path.join(out, variant, "src");
+      const program = ts.createProgram(ts.sys.readDirectory(src, [".ts"]), {
+        target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.NodeNext, moduleResolution: ts.ModuleResolutionKind.NodeNext,
+        strict: true, noEmit: true, skipLibCheck: true, types: ["node"], typeRoots: [path.join(ROOT, "node_modules/@types")]
+      });
+      const errors = ts.getPreEmitDiagnostics(program).map((d) => ts.flattenDiagnosticMessageText(d.messageText, "\n"));
+      expect(errors, variant).toEqual([]);
+    }
+  }, 60_000);
+});
+
+describe("engine reference route", () => {
+  let app: FastifyInstance;
+
+  beforeAll(async () => {
+    process.env.REFERENCE_DIR = out;
+    app = await createServer(":memory:");
+  });
+
+  afterAll(async () => {
+    await app.close();
+    delete process.env.REFERENCE_DIR;
+  });
+
+  it("serves each game's manifest in blind and public environments", async () => {
+    const env = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json().environment;
+    expect(env.blindMode).toBe(true);
+    for (const variant of VARIANTS) {
+      const res = await app.inject(`/api/env/${env.id}/games/${variant}/reference`);
+      expect(res.statusCode).toBe(200);
+      expect(res.json()).toEqual(manifest(variant));
+    }
+    const gzipped = await app.inject({ url: "/api/games/classic/reference", headers: { "accept-encoding": "gzip" } });
+    expect(gzipped.headers["content-encoding"]).toBe("gzip");
+    expect((await app.inject(`/api/env/${env.id}/games/chess/reference`)).statusCode).toBe(404);
+    expect((await app.inject(`/api/env/${"0".repeat(64)}/games/classic/reference`)).statusCode).toBe(404);
+  });
+
+  it("reports a missing build instead of serving stale content", async () => {
+    process.env.REFERENCE_DIR = path.join(out, "missing");
+    try {
+      const res = await app.inject("/api/games/tactical-fog/reference");
+      expect(res.statusCode).toBe(404);
+      expect(res.json().error).toMatch(/build:reference/);
+    } finally {
+      process.env.REFERENCE_DIR = out;
+    }
+  });
+});
+
+describe("play.mjs fidelity", () => {
+  const PAIRS: Record<GameVariant, Array<[string, string]>> = {
+    classic: [["builtin-chaser-bot", "builtin-ricochet-sniper"], ["builtin-target-dummy", "builtin-phantom-dodger"]],
+    "tactical-fog": [["builtin-tac-iron-vanguard", "builtin-tac-shadow-pincer"], ["builtin-tac-frontier-recruits", "builtin-tac-iron-vanguard"]]
+  };
+  const SEEDS = [101, 118, 135];
+
+  function builtin(id: string, variant: GameVariant): StrategyRecord {
+    const spec = [...BUILTIN_STRATEGIES, ...BUILTIN_TACTICAL_STRATEGIES].find((s) => s.id === id)!;
+    return {
+      id, name: spec.name, code: spec.code, codeHash: sha256(spec.code), gameVariant: variant,
+      version: "builtin", model: "builtin", promptVersion: "builtin"
+    } as StrategyRecord;
+  }
+
+  // Timing-free on both sides: a fixed CPU clock in the official driver, --think-latency off locally.
+  it.each(VARIANTS)("%s: local games equal the official driver's for built-ins, seat by seat and tick by tick", (variant) => {
+    const clock = vi.spyOn(process, "threadCpuUsage").mockReturnValue({ user: 0, system: 0 });
+    setCpuNormalizationScaleForTest(1);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tank-fidelity-"));
+    try {
+      for (const pair of PAIRS[variant]) {
+        const [a, b] = pair.map((id) => builtin(id, variant));
+        const files = [a, b].map((s) => path.join(dir, `${s.id}.js`));
+        files.forEach((file, i) => fs.writeFileSync(file, [a, b][i].code));
+        const replays = path.join(dir, `replays-${a.id}`);
+        const report = JSON.parse(execFileSync(process.execPath, [
+          path.join(out, variant, "play.mjs"), "--a", files[0], "--b", files[1], "--name-a", a.name, "--name-b", b.name,
+          "--seeds", SEEDS.join(","), "--swap", "--think-latency", "off", "--json", "--replays", replays
+        ], { encoding: "utf8" }));
+        expect(report.games).toHaveLength(SEEDS.length * 2);
+        for (const game of report.games) {
+          const seated = game.aSeat === 0 ? [a, b] : [b, a];
+          const { replay } = variant === "tactical-fog"
+            ? executeTacticalMatchInProcess(seated, game.seed)
+            : executeMatchInProcess(seated, game.seed);
+          const official = {
+            winner: replay.outcome === "win" ? (replay.winnerStrategyId === a.id ? "A" : "B") : null,
+            ticks: replay.totalTicks,
+            kills: { A: replay.participants[game.aSeat].kills, B: replay.participants[1 - game.aSeat].kills }
+          };
+          const where = `${a.id} vs ${b.id}, seed ${game.seed}, A in seat ${game.aSeat}`;
+          expect({ winner: game.winner, ticks: game.ticks, kills: game.kills }, where).toEqual(official);
+          // Through JSON as served replays are, so an in-memory -0 reads as 0 on both sides.
+          const local = JSON.parse(fs.readFileSync(path.join(replays, `seed-${game.seed}-a${game.aSeat}.json`), "utf8"));
+          expect(local.replay.actionTape, where).toEqual(JSON.parse(JSON.stringify(replay.actionTape)));
+        }
+      }
+    } finally {
+      clock.mockRestore();
+      setCpuNormalizationScaleForTest(null);
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 300_000);
+});

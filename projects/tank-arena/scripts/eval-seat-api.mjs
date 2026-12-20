@@ -7,7 +7,7 @@ import path from "node:path";
 
 const localOrigin = "http://127.0.0.1:4142";
 const prefix = "/api/env/local/";
-const read = /^(?:prompts\/[\w-]+|games\/(?:classic|tactical-fog)\/spec|(?:matches|tournaments)\/[\w-]+|strategies\/[\w-]+\/analysis)$/;
+const read = /^(?:prompts\/[\w-]+|games\/(?:classic|tactical-fog)\/(?:spec|reference)|(?:matches|tournaments)\/[\w-]+|strategies\/[\w-]+\/analysis)$/;
 const write = /^strategies(?:\/(?:validate|sparring))?$/;
 
 // A CLI may see the rules, its matches and its submission receipts, not the real environment URL.
