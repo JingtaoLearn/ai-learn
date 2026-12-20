@@ -11,6 +11,7 @@ import type { FastifyInstance } from "fastify";
 import type {
   EvalCompetitorSpec, EvalExperimentRecord, EvalFinalResults, RatingEntry, StrategyRecord, TournamentSummary
 } from "../src/shared/types";
+import { createPrng } from "../src/engine/prng.js";
 import { evalFinalMatches } from "../src/shared/evaluation";
 import {
   BT_LIVE_STEPS, BT_PRIOR_GAMES, computeRatings, fitBradleyTerry, RatingAccumulator, type BradleyTerryData
@@ -50,7 +51,7 @@ describe("Final evaluation scoring", () => {
       key: "tour-final-x", entrants: ["A", "B", "C"].map((id) => entrant(id, id)), games, lastRound: 1, replicates: 200
     });
     const byId = Object.fromEntries(out.strategies.map((s) => [s.strategyId, s]));
-    expect(out).toMatchObject({ replicates: 200, seeds: 4, games: 24, btConverged: true });
+    expect(out).toMatchObject({ replicates: 200, seeds: 4, clusters: 12, games: 24, btConverged: true });
     expect(byId.A).toMatchObject({ rank: 1, tied: true, wins: 8, draws: 8, losses: 0, games: 16, score: { value: 0.75, lo: 0.75, hi: 0.75 } });
     expect(byId.C).toMatchObject({ rank: 1, tied: true, score: { value: 0.75 } });
     expect(byId.B).toMatchObject({ rank: 3, score: { value: 0, lo: 0, hi: 0 }, pFirst: 0 });
@@ -110,8 +111,8 @@ describe("Final evaluation scoring", () => {
     expect(byId.U.bt.lo).toBeGreaterThan(byId.D.bt.value);
   });
 
-  it("pairs a child's gain with its parent by seed and averages harnesses over the lineages each column has", () => {
-    // Parent and child both win every game on odd seeds and lose on even ones: their levels swing, their gap does not.
+  it("takes a child's gain from the same resamples as its parent and averages harnesses over the lineages each column has", () => {
+    // Parent and child both win every game on odd seeds and lose on even ones, but against X on clusters of their own.
     const games = [
       ...duel("P", "X", bySeed(6, (seed) => seed % 2)),
       ...duel("C", "X", bySeed(6, (seed) => seed % 2)),
@@ -131,7 +132,10 @@ describe("Final evaluation scoring", () => {
       replicates: 500
     });
     const a1 = out.lineages.find((l) => l.lineage === "a1")!;
-    expect(a1.gains).toEqual([{ round: 2, gain: { value: 0, lo: 0, hi: 0 } }]);
+    const [{ round: gainRound, gain }] = a1.gains;
+    expect([gainRound, gain!.value]).toEqual([2, 0]);
+    expect(gain!.lo).toBeLessThan(0);
+    expect(gain!.hi).toBeGreaterThan(0);
     expect(a1.r1!.hi - a1.r1!.lo).toBeGreaterThan(0.1);
     expect(a1.final).toEqual(out.strategies.find((s) => s.strategyId === "C")!.score);
     // a2 stopped after R1: no gain and no final-round score.
@@ -144,6 +148,39 @@ describe("Final evaluation scoring", () => {
     expect(pi.gain!.value).toBeCloseTo(a1.final!.value - a1.r1!.value, 3);
     expect(pi.mean.value).toBeCloseTo((a1.mean.value + out.lineages[1].mean.value) / 2, 3);
     expect(pi.mean.lo).toBeLessThan(pi.mean.hi);
+  });
+
+  it("gives intervals whose width matches the score's true standard error, even with two seeds per pair", () => {
+    // 40 strategies with known win probabilities; each game an independent draw, both seats of every seed.
+    const n = 40;
+    const ids = Array.from({ length: n }, (_, i) => `S${i}`);
+    const strength = ids.map((_, i) => -1 + (2 * i) / (n - 1));
+    const p = (i: number, j: number) => 1 / (1 + Math.exp(strength[j] - strength[i]));
+    for (const k of [2, 4]) {
+      const rng = createPrng(1000 + k);
+      const games: FinalGame[] = [];
+      let seed = 0;
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          for (let c = 0; c < k; c++) {
+            seed++;
+            games.push({ a: ids[i], b: ids[j], seed, scoreA: rng() < p(i, j) ? 1 : 0 });
+            games.push({ a: ids[j], b: ids[i], seed, scoreA: rng() < p(j, i) ? 1 : 0 });
+          }
+        }
+      }
+      const out = scoreFinalEvaluation({ key: `se-${k}`, entrants: ids.map((id) => entrant(id, id)), games, lastRound: 1 });
+      const ratios = out.strategies.map((s) => {
+        const i = ids.indexOf(s.strategyId);
+        // 2k games against each of the n − 1 others.
+        const variance = ids.reduce((sum, _, j) => (j === i ? sum : sum + p(i, j) * (1 - p(i, j))), 0) / (2 * k * (n - 1) ** 2);
+        return (s.score.hi - s.score.lo) / (2 * 1.959964) / Math.sqrt(variance);
+      });
+      const mean = ratios.reduce((sum, r) => sum + r, 0) / n;
+      // Resampling without the correction would give sqrt((k − 1)/k): 0.71 at two seeds, 0.87 at four.
+      expect(mean, `k = ${k}`).toBeGreaterThan(0.93);
+      expect(mean, `k = ${k}`).toBeLessThan(1.07);
+    }
   });
 });
 

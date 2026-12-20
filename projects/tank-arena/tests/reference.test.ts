@@ -102,9 +102,9 @@ describe("engine reference bundle", () => {
     expect(byPath.get("README.md")).toMatch(/Official score: the final evaluation's mean score[^|]*\| `src\/server\/scoring\.ts` \(`scoreFinalEvaluation`\)/);
     expect(byPath.get("README.md")).toMatch(/Bradley-Terry ratings: a companion scale/);
 
-    // The scoring module adds about 22 KiB, source and compiled.
+    // The scoring module adds about 24 KiB, source and compiled.
     const kib = files.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0) / 1024;
-    expect(kib).toBeLessThan(tactical ? 260 : 180);
+    expect(kib).toBeLessThan(tactical ? 265 : 185);
   });
 
   it("type-checks the shipped sources on their own", () => {

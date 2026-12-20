@@ -717,7 +717,7 @@ export interface EvalSeat {
   createdAt: string;
 }
 
-/** A point estimate and its 95% percentile interval from the seed-cluster bootstrap. */
+/** A point estimate and its 95% percentile interval from the (pair, seed) cluster bootstrap. */
 export interface EvalEstimate {
   value: number;
   lo: number;
@@ -753,7 +753,7 @@ export interface EvalFinalLineage {
   harness: string;
   /** The lineage's R1 score: its starting level. */
   r1: EvalEstimate | null;
-  /** score(child) − score(parent) for rounds 2+, with a seed-paired interval; null where the lineage stopped. */
+  /** score(child) − score(parent) for rounds 2+, with both scores from the same replicates; null where the lineage stopped. */
   gains: Array<{ round: number; gain: EvalEstimate | null }>;
   /** Score of the lineage's last-round strategy; null if it did not reach the last round. */
   final: EvalEstimate | null;
@@ -779,7 +779,10 @@ export interface EvalFinalHarness {
 export interface EvalFinalResults {
   computedAt: string;
   replicates: number;
+  /** Distinct seeds across all pairs. */
   seeds: number;
+  /** (pair, seed) clusters the bootstrap resamples; absent from results scored on whole seeds. */
+  clusters?: number;
   games: number;
   /** Every Bradley-Terry fit, the point and each replicate, met its tolerance. */
   btConverged: boolean;
