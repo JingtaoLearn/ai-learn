@@ -350,6 +350,13 @@ describe("Final evaluator", () => {
     expect(score).toHaveBeenCalledTimes(1);
   });
 
+  it("is passed by when claims are recovered", () => {
+    const { db, exp, evaluator, current } = fixture();
+    evaluator.start(exp, "auto");
+    expect(db.recoverInterruptedEvalExperiments(0)).toBe(0);
+    expect(current()).toMatchObject({ status: "evaluating", finalEvaluation: { status: "running" } });
+  });
+
   it("does not start a final with fewer than two strategies", () => {
     const { db, exp, coordinator, evaluator } = fixture({ skip: ["y-R1", "x-R2", "y-R2"] });
     const issue = "The final evaluation needs at least 2 submitted strategies.";
@@ -475,7 +482,9 @@ async function finishRounds(arena: FastifyInstance, payload: Record<string, unkn
   const done = await arena.inject({
     method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
   });
-  return { envId: experiment.envId as string, experimentId: experiment.id as string, reported: done.json().experiment as EvalExperimentRecord };
+  return {
+    envId: experiment.envId as string, experimentId: experiment.id as string, claimed, reported: done.json().experiment as EvalExperimentRecord
+  };
 }
 
 /** A file-backed server whose restarts reuse one database; every instance closes before the folder goes. */
@@ -504,13 +513,20 @@ describe("Final evaluation lifecycle", () => {
   it("evaluates every round's submissions on fresh seeds after the last round, with no Runner or page view", { timeout: 120_000 }, async () => {
     const arena = await arenaServer();
     onTestFinished(() => arena.close());
-    const { envId, experimentId, reported } = await finishRounds(arena, {
+    const { envId, experimentId, claimed, reported } = await finishRounds(arena, {
       totalRounds: 2, seedCount: 1, swapSeats: false, finalSeedCount: 4,
       competitors: [{ key: "a1", cli: "pi", model: "A" }, { key: "a2", cli: "pi", model: "A" }]
     });
     expect(reported).toMatchObject({ status: "evaluating", finalSeedCount: 4 });
     const fe = reported.finalEvaluation!;
     expect(fe).toMatchObject({ status: "running", trigger: "auto", attempts: 1 });
+    // A replayed last report and a Runner's release on shutdown leave the evaluation running.
+    for (const route of ["state", "release"]) {
+      const res = await arena.inject({
+        method: "POST", url: `/api/eval/runner/${experimentId}/${route}`, headers: worker, payload: { experiment: claimed }
+      });
+      expect(res.json().experiment).toMatchObject({ status: "evaluating", finalEvaluation: { tournamentId: fe.tournamentId, attempts: 1 } });
+    }
     const submitted = reported.rounds.flatMap((r) => r.tasks.map((t) => t.strategyId));
     expect([...fe.strategyIds].sort()).toEqual([...submitted].sort());
     expect(new Set(fe.seeds).size).toBe(4);
@@ -571,6 +587,15 @@ describe("Final evaluation lifecycle", () => {
     expect((await startFinal(arena, experiment.envId, {})).statusCode).toBe(403);
     expect((await startFinal(arena, experiment.envId)).json())
       .toMatchObject({ error: "Only a completed experiment without a final evaluation can start one." });
+
+    // Handing the claim back cannot size or record the official evaluation either.
+    const released = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/release`, headers: worker,
+      payload: { experiment: { ...claimed, finalSeedCount: 32, finalEvaluation: { status: "completed" } } }
+    });
+    expect(released.json().experiment).toMatchObject({ status: "queued", finalSeedCount: 4 });
+    expect((await view(arena, experiment.envId)).experiment).toMatchObject({ status: "queued", finalSeedCount: 4 });
+    expect((await view(arena, experiment.envId)).experiment.finalEvaluation).toBeUndefined();
   });
 
   it("refuses a final evaluation with too few seeds or more games than the limit", async () => {

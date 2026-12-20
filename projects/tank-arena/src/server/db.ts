@@ -1618,6 +1618,9 @@ export class ArenaDatabase {
       cpuRevision: existing.cpuRevision,
       sandboxCpus: existing.sandboxCpus,
       sandboxMemoryGb: existing.sandboxMemoryGb,
+      // Only the server sizes and records the official evaluation.
+      finalSeedCount: existing.finalSeedCount,
+      finalEvaluation: existing.finalEvaluation,
       cpuStatus: "applied",
       errorMessage: null,
       // An accepted tournament stays attached: compute may finish it while the claim is away.
