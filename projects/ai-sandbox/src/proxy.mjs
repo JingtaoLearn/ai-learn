@@ -1141,6 +1141,21 @@ export async function startLlmProxy({
           forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
         }
       }
+    } else if (parsedUrl.pathname.endsWith('/messages') && requestedModel.toLowerCase().includes('gemini-4')
+      && typeof parsedBody?.output_config?.effort === 'string' && parsedBody.output_config.effort.trim()
+      && parsedBody.thinking?.type !== 'disabled') {
+      // On Messages, LiteLLM takes Gemini no higher than high from output_config.effort or thinking, and thinking
+      // overrides a top-level reasoning_effort: send only reasoning_effort, which reaches every level.
+      const { thinking: _thinking, output_config: { effort: rawEff, ...outputConfig }, ...rest } = parsedBody;
+      const clamped = normalizeGeminiReasoningEffort(rawEff, requestedModel);
+      const patched = Object.keys(outputConfig).length ? { ...rest, output_config: outputConfig } : rest;
+      if (clamped) {
+        const allowed = Array.isArray(rest.allowed_openai_params) ? rest.allowed_openai_params : [];
+        patched.reasoning_effort = clamped;
+        if (!allowed.includes('reasoning_effort')) patched.allowed_openai_params = [...allowed, 'reasoning_effort'];
+      }
+      requestedEffort = clamped;
+      forwardBuf = Buffer.from(JSON.stringify(patched), 'utf8');
     }
 
     if (closing) return res.destroy();
