@@ -866,6 +866,8 @@ export interface MatchSummary {
   totalTicks: number;
   durationMs: number;
   highlights?: MatchHighlights;
+  /** The tournament worker that ran it ("ailearn-local" for the server); absent for other matches. */
+  workerId?: string;
   createdAt: string;
 }
 
@@ -914,11 +916,45 @@ export interface ComputeWorkerInfo {
   activeJobId: string | null;
   lastSeenAt: string;
   online: boolean;
+  /** 2 leases chunks; 1 is a pre-chunk worker, still served chunks through its whole-tournament claim. */
+  protocol?: 1 | 2;
+  platform?: string | null;
+  /** The worker's CPU-speed normalization; null when it reports none (pre-chunk or non-Linux workers). */
+  cpuScale?: number | null;
+  slots?: number | null;
+  /** Why the worker may not lease tournament chunks; null when it may. */
+  ineligibleReason?: string | null;
+  leasedMatches?: number;
+  tournamentIds?: string[];
+  /** Tournament matches it reported since the server started. */
+  matchesRecorded?: number;
+}
+
+/** A chunk of one tournament's plan, leased by a protocol-2 worker. */
+export interface ComputeLease {
+  leaseId: string;
+  tournamentId: string;
+  name: string;
+  items: TournamentPlanItem[];
+  /** The full roster; omitted when the worker listed the tournament as cached. */
+  strategies?: StrategyRecord[];
+  leaseTimeoutMs: number;
+}
+
+export interface ComputeMatchAck {
+  /** False when another result for this plan index was recorded first. */
+  recorded: boolean;
+  /** False once the lease expired or was released: skip its remaining matches. */
+  leaseActive: boolean;
+  done: boolean;
+  completedMatches: number;
+  totalMatches: number;
 }
 
 export interface ComputeStatusResponse {
   heavyThreshold: number;
   heavyCpuSecThreshold?: number;
+  /** True when at least one online worker may lease tournament chunks. */
   remoteOnline: boolean;
   local?: {
     cores: number;
@@ -949,8 +985,16 @@ export interface TournamentSummary {
   status: "queued" | "running" | "completed" | "failed";
   totalMatches: number;
   completedMatches: number;
-  computeTarget: "local" | "feng-learn";
+  /** "remote" leases chunks to every eligible worker; rows stored as "feng-learn" are read as "remote". */
+  computeTarget: "local" | "remote";
+  /** The worker that most recently took a chunk ("ailearn-local" for the server). */
   workerId?: string | null;
+  /** Matches recorded per worker. */
+  workerMatches?: Record<string, number>;
+  /** Workers holding a chunk right now. */
+  activeWorkers?: string[];
+  /** Workers that ran matches without reporting platform and CPU calibration. */
+  uncalibratedWorkers?: string[];
   estTotalCpuSec?: number;
   effectiveConcurrency?: number;
   routingReason?: string;

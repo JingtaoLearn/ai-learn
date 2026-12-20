@@ -7,7 +7,7 @@ import { runMatch } from "../src/sandbox/runner.js";
 import type { StrategyRecord } from "../src/shared/types.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
-import { buildTournamentPlan, TournamentCoordinator, type CoordinatorOptions } from "../src/server/compute.js";
+import { buildTournamentPlan, LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "../src/server/compute.js";
 import { chooseDynamicConcurrency } from "../src/server/scheduler.js";
 import { matchHardTimeoutMs } from "../src/sandbox/matchPool.js";
 import { RemoteComputeWorker } from "../src/worker/remoteWorker.js";
@@ -55,13 +55,18 @@ describe("Tournament execution and recovery", () => {
     vi.spyOn(db, "saveMatch").mockImplementationOnce(() => { throw new Error("Write failed"); });
     expect(() => coordinator.recordRemoteMatch(id, final)).toThrow("Write failed");
 
+    // The failed worker waits out its retry delay, so with no other worker the server runs the rest.
     const resumed = coordinator.completeRemoteJob(id, "Write failed", heartbeat.workerId);
-    expect(resumed).toMatchObject({ computeTarget: "local", completedMatches: 1, status: "running" });
+    expect(resumed).toMatchObject({ computeTarget: "remote", workerId: LOCAL_WORKER_ID, completedMatches: 1, status: "running" });
     await vi.waitFor(() => expect(db.getTournament(id)?.status).toBe("completed"), { timeout: 10_000 });
-    expect(db.listMatchesByTournament(id)).toMatchObject([{ id: savedId, seed: 101 }, { seed: 202 }]);
+    expect(db.listMatchesByTournament(id)).toMatchObject([
+      { id: savedId, seed: 101, workerId: heartbeat.workerId },
+      { seed: 202, workerId: LOCAL_WORKER_ID }
+    ]);
+    expect(db.getTournament(id)?.workerMatches).toEqual({ [heartbeat.workerId]: 1, [LOCAL_WORKER_ID]: 1 });
   });
 
-  it("accepts completion only from the claimant and fences late reports once an incomplete job moves local", async () => {
+  it("accepts completion only from the claimant and still records its late result once the chunk is back in the pool", async () => {
     start();
     const { id } = coordinator.enqueueTournament(tournament("early-complete", [101]));
     coordinator.claimRemoteJob(heartbeat.workerId);
@@ -70,12 +75,13 @@ describe("Tournament execution and recovery", () => {
     coordinator.completeRemoteJob(id, "no claimant");
     expect(db.getTournament(id)).toMatchObject({ status: "running", workerId: heartbeat.workerId });
 
-    const resumed = coordinator.completeRemoteJob(id, undefined, heartbeat.workerId);
-    expect(resumed).toMatchObject({ computeTarget: "local", completedMatches: 0 });
+    // A clean hand-back returns the match to the pool; the worker can still serve, so nothing moves local.
+    const returned = coordinator.completeRemoteJob(id, undefined, heartbeat.workerId);
+    expect(returned).toMatchObject({ computeTarget: "remote", completedMatches: 0, activeWorkers: [] });
+    expect(coordinator.recordRemoteMatch(id, late)).toMatchObject({ ok: true, recorded: true, leaseActive: false, done: true });
     expect(coordinator.recordRemoteMatch(id, late).ok).toBe(false);
-    expect(coordinator.completeRemoteJob(id, "stale", heartbeat.workerId)).toEqual(resumed);
-    await vi.waitFor(() => expect(db.getTournament(id)?.status).toBe("completed"), { timeout: 10_000 });
-    expect(db.getTournament(id)).toMatchObject({ completedMatches: 1, workerId: "ailearn-local" });
+    expect(db.getTournament(id)).toMatchObject({ status: "completed", completedMatches: 1, workerMatches: { [heartbeat.workerId]: 1 } });
+    expect(coordinator.completeRemoteJob(id, "stale", heartbeat.workerId)).toEqual(db.getTournament(id));
   });
 
   it("counts only distinct reports for the claimed plan, including ordered seats", async () => {
@@ -119,14 +125,16 @@ describe("Tournament execution and recovery", () => {
     clock.mockReturnValue(fullMatch + lease - 1_000);
     coordinator.recordHeartbeat(active);
     coordinator.checkStaleRemoteJobs();
-    expect(db.getTournament(id)?.computeTarget).toBe("feng-learn");
+    expect(db.getTournament(id)).toMatchObject({ computeTarget: "remote", activeWorkers: [heartbeat.workerId] });
 
+    // The stalled worker still heartbeats, but its chunk expires and it may not take the match back yet.
     clock.mockReturnValue(fullMatch + lease + 1_000);
     coordinator.recordHeartbeat(active);
     coordinator.recordRemoteMatch(id, first);
     coordinator.checkStaleRemoteJobs();
     expect(coordinator.getComputeStatus().remoteOnline).toBe(true);
-    expect(db.getTournament(id)).toMatchObject({ computeTarget: "local", completedMatches: 1 });
+    expect(db.getTournament(id)).toMatchObject({ workerId: LOCAL_WORKER_ID, activeWorkers: [LOCAL_WORKER_ID], completedMatches: 1 });
+    expect(db.getTournament(id)?.errorMessage).toMatch(/test-worker made no progress/);
     clock.mockRestore();
     await vi.waitFor(() => expect(db.getTournament(id)?.status).toBe("completed"), { timeout: 10_000 });
   });
@@ -135,18 +143,18 @@ describe("Tournament execution and recovery", () => {
     vi.stubEnv("LOCAL_TOURNAMENT_CONCURRENCY", "99");
     start({ heavyThreshold: 100, heavyCpuSecThreshold: 0.01 });
     const job = coordinator.enqueueTournament(tournament("cpu-heavy", [101]));
-    expect(job.computeTarget).toBe("feng-learn");
+    expect(job.computeTarget).toBe("remote");
     coordinator.claimRemoteJob(heartbeat.workerId);
     const local = coordinator.completeRemoteJob(job.id, "Unavailable", heartbeat.workerId);
-    expect(local).toMatchObject({ computeTarget: "local", effectiveConcurrency: 8 });
+    expect(local).toMatchObject({ workerId: LOCAL_WORKER_ID, effectiveConcurrency: 8 });
     await vi.waitFor(() => expect(db.getTournament(job.id)?.status).toBe("completed"), { timeout: 10_000 });
   });
 
-  it("recovers every interrupted job and requires plan coverage, not just a matching row count", async () => {
+  it("resumes every interrupted job from its rows and fails one whose rows do not fit the plan", async () => {
     start();
     const partial = coordinator.enqueueTournament(tournament("duplicate-seed"));
     const full = coordinator.enqueueTournament(tournament("out-of-order"));
-    for (let i = 0; i < 100; i++) db.saveTournament({ ...partial, id: `interrupted-${i}` });
+    for (let i = 0; i < 3; i++) db.saveTournament({ ...partial, id: `interrupted-${i}` });
     const first = await report(0, 101);
     db.saveMatch({ tournamentId: partial.id, ...first });
     db.saveMatch({ tournamentId: partial.id, ...first });
@@ -156,11 +164,14 @@ describe("Tournament execution and recovery", () => {
 
     start();
     coordinator.recoverInterruptedJobs();
-    expect(db.listAllInterruptedTournaments()).toEqual([]);
     expect(db.getTournament(full.id)).toMatchObject({ status: "completed", completedMatches: 2 });
     const failed = db.getTournament(partial.id);
-    expect(failed).toMatchObject({ status: "failed", completedMatches: 2 });
+    expect(failed).toMatchObject({
+      status: "failed", completedMatches: 2, errorMessage: "Persisted matches do not match the tournament plan."
+    });
     expect(coordinator.completeRemoteJob(partial.id, undefined, heartbeat.workerId)).toEqual(failed);
+    expect(db.listAllInterruptedTournaments().map((t) => t.id).sort()).toEqual(["interrupted-0", "interrupted-1", "interrupted-2"]);
+    expect(db.getTournament("interrupted-0")?.errorMessage).toMatch(/^Resumed after a server restart with 0 of 2 /);
   });
 
   it("drains in-flight local games on failure without starting more or blocking the next tournament", async () => {
@@ -234,7 +245,7 @@ describe("Tournament execution and recovery", () => {
     expect(await worker.pollAndExecuteOnce()).toBe(false);
     expect(remoteMatchId).toBeTruthy();
     await vi.waitFor(() => expect(db.getTournament(id)).toMatchObject({
-      status: "completed", completedMatches: 2, computeTarget: "local"
+      status: "completed", completedMatches: 2, workerMatches: { [heartbeat.workerId]: 1, [LOCAL_WORKER_ID]: 1 }
     }), { timeout: 10_000 });
     expect(db.listMatchesByTournament(id)).toMatchObject([{ id: remoteMatchId, seed: 101 }, { seed: 202 }]);
   });
@@ -278,7 +289,7 @@ describe("Tournament execution and recovery", () => {
   });
 });
 
-describe("Async Tournament Routing, Wave-First Plan & Remote Feng Worker", () => {
+describe("Async Tournament Routing, Wave-First Plan & Remote Workers", () => {
   let app: FastifyInstance;
   let baseUrl = "";
 
@@ -290,7 +301,9 @@ describe("Async Tournament Routing, Wave-First Plan & Remote Feng Worker", () =>
       localConcurrency: 2,
       workerOnlineTtlMs: 30_000,
       remoteLeaseTimeoutMs: 60_000,
-      watchdogIntervalMs: 0
+      watchdogIntervalMs: 0,
+      // The in-process worker reports this host's platform, which need not be Linux.
+      allowUncalibratedWorkers: true
     });
     baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
   });
@@ -339,9 +352,14 @@ describe("Async Tournament Routing, Wave-First Plan & Remote Feng Worker", () =>
       isPrimaryServer: false
     });
     expect(idleFengLight.concurrency).toBe(4);
+
+    // A large workstation may be set above the web server's cap of 8, but not above its cores.
+    const workstation = { cores: 16, loadAvg1m: 0, maxBotAvgTickMs: 1, tanksPerMatch: 2, isPrimaryServer: false };
+    expect(chooseDynamicConcurrency({ ...workstation, overrideConcurrency: 12 }).concurrency).toBe(12);
+    expect(chooseDynamicConcurrency({ ...workstation, overrideConcurrency: 40 }).concurrency).toBe(16);
   });
 
-  it("keeps light tournaments local even when feng-learn is online, and offloads heavy tournaments to feng-learn", async () => {
+  it("keeps light tournaments local even when a worker is online, and offloads heavy tournaments to remote workers", async () => {
     const worker = new RemoteComputeWorker({
       serverUrl: baseUrl,
       workerId: "feng-learn",
@@ -372,12 +390,12 @@ describe("Async Tournament Routing, Wave-First Plan & Remote Feng Worker", () =>
     expect(lightRes.json().tournament.totalMatches).toBe(2);
     expect(lightRes.json().tournament.computeTarget).toBe("local");
 
-    // 3. Heavy tournament (4 matches > threshold 2) MUST route to feng-learn
+    // 3. Heavy tournament (4 matches > threshold 2) MUST route to the remote workers
     const heavyRes = await app.inject({
       method: "POST",
       url: "/api/tournaments",
       payload: {
-        name: "Heavy Feng Cup",
+        name: "Heavy Remote Cup",
         strategyIds: ["builtin-target-dummy", "builtin-chaser-bot"],
         mode: "1v1",
         seedCount: 2,
@@ -388,11 +406,12 @@ describe("Async Tournament Routing, Wave-First Plan & Remote Feng Worker", () =>
     expect(heavyRes.statusCode).toBe(202);
     const heavyTour = heavyRes.json().tournament;
     expect(heavyTour.totalMatches).toBe(4);
-    expect(heavyTour.computeTarget).toBe("feng-learn");
+    expect(heavyTour.computeTarget).toBe("remote");
+    expect(heavyTour.routingReason).toContain("remote workers feng-learn (2 slots)");
     expect(heavyTour.status).toBe("queued");
 
-    // 4. Remote worker claims and completes the heavy tournament end-to-end
-    const worked = await worker.pollAndExecuteOnce();
+    // 4. Remote worker leases and completes the heavy tournament end-to-end
+    const worked = await worker.leaseAndRunOnce();
     expect(worked).toBe(true);
 
     const detail = await app.inject({ method: "GET", url: `/api/tournaments/${heavyTour.id}` });

@@ -1664,7 +1664,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { ok: true, experiment };
   });
 
-  // ---- Elastic Remote Compute Worker API (feng-learn) ----
+  // ---- Remote Compute Worker API ----
 
   app.get("/api/compute/status", async () => ({ ...coordinator.getComputeStatus(), sparring: sparringRelay.status() }));
 
@@ -1678,6 +1678,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       loadAvg1m?: number;
       busy?: boolean;
       activeJobId?: string | null;
+      protocol?: number;
+      session?: string;
+      platform?: string;
+      cpuScale?: number;
+      slots?: number;
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });
@@ -1690,10 +1695,111 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       freeMemMb: req.body?.freeMemMb !== undefined ? Number(req.body.freeMemMb) : undefined,
       loadAvg1m: req.body?.loadAvg1m !== undefined ? Number(req.body.loadAvg1m) : undefined,
       busy: Boolean(req.body?.busy),
-      activeJobId: req.body?.activeJobId ?? null
+      activeJobId: req.body?.activeJobId ?? null,
+      protocol: req.body?.protocol,
+      session: req.body?.session,
+      platform: req.body?.platform,
+      cpuScale: req.body?.cpuScale,
+      slots: req.body?.slots
     });
     return { ok: true, worker };
   });
+
+  // Chunk leases (protocol 2): a worker leases part of a tournament plan, reports each match and hands back the rest.
+  const leaseWorkerId = (req: FastifyRequest<{ Body: { workerId?: unknown } }>, reply: FastifyReply): string | null => {
+    if (!verifyWorkerAuth(req)) {
+      void reply.code(401).send({ error: "Unauthorized worker token." });
+      return null;
+    }
+    if (evalRunnerConfigIssue) {
+      void reply.code(409).send({ error: evalRunnerConfigIssue });
+      return null;
+    }
+    const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.trim() : "";
+    if (!/^[\w.-]{1,64}$/.test(workerId)) {
+      void reply.code(400).send({ error: "workerId must be 1-64 letters, digits, '.', '_' or '-'." });
+      return null;
+    }
+    return workerId;
+  };
+
+  app.post<{
+    Body: {
+      workerId?: unknown;
+      session?: unknown;
+      slots?: unknown;
+      platform?: unknown;
+      cpuScale?: unknown;
+      cachedTournamentIds?: unknown;
+    };
+  }>("/api/compute/v2/lease", async (req, reply) => {
+    const workerId = leaseWorkerId(req, reply);
+    if (!workerId) return reply;
+    const { session, slots, platform, cpuScale, cachedTournamentIds } = req.body;
+    const res = coordinator.leaseChunk({
+      workerId,
+      session,
+      slots,
+      platform,
+      cpuScale,
+      cachedTournamentIds: Array.isArray(cachedTournamentIds)
+        ? cachedTournamentIds.filter((id): id is string => typeof id === "string").slice(0, 16)
+        : []
+    });
+    if ("refused" in res) return reply.code(403).send({ error: res.refused });
+    return res;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: {
+      workerId?: unknown;
+      leaseId?: unknown;
+      planIndex?: unknown;
+      mode?: unknown;
+      replay?: MatchReplay;
+      durationMs?: unknown;
+      highlights?: unknown;
+    };
+  }>("/api/compute/v2/jobs/:id/match", async (req, reply) => {
+    const workerId = leaseWorkerId(req, reply);
+    if (!workerId) return reply;
+    const { leaseId, planIndex, mode, replay } = req.body;
+    if (typeof leaseId !== "string" || typeof planIndex !== "number" || typeof mode !== "string" ||
+        !replay || typeof replay !== "object") {
+      return reply.code(400).send({ error: "Fields leaseId, planIndex, mode and replay are required." });
+    }
+    const res = coordinator.recordRemoteMatch(req.params.id, {
+      workerId,
+      leaseId,
+      planIndex,
+      mode,
+      replay,
+      durationMs: Number(req.body.durationMs) || 0,
+      highlights: sanitizeHighlights(req.body.highlights, replay.variant)
+    });
+    if (!res.ok) return reply.code(res.notActive ? 404 : 400).send({ error: res.error });
+    const { ok: _ok, ...ack } = res;
+    return ack;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { workerId?: unknown; leaseId?: unknown; error?: unknown; stopping?: unknown };
+  }>("/api/compute/v2/jobs/:id/release", async (req, reply) => {
+    const workerId = leaseWorkerId(req, reply);
+    if (!workerId) return reply;
+    if (typeof req.body.leaseId !== "string") return reply.code(400).send({ error: "leaseId is required." });
+    const released = coordinator.releaseLease(req.params.id, {
+      workerId,
+      leaseId: req.body.leaseId,
+      error: typeof req.body.error === "string" && req.body.error ? req.body.error.slice(0, 500) : undefined,
+      stopping: req.body.stopping === true
+    });
+    return { ok: true, ...released };
+  });
+
+  // Whole-tournament claims (protocol 1): pre-chunk workers are served one chunk per claim.
 
   app.post<{ Body: { workerId?: string } }>("/api/compute/claim", async (req, reply) => {
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized worker token." });

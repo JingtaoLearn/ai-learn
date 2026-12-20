@@ -1,10 +1,12 @@
+import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { StrategyRecord, TournamentPlanItem } from "../shared/types.js";
+import type { ComputeLease, ComputeMatchAck, MatchReplay, StrategyRecord, TournamentPlanItem } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { runSparring, type SparringJob } from "../sandbox/sparring.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { getCpuNormalizationScale } from "../sandbox/genericDriver.js";
 import { compactReplayForStorage } from "../engine/hydrateReplay.js";
 import { extractMatchHighlights } from "../engine/matchHighlights.js";
 import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "../server/scheduler.js";
@@ -26,6 +28,20 @@ interface ClaimedJob {
   name: string;
   strategies: StrategyRecord[];
   remainingItems: TournamentPlanItem[];
+}
+
+/** A chunk this worker holds; `lost` once the server took it back, so its queued matches are skipped. */
+interface HeldLease {
+  id: string;
+  tournamentId: string;
+  remaining: number;
+  lost: boolean;
+}
+
+/** Thread-CPU calibration is only fine-grained on Linux; elsewhere the worker reports none. */
+function cpuCalibration(): number | null {
+  const threadCpu = typeof (process as unknown as { threadCpuUsage?: unknown }).threadCpuUsage === "function";
+  return process.platform === "linux" && threadCpu ? getCpuNormalizationScale() : null;
 }
 
 class HttpError extends Error {
@@ -61,6 +77,13 @@ export class RemoteComputeWorker {
   private activeJobId: string | null = null;
   private running = true;
   private halt = new AbortController();
+  private readonly session = crypto.randomUUID();
+  /** Tournament slots while leasing, fixed per run so the worker's own load cannot shrink them. */
+  private slots = 0;
+  private queue: Array<{ lease: HeldLease; item: TournamentPlanItem }> = [];
+  private held = new Map<string, HeldLease>();
+  private rosters = new Map<string, Map<string, StrategyRecord>>();
+  private legacyUntil = 0;
 
   constructor(config: RemoteWorkerConfig) {
     this.baseUrl = config.serverUrl.replace(/\/+$/, "");
@@ -81,10 +104,34 @@ export class RemoteComputeWorker {
         freeMemMb: Math.round(os.freemem() / (1024 * 1024)),
         loadAvg1m: Number((os.loadavg()[0] || 0).toFixed(2)),
         busy: Boolean(this.activeJobId),
-        activeJobId: this.activeJobId
+        activeJobId: this.activeJobId,
+        ...this.capabilities()
       },
       this.token
     );
+  }
+
+  /** Tells the server this worker leases chunks, and what it needs to decide whether it may. */
+  private capabilities() {
+    return {
+      protocol: 2,
+      session: this.session,
+      platform: process.platform,
+      cpuScale: cpuCalibration(),
+      slots: this.slots || this.chooseSlots()
+    };
+  }
+
+  private chooseSlots(items: TournamentPlanItem[] = [], strategies: StrategyRecord[] = []): number {
+    const est = estimateTournamentCost(items, strategies);
+    return chooseDynamicConcurrency({
+      cores: os.cpus().length,
+      loadAvg1m: os.loadavg()[0] || 0,
+      maxBotAvgTickMs: est.maxBotAvgTickMs,
+      tanksPerMatch: est.maxTanksPerMatch,
+      isPrimaryServer: false,
+      overrideConcurrency: this.overrideConcurrency
+    }).concurrency;
   }
 
   async pollAndExecuteOnce(): Promise<boolean> {
@@ -150,6 +197,179 @@ export class RemoteComputeWorker {
     }
 
     return true;
+  }
+
+  /** Leases tournament chunks and keeps every slot busy until none is left or the worker stops; false when none was free. */
+  async leaseAndRunOnce(): Promise<boolean> {
+    if (!this.running) return false;
+    const first = await this.lease(this.chooseSlots());
+    if (!first) return false;
+    const roster = this.rosters.get(first.tournamentId);
+    this.slots = this.chooseSlots(this.queue.map((q) => q.item), roster ? [...roster.values()] : []);
+    console.log(`[worker:${this.workerId}] Leased a chunk of ${first.tournamentId}; running chunks on ${this.slots} slots`);
+
+    const running = new Set<Promise<void>>();
+    let fetching: Promise<void> | null = null;
+    let exhausted = false;
+    for (;;) {
+      while (this.running && running.size < this.slots && this.queue.length) {
+        const { lease, item } = this.queue.shift()!;
+        if (lease.lost) {
+          this.settle(lease);
+          continue;
+        }
+        const task: Promise<void> = this.runLeased(lease, item).finally(() => {
+          running.delete(task);
+          exhausted = false;
+        });
+        running.add(task);
+      }
+      // Lease the next chunk while the slots still have a round of work, so they never wait on the server.
+      if (this.running && !fetching && !exhausted && this.queue.length <= this.slots) {
+        fetching = this.lease(this.slots)
+          .then(
+            (lease) => { exhausted = !lease; },
+            (err) => {
+              exhausted = true;
+              console.warn(`[worker:${this.workerId}] Lease error: ${errorText(err)}`);
+            }
+          )
+          .finally(() => { fetching = null; });
+      }
+      if (!running.size && !fetching && (!this.queue.length || !this.running)) break;
+      await Promise.race(fetching ? [...running, fetching] : running);
+    }
+
+    // Only a stopping worker gets here with matches it never started.
+    for (const lease of this.held.values()) {
+      if (lease.remaining > 0) await this.giveBack(lease);
+    }
+    this.queue = [];
+    this.held.clear();
+    this.slots = 0;
+    this.activeJobId = null;
+    console.log(`[worker:${this.workerId}] ${this.running ? "No tournament chunks left" : "Returned unstarted tournament chunks"}`);
+    return true;
+  }
+
+  private async lease(slots: number): Promise<HeldLease | null> {
+    const { lease } = await postJson<{ lease: ComputeLease | null }>(
+      `${this.baseUrl}/api/compute/v2/lease`,
+      { workerId: this.workerId, ...this.capabilities(), slots, cachedTournamentIds: [...this.rosters.keys()] },
+      this.token
+    );
+    if (!lease) return null;
+    if (lease.strategies) this.cacheRoster(lease.tournamentId, lease.strategies);
+    const held: HeldLease = { id: lease.leaseId, tournamentId: lease.tournamentId, remaining: lease.items.length, lost: false };
+    this.held.set(held.id, held);
+    this.activeJobId = lease.tournamentId;
+    for (const item of lease.items) this.queue.push({ lease: held, item });
+    return held;
+  }
+
+  /** Rosters are sent once per tournament; keep a few, never one a held chunk still needs. */
+  private cacheRoster(tournamentId: string, strategies: StrategyRecord[]): void {
+    this.rosters.delete(tournamentId);
+    this.rosters.set(tournamentId, new Map(strategies.map((s) => [s.id, s])));
+    const inUse = new Set([...this.held.values()].map((l) => l.tournamentId));
+    for (const id of this.rosters.keys()) {
+      if (this.rosters.size <= 4) break;
+      if (id !== tournamentId && !inUse.has(id)) this.rosters.delete(id);
+    }
+  }
+
+  private async runLeased(lease: HeldLease, item: TournamentPlanItem): Promise<void> {
+    try {
+      const roster = this.rosters.get(lease.tournamentId);
+      const participants = item.strategyIds.map((id) => {
+        const strategy = roster?.get(id);
+        if (!strategy) throw new Error(`Missing tournament strategy: ${id}.`);
+        return strategy;
+      });
+      const { replay, durationMs } = await runMatch(participants, item.seed);
+      const ack = await this.report(lease, item, replay, durationMs);
+      // The tournament ended, or the server handed this chunk's other matches to another worker.
+      if (!ack) this.dropTournament(lease.tournamentId);
+      else if (!ack.leaseActive) lease.lost = true;
+    } catch (err) {
+      console.error(`[worker:${this.workerId}] Chunk of ${lease.tournamentId} failed: ${errorText(err)}`);
+      await this.giveBack(lease, errorText(err));
+    } finally {
+      this.settle(lease);
+    }
+  }
+
+  /** Null once the tournament is no longer running. */
+  private async report(
+    lease: HeldLease,
+    item: TournamentPlanItem,
+    replay: MatchReplay,
+    durationMs: number
+  ): Promise<ComputeMatchAck | null> {
+    const url = `${this.baseUrl}/api/compute/v2/jobs/${encodeURIComponent(lease.tournamentId)}/match`;
+    const body = {
+      workerId: this.workerId,
+      leaseId: lease.id,
+      planIndex: item.index,
+      mode: item.mode,
+      replay: compactReplayForStorage(replay),
+      // The full replay is only here; the server would have to re-simulate the compact one.
+      highlights: extractMatchHighlights(replay),
+      durationMs
+    };
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await postJson<ComputeMatchAck>(url, body, this.token);
+      } catch (err) {
+        if (err instanceof HttpError && err.status === 404) return null;
+        // A finished match is worth two more tries, unless the server rejected it outright.
+        if ((err instanceof HttpError && err.status < 500) || attempt >= 3) throw err;
+        await new Promise((r) => setTimeout(r, 1000));
+      }
+    }
+  }
+
+  /** Hands a chunk's unstarted matches back; with an error the server keeps this worker off that tournament for a while. */
+  private async giveBack(lease: HeldLease, error?: string): Promise<void> {
+    if (lease.lost) return;
+    lease.lost = true;
+    await postJson(
+      `${this.baseUrl}/api/compute/v2/jobs/${encodeURIComponent(lease.tournamentId)}/release`,
+      { workerId: this.workerId, leaseId: lease.id, error, stopping: !this.running },
+      this.token
+    ).catch((err) => console.warn(`[worker:${this.workerId}] Could not return chunk ${lease.id}: ${errorText(err)}`));
+  }
+
+  private dropTournament(tournamentId: string): void {
+    for (const lease of this.held.values()) {
+      if (lease.tournamentId === tournamentId) lease.lost = true;
+    }
+  }
+
+  /** A chunk is done once each of its matches ran or was skipped. */
+  private settle(lease: HeldLease): void {
+    if (--lease.remaining > 0) return;
+    this.held.delete(lease.id);
+    this.activeJobId = [...this.held.values()][0]?.tournamentId ?? null;
+  }
+
+  /** One round of tournament work: chunk leases, or whole-tournament claims while the server has no chunk leases. */
+  private async tournamentStep(pollIntervalMs: number): Promise<void> {
+    try {
+      const worked = Date.now() < this.legacyUntil ? await this.pollAndExecuteOnce() : await this.leaseAndRunOnce();
+      if (!worked) await this.pause(pollIntervalMs);
+    } catch (err) {
+      if (!this.running) return;
+      const status = err instanceof HttpError ? err.status : 0;
+      if (status === 404 && Date.now() >= this.legacyUntil) {
+        // Only a server from before chunk leases lacks the route, for example after a rollback.
+        this.legacyUntil = Date.now() + 5 * 60_000;
+        console.warn(`[worker:${this.workerId}] Server has no chunk leases; claiming whole tournaments for 5 min`);
+        return;
+      }
+      console.warn(`[worker:${this.workerId}] ${status === 403 ? "Tournament chunks refused" : "Poll error"}: ${errorText(err)}`);
+      await this.pause(status === 403 ? 5 * 60_000 : pollIntervalMs);
+    }
   }
 
   /** Waits for one sparring request, runs it here and posts the outcome; false when none arrived. */
@@ -264,17 +484,7 @@ export class RemoteComputeWorker {
 
     try {
       await this.sendHeartbeat().catch(() => {});
-      while (this.running) {
-        try {
-          const worked = await this.pollAndExecuteOnce();
-          if (!worked) {
-            await new Promise((r) => setTimeout(r, pollIntervalMs));
-          }
-        } catch (err) {
-          console.warn(`[worker:${this.workerId}] Poll error: ${err instanceof Error ? err.message : String(err)}`);
-          await new Promise((r) => setTimeout(r, pollIntervalMs));
-        }
-      }
+      while (this.running) await this.tournamentStep(pollIntervalMs);
     } finally {
       clearInterval(hbTimer);
       await Promise.allSettled(lanes);
@@ -291,7 +501,8 @@ export class RemoteComputeWorker {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const worker = new RemoteComputeWorker({
     serverUrl: process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun",
-    workerId: process.env.WORKER_ID || "feng-learn",
+    // Every worker needs its own id; leases, retries and per-match records are keyed by it.
+    workerId: process.env.WORKER_ID || os.hostname(),
     token: process.env.COMPUTE_WORKER_TOKEN || undefined,
     concurrency: process.env.WORKER_CONCURRENCY ? Number(process.env.WORKER_CONCURRENCY) : undefined,
     sparringSlots: process.env.WORKER_SPARRING_SLOTS ? Number(process.env.WORKER_SPARRING_SLOTS) : undefined
