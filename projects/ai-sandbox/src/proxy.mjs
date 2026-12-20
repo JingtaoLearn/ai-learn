@@ -549,6 +549,7 @@ export async function startLlmProxy({
 
   let incompleteCost = false;
   let unmeteredRequests = 0;
+  let reasoningUnreportedRequests = 0;
   let closing = false;
   const pendingBills = new Map();
   const drainAbort = new AbortController();
@@ -609,6 +610,7 @@ export async function startLlmProxy({
         status: interrupted ? 502 : response.statusCode,
         latencyMs: Date.now() - startMs,
         usage: tapped?.usage ?? createEmptyUsage(),
+        reasoningReported: Boolean(tapped?.reasoningReported),
         costBreakdown, costSource,
         // Which event ended a stream that never reported usage, to tell a provider error from a lost bill.
         terminalEvent: costSource === 'unavailable' ? tapped?.terminalEvent ?? null : undefined,
@@ -658,12 +660,15 @@ export async function startLlmProxy({
     status,
     latencyMs,
     usage,
+    reasoningReported,
     costBreakdown,
     costSource,
     terminalEvent,
   }) {
     const modelKey = responseModel || requestedModel || 'unknown';
     modelsUsedSet.add(modelKey);
+    // Usage without a reasoning count makes the reasoning total unknown, not zero.
+    const reasoningUnknown = usage.totalTokens > 0 && !reasoningReported;
 
     const effectiveEffort = responseEffort || requestedEffort || null;
     if (effectiveEffort) effortsObservedSet.add(effectiveEffort);
@@ -679,6 +684,7 @@ export async function startLlmProxy({
         totalLatencyMs: 0,
         efforts: [],
         usage: createEmptyUsage(),
+        reasoningUnreportedRequests: 0,
         costUsd: 0,
         estimatedCostUsd: 0,
       };
@@ -686,6 +692,10 @@ export async function startLlmProxy({
 
     const entry = metrics.byModel[modelKey];
     entry.requests += 1;
+    if (reasoningUnknown) {
+      entry.reasoningUnreportedRequests += 1;
+      reasoningUnreportedRequests += 1;
+    }
     if (status >= 400 || status === 0) entry.errors += 1;
     entry.totalLatencyMs += latencyMs;
     if (effectiveEffort && !entry.efforts.includes(effectiveEffort)) {
@@ -722,6 +732,7 @@ export async function startLlmProxy({
         latencyMs,
         usage: {
           ...usage,
+          reasoningTokens: reasoningUnknown ? null : usage.reasoningTokens,
           cacheHitRate: computeCacheHitRate(usage),
         },
         costUsd: costSource === 'unavailable' ? null : roundUsd(totalUsd),
@@ -1421,6 +1432,7 @@ export async function startLlmProxy({
           ...entry,
           usage: {
             ...entry.usage,
+            reasoningTokens: entry.reasoningUnreportedRequests ? null : entry.usage.reasoningTokens,
             cacheHitRate: computeCacheHitRate(entry.usage),
           },
           costUsd: roundUsd(entry.costUsd),
@@ -1435,8 +1447,10 @@ export async function startLlmProxy({
         effortsObserved: Array.from(effortsObservedSet),
         usage: {
           ...metrics.usage,
+          reasoningTokens: reasoningUnreportedRequests ? null : metrics.usage.reasoningTokens,
           cacheHitRate: computeCacheHitRate(metrics.usage),
         },
+        reasoningUnreportedRequests,
         cost: {
           totalUsd: roundUsd(metrics.cost.totalUsd),
           inputUsd: roundUsd(metrics.cost.inputUsd),

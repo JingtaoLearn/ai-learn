@@ -28,12 +28,19 @@ function isTransientSandboxCrash(runResult) {
 
 const USAGE_FIELDS = ["inputTokens", "outputTokens", "cacheReadTokens", "reasoningTokens"];
 
+// Null is a provider that gave no reasoning count, not zero: only another attempt's real count replaces it.
+function addUsageField(k, a, b) {
+  if (k !== "reasoningTokens" || (a !== null && b !== null)) return (a || 0) + (b || 0);
+  const known = (a || 0) + (b || 0);
+  return known > 0 ? known : null;
+}
+
 // Cost is settled per attempt by the budget; only usage is summed here.
 function mergeUsage(first, second) {
   if (!first) return second;
   if (!second) return first;
   const usage = Object.fromEntries(
-    USAGE_FIELDS.map((k) => [k, (first.usage?.[k] || 0) + (second.usage?.[k] || 0)])
+    USAGE_FIELDS.map((k) => [k, addUsageField(k, first.usage?.[k], second.usage?.[k])])
   );
   usage.cacheHitRate = usage.inputTokens > 0
     ? Number(((usage.cacheReadTokens / usage.inputTokens) * 100).toFixed(2))
@@ -126,6 +133,12 @@ function agentLog(fs, file, logger) {
       // A sandbox that does not stream still returns its captured output.
       if (stream === null && (result?.stdout || result?.stderr)) {
         append(`--- stdout ---\n${result.stdout || ""}\n--- stderr ---\n${result.stderr || ""}\n`);
+      }
+      const transcript = result?.transcript;
+      if (transcript) {
+        append(transcript.path
+          ? `\n--- transcript: ${path.basename(transcript.path)} (${transcript.bytes} bytes${transcript.truncated ? ", truncated" : ""}) ---`
+          : `\n--- transcript: ${transcript.error ? "not saved" : "none, the CLI wrote no session file"} ---`);
       }
       append(`\n=== attempt ${footer} ===\n`);
     }
@@ -860,7 +873,8 @@ async function executeExperiment(exp, runner) {
       }
       if (terminal) return;
       // Host-only, like the bills: the agent could plant a symlink at any path inside its workspace.
-      const logOutPath = path.join(workspaceRoot, ".agent-logs", exp.id, `round-${round}`, `${task.competitorKey}.log`);
+      const logDir = path.join(workspaceRoot, ".agent-logs", exp.id, `round-${round}`);
+      const logOutPath = path.join(logDir, `${task.competitorKey}.log`);
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
       const expected = {
         envId: exp.envId,
@@ -1068,6 +1082,8 @@ async function executeExperiment(exp, runner) {
             workspace: workDir,
             historyDir,
             resumeHistory: Boolean(historyDir && (retrying || attempt > 1)),
+            // The CLI's own session record next to this attempt's log, with credentials redacted by the sandbox.
+            transcriptOut: path.join(logDir, `${task.competitorKey}.attempt-${attempt}.jsonl`),
             tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
             summaryOut,
             timeoutSec: exp.timeoutSec,

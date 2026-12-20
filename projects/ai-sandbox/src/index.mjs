@@ -7,6 +7,7 @@ import {
   PROJECT_ROOT,
   MESSAGES_CLIS,
   SUPPORTED_CLIS,
+  harnessEnv,
   normalizeRunOptions,
   resolveImageName,
   resolveLiteLLMConfig,
@@ -15,6 +16,7 @@ import { startLlmProxy } from './proxy.mjs';
 import { listModels } from './models.mjs';
 import { resolveModelLimits } from './pricing.mjs';
 import { formatRunTelemetry } from './telemetry.mjs';
+import { collectTranscript } from './transcript.mjs';
 import {
   buildDockerRunArgs,
   buildDockerRunEnv,
@@ -45,6 +47,8 @@ export {
  * Optional onOutput(stream, text) observes captured CLI output as it arrives.
  * Optional onMemoryProbe(read) receives read(), which resolves to the container's memory use
  * in bytes, or null when Docker cannot tell; it may return an unregister function.
+ * Optional transcriptOut is a host file that receives the CLI's session transcript after the run,
+ * with credentials redacted and its size bounded by transcriptMaxBytes.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -61,6 +65,9 @@ export async function runSandbox(rawOptions = {}) {
   let socketDir = '';
   let socketPath = '';
   let proxy = null;
+  // Without a retained history the transcript comes from a private directory used for this run only.
+  let historyDir = opts.historyDir;
+  let scratchHistory = '';
   const startedAt = Date.now();
 
   try {
@@ -107,12 +114,16 @@ export async function runSandbox(rawOptions = {}) {
 
     const modelLimits = resolveModelLimits(proxy.pricingMap, [opts.model, ...opts.allowedList]);
     for (const [id, { fallback, contextWindow, maxTokens }] of Object.entries(modelLimits)) {
-      // Only the Pi adapter consumes these limits.
-      if (fallback.length && opts.cli === 'pi') {
+      // Pi and Grok fill a missing limit with the fallback; the other CLIs keep their own default.
+      if (fallback.length && (opts.cli === 'pi' || opts.cli === 'grok')) {
         console.warn(
           `[ai-sandbox] ${id}: ${opts.litellm ? 'LiteLLM' : 'Messages client'} does not advertise ${fallback.join(', ')}; using contextWindow=${contextWindow}, maxTokens=${maxTokens}.`
         );
       }
+    }
+
+    if (opts.transcriptOut && !historyDir) {
+      scratchHistory = historyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-sandbox-history-'));
     }
 
     const dockerArgs = buildDockerRunArgs({
@@ -120,13 +131,14 @@ export async function runSandbox(rawOptions = {}) {
       containerName,
       workspace: opts.workspace,
       stateDir: opts.stateDir,
-      historyDir: opts.historyDir,
+      historyDir,
       resumeHistory: opts.resumeHistory,
       readOnly: opts.readOnly,
       allowAll: opts.allowAll,
       model: opts.model,
       allowedList: opts.allowedList,
       modelLimits,
+      harnessEnv: harnessEnv(opts.cli, modelLimits[opts.model], opts.reasoningEffort),
       wireApi: opts.wireApi,
       reasoningEffort: opts.reasoningEffort,
       extraArgs: opts.extraArgs,
@@ -166,6 +178,9 @@ export async function runSandbox(rawOptions = {}) {
     // A CLI may exit before the last streamed usage event reaches the host.
     await proxy.close();
     const proxyMetrics = proxy.getMetrics();
+    const transcript = opts.transcriptOut
+      ? saveTranscript(opts, historyDir, startedAt, [proxy.sessionToken, opts.litellm?.apiKey])
+      : undefined;
     proxy = null;
     const summary = {
       runId,
@@ -189,6 +204,7 @@ export async function runSandbox(rawOptions = {}) {
       durationMs: Date.now() - startedAt,
       usage: proxyMetrics.usage,
       cost: proxyMetrics.cost,
+      transcript,
       proxy: proxyMetrics,
     };
 
@@ -209,6 +225,45 @@ export async function runSandbox(rawOptions = {}) {
     if (socketDir) {
       fs.rmSync(socketDir, { recursive: true, force: true });
     }
+    if (scratchHistory) removeScratch(scratchHistory);
+  }
+}
+
+// The agent owns the scratch history and may have locked its directories; cleanup never fails the run.
+function removeScratch(dir) {
+  for (const unlock of [false, true]) {
+    try {
+      if (unlock) restoreOwnerAccess(dir);
+      fs.rmSync(dir, { recursive: true, force: true });
+      return;
+    } catch (err) {
+      if (unlock) console.warn(`[ai-sandbox] Scratch session directory not removed: ${err.message}`);
+    }
+  }
+}
+
+function restoreOwnerAccess(dir) {
+  fs.chmodSync(dir, 0o700);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) restoreOwnerAccess(path.join(dir, entry.name));
+  }
+}
+
+// A transcript that cannot be saved never fails the run it documents.
+function saveTranscript(opts, historyDir, startedAt, secrets) {
+  try {
+    return collectTranscript({
+      cli: opts.cli,
+      dir: historyDir,
+      out: opts.transcriptOut,
+      // A retained history also holds earlier runs; one second absorbs coarse file times.
+      sinceMs: startedAt - 1000,
+      maxBytes: opts.transcriptMaxBytes,
+      secrets,
+    });
+  } catch (err) {
+    console.warn(`[ai-sandbox] Transcript not saved: ${err.message}`);
+    return { path: null, error: err.message };
   }
 }
 

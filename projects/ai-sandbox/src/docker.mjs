@@ -94,6 +94,7 @@ export function buildDockerRunArgs({
   model,
   allowedList = [],
   modelLimits = {},
+  harnessEnv = {},
   wireApi = 'auto',
   reasoningEffort = '',
   extraArgs = [],
@@ -171,6 +172,7 @@ export function buildDockerRunArgs({
     SANDBOX_WIRE_API: wireApi,
     SANDBOX_REASONING_EFFORT: reasoningEffort,
     SANDBOX_EXTRA_ARGS: extraArgs.length > 0 ? JSON.stringify(extraArgs) : '',
+    ...harnessEnv,
   };
 
   if (historyDir) {

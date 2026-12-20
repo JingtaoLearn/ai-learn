@@ -52,7 +52,7 @@ const lines = [
   ...(apiBackend === "responses"
     ? [
         "supports_reasoning_effort = true",
-        "reasoning_efforts = [\"low\", \"medium\", \"high\", \"xhigh\"]",
+        "reasoning_efforts = [\"low\", \"medium\", \"high\", \"xhigh\", \"max\"]",
       ]
     : []),
   `context_window = ${Math.floor(contextWindow)}`,
@@ -63,13 +63,16 @@ fs.writeFileSync(path.join(process.env.HOME, ".grok", "config.toml"), lines.join
 '
 
 ARGS=(-m "${SANDBOX_MODEL}" --no-alt-screen --no-memory --sandbox disabled --disable-web-search)
+# Kept for the host's transcript copy only; Grok sessions are never resumed.
+if [[ -n "${SANDBOX_HISTORY:-}" ]]; then
+  ln -s /session-history "${HOME}/.grok/sessions"
+fi
 
+# "max" passes through: a model that tops out lower clamps it upstream (grok-4.7 answers xhigh).
 if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
   GROK_EFFORT="${SANDBOX_REASONING_EFFORT}"
   if [[ "${GROK_EFFORT}" == "minimal" ]]; then
     GROK_EFFORT="low"
-  elif [[ "${GROK_EFFORT}" == "max" ]]; then
-    GROK_EFFORT="xhigh"
   fi
   ARGS+=(--reasoning-effort "${GROK_EFFORT}")
 fi

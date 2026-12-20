@@ -513,6 +513,7 @@ export interface StrategyTelemetry {
   inputTokens?: number | null;
   outputTokens?: number | null;
   cacheReadTokens?: number | null;
+  /** Null when the provider gave no separate count; the reasoning is then part of outputTokens. */
   reasoningTokens?: number | null;
   cacheHitRate?: number | null;
   reasoningEffort?: string | null;
@@ -608,6 +609,7 @@ export interface EvalCompetitorRoundState {
   inputTokens: number | null;
   outputTokens: number | null;
   cacheReadTokens?: number | null;
+  /** Null when the provider gave no separate count; the reasoning is then part of outputTokens. */
   reasoningTokens?: number | null;
   cacheHitRate: number | null;
   effortsObserved: string[];

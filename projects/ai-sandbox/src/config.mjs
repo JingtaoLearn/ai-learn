@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { TRANSCRIPT_MAX_BYTES } from './transcript.mjs';
 
 export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi', 'antigravity', 'grok']);
 export const MESSAGES_CLIS = Object.freeze(['claude', 'copilot', 'pi']);
+// CLIs whose adapters continue a saved session; the others restart from the workspace.
+export const RESUMABLE_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi']);
 export const SUPPORTED_NETWORKS = Object.freeze(['open', 'llm-only']);
 export const SUPPORTED_WIRE_APIS = Object.freeze(['auto', 'responses', 'completions', 'messages', 'gemini']);
 
@@ -133,6 +136,32 @@ export function inferWireApi(cli, model, override = 'auto') {
   return 'responses';
 }
 
+function advertisedLimit(limits, key) {
+  const value = limits?.[key];
+  return Number.isSafeInteger(value) && value > 0 && !limits.fallback?.includes(key) ? String(value) : undefined;
+}
+
+/**
+ * Environment that gives Claude Code and Copilot the model's real context and output limits.
+ * Only advertised limits are passed: without one the CLI keeps its own default instead of a guess.
+ * The Codex, Pi and Grok adapters write the same limits from SANDBOX_MODEL_LIMITS into their config files.
+ */
+export function harnessEnv(cli, limits, reasoningEffort = '') {
+  const contextWindow = advertisedLimit(limits, 'contextWindow');
+  const maxTokens = advertisedLimit(limits, 'maxTokens');
+  const env = {};
+  if (cli === 'claude') {
+    if (contextWindow) env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = contextWindow;
+    if (maxTokens) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = maxTokens;
+    // Claude Code decides per model ID whether to send the effort, and a gateway ID is not one it knows.
+    if (reasoningEffort) env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT = '1';
+  } else if (cli === 'copilot') {
+    if (contextWindow) env.COPILOT_PROVIDER_MAX_PROMPT_TOKENS = contextWindow;
+    if (maxTokens) env.COPILOT_PROVIDER_MAX_OUTPUT_TOKENS = maxTokens;
+  }
+  return env;
+}
+
 /**
  * Normalize and validate sandbox run options.
  */
@@ -197,10 +226,11 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
 
   const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
   const historyDir = raw.historyDir ? path.resolve(raw.historyDir) : '';
+  const transcriptOut = raw.transcriptOut ? path.resolve(raw.transcriptOut) : '';
+  if ((historyDir || transcriptOut) && stateDir) {
+    throw new Error('Session history and transcripts require an ephemeral home.');
+  }
   if (historyDir) {
-    if (stateDir || !['claude', 'codex', 'copilot', 'pi'].includes(cli)) {
-      throw new Error('Session history requires a supported CLI and an ephemeral home.');
-    }
     fs.mkdirSync(historyDir, { recursive: true, mode: 0o700 });
     const stat = fs.lstatSync(historyDir);
     if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid session directory.');
@@ -224,7 +254,11 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     workspace,
     stateDir,
     historyDir,
-    resumeHistory: Boolean(historyDir && raw.resumeHistory),
+    resumeHistory: Boolean(historyDir && raw.resumeHistory && RESUMABLE_CLIS.includes(cli)),
+    transcriptOut,
+    transcriptMaxBytes: Number.isSafeInteger(raw.transcriptMaxBytes) && raw.transcriptMaxBytes > 0
+      ? raw.transcriptMaxBytes
+      : TRANSCRIPT_MAX_BYTES,
     prompt: raw.prompt != null ? String(raw.prompt) : '',
     reasoningEffort: raw.reasoningEffort ? String(raw.reasoningEffort).trim() : '',
     extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],

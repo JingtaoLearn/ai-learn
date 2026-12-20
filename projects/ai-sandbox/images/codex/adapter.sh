@@ -25,6 +25,16 @@ const lines = [
 if (effort) {
   lines.push(`model_reasoning_effort = ${JSON.stringify(effort)}`);
 }
+// The window LiteLLM advertises; a guessed one is left to Codex, which assumes its own for an unknown model.
+let limits = {};
+try {
+  limits = JSON.parse(process.env.SANDBOX_MODEL_LIMITS || "{}")[model] || {};
+} catch {}
+const window = limits.contextWindow;
+if (Number.isSafeInteger(window) && window > 0 && !(limits.fallback || []).includes("contextWindow")) {
+  // 90% is also the latest point at which Codex itself allows compaction.
+  lines.push(`model_context_window = ${window}`, `model_auto_compact_token_limit = ${Math.floor(window * 0.9)}`);
+}
 lines.push(
   "",
   "[model_providers.litellm]",
