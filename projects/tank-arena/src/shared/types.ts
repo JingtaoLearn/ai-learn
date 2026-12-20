@@ -538,6 +538,8 @@ export type EvalRunStatus =
   | "paused"
   | "awaiting_budget"
   | "awaiting_provider"
+  /** Every round is done; the server is running the final evaluation, which needs no Runner. */
+  | "evaluating"
   | "completed"
   | "failed"
   | "cancelled";
@@ -665,6 +667,10 @@ export interface EvalExperimentRecord {
   claimGeneration?: number;
   /** An outage is latched until an operator resumes the original matrix. */
   unavailableModels?: string[];
+  /** Seeds per pair (both seats) in the final evaluation; absent on experiments created before it. */
+  finalSeedCount?: number;
+  /** The only official score. Round tournaments are feedback for the agents. */
+  finalEvaluation?: EvalFinalEvaluation;
   errorMessage: string | null;
   createdAt: string;
   updatedAt: string;
@@ -697,6 +703,95 @@ export interface EvalSeat {
   expiresAt: string;
   revokedAt: string | null;
   createdAt: string;
+}
+
+/** A point estimate and its 95% percentile interval from the seed-cluster bootstrap. */
+export interface EvalEstimate {
+  value: number;
+  lo: number;
+  hi: number;
+  /** Lineages a harness mean covers. */
+  n?: number;
+}
+
+export interface EvalFinalStrategy {
+  strategyId: string;
+  name: string;
+  round: number;
+  /** The competitorKey whose rounds form this strategy's lineage. */
+  lineage: string;
+  /** "cli / model @ effort". */
+  harness: string;
+  rank: number;
+  tied?: boolean;
+  wins: number;
+  draws: number;
+  losses: number;
+  games: number;
+  /** Mean score (win 1, draw ½, loss 0) against every other strategy in the final evaluation. */
+  score: EvalEstimate;
+  /** Share of bootstrap replicates with this strategy on top; a shared top splits the replicate. */
+  pFirst: number;
+  /** Bradley-Terry companion scale, 1000 + 400·log10(strength). */
+  bt: EvalEstimate;
+}
+
+export interface EvalFinalLineage {
+  lineage: string;
+  harness: string;
+  /** The lineage's R1 score: its starting level. */
+  r1: EvalEstimate | null;
+  /** score(child) − score(parent) for rounds 2+, with a seed-paired interval; null where the lineage stopped. */
+  gains: Array<{ round: number; gain: EvalEstimate | null }>;
+  /** Score of the lineage's last-round strategy; null if it did not reach the last round. */
+  final: EvalEstimate | null;
+  /** Mean score over the lineage's strategies. */
+  mean: EvalEstimate;
+}
+
+/**
+ * Means over a harness's lineages, each carrying the n it covers: every lineage has R1 and a mean, only those
+ * that reached the last round have a final and a gain. Intervals resample those lineages and the seeds.
+ */
+export interface EvalFinalHarness {
+  /** "cli / model @ effort". */
+  harness: string;
+  lineages: number;
+  mean: EvalEstimate;
+  r1: EvalEstimate | null;
+  /** Final-round score minus R1 score. */
+  gain: EvalEstimate | null;
+  final: EvalEstimate | null;
+}
+
+export interface EvalFinalResults {
+  computedAt: string;
+  replicates: number;
+  seeds: number;
+  games: number;
+  /** Every Bradley-Terry fit, the point and each replicate, met its tolerance. */
+  btConverged: boolean;
+  strategies: EvalFinalStrategy[];
+  lineages: EvalFinalLineage[];
+  /** Only harnesses with two or more lineages. */
+  harnesses: EvalFinalHarness[];
+}
+
+export interface EvalFinalEvaluation {
+  /** A failed or cancelled evaluation can be started again. */
+  status: "running" | "completed" | "failed" | "cancelled";
+  trigger: "auto" | "manual";
+  /** Cryptographically random, drawn after the last submission and unused by any feedback tournament. */
+  seeds: number[];
+  strategyIds: string[];
+  tournamentId: string;
+  /** Tournament runs on these seeds so far; only a failed run is rerun, a restart resumes one. */
+  attempts: number;
+  startedAt: string;
+  finishedAt: string | null;
+  errorMessage: string | null;
+  /** Computed once from the completed tournament. */
+  results?: EvalFinalResults;
 }
 
 export type PromptKind = "initial" | "iterate";
@@ -842,6 +937,8 @@ export interface StrategyAnalysisReport {
     id: string;
     name: string;
     rank: number;
+    /** Shares its rank with another entry. */
+    tied?: boolean;
     totalCompetitors: number;
     rating: number;
     wins: number;
@@ -966,10 +1063,15 @@ export interface RatingEntry {
   ratingDelta: number | null;
   isBuiltin: boolean;
   rating: number;
+  /** Standing by unrounded rating, then head-to-head; tied entries share it. Absent on standings stored before ranks. */
+  rank?: number;
+  tied?: boolean;
   wins: number;
   draws: number;
   losses: number;
   games: number;
+  /** Mean score (win 1, draw ½, loss 0). Absent on standings stored before it; winRate is the same in percent. */
+  score?: number;
   winRate: number;
   kills: number;
   faults: number;
@@ -1097,6 +1199,8 @@ export interface TournamentSummary {
   matrix: Record<string, Record<string, HeadToHeadCell>>;
   /** Absent from lists and summary polls: it grows with entries squared times seeds. */
   matchIds?: string[];
+  /** Set on reads in an Auto Eval environment: only the final evaluation is official. */
+  evalRole?: "feedback" | "final";
   createdAt: string;
   updatedAt?: string;
 }

@@ -2,7 +2,7 @@ import React from "react";
 import type { GameVariant, HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
 import { gamePath, navigateTo } from "../router";
 import { shortStrategyName } from "../format";
-import { COMPACT_MATRIX_ENTRIES } from "./StandingBadges";
+import { COMPACT_MATRIX_ENTRIES, rankLabels } from "./StandingBadges";
 
 interface Props {
   variant: GameVariant;
@@ -29,6 +29,7 @@ export const LeaderboardTab: React.FC<Props> = ({
   onChangeFilter,
   onRefresh
 }) => {
+  const labels = rankLabels(standings);
   return (
     <div>
       <div className="card">
@@ -107,7 +108,7 @@ export const LeaderboardTab: React.FC<Props> = ({
               {standings.map((r, idx) => (
                 <tr key={r.strategyId}>
                   <td className="mono">
-                    <strong>#{idx + 1}</strong>
+                    <strong>{labels[idx]}</strong>
                   </td>
                   <td className="name-wrap" style={{ minWidth: 190 }}>
                     <strong title={r.name}>{r.name}</strong>{" "}

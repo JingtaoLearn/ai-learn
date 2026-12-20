@@ -32,7 +32,8 @@ export function readme(variant) {
     ...g.rows,
     ["How a match runs your code: `init` meta, `memory`, state JSON, action parsing, thinking latency, faults, CPU budget", `\`src/sandbox/genericDriver.ts\` (\`runGenericMatch\`), \`${g.run}\``],
     ["Limits (the spec's `limits`)", "`limits.json`"],
-    ["Ratings (Bradley-Terry)", "`src/server/rating.ts` (`computeRatings`)"],
+    ["Official score: the final evaluation's mean score (win 1, draw ½, loss 0) against every other strategy of every round, with seed-bootstrap intervals", "`src/server/scoring.ts` (`scoreFinalEvaluation`)"],
+    ["Bradley-Terry ratings: a companion scale; round tournaments are feedback", "`src/server/rating.ts` (`computeRatings`)"],
     ["Tournament schedule", "`src/server/tournamentPlan.ts` (`buildTournamentPlan`)"]
   ];
   return `# Tank Arena engine reference: ${g.label}
@@ -84,10 +85,10 @@ const { replay } = runMatch([seat("A", "strategy.js"), seat("B", "prev-strategy.
 console.log(replay.winnerStrategyId, replay.totalTicks);
 \`\`\`
 
-It also exports the simulation itself (${g.sim.map((name) => `\`${name}\``).join(", ")}), \`setThinkingLatency\`, \`computeRatings\` and \`buildTournamentPlan\`; \`src/index.ts\` lists everything.
+It also exports the simulation itself (${g.sim.map((name) => `\`${name}\``).join(", ")}), \`setThinkingLatency\`, \`scoreFinalEvaluation\`, \`computeRatings\` and \`buildTournamentPlan\`; \`src/index.ts\` lists everything.
 
 ## Not included
 
-Validation (its static checks and worker), the server's match worker pool, sparring and the built-in opponents. Validate, spar and submit through the API as before; the tournament stays the official result.
+Validation (its static checks and worker), the server's match worker pool, sparring and the built-in opponents. Validate, spar and submit through the API as before; only the server's final evaluation is official.
 `;
 }

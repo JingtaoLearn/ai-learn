@@ -12,15 +12,19 @@ import type {
   TournamentSummary
 } from "../../../src/shared/types";
 import {
-  DEFAULT_SANDBOX_CPUS, evalRoundMatches, evalTopUp, isEvalModelCompatible,
+  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, evalFinalMatches, evalRoundMatches, evalTopUp, finalEvalSizeIssue,
+  isEvalModelCompatible,
   maxEvalCompetitors, MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type EvalLaunchInput } from "../api";
 import { formatDurationSec } from "../format";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
+import { EvalFinalSection, finalEvaluationSize } from "./FinalEvaluation";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
-import { PARENT_DELTA_HINT, ParentDelta, RoundBadge, signedDelta } from "./StandingBadges";
+import {
+  FEEDBACK_HINT, meanScore, PARENT_DELTA_HINT, ParentDelta, rankLabels, RoundBadge, signedDelta
+} from "./StandingBadges";
 import {
   clearRememberedConsoleToken,
   getRememberedConsoleToken,
@@ -91,8 +95,11 @@ const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD",
 
 function statusLabel(status: string): string {
   if (status === "awaiting_provider") return "Paused: provider interruption";
+  if (status === "evaluating") return "Final evaluation";
   return status === "awaiting_budget" ? "Paused: awaiting budget" : status;
 }
+
+const FINAL_SEED_OPTIONS = [4, 8, 16, 32];
 
 type EvalAction = "cancel" | "pause" | { sandboxCpus: number } | { concurrency: number; additionalUsd?: number };
 
@@ -242,8 +249,8 @@ export const TaskResult: React.FC<{
   return (
     <div style={{ fontSize: 12 }}>
       {own && (
-        <div className="mono" title="This task's strategy in the round tournament">
-          #{rank + 1}/{standings.length} · BT {own.rating}
+        <div className="mono" title={`This task's strategy in the round tournament. ${FEEDBACK_HINT}`}>
+          {rankLabels(standings)[rank]}/{standings.length} · BT {own.rating} · score {meanScore(own)}
           {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
         </div>
       )}
@@ -263,10 +270,11 @@ export const EvalRoundStandings: React.FC<{
 }> = ({ round, tour, rounds, strategies }) => {
   const submittedIn = new Map(rounds.flatMap((r) => r.tasks.flatMap((t) => (t.strategyId ? [[t.strategyId, r.round] as const] : []))));
   const fromRound = (s: RatingEntry) => submittedIn.get(s.strategyId) ?? s.iterationRound;
+  const labels = rankLabels(tour.standings);
   return (
     <div style={{ marginTop: 14 }}>
-      <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
-        Round {round} Tournament Standings ({tour.completedMatches}/{tour.totalMatches} · {tour.status})
+      <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }} title={FEEDBACK_HINT}>
+        Round {round} feedback tournament — not official ({tour.completedMatches}/{tour.totalMatches} · {tour.status})
       </div>
       {tour.standings.some((s) => fromRound(s) < round) && (
         <small>Carried entries were submitted in round {round - 1}. Child − Parent compares a child with its parent in this tournament.</small>
@@ -280,7 +288,7 @@ export const EvalRoundStandings: React.FC<{
               <th>BT Rating</th>
               <th title={PARENT_DELTA_HINT}>Child − Parent</th>
               <th>W-D-L</th>
-              <th>Score</th>
+              <th title="Mean score against this tournament's field">Score</th>
               <th>Cost</th>
             </tr>
           </thead>
@@ -290,7 +298,7 @@ export const EvalRoundStandings: React.FC<{
               return (
                 <tr key={s.strategyId}>
                   <td className="mono">
-                    <strong>#{idx + 1}</strong>
+                    <strong>{labels[idx]}</strong>
                   </td>
                   <td className="name-wrap" style={{ minWidth: 150 }}>
                     <strong>{s.name}</strong> <RoundBadge round={fromRound(s)} carried={fromRound(s) < round} />
@@ -302,7 +310,7 @@ export const EvalRoundStandings: React.FC<{
                   <td className="mono">
                     {s.wins}-{s.draws}-{s.losses}
                   </td>
-                  <td className="mono">{s.winRate}%</td>
+                  <td className="mono">{meanScore(s)}</td>
                   <td className="mono">
                     <CostDisplay
                       costUsd={rec?.telemetry?.costUsd}
@@ -629,6 +637,23 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     }
   };
 
+  const handleFinalEvaluation = async () => {
+    if (!experiment || !canManage || actionPending || !isCurrent()) return;
+    setActionPending(true);
+    setActionError(null);
+    try {
+      const res = await api.startFinalEvaluation(experiment.envId);
+      if (isCurrent()) setExperiment(res.experiment);
+    } catch (err) {
+      // A second click, or another tab, already started it.
+      const running = (err as { payload?: { experiment?: EvalExperimentRecord } }).payload?.experiment;
+      if (isCurrent() && running?.status === "evaluating") setExperiment(running);
+      else if (isCurrent()) setActionError(`Final evaluation failed to start: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setActionPending(false);
+    }
+  };
+
   const handleCopyEnvLink = async () => {
     if (!experiment) return;
     try {
@@ -678,6 +703,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     const currentTour = tournaments.find((t) => t.id === currentTourId);
     const roundEstimate = (n: number) =>
       evalRoundMatches(experiment.competitors.length, experiment.seedCount, experiment.swapSeats, n);
+    const finalTour = tournaments.find((t) => t.id === experiment.finalEvaluation?.tournamentId);
+    const showFinal = experiment.status === "evaluating" || experiment.status === "completed";
 
     const isExpTerminal =
       experiment.status === "completed" || experiment.status === "failed" || experiment.status === "cancelled";
@@ -759,10 +786,19 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               <div className="metric-val">{experiment.competitors.length}</div>
               <div className="metric-lbl">Competitors</div>
             </div>
-            <div className="metric-box">
-              <div className="metric-val">{currentTour?.totalMatches ?? roundEstimate(round)}</div>
-              <div className="metric-lbl">{!currentTour && "Est. "}Round {round} Matches</div>
-            </div>
+            {showFinal ? (
+              <div className="metric-box">
+                <div className="metric-val">
+                  {finalTour ? `${finalTour.completedMatches}/${finalTour.totalMatches}` : finalEvaluationSize(experiment).games}
+                </div>
+                <div className="metric-lbl">{!finalTour && "Est. "}Final Evaluation Games</div>
+              </div>
+            ) : (
+              <div className="metric-box">
+                <div className="metric-val">{currentTour?.totalMatches ?? roundEstimate(round)}</div>
+                <div className="metric-lbl">{!currentTour && "Est. "}Round {round} Matches</div>
+              </div>
+            )}
           </div>
 
           <EvalExperimentControls
@@ -789,6 +825,14 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           )}
         </div>
 
+        <EvalFinalSection
+          experiment={experiment}
+          tournament={finalTour}
+          onRun={canManage ? handleFinalEvaluation : undefined}
+          onCancel={canManage && rememberedConsoleToken ? () => handleAction("cancel") : undefined}
+          pending={actionPending}
+        />
+
         {/* Per-Round Progress: Desktop table + Mobile card stack */}
         {experiment.rounds.map((r) => {
           const tour = r.tournamentId ? tournaments.find((t) => t.id === r.tournamentId) : null;
@@ -797,6 +841,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               <div className="card-title">
                 <div className="row" style={{ gap: 8 }}>
                   <span>Round {r.round}</span>
+                  <span className="badge badge-neutral" title={FEEDBACK_HINT}>Feedback — not official</span>
                   <span
                     className={`badge ${
                       r.status === "completed"
@@ -820,7 +865,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                       navigateTo(envGamePath(experiment.envId, experiment.gameVariant, `tournaments/${tour.id}`));
                     }}
                   >
-                    Tournament: {tour.completedMatches}/{tour.totalMatches} →
+                    Feedback tournament: {tour.completedMatches}/{tour.totalMatches} →
                   </a>
                 ) : (
                   <span className="badge badge-neutral">Est. {roundEstimate(r.round)} matches</span>
@@ -1022,6 +1067,7 @@ export const EvalConsole: React.FC<{
   const [expVariant, setExpVariant] = useState<GameVariant>("tactical-fog");
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
+  const [finalSeedCount, setFinalSeedCount] = useState(DEFAULT_FINAL_SEED_COUNT);
   const [concurrency, setConcurrency] = useState(2);
   const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
   const [sandboxMemoryGb, setSandboxMemoryGb] = useState(DEFAULT_SANDBOX_MEMORY_GB);
@@ -1068,7 +1114,7 @@ export const EvalConsole: React.FC<{
     : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
       ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
-    : null);
+    : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedCount)));
 
   const addCompetitor = () => {
     const cli = activeClis[0];
@@ -1114,6 +1160,7 @@ export const EvalConsole: React.FC<{
         sandboxMemoryGb,
         timeoutSec,
         maxTotalCostUsd: maxCostUsd,
+        finalSeedCount,
         competitors
       });
     } catch (err) {
@@ -1123,9 +1170,13 @@ export const EvalConsole: React.FC<{
     }
   };
 
-  const estimate = (seeds: number) =>
-    `R1: ${evalRoundMatches(competitors.length, seeds, true, 1)} matches` +
-    (totalRounds > 1 ? ` · R2+: ${evalRoundMatches(competitors.length, seeds, true, 2)} matches` : "");
+  const estimate = (seeds: number) => {
+    const feedback = Array.from({ length: totalRounds }, (_, i) => evalRoundMatches(competitors.length, seeds, true, i + 1));
+    const final = evalFinalMatches(competitors.length, totalRounds, finalSeedCount);
+    return `R1: ${feedback[0]} matches` +
+      (totalRounds > 1 ? ` · R2+: ${feedback[1]} matches each` : "") +
+      ` · Final: ${final} · Total: ${feedback.reduce((a, b) => a + b, final)} matches`;
+  };
 
   return (
     <div className="grid-main eval-console-grid">
@@ -1220,7 +1271,7 @@ export const EvalConsole: React.FC<{
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Seeds / Round</label>
+            <label>Feedback Seeds / Round</label>
             <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>
               {[2, 3, 5, 8].map((n) => (
                 <option key={n} value={n}>
@@ -1228,6 +1279,19 @@ export const EvalConsole: React.FC<{
                 </option>
               ))}
             </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="eval-final-seeds" title="The official score: every strategy of every round plays every other on these fresh seeds, both seats">
+              Final Evaluation Seeds
+            </label>
+            <select id="eval-final-seeds" value={finalSeedCount} onChange={(e) => setFinalSeedCount(Number(e.target.value))}>
+              {FINAL_SEED_OPTIONS.map((n) => (
+                <option key={n} value={n}>
+                  {n} Seeds
+                </option>
+              ))}
+            </select>
+            {finalSeedCount < DEFAULT_FINAL_SEED_COUNT && <small>Fewer than {DEFAULT_FINAL_SEED_COUNT} seeds give wide intervals.</small>}
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="eval-parallel">Parallel Sandboxes</label>
@@ -1288,6 +1352,7 @@ export const EvalConsole: React.FC<{
             </button>
           </div>
           {totalRounds > 1 && <small>R2+ also seats every strategy from the previous round, so each child plays its own parent.</small>}
+          <small> Round tournaments are feedback for the agents; the final evaluation after the last round is the official score.</small>
 
           <div className="eval-comp-list">
             {competitors.map((c, idx) => {

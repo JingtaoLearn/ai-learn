@@ -48,6 +48,24 @@ export function evalRoundMatches(players: number, seeds: number, swapSeats: bool
   return tournamentGames(round > 1 ? players * 2 : players, seeds, swapSeats, "1v1");
 }
 
+export const DEFAULT_FINAL_SEED_COUNT = 8;
+// Two seeds leave the bootstrap only three distinct resamples.
+export const MIN_FINAL_SEED_COUNT = 4;
+export const MAX_FINAL_SEED_COUNT = 32;
+export const MAX_FINAL_EVAL_GAMES = 100_000;
+
+/** The final evaluation seats every strategy of every round, on each seed in both seats. */
+export function evalFinalMatches(players: number, rounds: number, seeds: number): number {
+  return tournamentGames(players * rounds, seeds, true, "1v1");
+}
+
+export function finalEvalSizeIssue(games: number): string | null {
+  return games > MAX_FINAL_EVAL_GAMES
+    ? `The final evaluation would play ${games.toLocaleString("en-US")} games; the limit is ` +
+      `${MAX_FINAL_EVAL_GAMES.toLocaleString("en-US")}. Choose fewer final seeds, rounds or competitors.`
+    : null;
+}
+
 export function isEvalModelCompatible(cli: EvalCli, model: string, modelClis?: Record<string, EvalCli[]>): boolean {
   const name = model.toLowerCase();
   if (cli === "antigravity" && !name.includes("gemini")) return false;

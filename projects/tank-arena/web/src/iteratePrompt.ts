@@ -1,6 +1,7 @@
 import { buildIterateBootstrapInstruction } from "../../src/builtins/bootstrap";
 import type { StrategyRecord, TournamentSummary } from "../../src/shared/types";
 import { parseRoute } from "./router";
+import { rankLabels } from "./components/StandingBadges";
 
 export function buildClientIteratePrompt(
   target: StrategyRecord,
@@ -17,18 +18,19 @@ export function buildClientIteratePrompt(
   );
 }
 
+/** `rank` is "#n", or "=n" when the strategy shares its place. */
 export function getRelevantTournaments(
   tournaments: TournamentSummary[],
   strategyId: string
-): Array<{ tournament: TournamentSummary; rank: number; wdl: string; games: number }> {
-  const out: Array<{ tournament: TournamentSummary; rank: number; wdl: string; games: number }> = [];
+): Array<{ tournament: TournamentSummary; rank: string; wdl: string; games: number }> {
+  const out: Array<{ tournament: TournamentSummary; rank: string; wdl: string; games: number }> = [];
   for (const t of tournaments) {
     const idx = t.standings.findIndex((r) => r.strategyId === strategyId);
     if (idx !== -1) {
       const r = t.standings[idx];
       out.push({
         tournament: t,
-        rank: idx + 1,
+        rank: rankLabels(t.standings)[idx],
         wdl: `${r.wins}-${r.draws}-${r.losses}`,
         games: r.games
       });

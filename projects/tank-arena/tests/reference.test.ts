@@ -68,6 +68,7 @@ describe("engine reference bundle", () => {
     const tactical = variant === "tactical-fog";
     const verbatim = [
       "src/engine/prng.ts", "src/engine/maze.ts", "src/engine/physics.ts", "src/sandbox/genericDriver.ts", "src/server/rating.ts",
+      "src/server/scoring.ts",
       ...(tactical ? ["src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"] : ["src/sandbox/inProcessRunner.ts"])
     ];
     const generated = ["README.md", "engine.mjs", "limits.json", "play.mjs", "src/index.ts", "src/server/tournamentPlan.ts", "src/shared/types.ts"];
@@ -82,6 +83,7 @@ describe("engine reference bundle", () => {
     for (const st of types.statements) expect(read("src/shared/types.ts")).toContain(st.getText(types));
     expect(names).toContain(tactical ? "TacticalStrategyState" : "StrategyState");
     expect(names).toContain("TournamentPlanItem");
+    expect(names).toContain("EvalFinalResults");
     expect(names).not.toContain("EvalExperimentRecord");
     const plan = byPath.get("src/server/tournamentPlan.ts")!;
     expect(read("src/server/compute.ts")).toContain(plan.slice(plan.indexOf("/**")));
@@ -96,8 +98,13 @@ describe("engine reference bundle", () => {
     }
     for (const bot of [...BUILTIN_STRATEGIES, ...BUILTIN_TACTICAL_STRATEGIES]) expect(all).not.toContain(bot.code);
 
+    // The README points agents at the official score and keeps Bradley-Terry as a companion.
+    expect(byPath.get("README.md")).toMatch(/Official score: the final evaluation's mean score[^|]*\| `src\/server\/scoring\.ts` \(`scoreFinalEvaluation`\)/);
+    expect(byPath.get("README.md")).toMatch(/Bradley-Terry ratings: a companion scale/);
+
+    // The scoring module adds about 22 KiB, source and compiled.
     const kib = files.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0) / 1024;
-    expect(kib).toBeLessThan(tactical ? 240 : 160);
+    expect(kib).toBeLessThan(tactical ? 260 : 180);
   });
 
   it("type-checks the shipped sources on their own", () => {
@@ -119,10 +126,7 @@ describe("engine reference bundle", () => {
     for (const text of guides) {
       for (const [, rel] of text.matchAll(/`(?:\.\/reference\/)?(src\/[\w/]+\.ts)`/g)) expect(Object.keys(CITED[variant])).toContain(rel);
     }
-    // The final evaluation adds scoring.ts to the bundle; the guides cite it ahead of that change.
-    const ahead = fs.existsSync(path.join(ROOT, "src/server/scoring.ts")) ? "" : "src/server/scoring.ts";
     for (const [rel, symbols] of Object.entries(CITED[variant])) {
-      if (rel === ahead) continue;
       expect(byPath.has(rel), rel).toBe(true);
       for (const symbol of symbols) {
         expect(guides.some((text) => text.includes(symbol)), symbol).toBe(true);

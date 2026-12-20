@@ -23,7 +23,9 @@ import { H2HModal } from "./H2HModal";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 import { ReplayModal } from "./ReplayModal";
-import { COMPACT_MATRIX_ENTRIES, isCarried, ParentDelta, RoundBadge } from "./StandingBadges";
+import {
+  COMPACT_MATRIX_ENTRIES, FEEDBACK_HINT, isCarried, meanScore, ParentDelta, rankLabels, RoundBadge
+} from "./StandingBadges";
 
 interface Props {
   isCurrent: () => boolean;
@@ -109,6 +111,7 @@ export const TournamentTab: React.FC<Props> = ({
   const validSelection = selectedIds.length >= 2 && selectedIds.length <= limit;
   const targetId = initialTournamentId || tournaments[0]?.id;
   const activeTour = loadedTour?.id === targetId ? loadedTour : null;
+  const standingLabels = rankLabels(activeTour?.standings ?? []);
 
   // Initial load or route change for /tournaments/:id
   useEffect(() => {
@@ -456,7 +459,17 @@ export const TournamentTab: React.FC<Props> = ({
           ) : (
           <div className="card">
             <div className="card-title">
-              <span>{activeTour.name} — Bradley-Terry Standings</span>
+              <span>
+                {activeTour.name} — Bradley-Terry Standings{" "}
+                {activeTour.evalRole === "feedback" && (
+                  <span className="badge badge-neutral" title={FEEDBACK_HINT}>Feedback — not official</span>
+                )}
+                {activeTour.evalRole === "final" && (
+                  <span className="badge badge-blue" title="The experiment's official score; see its Auto Eval page for intervals">
+                    Official final evaluation
+                  </span>
+                )}
+              </span>
               <div className="row" style={{ gap: 6 }}>
                 <LiveRefreshBadge
                   active={(activeTour.status === "queued" || activeTour.status === "running") && !pollError}
@@ -549,7 +562,7 @@ export const TournamentTab: React.FC<Props> = ({
                     <th>Model / Prompt</th>
                     <th>BT Rating</th>
                     <th>W-D-L</th>
-                    <th>Score %</th>
+                    <th title="Mean score (win 1, draw ½, loss 0) against this tournament's field">Score</th>
                     <th>Iterate</th>
                   </tr>
                 </thead>
@@ -557,7 +570,7 @@ export const TournamentTab: React.FC<Props> = ({
                   {activeTour.standings.map((r, i) => (
                     <tr key={r.strategyId}>
                       <td className="mono">
-                        <strong>{i + 1}</strong>
+                        <strong>{standingLabels[i]}</strong>
                       </td>
                       <td className="name-wrap" style={{ minWidth: 165 }}>
                         <strong title={r.name}>{r.name}</strong>{" "}
@@ -598,7 +611,7 @@ export const TournamentTab: React.FC<Props> = ({
                       <td className="mono">
                         {r.wins}-{r.draws}-{r.losses}
                       </td>
-                      <td className="mono">{r.winRate}%</td>
+                      <td className="mono">{meanScore(r)}</td>
                       <td>
                         {!r.isBuiltin ? (
                           <button
