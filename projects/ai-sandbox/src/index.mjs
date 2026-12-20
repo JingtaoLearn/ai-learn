@@ -43,6 +43,8 @@ export {
  * Optional shouldLaunch() is checked right before the container starts; false rejects
  * with code SANDBOX_LAUNCH_DECLINED and nothing runs.
  * Optional onOutput(stream, text) observes captured CLI output as it arrives.
+ * Optional onMemoryProbe(read) receives read(), which resolves to the container's memory use
+ * in bytes, or null when Docker cannot tell; it may return an unregister function.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -153,6 +155,7 @@ export async function runSandbox(rawOptions = {}) {
       containerName,
       signal: rawOptions.signal,
       onCpuControl: rawOptions.onCpuControl,
+      onMemoryProbe: rawOptions.onMemoryProbe,
       onOutput: rawOptions.onOutput,
       interactive: opts.interactive,
       timeoutMs: opts.timeoutMs,

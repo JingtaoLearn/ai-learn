@@ -99,8 +99,12 @@ the Runner stops its sandboxes when it hears that. Keep `~/.local/share/tank-loc
 receipts and charge journals) private and intact. Only one Runner may use it: a second one refuses to start.
 Restart the same Runner, wait for a fresh catalog, resume in the Console, then approve the ID again.
 Each sandbox runs with its experiment's memory limit and no swap. A launch waits, with the reason in the
-Console, while `MemAvailable` cannot hold every running sandbox and the new one at that limit plus
-`EVAL_MEMORY_RESERVE_GB` (default 2) in `runner.env`.
+Console, while `MemAvailable` cannot hold the new sandbox at that limit, `EVAL_MEMORY_RESERVE_GB` (default 2)
+in `runner.env`, and the headroom the running sandboxes may still take.
+WSL2 gets only part of the host's RAM (half by default). To run N sandboxes of M GB, give it at least
+N × M GB plus the reserve and room for Docker and the Runner: set `memory=` (and optionally `processors=`)
+under `[wsl2]` in `%UserProfile%\.wslconfig`, run `wsl --shutdown` in Windows, then start the Runner again.
+The Console shows the Runner's memory check before launch.
 To update the installed runtime, stop the unit and rerun the installer. It pins the current Node
 executable; reinstall after changing Node versions.
 

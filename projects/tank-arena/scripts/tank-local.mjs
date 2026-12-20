@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseEnv } from "node:util";
 import { pathToFileURL } from "node:url";
-import { LOCAL_EXPERIMENT_ID, lockWorkspace, memoryReserveGb, readMemAvailableGb, Runner } from "./eval-runner.mjs";
+import { LOCAL_EXPERIMENT_ID, lockWorkspace, memoryReserveGb, readMemInfo, Runner } from "./eval-runner.mjs";
 import { createLiteLLMSandbox } from "./eval-litellm.mjs";
 
 const home = os.homedir();
@@ -74,7 +74,7 @@ async function serve(catalog = false) {
     target: "local", runnerId: config.EVAL_LOCAL_RUNNER_ID, token: config.EVAL_LOCAL_RUNNER_TOKEN,
     serverUrl: config.TANK_ARENA_URL, workspaceRoot, historyRoot: config.EVAL_SESSION_ROOT,
     sandbox: await localSandbox(config, catalog),
-    memAvailable: readMemAvailableGb, memoryReserveGb: memoryReserveGb(config.EVAL_MEMORY_RESERVE_GB)
+    memInfo: readMemInfo, memoryReserveGb: memoryReserveGb(config.EVAL_MEMORY_RESERVE_GB)
   });
 
   // The systemd runtime directory is owner-only. There is no TCP control port or stored approval queue.

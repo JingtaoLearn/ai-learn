@@ -209,6 +209,33 @@ it.each([1, 2])("a cancel with a silent Runner ends attempt %i, and the Runner l
   expect((await a.app.inject({ url: "/api/eval/runner/bills", headers: { authorization: `Bearer ${workerSecret}` } })).json().bills).toEqual([]);
 });
 
+it("shows a Runner's reported memory to the Console only, and drops values that are not sizes", async ({ onTestFinished }) => {
+  const a = await arena();
+  onTestFinished(() => a.app.close());
+  const report = async (memory: object) => {
+    await a.post("/api/eval/runner/heartbeat", { runnerId: "vm", memory });
+    return (await a.app.inject(`${portal}/status`)).json().runners.cloud.runner.memory;
+  };
+  expect(await report({ totalGb: 7.66, availableGb: 5.84, reserveGb: 2 })).toEqual({ totalGb: 7.7, availableGb: 5.8, reserveGb: 2 });
+  expect((await a.app.inject("/api/eval/runner/status")).json().runner.memory).toBeUndefined();
+  expect(await report({ totalGb: "lots", availableGb: 3 })).toBeUndefined();
+  expect(await report({ totalGb: 31, availableGb: -1, reserveGb: 2 })).toEqual({ totalGb: 31, reserveGb: 2 });
+});
+
+it("allows one parallel sandbox per competitor, at creation and on resume", async ({ onTestFinished }) => {
+  const a = await arena();
+  onTestFinished(() => a.app.close());
+  const eight = [..."ABCDEFGH"].map(model => ({ cli: "pi", model }));
+  expect((await a.create({ competitors: eight, concurrency: 8 })).experiment.concurrency).toBe(8);
+  const { experiment } = await a.create({ competitors: eight, concurrency: 99 });
+  expect(experiment.concurrency).toBe(8);
+  const paused = (await a.post(`${portal}/env/${experiment.envId}/pause`, {})).json().experiment;
+  const resume = (concurrency: number) =>
+    a.post(`${portal}/env/${experiment.envId}/resume`, { expectedUpdatedAt: paused.updatedAt, concurrency });
+  expect((await resume(9)).json().error).toBe("Choose between 1 and 8 parallel sandboxes.");
+  expect((await resume(6)).json().experiment).toMatchObject({ status: "queued", concurrency: 6 });
+});
+
 it("stores a supported memory limit per sandbox and keeps it out of the Runner's reach", async ({ onTestFinished }) => {
   const a = await arena();
   onTestFinished(() => a.app.close());

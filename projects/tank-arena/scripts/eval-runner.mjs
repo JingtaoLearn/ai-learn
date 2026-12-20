@@ -232,6 +232,8 @@ const PROBE_RETRY_MS = 30_000;
 // A failure older than this, e.g. from before a pause, starts no outage with the next one.
 const PROBE_STALE_MS = 10 * 60_000;
 const BILL_SWEEP_MS = 5 * 60_000;
+// A live sandbox's memory reading is reused this long.
+const MEMORY_USAGE_TTL_MS = 10_000;
 const TRANSIENT_NETWORK = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH",
   "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"
@@ -398,14 +400,26 @@ export function memoryReserveGb(raw) {
   return Number.isFinite(gb) && gb >= 0 ? gb : 2;
 }
 
-// The kernel's estimate of memory available without swapping (Linux, WSL); null leaves launches ungated.
-export function readMemAvailableGb(fs = nodeFs) {
+// The host's memory and the kernel's estimate of what is available without swapping (Linux, WSL).
+// Unknown values are null, which leaves launches ungated.
+export function readMemInfo(fs = nodeFs) {
+  let text = "";
   try {
-    const kb = Number(/^MemAvailable:\s+(\d+) kB$/m.exec(fs.readFileSync("/proc/meminfo", "utf8"))?.[1]);
+    text = fs.readFileSync("/proc/meminfo", "utf8");
+  } catch {}
+  const gb = (key) => {
+    const kb = Number(new RegExp(`^${key}:\\s+(\\d+) kB$`, "m").exec(text)?.[1]);
     return kb > 0 ? kb / 1024 ** 2 : null;
-  } catch {
-    return null;
-  }
+  };
+  return { totalGb: gb("MemTotal"), availableGb: gb("MemAvailable") };
+}
+
+// MemAvailable already excludes what live sandboxes use, so each adds only the headroom it may still take.
+// A sandbox whose use is unknown counts at its full limit.
+export function memoryNeededGb(memoryGb, reserveGb, live) {
+  let neededGb = memoryGb + reserveGb;
+  for (const { limitGb, usedGb } of live) neededGb += usedGb == null ? limitGb : Math.max(0, limitGb - usedGb);
+  return neededGb;
 }
 
 function processAlive(pid) {
@@ -508,7 +522,7 @@ async function executeExperiment(exp, runner) {
   const { sandbox: sandboxMod, apiJson, serverUrl, workspaceRoot, fs, sleep, now, logger } = runner;
   const timestamp = (ms = now()) => new Date(ms).toISOString();
   // The pool drained every sandbox of the previous experiment before it returned.
-  runner.live = 0;
+  runner.live = new Set();
   let terminal = false;
   let failure = null;
   const pause = new AbortController();
@@ -573,6 +587,8 @@ async function executeExperiment(exp, runner) {
   runner.observeActive = observe;
 
   const postState = async () => {
+    // Shows the effective parallelism next to concurrency, e.g. while the memory gate holds launches.
+    exp.liveSandboxes = runner.live.size;
     try {
       const res = await apiJson(`/api/eval/runner/${exp.id}/state`, {
         method: "POST",
@@ -739,19 +755,35 @@ async function executeExperiment(exp, runner) {
     };
     // Experiments from before the setting keep the sandbox's earlier 2 GB default.
     const memoryGb = exp.sandboxMemoryGb ?? 2;
-    // Every running sandbox and this one could each reach their limit; the host keeps a reserve on top.
-    // The slot counts from the check itself, so parallel launches never pass it together.
+    const readLiveUsage = () => Promise.all([...runner.live].map(async (slot) => {
+      if (!slot.read || now() - slot.readAt < MEMORY_USAGE_TTL_MS) return;
+      slot.readAt = now();
+      const bytes = await slot.read().catch(() => null);
+      slot.usedGb = Number.isFinite(bytes) && bytes >= 0 ? bytes / 2 ** 30 : null;
+    }));
+    const gb = (n) => Number(n.toFixed(1));
+    // The check and the slot are taken in one synchronous step, so parallel launches never pass it together.
     const reserveMemory = async (task) => {
       for (;;) {
-        if (terminal || halted()) return false;
-        const availableGb = runner.memAvailable();
-        const neededGb = (runner.live + 1) * memoryGb + runner.memoryReserveGb;
-        if (availableGb == null || availableGb >= neededGb) {
-          runner.live++;
-          return true;
+        if (terminal || halted()) return null;
+        await readLiveUsage();
+        if (terminal || halted()) return null;
+        const { totalGb, availableGb } = runner.memInfo();
+        const reserveGb = runner.memoryReserveGb;
+        const live = [...runner.live];
+        const neededGb = memoryNeededGb(memoryGb, reserveGb, live);
+        if (totalGb != null && memoryGb + reserveGb > totalGb) {
+          await hold(task, `Never fits on this host: ${memoryGb} GB per sandbox + ${reserveGb} GB reserve is more than its ` +
+            `${gb(totalGb)} GB of memory. Cancel, or give the host more memory and restart the Runner.`);
+        } else if (availableGb == null || availableGb >= neededGb) {
+          const slot = { limitGb: memoryGb, read: null, usedGb: null, readAt: -Infinity };
+          runner.live.add(slot);
+          return slot;
+        } else {
+          const headroom = live.length ? ` + ${gb(neededGb - memoryGb - reserveGb)} GB headroom of ${live.length} running` : "";
+          await hold(task, `Waiting for host memory: needs ${gb(neededGb)} GB (${memoryGb} GB + ${reserveGb} GB reserve` +
+            `${headroom}), ${availableGb.toFixed(1)} GB available.`);
         }
-        await hold(task, `Waiting for host memory: ${runner.live + 1} × ${memoryGb} GB + ${runner.memoryReserveGb} GB reserve ` +
-          `needs ${neededGb} GB, ${availableGb.toFixed(1)} GB available.`);
         await nap(PROBE_RETRY_MS);
       }
     };
@@ -929,12 +961,10 @@ async function executeExperiment(exp, runner) {
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
         if (halted() || blocked(task) || budget.exhausted()) return requeue();
         // A task waiting here stays queued, so recovery never takes the wait for an interrupted launch.
-        if (!(await providerReady(task)) || !(await reserveMemory(task))) return requeue();
-        let reserved = true;
-        const freeMemory = () => {
-          if (reserved) runner.live--;
-          reserved = false;
-        };
+        if (!(await providerReady(task))) return requeue();
+        const slot = await reserveMemory(task);
+        if (!slot) return requeue();
+        const freeMemory = () => runner.live.delete(slot);
         unhold(task);
         task.status = "coding";
         const attempt = (task.attempts ?? 0) + 1;
@@ -1008,6 +1038,10 @@ async function executeExperiment(exp, runner) {
             // Swap stays off at the limit, and a host short of memory kills a sandbox first.
             memory: `${memoryGb}g`,
             onOutput: log.write,
+            onMemoryProbe(read) {
+              slot.read = read;
+              return () => { slot.read = null; };
+            },
             onCpuControl(update) {
               cpuControls.add(update);
               // An operator may have changed the limit during proxy initialization.
@@ -1367,7 +1401,8 @@ export class Runner {
   constructor({
     sandbox, runnerId, serverUrl, workspaceRoot, historyRoot = "", token = "", target = "cloud",
     fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console,
-    dispatchSeed = () => crypto.randomInt(1, 2 ** 31), memAvailable = () => null, memoryReserveGb = 2
+    dispatchSeed = () => crypto.randomInt(1, 2 ** 31), memInfo = () => ({ totalGb: null, availableGb: null }),
+    memoryReserveGb = 2
   }) {
     this.sandbox = sandbox;
     this.target = target;
@@ -1396,9 +1431,9 @@ export class Runner {
     this.sleep = sleep;
     this.fetch = fetch;
     this.dispatchSeed = dispatchSeed;
-    this.memAvailable = memAvailable;
+    this.memInfo = memInfo;
     this.memoryReserveGb = memoryReserveGb;
-    this.live = 0;
+    this.live = new Set();
     this.health = new ProbeHealth(now);
     this.apiJson = requestJson.bind(null, {
       fetch, serverUrl, token, sleep, target, claim: () => `${this.activeEvalId}:${this.claimGeneration}`,
@@ -1509,6 +1544,12 @@ export class Runner {
     });
   }
 
+  // Lets the Console warn about a memory limit this host cannot hold; absent where /proc/meminfo is missing.
+  memoryReport() {
+    const { totalGb, availableGb } = this.memInfo();
+    return totalGb == null ? undefined : { totalGb, availableGb, reserveGb: this.memoryReserveGb };
+  }
+
   async postHeartbeat({ settle = true } = {}) {
     try {
       const { activeExperiment } = await this.apiJson("/api/eval/runner/heartbeat", {
@@ -1521,6 +1562,7 @@ export class Runner {
           catalogAt: this.catalogAt,
           catalogAgeMs: this.catalogAt == null ? undefined : Math.max(0, Date.now() - this.catalogAt),
           clis: this.clis,
+          memory: this.memoryReport(),
           busy: Boolean(this.activeEvalId),
           activeEvalId: this.activeEvalId,
           claimGeneration: this.claimGeneration
@@ -1630,7 +1672,7 @@ async function main() {
     runnerId: (process.env.EVAL_RUNNER_ID || `eval-${os.hostname()}`).trim(),
     historyRoot: process.env.EVAL_SESSION_ROOT?.trim(),
     workspaceRoot,
-    memAvailable: readMemAvailableGb,
+    memInfo: readMemInfo,
     memoryReserveGb: memoryReserveGb(process.env.EVAL_MEMORY_RESERVE_GB)
   });
   const pollMs = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));

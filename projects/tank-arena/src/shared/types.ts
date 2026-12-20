@@ -551,6 +551,14 @@ export type EvalTaskStatus =
   | "failed"
   | "cancelled";
 
+/** A Runner host's memory as its last heartbeat reported it. */
+export interface EvalRunnerMemory {
+  totalGb: number;
+  availableGb?: number;
+  /** Kept free on top of the sandboxes (`EVAL_MEMORY_RESERVE_GB`). */
+  reserveGb?: number;
+}
+
 /** One sandbox launch of a task. */
 export interface EvalTaskAttempt {
   attempt: number;
@@ -649,6 +657,8 @@ export interface EvalExperimentRecord {
   sandboxCpus?: number;
   /** Memory limit per sandbox, without swap. Older records used the sandbox's 2 GB default. */
   sandboxMemoryGb?: number;
+  /** Sandboxes the Runner had launching or running at its last report; compare with concurrency. */
+  liveSandboxes?: number;
   cpuRevision?: number;
   cpuStatus?: "pending" | "applied" | "failed";
   timeoutSec: number;

@@ -7,7 +7,7 @@ import fsReal from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import {
-  dispatchOrder, lockWorkspace, readMemAvailableGb, resumeNotice, Runner, writeSafeFile
+  dispatchOrder, lockWorkspace, memoryNeededGb, readMemInfo, resumeNotice, Runner, writeSafeFile
 } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
@@ -2612,7 +2612,7 @@ test("catalog and doctor probes must fail three times over two minutes before th
   assert.deepEqual(runner.modelClis, { m: ["pi"] });
 });
 
-test("a launch waits with a visible reason until host memory fits every sandbox at its limit plus the reserve", async () => {
+test("a launch waits with a visible reason until host memory fits the sandbox at its limit plus the reserve", async () => {
   const memory = [];
   let availableGb = 5;
   const host = jobHost({
@@ -2625,13 +2625,13 @@ test("a launch waits with a visible reason until host memory fits every sandbox 
       return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
     }
   });
-  host.runner.memAvailable = () => availableGb;
+  host.runner.memInfo = () => ({ totalGb: 31, availableGb });
   const done = await host.runner.pollOnce();
   assert.equal(done.status, "completed");
   assert.deepEqual(memory, ["4g", "4g"]);
   const held = host.states().find((s) => /Waiting for host memory/.test(s.rounds[0].tasks[0].summary)).rounds[0].tasks[0];
   assert.deepEqual([held.status, held.summary],
-    ["queued", "Waiting for host memory: 1 × 4 GB + 2 GB reserve needs 6 GB, 5.0 GB available."]);
+    ["queued", "Waiting for host memory: needs 6 GB (4 GB + 2 GB reserve), 5.0 GB available."]);
   assert.ok(done.rounds[0].tasks.every((t) => !/Waiting/.test(t.summary)));
 
   const legacy = [];
@@ -2644,8 +2644,99 @@ test("a launch waits with a visible reason until host memory fits every sandbox 
   });
   await old.runner.pollOnce();
   assert.deepEqual(legacy, ["2g", "2g"]);
-  assert.equal(readMemAvailableGb({ readFileSync: () => "MemTotal: 8000000 kB\nMemAvailable:    4194304 kB\n" }), 4);
-  assert.equal(readMemAvailableGb({ readFileSync: () => { throw new Error("ENOENT"); } }), null);
+  assert.deepEqual(readMemInfo({ readFileSync: () => "MemTotal:       32505856 kB\nMemFree: 1 kB\nMemAvailable:    4194304 kB\n" }),
+    { totalGb: 31, availableGb: 4 });
+  assert.deepEqual(readMemInfo({ readFileSync: () => { throw new Error("ENOENT"); } }), { totalGb: null, availableGb: null });
+});
+
+test("a launch needs its own limit and the reserve, plus only the headroom live sandboxes may still take", () => {
+  assert.equal(memoryNeededGb(4, 2, []), 6);
+  // 4 GB sandboxes using 3 GB and 1 GB can still grow by 1 GB and 3 GB.
+  assert.equal(memoryNeededGb(4, 2, [{ limitGb: 4, usedGb: 3 }, { limitGb: 4, usedGb: 1 }]), 10);
+  // Five running sandboxes using 2 GB each: the sixth needs 16 GB, not 6 x 4 + 2 = 26 GB.
+  assert.equal(memoryNeededGb(4, 2, Array.from({ length: 5 }, () => ({ limitGb: 4, usedGb: 2 }))), 16);
+  // A sandbox at its limit adds nothing; one whose use is unknown counts in full.
+  assert.equal(memoryNeededGb(4, 2, [{ limitGb: 4, usedGb: 4.2 }, { limitGb: 4, usedGb: null }]), 10);
+  // Unknown everywhere is the conservative rule: every sandbox at its limit.
+  assert.equal(memoryNeededGb(4, 2, Array.from({ length: 5 }, () => ({ limitGb: 4, usedGb: null }))), 6 * 4 + 2);
+});
+
+test("a sandbox launches beside a running one that leaves room for it, but not beside one it cannot measure", async () => {
+  const launchBeside = async (usedBytes) => {
+    let naps = 0;
+    let probes = 0;
+    let bStarted = false;
+    let overlapped;
+    const host = jobHost({
+      concurrency: 2,
+      setup({ experiment }) { experiment.sandboxMemoryGb = 4; },
+      // A real tick, so the first launch progresses while the second one waits.
+      sleep: () => {
+        naps++;
+        return new Promise((resolve) => setImmediate(resolve));
+      },
+      async run({ name, options, submit }) {
+        if (name === "a-R1") {
+          options.onMemoryProbe(async () => {
+            probes++;
+            return usedBytes;
+          });
+          // Ends either way, once the second launch has had time to pass the gate.
+          while (!bStarted && naps <= 20) await new Promise((resolve) => setImmediate(resolve));
+          overlapped = bStarted;
+        } else {
+          bStarted = true;
+        }
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+    });
+    // 7 GB free holds one 4 GB sandbox and the 2 GB reserve, but not two sandboxes at their limits.
+    host.runner.memInfo = () => ({ totalGb: 16, availableGb: 7 });
+    const done = await host.runner.pollOnce();
+    assert.equal(done.status, "completed");
+    return { overlapped, probes, host };
+  };
+  // 3.5 GB in use leaves 0.5 GB of headroom: 4 + 2 + 0.5 fits in 7.
+  const measured = await launchBeside(3.5 * 2 ** 30);
+  assert.equal(measured.overlapped, true);
+  assert.ok(measured.probes >= 1);
+  // Its state shows the effective parallelism next to the experiment's concurrency.
+  assert.ok(measured.host.states().some((s) => s.liveSandboxes === 2 && s.concurrency === 2));
+  assert.equal(measured.host.states().at(-1).liveSandboxes, 0);
+  const unknown = await launchBeside(null);
+  assert.equal(unknown.overlapped, false);
+  assert.ok(unknown.host.states().some((s) => s.rounds[0].tasks[1].summary ===
+    "Waiting for host memory: needs 10 GB (4 GB + 2 GB reserve + 4 GB headroom of 1 running), 7.0 GB available."));
+});
+
+test("a sandbox that can never fit on its host says so", async () => {
+  let totalGb = 5;
+  const host = jobHost({
+    setup({ experiment }) { experiment.sandboxMemoryGb = 4; },
+    // Someone gives the host more memory, as the reason asks.
+    sleep() { totalGb = 32; },
+    run({ name, submit }) {
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  host.runner.memInfo = () => ({ totalGb, availableGb: totalGb - 1 });
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  assert.ok(host.states().some((s) => s.rounds[0].tasks[0].summary ===
+    "Never fits on this host: 4 GB per sandbox + 2 GB reserve is more than its 5 GB of memory. " +
+    "Cancel, or give the host more memory and restart the Runner."));
+});
+
+test("heartbeats report the host's memory and reserve, and nothing where the host cannot tell", async () => {
+  const { runner, requests } = runnerHost();
+  runner.memInfo = () => ({ totalGb: 31.2, availableGb: 20.5 });
+  await runner.sendHeartbeat();
+  assert.deepEqual(requests.at(-1).body.memory, { totalGb: 31.2, availableGb: 20.5, reserveGb: 2 });
+  runner.memInfo = () => ({ totalGb: null, availableGb: null });
+  await runner.sendHeartbeat();
+  assert.equal("memory" in requests.at(-1).body, false);
 });
 
 test("a round with fewer slots than competitors starts in a recorded, seeded shuffle; a full pool keeps competitor order", async () => {

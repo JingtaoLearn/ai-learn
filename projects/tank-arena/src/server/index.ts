@@ -8,6 +8,7 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalRunnerMemory,
   EvalSeat,
   EvalTarget,
   GameVariant,
@@ -152,9 +153,26 @@ function resolveBaseUrl(req: FastifyRequest): string {
   return "https://tank.ai.jingtao.fun";
 }
 
+// Gigabytes from a Runner heartbeat, rounded for display; anything else is dropped.
+function heartbeatGb(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1 << 20
+    ? Math.round(value * 10) / 10 : undefined;
+}
+
+function runnerMemory(
+  raw: { totalGb?: unknown; availableGb?: unknown; reserveGb?: unknown } | undefined
+): EvalRunnerMemory | undefined {
+  const totalGb = heartbeatGb(raw?.totalGb);
+  if (!totalGb) return undefined;
+  const availableGb = heartbeatGb(raw?.availableGb);
+  const reserveGb = heartbeatGb(raw?.reserveGb);
+  return { totalGb, ...(availableGb !== undefined && { availableGb }), ...(reserveGb !== undefined && { reserveGb }) };
+}
+
 interface EvalRunnerHeartbeat {
   runnerId: string;
   catalogAt?: number;
+  memory?: EvalRunnerMemory;
   hostname: string;
   models: string[];
   clis: string[];
@@ -285,11 +303,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const state = runners[target];
     return state && Date.now() - state.lastSeenMs <= RUNNER_TTL_MS ? state : null;
   }
-  function runnerView(target: EvalTarget) {
+  // Host memory is for the private Console only.
+  function runnerView(target: EvalTarget, withMemory = false) {
     const state = runners[target];
     if (!state) return { online: false, runner: null };
-    const { lastSeenMs, ...info } = state;
-    return { online: Boolean(liveRunnerFor(target)), runner: { ...info, lastSeenAt: new Date(lastSeenMs).toISOString() } };
+    const { lastSeenMs, memory, ...info } = state;
+    return {
+      online: Boolean(liveRunnerFor(target)),
+      runner: { ...info, ...(withMemory && memory && { memory }), lastSeenAt: new Date(lastSeenMs).toISOString() }
+    };
   }
   function experimentRunner(exp: EvalExperimentRecord) {
     const live = liveRunnerFor(exp.executionTarget ?? "cloud");
@@ -1403,10 +1425,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!verifyConsoleToken(req.params.token)) {
       return reply.code(404).send({ error: "Not found." });
     }
-    const cloud = runnerView("cloud");
+    const cloud = runnerView("cloud", true);
     return {
       ...cloud,
-      runners: { cloud, ...(localToken && { local: runnerView("local") }) },
+      runners: { cloud, ...(localToken && { local: runnerView("local", true) }) },
       // The list shows status only; each experiment page loads its own results.
       experiments: db.listEvalExperiments(30).map(({ finalEvaluation, ...exp }) =>
         finalEvaluation ? { ...exp, finalEvaluation: { ...finalEvaluation, results: undefined } } : exp)
@@ -1503,8 +1525,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!exp) return reply.code(404).send({ error: "No experiment found." });
     if (!req.body || typeof req.body !== "object") return reply.code(400).send({ error: "Missing resume parameters." });
     const { concurrency = exp.concurrency } = req.body;
-    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 4) {
-      return reply.code(400).send({ error: "Choose between 1 and 4 parallel sandboxes." });
+    const maxConcurrency = Math.max(1, exp.competitors.length);
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > maxConcurrency) {
+      return reply.code(400).send({ error: `Choose between 1 and ${maxConcurrency} parallel sandboxes.` });
     }
     const live = experimentRunner(exp);
     if (exp.executionTarget === "local" && !evalProvidersReady(exp.competitors, live, exp.updatedAt)) {
@@ -1545,6 +1568,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       claimGeneration?: number;
       catalogAt?: number;
       catalogAgeMs?: number;
+      memory?: { totalGb?: unknown; availableGb?: unknown; reserveGb?: unknown };
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
@@ -1568,6 +1592,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       modelClis: req.body?.modelClis,
       catalogAt,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
+      memory: runnerMemory(req.body?.memory),
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
       lastSeenMs: Date.now()
@@ -1777,7 +1802,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const totalRounds = Math.min(5, Math.max(1, Math.floor(Number(body.totalRounds) || 2)));
     const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
     const swapSeats = body.swapSeats !== false;
-    const concurrency = Math.min(4, Math.max(1, Math.floor(Number(body.concurrency) || 2)));
+    const requestedConcurrency = Math.max(1, Math.floor(Number(body.concurrency) || 2));
     const sandboxCpus = body.sandboxCpus === undefined ? DEFAULT_SANDBOX_CPUS : body.sandboxCpus;
     if (!SANDBOX_CPU_OPTIONS.includes(sandboxCpus)) {
       return reply.code(400).send({ error: "Choose a supported CPU limit per sandbox." });
@@ -1858,6 +1883,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
     const finalSizeIssue = finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedCount));
     if (finalSizeIssue) return reply.code(400).send({ error: finalSizeIssue });
+    // Up to one sandbox per competitor: the memory gate and the CPU limit protect the host.
+    const concurrency = Math.min(requestedConcurrency, competitors.length);
 
     const experiment = db.createEvalExperiment({
       targetRunnerId: target === "local" ? localId : undefined,

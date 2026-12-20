@@ -191,11 +191,23 @@ export function buildDockerRunArgs({
   return args;
 }
 
+const MEMORY_UNITS = {
+  B: 1, KiB: 2 ** 10, MiB: 2 ** 20, GiB: 2 ** 30, TiB: 2 ** 40, kB: 1e3, KB: 1e3, MB: 1e6, GB: 1e9, TB: 1e12,
+};
+
+/** Bytes in use from a `docker stats` MemUsage cell such as "1.5GiB / 4GiB"; null when unreadable. */
+export function parseMemUsage(text) {
+  const match = /^\s*(\d+(?:\.\d+)?)\s*([A-Za-z]+)\s*\//.exec(String(text));
+  const unit = match && MEMORY_UNITS[match[2]];
+  return unit ? Math.round(Number(match[1]) * unit) : null;
+}
+
 /**
  * Spawn docker run and wait for completion (with optional timeout & output capture).
  */
 export function executeDockerRun(dockerArgs, {
-  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl, onOutput, env = {},
+  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl, onMemoryProbe, onOutput,
+  env = {},
 } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -218,9 +230,9 @@ export function executeDockerRun(dockerArgs, {
     let closed = false;
 
     const docker = (args, timeout) => new Promise((done, fail) => {
-      execFile('docker', [...args, containerName], { timeout }, err => {
+      execFile('docker', [...args, containerName], { timeout }, (err, out) => {
         if (err) fail(new Error(`Docker ${args[0]} failed`));
-        else done();
+        else done(String(out ?? ''));
       });
     });
     // The caller gets a capability for just this job, never a client-selected container name.
@@ -228,6 +240,15 @@ export function executeDockerRun(dockerArgs, {
       if (closed || stopping) return;
       if (!Number.isFinite(cpus) || cpus <= 0) throw new Error('Invalid CPU limit');
       await docker(['update', '--cpus', String(cpus)], 10_000);
+    });
+    // What this job's container uses now, so the caller counts only the headroom it may still take.
+    const unregisterMemory = containerName && onMemoryProbe?.(async () => {
+      if (closed || stopping) return null;
+      try {
+        return parseMemUsage(await docker(['stats', '--no-stream', '--format', '{{.MemUsage}}'], 10_000));
+      } catch {
+        return null;
+      }
     });
 
     // A host-side observer sees output as it arrives, so a run cut short still leaves its log.
@@ -288,6 +309,7 @@ export function executeDockerRun(dockerArgs, {
       if (closed) return;
       closed = true;
       if (unregister) unregister();
+      if (unregisterMemory) unregisterMemory();
       if (timer) clearTimeout(timer);
       process.removeListener('SIGINT', stop);
       process.removeListener('SIGTERM', stop);

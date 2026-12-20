@@ -5,6 +5,7 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalRunnerMemory,
   EvalTarget,
   GameVariant,
   HeadToHeadCell,
@@ -79,6 +80,8 @@ export interface EvalRunnerStatus {
     clis: string[];
     modelClis?: Record<string, EvalCli[]>;
     catalogAt?: number;
+    /** Console status only. */
+    memory?: EvalRunnerMemory;
     busy: boolean;
     activeEvalId: string | null;
     lastSeenAt: string;

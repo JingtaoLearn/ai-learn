@@ -1,4 +1,4 @@
-import type { EvalCli, EvalCompetitorSpec } from "./types.js";
+import type { EvalCli, EvalCompetitorSpec, EvalRunnerMemory } from "./types.js";
 import { ENV_ID_PUBLIC } from "./variants.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 48;
@@ -21,6 +21,41 @@ export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
 export const DEFAULT_SANDBOX_CPUS = 1;
 export const SANDBOX_MEMORY_GB_OPTIONS = [2, 3, 4, 6, 8, 12, 16];
 export const DEFAULT_SANDBOX_MEMORY_GB = 4;
+/** The Runner's default `EVAL_MEMORY_RESERVE_GB`. */
+export const DEFAULT_EVAL_MEMORY_RESERVE_GB = 2;
+
+/** What a launch form should say about the sandboxes' memory on the target Runner's host, if anything. */
+export function sandboxMemoryFit(
+  memoryGb: number, concurrency: number, memory?: EvalRunnerMemory | null
+): { level: "never" | "wait"; message: string } | null {
+  if (!memory?.totalGb) return null;
+  const reserveGb = memory.reserveGb ?? DEFAULT_EVAL_MEMORY_RESERVE_GB;
+  const gb = (n: number) => Number(n.toFixed(1));
+  if (memoryGb + reserveGb > memory.totalGb) {
+    return {
+      level: "never",
+      message: `A ${memoryGb} GB sandbox plus the Runner's ${reserveGb} GB reserve never fits in its ${gb(memory.totalGb)} GB ` +
+        "of memory: launches would wait forever. Choose a smaller limit or give the host more memory."
+    };
+  }
+  if (memory.availableGb != null && memoryGb + reserveGb > memory.availableGb) {
+    return {
+      level: "wait",
+      message: `The Runner has ${gb(memory.availableGb)} GB available now, less than one ${memoryGb} GB sandbox plus its ` +
+        `${reserveGb} GB reserve: launches wait until memory frees up.`
+    };
+  }
+  const neededGb = concurrency * memoryGb + reserveGb;
+  if (neededGb > memory.totalGb) {
+    return {
+      level: "wait",
+      message: `${concurrency} × ${memoryGb} GB + ${reserveGb} GB reserve is ${neededGb} GB, more than the Runner's ` +
+        `${gb(memory.totalGb)} GB: a sandbox launches only while the running ones leave room for it.`
+    };
+  }
+  return null;
+}
+
 /** Recovery requeues a silent Cloud experiment this often; after that it parks as paused for an operator. */
 export const MAX_EVAL_AUTO_RESUMES = 2;
 /** How long a running experiment may go unheard before the server recovers its claim. */
