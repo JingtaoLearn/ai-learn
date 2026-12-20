@@ -14,6 +14,7 @@ import {
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalRunnerStatus } from "../api";
+import { formatDurationSec } from "../format";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
@@ -206,9 +207,10 @@ export const TaskDuration: React.FC<{
   const live = Number.isFinite(since);
   const sec = live ? Math.max(0, Math.floor((nowMs! - since) / 1000)) : task.durationSec;
   if (sec === null) return <>—</>;
+  const label = formatDurationSec(sec);
   return live
-    ? <span className="eval-duration-live" title="Running: elapsed so far">{`${sec}s`}</span>
-    : <>{`${sec}s`}</>;
+    ? <span className="eval-duration-live" title={`Running: ${sec}s elapsed so far`}>{label}</span>
+    : <span title={`${sec}s`}>{label}</span>;
 };
 
 // Ticks once per second only while enabled, so idle pages do not re-render.
