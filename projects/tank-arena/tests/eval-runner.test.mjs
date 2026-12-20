@@ -6,7 +6,9 @@ import { test } from "node:test";
 import fsReal from "node:fs";
 import os from "node:os";
 import http from "node:http";
-import { Runner, writeSafeFile } from "../scripts/eval-runner.mjs";
+import {
+  dispatchOrder, lockWorkspace, readMemAvailableGb, resumeNotice, Runner, writeSafeFile
+} from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
 // What a sandboxed CLI does: plain HTTP to its game socket.
@@ -51,12 +53,15 @@ function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }), sleep } 
   const requests = [];
   const errors = [];
   const waits = [];
+  // Simulated time: only the Runner's own waits move it.
+  const clock = { now: Date.UTC(2026, 0, 1) };
   const runner = new Runner({
     serverUrl: "https://arena.invalid",
     runnerId: "local-runner",
     workspaceRoot: "memory",
     fs,
-    now: () => Date.UTC(2026, 0, 1),
+    now: () => clock.now,
+    dispatchSeed: () => 0,
     sandbox: {
       SUPPORTED_CLIS: ["codex", "pi", "antigravity"],
       listModels: async () => [],
@@ -70,10 +75,14 @@ function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }), sleep } 
       const reply = await respond(request);
       return reply instanceof Response ? reply : Response.json(reply);
     },
-    sleep: async (ms) => { waits.push(ms); await sleep?.(ms); },
+    sleep: async (ms) => {
+      waits.push(ms);
+      clock.now += ms;
+      await sleep?.(ms);
+    },
     logger: { log() {}, error: (...args) => errors.push(args.join(" ")) }
   });
-  return { runner, requests, errors, waits };
+  return { runner, requests, errors, waits, clock };
 }
 
 test("startup advertises coding compatibility separately from verified local images and scopes recovery", async () => {
@@ -447,6 +456,12 @@ function jobHost({
       if (response !== undefined) return response;
       if (url === "/api/eval/runner/claim" || url === `${jobApi}/eval`) return { experiment: current };
       if (url === "/api/eval/runner/heartbeat" || url.endsWith("/telemetry")) return { ok: true };
+      if (url === "/api/eval/runner/bills") return { bills: [] };
+      if (url === `/api/eval/runner/${experiment.id}/release`) {
+        // Mirrors the server: a clean Cloud stop requeues without counting an automatic resume.
+        current = { ...body.experiment, status: "queued", runnerId: null };
+        return { experiment: current };
+      }
       if (url === `/api/eval/runner/${experiment.id}/seats` && method === "POST") {
         return current.status === "running" ? issueSeat(body) : { experiment: current };
       }
@@ -489,7 +504,7 @@ function jobHost({
       throw new Error(`Unexpected ${method} ${url}`);
     }
   });
-  const states = () => host.requests.filter((r) => r.path.endsWith("/state")).map((r) => r.body.experiment);
+  const states = () => host.requests.filter((r) => /\/(state|release)$/.test(r.path)).map((r) => r.body.experiment);
   // Emulates an operator top-up: only the paused round returns to pending.
   const topUp = (maxTotalCostUsd) => {
     current = {
@@ -539,19 +554,31 @@ test("native history is opt-in, isolated by seat and round, and resumed only on 
   assert.equal((await plain.runner.pollOnce()).status, "completed");
 });
 
-test("a missing model at admission pauses the matrix without spending or dropping a seat", async () => {
+test("a pair missing at dispatch is retried for two minutes, then parks alone while the other pairs run", async () => {
   const host = jobHost();
-  host.runner.sandbox.listModels = async () => [{ id: "a", clis: ["pi"] }];
+  let probes = 0;
+  host.runner.sandbox.listModels = async () => {
+    probes++;
+    return [{ id: "a", clis: ["pi"] }];
+  };
   const paused = await host.runner.pollOnce();
   assert.equal(paused.status, "awaiting_provider");
   assert.deepEqual(paused.unavailableModels, ["b"]);
   assert.equal(paused.rounds[0].status, "awaiting_provider");
-  assert.equal(paused.totalCostUsd, 0);
+  assert.deepEqual(host.runs.map((r) => r.name), ["a-R1"]);
+  assert.equal(paused.totalCostUsd, 0.25);
+  const [, b] = paused.rounds[0].tasks;
+  assert.deepEqual([b.status, b.attempts, b.attemptLog, b.retryPending], ["queued", undefined, undefined, undefined]);
+  assert.match(b.summary, /pi \/ b unavailable/);
+  // While it retried, the reason was visible and the task stayed queued.
+  assert.ok(host.states().some((s) => s.rounds[0].tasks[1].status === "queued" && /Waiting for pi \/ b/.test(s.rounds[0].tasks[1].summary)));
+  const retries = host.waits.filter((ms) => ms === 30_000);
+  assert.ok(retries.length >= 4 && retries.length * 30_000 >= 120_000, String(retries.length));
+  assert.ok(probes > retries.length);
   assert.equal((await host.runner.pollOnce()).status, "awaiting_provider");
-  assert.deepEqual(host.runs, []);
 });
 
-test("an inconclusive mixed catalog probe preserves active seats, but removing the image stops them", async t => {
+test("an inconclusive mixed catalog probe preserves active seats, and removing the image only stops new launches", async t => {
   const { createLiteLLMSandbox } = await import("../scripts/eval-litellm.mjs");
   let offline = false;
   t.mock.method(globalThis, "fetch", async () => {
@@ -563,12 +590,11 @@ test("an inconclusive mixed catalog probe preserves active seats, but removing t
   }, { messages: { listModels: async () => ["claude-demo"] } });
   const observed = [];
   const host = jobHost({
-    concurrency: 2,
     async run({ options, name, submit }) {
       if (name === "a-R1") {
         offline = true;
         await host.runner.refreshCapabilities();
-        observed.push(options.signal.aborted);
+        observed.push(options.signal.aborted, Object.keys(host.runner.modelClis).sort().join());
         offline = false;
         host.runner.sandbox.runDoctor = async () => ({ images: {} });
         await host.runner.refreshCapabilities();
@@ -580,8 +606,11 @@ test("an inconclusive mixed catalog probe preserves active seats, but removing t
   });
   host.runner.sandbox = { ...client, runSandbox: host.runner.sandbox.runSandbox, runDoctor: host.runner.sandbox.runDoctor };
   const parked = await host.runner.pollOnce();
-  assert.deepEqual(observed, [false, true]);
+  // One failed probe keeps the LiteLLM models advertised; a missing image never interrupts a running agent.
+  assert.deepEqual(observed, [false, "a,b,local/claude-demo", false]);
   assert.equal(parked.status, "awaiting_provider");
+  assert.deepEqual(parked.rounds[0].tasks.map((t) => t.status), ["submitted", "queued"]);
+  assert.deepEqual(host.runs.map((r) => r.name), ["a-R1"]);
 });
 
 test("admission needs an installed harness but a discovery timeout does not kill healthy live work", async () => {
@@ -611,9 +640,11 @@ test("admission needs an installed harness but a discovery timeout does not kill
   assert.equal((await run).status, "completed");
 });
 
-test("a lost provider stops new launches, settles a peer, and never submits an interrupted draft", async () => {
+test("a model that leaves the catalog keeps its live sandbox, then parks only its own pair and never submits its draft", async () => {
   const started = Promise.withResolvers();
-  const interrupted = Promise.withResolvers();
+  const crashed = Promise.withResolvers();
+  const aborted = [];
+  let bRuns = 0;
   const host = jobHost({
     concurrency: 2,
     setup({ experiment }) {
@@ -623,30 +654,38 @@ test("a lost provider stops new launches, settles a peer, and never submits an i
     async run({ name, options, submit, root, files }) {
       if (name === "a-R1") {
         started.resolve();
-        await interrupted.promise;
-        assert.equal(options.signal.aborted, false);
+        await crashed.promise;
+        aborted.push(options.signal.aborted);
         submit(name, "completed");
         return { cost: { totalUsd: 0.5, source: "header" } };
       }
+      if (name === "c-R1") {
+        submit(name, "completed");
+        return { cost: { totalUsd: 0.25, source: "header" } };
+      }
+      bRuns++;
       await started.promise;
       files.set(root, "draft");
       host.runner.sandbox.listModels = async () => ["a", "c"].map(id => ({ id, clis: ["pi"] }));
       await host.runner.refreshModels();
-      interrupted.resolve();
-      assert.equal(options.signal.aborted, true);
+      aborted.push(options.signal.aborted);
+      crashed.resolve();
       return { exitCode: 1, proxy: { lastStatus: 503 }, cost: { source: "unavailable" } };
     }
   });
   const paused = await host.runner.pollOnce();
+  assert.deepEqual(aborted, [false, false]);
+  assert.equal(bRuns, 1);
   assert.equal(paused.status, "awaiting_provider");
-  assert.deepEqual(paused.rounds[0].tasks.map(t => t.status), ["submitted", "queued", "queued"]);
-  assert.equal(paused.rounds[0].tasks[1].retryPending, true);
+  assert.deepEqual(paused.unavailableModels, ["b"]);
+  assert.deepEqual(paused.rounds[0].tasks.map(t => t.status), ["submitted", "queued", "submitted"]);
+  const b = paused.rounds[0].tasks[1];
+  assert.deepEqual([b.retryPending, b.attempts, b.summary], [true, 1, "Provider unavailable. Workspace kept for manual resume."]);
   assert.equal(paused.costIncomplete, true);
-  assert.equal(paused.totalCostUsd, 0.5);
-  assert.equal(host.strategies.length, 1);
-  assert.equal(host.runs.length, 2);
+  assert.equal(paused.totalCostUsd, 0.75);
+  assert.equal(host.strategies.length, 2);
+  assert.ok(!host.strategies.some((s) => s.code === "draft"));
   assert.ok(!host.requests.some(r => r.path.endsWith("/tournaments")));
-  assert.ok(!host.waits.includes(5000));
 });
 
 test("each sandbox receives its assigned guide revision and the right replay for its game", async () => {
@@ -1242,7 +1281,7 @@ test("S-01: a retry is admitted only after the failed attempt's bill settles and
   const done = await host.runner.pollOnce();
   assert.equal(done.status, "completed");
   assert.deepEqual(host.runs.slice(3), [{ name: "a-R2", parent: "draft a-R2" }, { name: "b-R2", parent: "final b-R1" }]);
-  assert.match(prompts[3], /previous attempt was interrupted/);
+  assert.ok(prompts[3].startsWith(`${resumeNotice(false)}\n\n`));
   assert.deepEqual(
     [done.rounds[1].tasks[0].status, done.rounds[1].tasks[0].attempts, done.rounds[1].tasks[0].costUsd],
     ["submitted", 2, 0.9]
@@ -1851,7 +1890,7 @@ test("workspace seeding replaces a planted symlink instead of writing through it
   fsReal.chmodSync(planted, 0o644);
 });
 
-test("a graceful shutdown requeues interrupted sandboxes, launches nothing new and resumes after the lease expires", async () => {
+test("a graceful shutdown requeues interrupted sandboxes, launches nothing new and releases the claim at once", async () => {
   // Mirrors ai-sandbox: every live sandbox also stops its container on the process signal.
   const processSignals = new EventEmitter();
   const started = Promise.withResolvers();
@@ -1877,7 +1916,7 @@ test("a graceful shutdown requeues interrupted sandboxes, launches nothing new a
     intercept({ path: url }, current) {
       if (requeue && url.endsWith("/claim")) {
         requeue = false;
-        return { experiment: { ...current, claimGeneration: 1 } };
+        return { experiment: { ...current, status: "running", runnerId: "local-runner", claimGeneration: 1 } };
       }
     }
   });
@@ -1885,12 +1924,17 @@ test("a graceful shutdown requeues interrupted sandboxes, launches nothing new a
   await started.promise;
   host.runner.stop?.();
   processSignals.emit("SIGTERM");
-  await run;
+  assert.equal((await run).status, "queued");
   assert.deepEqual(host.runs.map((r) => r.name), ["a-R1"]);
   assert.ok(!host.states().some((s) => s.status === "failed"));
-  const [a, b] = host.states().at(-1).rounds[0].tasks;
+  // The settled checkpoint goes back through the release route, not a lease that expires into a resume.
+  const released = host.requests.filter((r) => r.path.endsWith("/release"));
+  assert.equal(released.length, 1);
+  assert.equal(host.requests.at(-2), released[0]);
+  const [a, b] = released[0].body.experiment.rounds[0].tasks;
   assert.deepEqual([a.status, a.retryPending, a.attempts, a.costUsd, a.error ?? null], ["queued", true, 1, 0.2, null]);
   assert.match(a.summary, /shutdown/i);
+  assert.deepEqual(a.attemptLog.map((r) => [r.attempt, r.reason, r.exitCode, r.costUsd]), [[1, "interrupted", 143, 0.2]]);
   assert.deepEqual([b.status, b.attempts], ["queued", undefined]);
   assert.equal(host.requests.some((r) => r.method === "POST" && r.path === `${jobApi}/strategies`), false);
   const claims = host.requests.filter((r) => r.path.endsWith("/claim")).length;
@@ -2236,4 +2280,441 @@ test("the latest submission counts even when it repeats an earlier record", asyn
   // A, B and A again: B is the newer record, but A is the latest submission.
   assert.deepEqual(strategies.filter((s) => s.name === "a-R1").map((s) => [s.id, s.code]), [["s-a-R1-2", "B a-R1"], ["s-a-R1", "A a-R1"]]);
   assert.deepEqual(result.rounds[0].tasks.map((t) => t.strategyId), ["s-a-R1", "s-b-R1"]);
+});
+
+const unreachable = () => { throw new TypeError("fetch failed", { cause: { code: "ECONNREFUSED" } }); };
+
+test("a five-minute arena outage keeps every live sandbox running and continues the same claim", async () => {
+  let outageFrom = null;
+  const healed = Promise.withResolvers();
+  const seen = [];
+  const host = jobHost({
+    concurrency: 2,
+    intercept() {
+      if (outageFrom === null) return;
+      if (host.clock.now - outageFrom < 5 * 60_000) unreachable();
+      outageFrom = null;
+      healed.resolve();
+    },
+    async run({ name, options, submit }) {
+      if (name === "a-R1") {
+        // A long agent session that spans the whole outage.
+        await healed.promise;
+        seen.push(options.signal.aborted);
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0.3 } };
+      }
+      submit(name, name);
+      outageFrom = host.clock.now;
+      seen.push(await host.runner.sendHeartbeat());
+      // This peer ends mid-outage: its checkpoint waits for the arena instead of failing the claim.
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.2 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.deepEqual(seen, [false, false]);
+  assert.equal(done.status, "completed");
+  assert.deepEqual(done.rounds[0].tasks.map((t) => [t.status, t.attempts]), [["submitted", 1], ["submitted", 1]]);
+  // b's seat revoke waited out the outage after its CLI had ended; a ran through it.
+  const [a, b] = done.rounds[0].tasks.map((t) => t.attemptLog[0].activeSec);
+  assert.equal(b, 0);
+  assert.ok(a >= 300, `a ran ${a}s`);
+  assert.equal(done.totalCostUsd, 0.5);
+  assert.ok(host.waits.reduce((a, b) => a + b, 0) >= 5 * 60_000);
+  assert.ok(host.waits.includes(15_000));
+  assert.match(host.errors.join("\n"), /Arena unreachable; live sandboxes keep running/);
+  assert.ok(host.states().every((s) => s.status === "running" || s.status === "completed"));
+  assert.equal(host.requests.filter((r) => r.path.endsWith("/claim")).length, 1);
+});
+
+test("a CPU change whose checkpoint meets an outage still lets the Runner hear the arena come back", { timeout: 10_000 }, async () => {
+  let outageFrom = null;
+  let changed = false;
+  const applied = [];
+  const host = jobHost({
+    intercept({ path: url, body }, current) {
+      if (outageFrom !== null) {
+        if (host.clock.now - outageFrom < 3 * 60_000) unreachable();
+        outageFrom = null;
+      }
+      // The operator's CPU change arrives with a heartbeat just before the arena goes away.
+      if (!changed && url.endsWith("/heartbeat") && body.activeEvalId && host.runs.length) {
+        changed = true;
+        outageFrom = host.clock.now;
+        return { activeExperiment: { ...current, cpuRevision: 1, sandboxCpus: 1 } };
+      }
+    },
+    async run({ name, options, submit }) {
+      if (name === "a-R1") {
+        options.onCpuControl(async (cpus) => { applied.push(cpus); });
+        // This heartbeat waits for the CPU checkpoint, whose retries wait for the arena to answer a probe.
+        assert.equal(await host.runner.sendHeartbeat(), true);
+      }
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.deepEqual(applied, [1]);
+  assert.equal(done.status, "completed");
+  assert.ok(host.states().some((s) => s.cpuRevision === 1 && s.cpuStatus === "applied"));
+});
+
+test("a heartbeat answered with a parked claim stops live sandboxes and leaves the server state alone", async () => {
+  let parkedAt = -1;
+  let aborted;
+  const host = jobHost({
+    intercept({ path: url, body }) {
+      if (parkedAt < 0 && url.endsWith("/heartbeat") && body.activeEvalId && host.runs.length) {
+        parkedAt = host.requests.length;
+        return { activeExperiment: { id: body.activeEvalId, status: "paused", errorMessage: null } };
+      }
+    },
+    async run({ options }) {
+      await host.runner.sendHeartbeat();
+      aborted = options.signal.aborted;
+      return { exitCode: 143, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.equal(aborted, true);
+  assert.equal(result.status, "paused");
+  assert.equal(host.runs.length, 1);
+  assert.ok(!host.requests.slice(parkedAt).some((r) => r.method === "POST" && !r.path.endsWith("/heartbeat")));
+});
+
+test("a state the Runner cannot record stops its other sandboxes at once", async () => {
+  const stopped = Promise.withResolvers();
+  let refused = false;
+  const host = jobHost({
+    concurrency: 2,
+    intercept({ path: url }) {
+      if (refused && url.endsWith("/state")) return Response.json({ error: "Claim mismatch" }, { status: 409 });
+    },
+    async run({ name, options }) {
+      if (name === "b-R1") {
+        refused = true;
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+      }
+      // Without the abort this agent would never stop on its own.
+      options.signal.addEventListener("abort", stopped.resolve, { once: true });
+      await stopped.promise;
+      return { exitCode: 143, cost: { source: "header", totalUsd: 0.2 } };
+    }
+  });
+  await assert.rejects(host.runner.pollOnce(), /State update failed: Claim mismatch/);
+  assert.equal(host.runs.length, 2);
+});
+
+test("an interrupted attempt keeps its own record, and resumed work adds a second one", async () => {
+  const pendingId = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  let files;
+  const host = jobHost({
+    setup({ experiment }) {
+      experiment.totalCostUsd = 0.25;
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, costPending: true, costIncomplete: true, attempts: 1,
+        startedAt: "2025-12-31T23:00:00.000Z", durationSec: 600, promptVersion: GUIDES.classic.initial,
+        seatIds: ["seat-1-a-1"],
+        pendingBill: { id: pendingId, attempt: 1, observedUsd: 0.25, priorIncomplete: false },
+        // Closed by server recovery at the last heartbeat it saw.
+        attemptLog: [{
+          attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:10:00.000Z", activeSec: 600,
+          costUsd: null, exitCode: null, reason: "interrupted"
+        }]
+      });
+    },
+    run({ name, submit, files: store, options }) {
+      files = store;
+      options.onOutput("stdout", "resumed output\n");
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  // The first attempt's charge journal survived on the host.
+  host.runner.fs.appendFileSync(path.join("memory", ".metering", `${pendingId}.json.charges`), "0.25\n0.15\n");
+  const done = await host.runner.pollOnce();
+  const a = done.rounds[0].tasks[0];
+  assert.deepEqual([a.status, a.attempts, a.startedAt], ["submitted", 2, "2025-12-31T23:00:00.000Z"]);
+  assert.deepEqual(a.attemptLog.map((r) => [r.attempt, r.reason, r.activeSec, r.costUsd, r.costIncomplete ?? false]), [
+    [1, "interrupted", 600, 0.4, true],
+    [2, "completed", 0, 0.1, false]
+  ]);
+  assert.deepEqual([a.durationSec, a.costUsd, a.costPending], [600, 0.5, undefined]);
+  // 0.25 was already in the subtotal; the journal adds the unreported 0.15, then both new launches add 0.1 each.
+  assert.equal(done.totalCostUsd, 0.6);
+  const log = files.get(path.join("memory", ".agent-logs", "eval-1", "round-1", "a.log"));
+  assert.match(log, /=== attempt 2 started 2026-01-01T00:00:00\.000Z \(pi \/ a\) ===\n--- stdout ---\nresumed output\n/);
+});
+
+test("a receipt from a sandbox stopped after a lost claim keeps its attempt interrupted, with the CLI's own duration", async () => {
+  const pendingId = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const host = jobHost({
+    setup({ experiment }) {
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, costPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z", durationSec: 600,
+        promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
+        pendingBill: { id: pendingId, attempt: 1, observedUsd: 0, priorIncomplete: false },
+        attemptLog: [{
+          attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:10:00.000Z", activeSec: 600,
+          costUsd: null, exitCode: null, reason: "interrupted"
+        }]
+      });
+    },
+    run({ name, submit }) {
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  // The old Runner stopped this CLI seven minutes in, once it learned its claim was gone.
+  host.runner.fs.writeFileSync(path.join("memory", ".metering", `${pendingId}.json`), JSON.stringify({
+    exitCode: 143, timedOut: false, interrupted: true, durationMs: 420_000, cost: { source: "header", totalUsd: 0.2 }
+  }));
+  const done = await host.runner.pollOnce();
+  const a = done.rounds[0].tasks[0];
+  assert.deepEqual(a.attemptLog.map((r) => [r.attempt, r.reason, r.exitCode, r.activeSec, r.costUsd]), [
+    [1, "interrupted", 143, 420, 0.2],
+    [2, "completed", 0, 0, 0]
+  ]);
+  assert.equal(a.durationSec, 420);
+});
+
+test("a resumed task whose launch is declined for a missing image stays a resume while it retries", async () => {
+  let declines = 1;
+  const host = jobHost({
+    setup({ experiment }) {
+      experiment.totalCostUsd = 0.1;
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z", durationSec: 60, costUsd: 0.1,
+        promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
+        attemptLog: [{
+          attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:01:00.000Z", activeSec: 60,
+          costUsd: 0.1, exitCode: 143, reason: "interrupted"
+        }]
+      });
+    },
+    run({ name, submit }) {
+      if (name === "a-R1" && declines-- > 0) throw Object.assign(new Error("no image"), { code: "SANDBOX_IMAGE_MISSING" });
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  // A restart during the retry wait must still reconcile and keep the kept draft.
+  const held = host.states().find((s) => /could not launch/.test(s.rounds[0].tasks[0].summary)).rounds[0].tasks[0];
+  assert.deepEqual([held.status, held.retryPending, held.attempts, held.attemptLog.length], ["queued", true, 1, 1]);
+  assert.equal(done.rounds[0].tasks[0].status, "submitted");
+  assert.deepEqual(done.rounds[0].tasks[0].attemptLog.map((r) => [r.attempt, r.reason]), [[1, "interrupted"], [2, "completed"]]);
+});
+
+test("the bill journal exists before the launch checkpoint, so a kill before any charge still settles", async () => {
+  let lost = false;
+  const host = jobHost({
+    run({ name, options, files }) {
+      const journal = `${options.summaryOut}.charges`;
+      const checkpoint = host.states().at(-1).rounds[0].tasks.find((t) => t.strategyName === name);
+      assert.equal(files.get(journal), "");
+      assert.ok(journal.startsWith(path.join("memory", ".metering", checkpoint.pendingBill.id)));
+      assert.deepEqual([checkpoint.attempts, checkpoint.attemptLog.length, checkpoint.attemptLog[0].endedAt], [1, 1, null]);
+      lost = true;
+      // The Runner dies with its sandbox before any priced request.
+      throw new Error("host lost power");
+    },
+    intercept({ path: url }, current) {
+      if (lost && url.endsWith("/state")) return new Response("", { status: 503 });
+      if (lost && url.endsWith("/claim")) {
+        lost = false;
+        Object.assign(current.rounds[0].tasks[0], { status: "queued", costPending: true, costIncomplete: true, retryPending: true });
+        return { experiment: { ...current, claimGeneration: 1 } };
+      }
+    }
+  });
+  await assert.rejects(host.runner.pollOnce(), /State update failed/);
+  host.runner.sandbox.runSandbox = async () => ({ exitCode: 0, cost: { source: "header", totalUsd: 0 } });
+  const resumed = await host.runner.pollOnce();
+  const a = resumed.rounds[0].tasks[0];
+  assert.deepEqual([a.costPending, a.costUsd, a.attemptLog[0].costUsd, a.attemptLog[0].reason], [undefined, 0, 0, "interrupted"]);
+});
+
+test("each attempt appends to the agent log as it streams, never overwriting an earlier attempt", async () => {
+  let aRuns = 0;
+  let files;
+  const midRun = [];
+  const logFile = path.join("memory", ".agent-logs", "eval-1", "round-1", "a.log");
+  const host = jobHost({
+    run({ name, options, submit, files: store }) {
+      files = store;
+      if (name !== "a-R1") {
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+      options.onOutput("stdout", `step ${++aRuns}\n`);
+      options.onOutput("stderr", "warning\n");
+      midRun.push(files.get(logFile));
+      if (aRuns === 1) return { exitCode: 1, stderr: "HTTP 502 Bad Gateway", cost: { source: "header", totalUsd: 0 } };
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  host.runner.fs.appendFileSync(logFile, "an earlier claim\n");
+  await host.runner.pollOnce();
+  assert.match(midRun[0], /^an earlier claim\n\n=== attempt 1 started \S+ \(pi \/ a\) ===\n--- stdout ---\nstep 1\n--- stderr ---\nwarning\n$/);
+  const log = files.get(logFile);
+  assert.ok(log.startsWith(midRun[0]));
+  assert.match(log, /=== attempt 1 ended \S+: error, exit 1 ===[\s\S]*=== attempt 2 started[\s\S]*step 2\n[\s\S]*=== attempt 2 ended \S+: completed, exit 0 ===\n$/);
+});
+
+test("catalog and doctor probes must fail three times over two minutes before the Runner withdraws anything", async () => {
+  const { runner, clock } = runnerHost({
+    sandbox: {
+      SUPPORTED_CLIS: ["pi"],
+      listModels: async () => [{ id: "m", clis: ["pi"] }],
+      runDoctor: async () => ({ images: { pi: { present: true } } })
+    }
+  });
+  await runner.refreshCapabilities();
+  const catalogAt = runner.catalogAt;
+  runner.sandbox.listModels = async () => { throw new Error("catalog timeout"); };
+  runner.sandbox.runDoctor = async () => ({ docker: { ok: false }, images: {} });
+  for (const step of [0, 60_000, 30_000]) {
+    clock.now += step;
+    await runner.refreshCapabilities();
+    assert.deepEqual([runner.modelClis, runner.clis, runner.catalogAt], [{ m: ["pi"] }, ["pi"], catalogAt]);
+  }
+  clock.now += 30_000;
+  await runner.refreshCapabilities();
+  assert.deepEqual([runner.modelClis, runner.clis, runner.catalogAt], [{}, [], undefined]);
+  // One good probe restores everything at once.
+  runner.sandbox.listModels = async () => [{ id: "m", clis: ["pi"] }];
+  runner.sandbox.runDoctor = async () => ({ images: { pi: { present: true } } });
+  await runner.refreshCapabilities();
+  assert.deepEqual([runner.modelClis, runner.clis], [{ m: ["pi"] }, ["pi"]]);
+  // A failure from long before, e.g. before a pause, starts no outage with two new ones.
+  runner.sandbox.listModels = async () => { throw new Error("catalog timeout"); };
+  await runner.refreshModels();
+  clock.now += 15 * 60_000;
+  for (let i = 0; i < 2; i++) {
+    clock.now += 60_000;
+    await runner.refreshModels();
+  }
+  assert.deepEqual(runner.modelClis, { m: ["pi"] });
+});
+
+test("a launch waits with a visible reason until host memory fits every sandbox at its limit plus the reserve", async () => {
+  const memory = [];
+  let availableGb = 5;
+  const host = jobHost({
+    concurrency: 2,
+    setup({ experiment }) { experiment.sandboxMemoryGb = 4; },
+    sleep() { availableGb = 30; },
+    run({ name, options, submit }) {
+      memory.push(options.memory);
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  host.runner.memAvailable = () => availableGb;
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  assert.deepEqual(memory, ["4g", "4g"]);
+  const held = host.states().find((s) => /Waiting for host memory/.test(s.rounds[0].tasks[0].summary)).rounds[0].tasks[0];
+  assert.deepEqual([held.status, held.summary],
+    ["queued", "Waiting for host memory: 1 × 4 GB + 2 GB reserve needs 6 GB, 5.0 GB available."]);
+  assert.ok(done.rounds[0].tasks.every((t) => !/Waiting/.test(t.summary)));
+
+  const legacy = [];
+  const old = jobHost({
+    run({ name, options, submit }) {
+      legacy.push(options.memory);
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  await old.runner.pollOnce();
+  assert.deepEqual(legacy, ["2g", "2g"]);
+  assert.equal(readMemAvailableGb({ readFileSync: () => "MemTotal: 8000000 kB\nMemAvailable:    4194304 kB\n" }), 4);
+  assert.equal(readMemAvailableGb({ readFileSync: () => { throw new Error("ENOENT"); } }), null);
+});
+
+test("a round with fewer slots than competitors starts in a recorded, seeded shuffle; a full pool keeps competitor order", async () => {
+  const names = ["a", "b", "c", "d", "e"].map((model) => `${model}-R1`);
+  const setup = ({ experiment }) => {
+    experiment.rounds[0].tasks = names.map((name) => ({
+      ...experiment.rounds[0].tasks[0], model: name[0], competitorKey: name[0], strategyName: name
+    }));
+  };
+  const run = ({ name, submit }) => {
+    submit(name, name);
+    return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+  };
+  const shuffled = jobHost({ setup, run });
+  shuffled.runner.dispatchSeed = () => 12345;
+  const done = await shuffled.runner.pollOnce();
+  const expected = dispatchOrder(done.rounds[0].tasks, 12345).map((t) => t.strategyName);
+  assert.equal(done.rounds[0].dispatchSeed, 12345);
+  assert.deepEqual(shuffled.runs.map((r) => r.name), expected);
+  assert.notDeepEqual(expected, names);
+  assert.deepEqual(expected.toSorted(), names);
+
+  const full = jobHost({ concurrency: 5, setup, run });
+  full.runner.dispatchSeed = () => 12345;
+  const ordered = await full.runner.pollOnce();
+  assert.equal(ordered.rounds[0].dispatchSeed, undefined);
+  assert.deepEqual(full.runs.map((r) => r.name), names);
+});
+
+test("a resumed agent gets a neutral notice and the unchanged task, with or without its session history", () => {
+  assert.equal(resumeNotice(true),
+    "Your previous session was interrupted by an infrastructure restart. Your workspace and session history are preserved. " +
+    "Continue the same task under the same rules.");
+  assert.match(resumeNotice(false), /Your workspace is preserved\./);
+  for (const notice of [resumeNotice(true), resumeNotice(false)]) {
+    assert.doesNotMatch(notice, /submit|finish|hurry|quick|remaining|time|sparring|validat/i);
+  }
+});
+
+test("a second Runner process on the same workspace root is refused until the first one is gone", (t) => {
+  const root = fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-lock-"));
+  t.after(() => fsReal.rmSync(root, { recursive: true, force: true }));
+  const lockFile = path.join(root, ".runner.lock");
+  const boot = "boot-1";
+  const release = lockWorkspace(fsReal, root, { pid: 101, alive: () => true, boot });
+  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "101 boot-1\n");
+  assert.throws(() => lockWorkspace(fsReal, root, { pid: 202, alive: () => true, boot }), /Another Runner \(pid 101\) is using/);
+  // A lock left by a process that died is taken over.
+  const second = lockWorkspace(fsReal, root, { pid: 202, alive: (pid) => pid !== 101, boot });
+  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "202 boot-1\n");
+  release();
+  assert.ok(fsReal.existsSync(lockFile), "a stale holder never removes its successor's lock");
+  // After a reboot, the recorded PID may belong to an unrelated live process.
+  const rebooted = lockWorkspace(fsReal, root, { pid: 303, alive: () => true, boot: "boot-2" });
+  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "303 boot-2\n");
+  second();
+  rebooted();
+  assert.ok(!fsReal.existsSync(lockFile));
+  fsReal.writeFileSync(lockFile, "");
+  assert.throws(() => lockWorkspace(fsReal, root, { pid: 404, alive: () => false, boot }), /Another Runner is using/);
+});
+
+test("bills of experiments that ended while the Runner was away are settled from its journal once", async () => {
+  const id = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const posted = [];
+  const files = new Map([[path.join("memory", ".metering", `${id}.json.charges`), "0.2\n0.3\n0.1"]]);
+  const { runner } = runnerHost({
+    fs: { existsSync: (f) => files.has(f), readFileSync: (f) => files.get(f) },
+    respond({ path: url, body }) {
+      if (url === "/api/eval/runner/bills") {
+        return { bills: [{ experimentId: "eval-9", round: 1, competitorKey: "a", id, attempt: 2, observedUsd: 0.2 },
+          { experimentId: "eval-9", round: 1, competitorKey: "b", id: "elsewhere", attempt: 1, observedUsd: 0 }] };
+      }
+      posted.push([url, body]);
+      return { ok: true, settled: true };
+    }
+  });
+  await runner.settleBills();
+  await runner.settleBills();
+  // A torn last line is dropped: the known charges stay a subtotal.
+  assert.deepEqual(posted, [[`/api/eval/runner/eval-9/bills/${id}`, {
+    round: 1, competitorKey: "a", usd: 0.5, incomplete: true, unmeteredRequests: 1, totalRequests: 2
+  }]]);
 });

@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { createServer } from "../src/server/index.js";
 import { Runner } from "../scripts/eval-runner.mjs";
+import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
 import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { join } from "node:path";
@@ -9,6 +10,8 @@ import { tmpdir } from "node:os";
 const portal = `/api/console/${"b".repeat(64)}`;
 const cloud = "fixture-cloud".padEnd(32, "-");
 const local = "fixture-local".padEnd(32, "-");
+// Past the claim grace, and past the startup grace in which the server blames its own downtime.
+const STALE_MS = 2 * DEFAULT_EVAL_CLAIM_GRACE_MS + 60_000;
 
 // A sandboxed CLI reaches the arena only through its game socket.
 function seatPost(socketPath: string, path: string, body: object) {
@@ -127,6 +130,7 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   const runner = new Runner({
     runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
     now: () => Date.now() + 30_000,
+    dispatchSeed: () => 0,
     sleep: () => new Promise(resolve => setTimeout(resolve, 20)),
     fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
       const path = new URL(url).pathname;
@@ -316,7 +320,7 @@ it.for(["heartbeat", "console"])("rejects an expired Local lease before the reco
   const first = (await claim(local, "desk", exp.id)).json().experiment;
   vi.useFakeTimers({ toFake: ["Date"] });
   try {
-    vi.setSystemTime(Date.now() + 95_000);
+    vi.setSystemTime(Date.now() + STALE_MS);
     if (source === "console") {
       const pause = await post(`${portal}/env/${exp.envId}/pause`, {});
       expect(pause.json().experiment.status).toBe("paused");
@@ -342,7 +346,7 @@ it("parks Local after disconnect, requires fresh approval on the same host and n
     await post(`/api/eval/runner/${exp.id}/state`, { experiment: first }, local);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      vi.setSystemTime(Date.now() + 120_000);
+      vi.setSystemTime(Date.now() + STALE_MS);
       await post("/api/eval/runner/recover", {}, cloud);
       const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
       expect(view.experiment.status).toBe("paused");

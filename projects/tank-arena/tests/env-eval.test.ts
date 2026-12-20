@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MAX_EVAL_AUTO_RESUMES } from "../src/server/db.js";
 import { DEFAULT_ITERATE_PROMPT_VERSION } from "../src/builtins/prompts.js";
+import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,6 +10,8 @@ import { Runner } from "../scripts/eval-runner.mjs";
 import { createServer } from "../src/server/index.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../src/builtins/tacticalStrategies.js";
 
+// Past the claim grace, and past the startup grace in which the server blames its own downtime.
+const STALE_MS = 2 * DEFAULT_EVAL_CLAIM_GRACE_MS + 60_000;
 const portalToken = "a".repeat(64);
 const workerSecret = "test-worker-secret".padEnd(32, "-");
 const trigger = { "x-eval-passcode": "fixture-trigger" };
@@ -299,6 +302,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     let resumed = false;
     const makeRunner = () => new Runner({
       workspaceRoot: root, runnerId: "fixture", serverUrl: "http://localhost", token: workerSecret,
+      dispatchSeed: () => 0,
       sleep: () => new Promise(resolve => setTimeout(resolve, 30)),
       fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
         const result = await arena.inject({
@@ -416,6 +420,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const launches: string[] = [];
     const runner = new Runner({
       workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost", token: workerSecret,
+      dispatchSeed: () => 0,
       sleep: () => new Promise(resolve => setTimeout(resolve, 50)),
       fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
         const { pathname: endpoint, search } = new URL(url);
@@ -530,14 +535,21 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     }
   });
 
-  it("keeps a provider pause through reconnect and resumes only the missing seat with no budget change", async () => {
+  it("parks only the pair that stays out of the catalog, keeps the pause through reconnect and resumes only its seat", async () => {
     const arena = await createPortalServer();
     const workspaceRoot = mkdtempSync(join(tmpdir(), "arena-provider-"));
     const launches: string[] = [];
     let online = true;
+    // Simulated time: the Runner's waits move it, so a two-minute outage passes at once.
+    let skew = 0;
     const runner = new Runner({
       workspaceRoot, runnerId: "fixture", serverUrl: "http://localhost", token: workerSecret,
-      sleep: () => new Promise(resolve => setTimeout(resolve, 30)),
+      dispatchSeed: () => 0,
+      now: () => Date.now() + skew,
+      sleep: (ms: number) => {
+        skew += ms;
+        return new Promise(resolve => setTimeout(resolve, 5));
+      },
       fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
         const result = await arena.inject({
           url: new URL(url).pathname, method: init.method, headers: init.headers, payload: init.body
@@ -548,17 +560,15 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         SUPPORTED_CLIS: ["pi"],
         listModels: async () => (online ? ["A", "B"] : ["A"]).map(id => ({ id, clis: ["pi"] })),
         runDoctor: async () => ({ images: { pi: { present: true } } }),
-        async runSandbox({ workspace, model }) {
+        async runSandbox({ workspace, model, signal }) {
           launches.push(model);
-          const file = join(workspace, "strategy.js");
-          if (model === "B" && launches.length === 2) {
+          if (model === "A") {
+            // B leaves the catalog while A works; A itself is never interrupted.
             online = false;
-            writeFileSync(file, "draft");
             await runner.refreshModels();
-            return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+            expect(signal.aborted).toBe(false);
           }
-          if (model === "B" && readFileSync(file, "utf8") !== "draft") throw new Error("Lost draft");
-          writeFileSync(file, `// ${model}\nfunction decide(){return {drive:0,turn:0,fire:false}}`);
+          writeFileSync(join(workspace, "strategy.js"), `// ${model}\nfunction decide(){return {drive:0,turn:0,fire:false}}`);
           return { exitCode: 0, cost: { source: "header", totalUsd: 0.2 } };
         }
       }
@@ -571,9 +581,11 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
       })).json();
       await runner.pollOnce();
+      expect(skew).toBeGreaterThanOrEqual(120_000);
       const view = () => arena.inject(`/api/env/${experiment.envId}/eval`).then(r => r.json());
       const { experiment: paused, tournaments } = await view();
-      expect(paused).toMatchObject({ status: "awaiting_provider", unavailableModels: ["B"], totalCostUsd: 0.3 });
+      expect(paused).toMatchObject({ status: "awaiting_provider", unavailableModels: ["B"], totalCostUsd: 0.2 });
+      expect(paused.rounds[0].tasks.map((t: { status: string }) => t.status)).toEqual(["submitted", "queued"]);
       expect(tournaments).toHaveLength(0);
       const resume = (expectedUpdatedAt: string) => arena.inject({
         method: "POST", url: `${portal}/env/${experiment.envId}/resume`, payload: { expectedUpdatedAt }
@@ -588,8 +600,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect((await resume(paused.updatedAt)).statusCode).toBe(409);
       await runner.pollOnce();
       const finished = await view();
-      expect(launches).toEqual(["A", "B", "B"]);
-      expect(finished.experiment).toMatchObject({ status: "completed", totalCostUsd: 0.5 });
+      expect(launches).toEqual(["A", "B"]);
+      expect(finished.experiment).toMatchObject({ status: "completed", totalCostUsd: 0.4 });
       expect(finished.experiment.rounds[0].tasks[0].strategyId).toBe(paused.rounds[0].tasks[0].strategyId);
       expect(finished.tournaments).toHaveLength(1);
     } finally {
@@ -653,7 +665,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(staleClick.statusCode).toBe(409);
   });
 
-  it.each(["cancelled", "failed"])("keeps the subtotal incomplete until both in-flight tasks settle after %s", async (status) => {
+  it("keeps the subtotal incomplete until both in-flight tasks settle after a cancel", async () => {
+    const status = "cancelled";
     await app.inject({
       headers: trigger,
       method: "POST", url: "/api/eval/experiments",
@@ -670,20 +683,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     const [first, second] = experiment.rounds[0].tasks;
     // The last acknowledged snapshot precedes the local process start timestamps.
     first.status = second.status = "coding";
-    // Out of automatic resumes, an expired lease fails the experiment and late bills still settle.
-    experiment.autoResumes = MAX_EVAL_AUTO_RESUMES;
     await report();
-    if (status === "cancelled") {
-      await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
-    } else {
-      vi.useFakeTimers({ toFake: ["Date"] });
-      try {
-        vi.setSystemTime(Date.now() + 120_000);
-        await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "parallel" } });
-      } finally {
-        vi.useRealTimers();
-      }
-    }
+    await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
     experiment.totalCostUsd = first.costUsd = 0.37;
     expect(await report()).toMatchObject({ status, costIncomplete: true, totalCostUsd: 0.37 });
     second.costUsd = 0;
@@ -731,7 +732,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect((await post(`${path}/resume`, { expectedUpdatedAt: stopping.updatedAt })).statusCode).toBe(409);
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      vi.setSystemTime(Date.now() + 120_000);
+      vi.setSystemTime(Date.now() + STALE_MS);
       await post("/api/eval/runner/recover", owner);
       expect(await claim()).toBeNull();
       const paused = (await arena.inject(`/api/env/${state.envId}/eval`)).json().experiment;
@@ -761,7 +762,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     await app.inject({ headers: worker, method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      vi.setSystemTime(Date.now() + 120_000);
+      vi.setSystemTime(Date.now() + STALE_MS);
       await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
       expect((await claim()).json().experiment).toBeNull();
       const view = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
@@ -785,7 +786,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(edit.json().experiment.cpuStatus).toBe("pending");
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      vi.setSystemTime(Date.now() + 120_000);
+      vi.setSystemTime(Date.now() + STALE_MS);
       await post("/api/eval/runner/recover", {});
       expect(await claim()).toMatchObject({ id: first.id, cpuRevision: 1, sandboxCpus: 0.5, cpuStatus: "applied" });
     } finally {
@@ -793,7 +794,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     }
   });
 
-  it("requeues an interrupted experiment so its tasks resume, until the automatic resumes run out", async () => {
+  it("requeues an interrupted experiment so its tasks resume, then parks it for an operator once the resumes run out", async () => {
     await app.inject({
       headers: trigger,
       method: "POST", url: "/api/eval/experiments",
@@ -805,7 +806,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     })).json().experiment;
     // The owner stopped heartbeating; any runner's sweep finds the expired lease.
     const sweep = async () => {
-      vi.setSystemTime(Date.now() + 120_000);
+      vi.setSystemTime(Date.now() + STALE_MS);
       return app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: { runnerId: "other" } });
     };
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -833,44 +834,41 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       experiment = await claim("restarting");
       expect(experiment).toMatchObject({ id: view.id, status: "running", runnerId: "restarting" });
     }
-    experiment.rounds[0].tasks[1].status = "coding";
+    experiment.rounds[0].status = experiment.rounds[0].tasks[1].status = "coding";
     await app.inject({ headers: worker, method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment } });
     await sweep();
     const final = (await app.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
-    expect(final.status).toBe("failed");
+    expect(final).toMatchObject({ status: "paused", autoResumes: MAX_EVAL_AUTO_RESUMES });
     expect(final.errorMessage).toContain(`after ${MAX_EVAL_AUTO_RESUMES} automatic resumes`);
-    expect(final.rounds[0].tasks[1]).toMatchObject({ status: "failed", error: "Interrupted by runner restart." });
+    expect(final.rounds[0].status).toBe("paused");
+    expect(final.rounds[0].tasks[1]).toMatchObject({ status: "queued", retryPending: true, costPending: true });
+    expect(await claim("restarting")).toBeNull();
   });
 
-  it("records a late provider bill after lease expiry without reviving the experiment", async () => {
+  it("keeps a capped experiment paused against a late report until an operator resumes it", async ({ onTestFinished }) => {
+    const arena = await createPortalServer();
+    onTestFinished(() => arena.close());
+    const post = (url: string, payload: object) => arena.inject({ method: "POST", url, headers: worker, payload });
     const runner = { runnerId: "delayed" };
-    await app.inject({
-      headers: trigger,
-      method: "POST", url: "/api/eval/experiments",
-      payload: { competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
-    });
-    const { experiment } = (await app.inject({
-      headers: worker,
-      method: "POST", url: "/api/eval/runner/claim", payload: runner
-    })).json();
-    const state = () => app.inject({
-      headers: worker,
-      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, payload: { experiment }
-    });
+    await post(`${portal}/experiments`, { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) });
+    const experiment = (await post("/api/eval/runner/claim", runner)).json().experiment;
+    const state = () => post(`/api/eval/runner/${experiment.id}/state`, { experiment });
     const task = experiment.rounds[0].tasks[0];
     task.status = "coding";
     experiment.autoResumes = MAX_EVAL_AUTO_RESUMES;
     await state();
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
-      vi.setSystemTime(Date.now() + 120_000);
-      await app.inject({ headers: worker, method: "POST", url: "/api/eval/runner/recover", payload: runner });
-      const view = await app.inject(`/api/env/${experiment.envId}/eval`);
-      expect(view.json().experiment).toMatchObject({ status: "failed", costIncomplete: true });
+      vi.setSystemTime(Date.now() + STALE_MS);
+      expect((await post("/api/eval/runner/recover", runner)).json().recovered).toBe(1);
+      const parked = (await arena.inject(`/api/env/${experiment.envId}/eval`)).json().experiment;
+      expect(parked).toMatchObject({ status: "paused", costIncomplete: true });
+      expect(parked.rounds[0].tasks[0]).toMatchObject({ status: "queued", retryPending: true, costPending: true });
       experiment.totalCostUsd = task.costUsd = 0.37;
-      const updated = (await state()).json().experiment;
-      expect(updated).toMatchObject({ status: "failed", totalCostUsd: 0.37 });
-      expect(updated.rounds[0].tasks[0]).toMatchObject({ status: "failed", costUsd: 0.37 });
+      expect((await state()).json().experiment).toMatchObject({ status: "paused", totalCostUsd: 0 });
+      const resumed = await post(`${portal}/env/${experiment.envId}/resume`, { expectedUpdatedAt: parked.updatedAt });
+      expect(resumed.json().experiment).toMatchObject({ status: "queued", errorMessage: null });
+      expect((await post("/api/eval/runner/claim", runner)).json().experiment).toMatchObject({ status: "running", claimGeneration: 1 });
     } finally {
       vi.useRealTimers();
     }

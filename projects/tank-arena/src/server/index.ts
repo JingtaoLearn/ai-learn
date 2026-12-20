@@ -28,6 +28,7 @@ import {
   DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
   MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
+import { DEFAULT_EVAL_CLAIM_GRACE_MS, DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -57,6 +58,7 @@ import { computeRatings } from "./rating.js";
 import {
   denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatSafePrompt, seatSeesTournament
 } from "./seats.js";
+import { createRecoveryGate } from "./recoveryGate.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -239,6 +241,13 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       : verifyEvalTriggerAuth(req);
 
   const RUNNER_TTL_MS = 30_000;
+  // A Runner keeps its sandboxes through an outage, so a running claim outlives a missed heartbeat by far.
+  const claimGraceMs = Math.max(60_000, Number(process.env.EVAL_CLAIM_GRACE_MS) || DEFAULT_EVAL_CLAIM_GRACE_MS);
+  const recoveryGate = createRecoveryGate(claimGraceMs);
+  const liveness = setInterval(recoveryGate.markAlive, 5_000);
+  liveness.unref();
+  const recoverStale = (localOnly = false) =>
+    recoveryGate.open() ? db.recoverInterruptedEvalExperiments(claimGraceMs, localOnly) : 0;
   const authorizeRunner = (req: FastifyRequest, reply: FastifyReply, runnerId?: string): EvalTarget | null => {
     if (evalRunnerConfigIssue) {
       reply.code(409).send({ error: evalRunnerConfigIssue });
@@ -254,7 +263,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return null;
     }
     // Expire synchronously before reading or renewing a Local claim, even between timer sweeps.
-    if (isLocal) db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS, true);
+    if (isLocal) recoverStale(true);
     return isLocal ? "local" : "cloud";
   };
   const assigned = (exp: EvalExperimentRecord, target: EvalTarget) =>
@@ -288,7 +297,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           t.cli === strategy.agentHarness && t.model === strategy.model
     ));
   }
-  const evalRecovery = setInterval(() => db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS), RUNNER_TTL_MS);
+  const evalRecovery = setInterval(() => recoverStale(), RUNNER_TTL_MS);
   evalRecovery.unref();
 
   const app = Fastify({
@@ -1412,7 +1421,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!verifyConsoleToken(req.params.token)) return reply.code(404).send({ error: "Not found." });
     const envId = resolveEnvOr404(req.params.envId, reply);
     if (!envId) return;
-    db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS, true);
+    recoverStale(true);
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No experiment found." });
     if (experiment.status === "queued" || experiment.status === "running") {
@@ -1538,7 +1547,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.post<{ Body: { runnerId?: string } }>("/api/eval/runner/recover", async (req, reply) => {
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     if (!verifyWorkerAuth(req)) return reply.code(401).send({ error: "Unauthorized runner token." });
-    const recovered = db.recoverInterruptedEvalExperiments(3 * RUNNER_TTL_MS);
+    const recovered = recoverStale();
     return { ok: true, recovered };
   });
 
@@ -1563,23 +1572,29 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { experiment };
   });
 
-  app.post<{
-    Params: { id: string };
-    Body: { experiment?: EvalExperimentRecord };
-  }>("/api/eval/runner/:id/state", async (req, reply) => {
+  type ClaimReport = { Params: { id: string }; Body: { experiment?: EvalExperimentRecord } };
+  const claimReport = (req: FastifyRequest<ClaimReport>, reply: FastifyReply) => {
     const target = authorizeRunner(req, reply);
-    if (!target) return;
+    if (!target) return null;
     const existing = db.getEvalExperiment(req.params.id);
-    if (!existing) return reply.code(404).send({ error: "Experiment not found." });
-    if (!assigned(existing, target)) return reply.code(403).send({ error: "Experiment belongs to a different runner." });
-    if (!req.body?.experiment) return reply.code(400).send({ error: "Missing experiment payload." });
-    const incoming = req.body.experiment;
-    if (incoming.id !== existing.id || incoming.envId !== existing.envId ||
-        incoming.executionTarget !== existing.executionTarget || incoming.targetRunnerId !== existing.targetRunnerId ||
-        incoming.gameVariant !== existing.gameVariant || incoming.runnerId !== existing.runnerId ||
-        incoming.claimGeneration !== existing.claimGeneration || incoming.concurrency !== existing.concurrency ||
-        incoming.maxTotalCostUsd !== existing.maxTotalCostUsd ||
-        JSON.stringify(incoming.promptVersions) !== JSON.stringify(existing.promptVersions)) {
+    if (!existing) return void reply.code(404).send({ error: "Experiment not found." });
+    if (!assigned(existing, target)) return void reply.code(403).send({ error: "Experiment belongs to a different runner." });
+    if (!req.body?.experiment) return void reply.code(400).send({ error: "Missing experiment payload." });
+    return { target, existing, incoming: req.body.experiment };
+  };
+  const sameClaim = (existing: EvalExperimentRecord, incoming: EvalExperimentRecord) =>
+    incoming.id === existing.id && incoming.envId === existing.envId &&
+    incoming.executionTarget === existing.executionTarget && incoming.targetRunnerId === existing.targetRunnerId &&
+    incoming.gameVariant === existing.gameVariant && incoming.runnerId === existing.runnerId &&
+    incoming.claimGeneration === existing.claimGeneration && incoming.concurrency === existing.concurrency &&
+    incoming.maxTotalCostUsd === existing.maxTotalCostUsd &&
+    JSON.stringify(incoming.promptVersions) === JSON.stringify(existing.promptVersions);
+
+  app.post<ClaimReport>("/api/eval/runner/:id/state", async (req, reply) => {
+    const report = claimReport(req, reply);
+    if (!report) return;
+    const { target, existing, incoming } = report;
+    if (!sameClaim(existing, incoming)) {
       return reply.code(409).send({ error: "Experiment does not match the current claim." });
     }
     if (existing.status === "cancelled" || existing.status === "failed") {
@@ -1599,10 +1614,58 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (incoming.cpuRevision !== existing.cpuRevision) incoming.cpuStatus = existing.cpuStatus;
       incoming.cpuRevision = existing.cpuRevision;
       incoming.sandboxCpus = existing.sandboxCpus;
+      incoming.sandboxMemoryGb = existing.sandboxMemoryGb;
       db.saveEvalExperiment(incoming);
       return { ok: true, experiment: incoming };
     }
     return { ok: true, experiment: existing };
+  });
+
+  // SIGTERM or SIGINT on the Runner: a settled checkpoint goes back to the queue, or parks, without using a resume.
+  app.post<ClaimReport>("/api/eval/runner/:id/release", async (req, reply) => {
+    const report = claimReport(req, reply);
+    if (!report) return;
+    const { existing, incoming } = report;
+    // A replayed release finds its own claim already back in the queue.
+    if (existing.status === "queued" && existing.runnerId === null && existing.claimGeneration === incoming.claimGeneration) {
+      return { ok: true, experiment: existing };
+    }
+    if (!sameClaim(existing, incoming)) {
+      return reply.code(409).send({ error: "Experiment does not match the current claim." });
+    }
+    if (existing.status === "cancelled" || existing.status === "failed") db.reconcileEvalCost(existing, incoming);
+    if (existing.status !== "running" && existing.status !== "pausing") return { ok: true, experiment: existing };
+    if (incoming.rounds.some(r => r.tasks.some(t => t.status === "coding")) ||
+        incoming.totalCostUsd < existing.totalCostUsd || incoming.currentRound < existing.currentRound) {
+      return reply.code(409).send({ error: "A release requires a settled checkpoint." });
+    }
+    return { ok: true, experiment: db.releaseEvalExperiment(existing, incoming) };
+  });
+
+  // Bills of ended experiments whose Runner went silent: only that Runner's host journals know their spend.
+  app.get("/api/eval/runner/bills", async (req, reply) => {
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
+    return { bills: db.listUnsettledEvalBills(target, localId) };
+  });
+
+  app.post<{
+    Params: { id: string; billId: string };
+    Body: { round?: number; competitorKey?: string; usd?: number; incomplete?: boolean; unmeteredRequests?: number; totalRequests?: number };
+  }>("/api/eval/runner/:id/bills/:billId", async (req, reply) => {
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
+    const exp = db.getEvalExperiment(req.params.id);
+    if (!exp) return reply.code(404).send({ error: "Experiment not found." });
+    if (!assigned(exp, target)) return reply.code(403).send({ error: "Experiment belongs to a different runner." });
+    const { round, competitorKey, usd, incomplete, unmeteredRequests, totalRequests } = req.body ?? {};
+    if (!Number.isSafeInteger(round) || typeof competitorKey !== "string" || typeof usd !== "number") {
+      return reply.code(400).send({ error: "Missing bill settlement." });
+    }
+    const settled = db.settleEvalBill(exp.id, {
+      round: round!, competitorKey, id: req.params.billId, usd, incomplete: incomplete === true, unmeteredRequests, totalRequests
+    });
+    return { ok: true, settled: Boolean(settled) };
   });
 
   app.post<{
@@ -1653,6 +1716,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       swapSeats?: boolean;
       concurrency?: number;
       sandboxCpus?: number;
+      sandboxMemoryGb?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
       competitors?: EvalCompetitorSpec[];
@@ -1667,6 +1731,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const sandboxCpus = body.sandboxCpus === undefined ? DEFAULT_SANDBOX_CPUS : body.sandboxCpus;
     if (!SANDBOX_CPU_OPTIONS.includes(sandboxCpus)) {
       return reply.code(400).send({ error: "Choose a supported CPU limit per sandbox." });
+    }
+    const sandboxMemoryGb = body.sandboxMemoryGb ?? DEFAULT_SANDBOX_MEMORY_GB;
+    if (!SANDBOX_MEMORY_GB_OPTIONS.includes(sandboxMemoryGb)) {
+      return reply.code(400).send({ error: "Choose a supported memory limit per sandbox." });
     }
     const rawTimeout = body.timeoutSec === undefined ? 0 : Number(body.timeoutSec);
     const timeoutSec =
@@ -1742,6 +1810,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       swapSeats,
       concurrency,
       sandboxCpus,
+      sandboxMemoryGb,
       timeoutSec,
       maxTotalCostUsd,
       competitors
@@ -2070,6 +2139,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.addHook("onClose", async () => {
     clearInterval(evalRecovery);
+    clearInterval(liveness);
     db.onHighlightsMissing = null;
     await highlightBackfill.stop();
     coordinator.close();

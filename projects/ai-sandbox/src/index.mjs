@@ -42,6 +42,7 @@ export {
  * Observation is passive: neither pricing nor the callback controls forwarding.
  * Optional shouldLaunch() is checked right before the container starts; false rejects
  * with code SANDBOX_LAUNCH_DECLINED and nothing runs.
+ * Optional onOutput(stream, text) observes captured CLI output as it arrives.
  */
 export async function runSandbox(rawOptions = {}) {
   const opts = normalizeRunOptions(rawOptions);
@@ -134,6 +135,8 @@ export async function runSandbox(rawOptions = {}) {
       dockerNetwork,
       addHostGateway,
       memory: opts.memory,
+      memorySwap: opts.memorySwap,
+      oomScoreAdj: opts.oomScoreAdj,
       cpus: opts.cpus,
       pidsLimit: opts.pidsLimit,
       tmpfsSize: opts.tmpfsSize,
@@ -150,6 +153,7 @@ export async function runSandbox(rawOptions = {}) {
       containerName,
       signal: rawOptions.signal,
       onCpuControl: rawOptions.onCpuControl,
+      onOutput: rawOptions.onOutput,
       interactive: opts.interactive,
       timeoutMs: opts.timeoutMs,
       captureOutput: opts.captureOutput,
@@ -178,6 +182,7 @@ export async function runSandbox(rawOptions = {}) {
       stateDir: opts.stateDir || null,
       exitCode: execResult.exitCode,
       timedOut: execResult.timedOut,
+      interrupted: execResult.interrupted,
       durationMs: Date.now() - startedAt,
       usage: proxyMetrics.usage,
       cost: proxyMetrics.cost,

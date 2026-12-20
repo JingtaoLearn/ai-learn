@@ -4,10 +4,12 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
   EnvironmentRecord,
+  EvalCompetitorRoundState,
   EvalCompetitorSpec,
   EvalExperimentRecord,
   EvalRoundSummary,
   EvalSeat,
+  EvalTarget,
   GameVariant,
   MatchParticipant,
   MatchHighlights,
@@ -21,6 +23,7 @@ import type {
   ValidationReport
 } from "../shared/types.js";
 import { ENV_ID_PUBLIC, normalizeEnvId } from "../shared/variants.js";
+import { MAX_EVAL_AUTO_RESUMES } from "../shared/evaluation.js";
 import { BUILTIN_STRATEGIES } from "../builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../builtins/tacticalStrategies.js";
 import {
@@ -186,8 +189,22 @@ const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
   "20261220-130001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
-/** Restarts an experiment survives by requeueing; after that it fails instead of looping. */
-export const MAX_EVAL_AUTO_RESUMES = 2;
+export { MAX_EVAL_AUTO_RESUMES };
+
+/** Ends a launch its Runner never reported, at the last moment the server heard from that Runner. */
+function closeOpenAttempt(task: EvalCompetitorRoundState, lastSeen: string): void {
+  delete task.runningSince;
+  const open = task.attemptLog?.find(a => !a.endedAt);
+  const start = Date.parse(open?.startedAt ?? "");
+  if (!open || !Number.isFinite(start)) return;
+  const end = Math.max(start, Date.parse(lastSeen));
+  open.endedAt = new Date(end).toISOString();
+  open.activeSec = Math.round((end - start) / 1000);
+  open.reason = "interrupted";
+  task.durationSec = (task.durationSec ?? 0) + open.activeSec;
+}
+
+const usd8 = (value: number) => Number(value.toFixed(8));
 
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
@@ -1312,6 +1329,7 @@ export class ArenaDatabase {
     swapSeats: boolean;
     concurrency: number;
     sandboxCpus: number;
+    sandboxMemoryGb: number;
     timeoutSec: number;
     maxTotalCostUsd: number;
     competitors: EvalCompetitorSpec[];
@@ -1389,6 +1407,7 @@ export class ArenaDatabase {
       swapSeats: input.swapSeats,
       concurrency: input.concurrency,
       sandboxCpus: input.sandboxCpus,
+      sandboxMemoryGb: input.sandboxMemoryGb,
       cpuRevision: 0,
       cpuStatus: "applied",
       timeoutSec: input.timeoutSec,
@@ -1425,6 +1444,7 @@ export class ArenaDatabase {
           swapSeats: record.swapSeats,
           concurrency: record.concurrency,
           sandboxCpus: record.sandboxCpus,
+          sandboxMemoryGb: record.sandboxMemoryGb,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
           competitors: record.competitors
@@ -1478,68 +1498,84 @@ export class ArenaDatabase {
   recoverInterruptedEvalExperiments(staleMs: number, localOnly = false): number {
     const cutoff = new Date(Date.now() - staleMs).toISOString();
     const rows = this.db
-      .prepare(`SELECT state_json FROM eval_experiments WHERE status IN ('running', 'pausing') AND updated_at <= ?
+      .prepare(`SELECT state_json, updated_at FROM eval_experiments WHERE status IN ('running', 'pausing') AND updated_at <= ?
         AND (? = 0 OR json_extract(state_json, '$.executionTarget') = 'local')`)
-      .all(cutoff, Number(localOnly)) as Array<{ state_json: string }>;
+      .all(cutoff, Number(localOnly)) as Array<{ state_json: string; updated_at: string }>;
     let recovered = 0;
     for (const r of rows) {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
-      const park = exp.status === "pausing" || exp.executionTarget === "local"
+      // Past the cap a silent Cloud claim waits for an operator instead of failing for good.
+      const capped = exp.status === "running" && exp.executionTarget !== "local" && !exp.unavailableModels?.length &&
+        resumes >= MAX_EVAL_AUTO_RESUMES;
+      const park = exp.status === "pausing" || exp.executionTarget === "local" || capped
         ? "paused" : exp.unavailableModels?.length ? "awaiting_provider" : null;
-      const resume = park !== null || resumes < MAX_EVAL_AUTO_RESUMES;
       for (const rd of exp.rounds) {
-        if (rd.status === "coding") rd.status = park ?? (resume ? "pending" : "failed");
-        else if (rd.status === "tournament" && !resume) rd.status = "failed";
+        if (rd.status === "coding") rd.status = park ?? "pending";
         for (const t of rd.tasks) {
           if (t.status !== "coding") continue;
-          if (resume) {
-            // A requeued claim accepts no late report, so the killed attempt's spend stays unknown.
-            t.costPending = true;
-            t.costIncomplete = true;
-            exp.costIncomplete = true;
-            t.status = "queued";
-            t.retryPending = true;
-            t.summary = `Interrupted by a runner or server restart on attempt ${t.attempts ?? 1}; resumes in its kept workspace.`;
-          } else {
-            if (t.costUsd == null) {
-              t.costPending = true;
-              exp.costIncomplete = true;
-            }
-            t.status = "failed";
-            t.error = "Interrupted by runner restart.";
-          }
+          closeOpenAttempt(t, r.updated_at);
+          // A requeued claim accepts no late report, so the killed attempt's spend stays unknown.
+          t.costPending = true;
+          t.costIncomplete = true;
+          exp.costIncomplete = true;
+          t.status = "queued";
+          t.retryPending = true;
+          t.summary = `Interrupted by a runner or server restart on attempt ${t.attempts ?? 1}; resumes in its kept workspace.`;
         }
       }
       if (park) {
         exp.status = park;
+        if (capped) exp.errorMessage = `Paused after ${resumes} automatic resumes. Resume it from the Console to continue.`;
         this.saveEvalExperiment(exp);
         recovered++;
         continue;
       }
-      if (resume) {
-        exp.status = "queued";
-        exp.runnerId = null;
-        exp.autoResumes = resumes + 1;
-        exp.errorMessage = null;
-        exp.updatedAt = new Date().toISOString();
-        const result = this.db
-          .prepare(
-            "UPDATE eval_experiments SET status = 'queued', claim_key = NULL, state_json = ?, updated_at = ? WHERE id = ? AND status = 'running'"
-          )
-          .run(JSON.stringify(exp), exp.updatedAt, exp.id);
-        if (result.changes) {
-          this.revokeEvalSeats(exp.id);
-          recovered++;
-        }
-        continue;
+      exp.status = "queued";
+      exp.runnerId = null;
+      exp.autoResumes = resumes + 1;
+      exp.errorMessage = null;
+      exp.updatedAt = new Date().toISOString();
+      const result = this.db
+        .prepare(
+          "UPDATE eval_experiments SET status = 'queued', claim_key = NULL, state_json = ?, updated_at = ? WHERE id = ? AND status = 'running'"
+        )
+        .run(JSON.stringify(exp), exp.updatedAt, exp.id);
+      if (result.changes) {
+        this.revokeEvalSeats(exp.id);
+        recovered++;
       }
-      exp.status = "failed";
-      exp.errorMessage = `Interrupted by eval-runner or server restart before completion (after ${resumes} automatic resumes).`;
-      this.saveEvalExperiment(exp);
-      recovered++;
     }
     return recovered;
+  }
+
+  /** A clean stop hands the claim back now, without using an automatic resume. */
+  releaseEvalExperiment(existing: EvalExperimentRecord, incoming: EvalExperimentRecord): EvalExperimentRecord {
+    const park = existing.executionTarget === "local" || existing.status === "pausing"
+      ? "paused" : incoming.unavailableModels?.length ? "awaiting_provider" : null;
+    const released: EvalExperimentRecord = {
+      ...incoming,
+      status: park ?? "queued",
+      runnerId: park ? existing.runnerId : null,
+      autoResumes: existing.autoResumes,
+      cpuRevision: existing.cpuRevision,
+      sandboxCpus: existing.sandboxCpus,
+      sandboxMemoryGb: existing.sandboxMemoryGb,
+      cpuStatus: "applied",
+      errorMessage: null,
+      // An accepted tournament stays attached: compute may finish it while the claim is away.
+      rounds: incoming.rounds.map(round =>
+        round.status === "coding" || (park && round.status === "tournament") ? { ...round, status: park ?? "pending" } : round)
+    };
+    if (park) {
+      this.saveEvalExperiment(released);
+      return released;
+    }
+    released.updatedAt = new Date().toISOString();
+    this.db.prepare("UPDATE eval_experiments SET status = 'queued', claim_key = NULL, state_json = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify(released), released.updatedAt, released.id);
+    this.revokeEvalSeats(released.id);
+    return released;
   }
 
   claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string): EvalExperimentRecord | null {
@@ -1592,6 +1628,7 @@ export class ArenaDatabase {
       cpuStatus: "applied",
       status: "queued",
       runnerId: null,
+      errorMessage: null,
       updatedAt: now,
       rounds: exp.rounds.map(round => round.status === exp.status ? { ...round, status: "pending" } : round)
     };
@@ -1606,20 +1643,72 @@ export class ArenaDatabase {
   }
 
   cancelEvalExperiment(exp: EvalExperimentRecord): void {
+    const { updated_at: lastSeen } = this.db.prepare("SELECT updated_at FROM eval_experiments WHERE id = ?")
+      .get(exp.id) as { updated_at: string };
     exp.status = "cancelled";
     exp.errorMessage = "Cancelled by user.";
     for (const round of exp.rounds) {
       if (round.status === "completed" || round.status === "failed") continue;
       round.status = "cancelled";
       for (const task of round.tasks) {
-        if (task.status === "coding" && task.costUsd == null) {
-          task.costPending = true;
-          exp.costIncomplete = true;
+        if (task.status === "coding") {
+          // A live Runner reports the real end with its final bill; a silent one leaves this estimate.
+          closeOpenAttempt(task, lastSeen);
+          // An open bill is unsettled even when earlier attempts already have a cost.
+          if (task.costUsd == null || task.pendingBill) {
+            task.costPending = true;
+            exp.costIncomplete = true;
+          }
         }
         if (task.status === "queued" || task.status === "coding") task.status = "cancelled";
       }
     }
     this.saveEvalExperiment(exp);
+  }
+
+  /** Pending bills of ended experiments for one Runner target; only its host journals can settle them. */
+  listUnsettledEvalBills(target: EvalTarget, localRunnerId: string) {
+    const rows = this.db.prepare(`SELECT state_json FROM eval_experiments
+      WHERE status IN ('cancelled', 'failed') AND state_json LIKE '%"pendingBill"%'`).all() as Array<{ state_json: string }>;
+    return rows.flatMap(row => {
+      const exp = JSON.parse(row.state_json) as EvalExperimentRecord;
+      if ((exp.executionTarget ?? "cloud") !== target || (target === "local" && exp.targetRunnerId !== localRunnerId)) return [];
+      return exp.rounds.flatMap(round => round.tasks.flatMap(task => task.costPending && task.pendingBill
+        ? [{ experimentId: exp.id, round: round.round, competitorKey: task.competitorKey, ...task.pendingBill }] : []));
+    });
+  }
+
+  /** Applies a Runner's settlement of one pending bill once; a replay or a stale bill changes nothing. */
+  settleEvalBill(experimentId: string, settlement: {
+    round: number; competitorKey: string; id: string; usd: number; incomplete: boolean;
+    unmeteredRequests?: number; totalRequests?: number;
+  }): EvalExperimentRecord | null {
+    const exp = this.getEvalExperiment(experimentId);
+    const task = exp?.rounds.find(r => r.round === settlement.round)?.tasks
+      .find(t => t.competitorKey === settlement.competitorKey);
+    const bill = task?.pendingBill;
+    if (!exp || !task?.costPending || !bill || bill.id !== settlement.id || !Number.isFinite(settlement.usd) ||
+        settlement.usd < 0 || (exp.status !== "cancelled" && exp.status !== "failed")) return null;
+    task.costUsd = usd8((task.costUsd ?? 0) + settlement.usd);
+    // Live charges the Runner reported before it went silent are already in the subtotal.
+    exp.totalCostUsd = usd8(exp.totalCostUsd + Math.max(0, settlement.usd - bill.observedUsd));
+    if (settlement.incomplete || bill.priorIncomplete) task.costIncomplete = true;
+    else delete task.costIncomplete;
+    for (const key of ["unmeteredRequests", "totalRequests"] as const) {
+      const count = settlement[key];
+      if (Number.isSafeInteger(count) && count! > 0) task[key] = (task[key] ?? 0) + count!;
+    }
+    const record = task.attemptLog?.find(a => a.attempt === bill.attempt);
+    if (record) {
+      record.costUsd = settlement.usd;
+      if (settlement.incomplete) record.costIncomplete = true;
+    }
+    delete task.pendingBill;
+    delete task.costPending;
+    exp.costIncomplete = exp.rounds.some(round => round.tasks.some(t =>
+      t.costIncomplete || ((t.costPending || t.startedAt) && t.costUsd == null)));
+    this.saveEvalExperiment(exp);
+    return exp;
   }
 
   reconcileEvalCost(existing: EvalExperimentRecord, report: EvalExperimentRecord): void {
@@ -1637,6 +1726,11 @@ export class ArenaDatabase {
         task.inputTokens = peer.inputTokens;
         task.outputTokens = peer.outputTokens;
         task.cacheHitRate = peer.cacheHitRate;
+        // The Runner's own end of an attempt replaces the estimate made when the experiment ended.
+        if (peer.attemptLog && peer.attemptLog.length >= (task.attemptLog?.length ?? 0)) {
+          task.attemptLog = peer.attemptLog;
+          task.durationSec = peer.durationSec;
+        }
       }
     }
     existing.totalCostUsd = report.totalCostUsd;

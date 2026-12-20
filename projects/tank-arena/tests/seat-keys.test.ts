@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { FastifyRequest } from "fastify";
 import { createServer } from "../src/server/index.js";
 import { requestPrincipal } from "../src/server/seats.js";
+import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
 import type { EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
 
 const consoleToken = "c".repeat(64);
@@ -270,7 +271,7 @@ describe("Auto Eval seat keys", () => {
       } else {
         vi.useFakeTimers({ toFake: ["Date"] });
         try {
-          vi.setSystemTime(Date.now() + 120_000);
+          vi.setSystemTime(Date.now() + 2 * DEFAULT_EVAL_CLAIM_GRACE_MS + 60_000);
           expect((await w.runner("/api/eval/runner/recover", { runnerId: "other" })).json().recovered).toBe(1);
         } finally {
           vi.useRealTimers();

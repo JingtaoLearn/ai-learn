@@ -104,6 +104,10 @@ export function buildDockerRunArgs({
   dockerNetwork = 'bridge',
   addHostGateway = false,
   memory = '2g',
+  // Equal to memory: no swap, so a runaway sandbox is killed at its limit instead of thrashing the host.
+  memorySwap = memory,
+  // Positive: under host memory pressure the kernel kills a sandbox before the processes that manage it.
+  oomScoreAdj = 500,
   cpus = '2',
   pidsLimit = '512',
   tmpfsSize = '1g',
@@ -131,6 +135,8 @@ export function buildDockerRunArgs({
     '--security-opt', 'no-new-privileges:true',
     '--pids-limit', String(pidsLimit),
     '--memory', String(memory),
+    '--memory-swap', String(memorySwap),
+    '--oom-score-adj', String(oomScoreAdj),
     '--cpus', String(cpus),
     ...(stateDir
       ? ['-v', `${stateDir}:/home/sandbox:rw`]
@@ -189,7 +195,7 @@ export function buildDockerRunArgs({
  * Spawn docker run and wait for completion (with optional timeout & output capture).
  */
 export function executeDockerRun(dockerArgs, {
-  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl, env = {},
+  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl, onOutput, env = {},
 } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -224,12 +230,24 @@ export function executeDockerRun(dockerArgs, {
       await docker(['update', '--cpus', String(cpus)], 10_000);
     });
 
+    // A host-side observer sees output as it arrives, so a run cut short still leaves its log.
+    const observe = (stream, text) => {
+      try {
+        onOutput?.(stream, text);
+      } catch (err) {
+        console.error('[ai-sandbox] Output observer failed:', err.message);
+      }
+    };
     if (captureOutput) {
       child.stdout?.on('data', (d) => {
-        stdout += d.toString('utf8');
+        const text = d.toString('utf8');
+        stdout += text;
+        observe('stdout', text);
       });
       child.stderr?.on('data', (d) => {
-        stderr += d.toString('utf8');
+        const text = d.toString('utf8');
+        stderr += text;
+        observe('stderr', text);
       });
     }
 
@@ -286,6 +304,8 @@ export function executeDockerRun(dockerArgs, {
         exitCode: timedOut ? 124 : code ?? (signal ? 1 : 0),
         signal: signal || null,
         timedOut,
+        // Stopped from outside (abort or host signal) instead of ending on its own.
+        interrupted: stopping && !timedOut,
         stdout,
         stderr,
       });

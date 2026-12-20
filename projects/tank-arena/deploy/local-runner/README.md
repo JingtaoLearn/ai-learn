@@ -91,10 +91,16 @@ results use the same Console as Cloud. To interrupt work or finish testing:
 ~/.local/bin/tank-local stop
 ```
 
-The unit has no automatic startup. A clean stop requests a settled pause. The last heartbeat expires
-after 30 s. If either machine disappears, the server parks a stale claim after 90 s at the next
-recovery check. Keep `~/.local/share/tank-local/workspaces` (including receipts) private and intact.
+The unit has no automatic startup. A clean stop settles the active work and parks the claim as `paused` at once.
+If the server becomes unreachable, the Runner keeps its sandboxes running and carries on when the server
+answers again with the same claim. If the workstation disappears, or stays out of touch for 10 minutes
+(`EVAL_CLAIM_GRACE_MS` on the server, never counting the server's own restart), the server parks the claim;
+the Runner stops its sandboxes when it hears that. Keep `~/.local/share/tank-local/workspaces` (including
+receipts and charge journals) private and intact. Only one Runner may use it: a second one refuses to start.
 Restart the same Runner, wait for a fresh catalog, resume in the Console, then approve the ID again.
+Each sandbox runs with its experiment's memory limit and no swap. A launch waits, with the reason in the
+Console, while `MemAvailable` cannot hold every running sandbox and the new one at that limit plus
+`EVAL_MEMORY_RESERVE_GB` (default 2) in `runner.env`.
 To update the installed runtime, stop the unit and rerun the installer. It pins the current Node
 executable; reinstall after changing Node versions.
 

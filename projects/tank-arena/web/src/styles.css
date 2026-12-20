@@ -1981,6 +1981,21 @@ tr:last-child td {
   content: " …";
 }
 
+.eval-attempts {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+}
+
+.eval-attempts summary {
+  cursor: pointer;
+}
+
+.eval-attempts ol {
+  margin: 4px 0 0;
+  padding-left: 18px;
+  white-space: nowrap;
+}
+
 .cost-partial {
   color: var(--amber);
   font-weight: 600;

@@ -19,6 +19,12 @@ export function tournamentGames(entries: number, seeds: number, swapSeats: boole
 }
 export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
 export const DEFAULT_SANDBOX_CPUS = 1;
+export const SANDBOX_MEMORY_GB_OPTIONS = [2, 3, 4, 6, 8, 12, 16];
+export const DEFAULT_SANDBOX_MEMORY_GB = 4;
+/** Recovery requeues a silent Cloud experiment this often; after that it parks as paused for an operator. */
+export const MAX_EVAL_AUTO_RESUMES = 2;
+/** How long a running experiment may go unheard before the server recovers its claim. */
+export const DEFAULT_EVAL_CLAIM_GRACE_MS = 10 * 60_000;
 export const MAX_EVAL_BUDGET_USD = 500;
 // A key names the competitor's workspace folder, so "." and ".." must never pass.
 export const EVAL_COMPETITOR_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
