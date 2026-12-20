@@ -330,11 +330,6 @@ function referenceManifest(files = [{ path: "README.md", content: "# Reference" 
   return { variant: "classic", hash: crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex"), files };
 }
 
-// The EXACT metadata block a faithful agent copies from its prompt.
-function promptMetadata(prompt) {
-  return Object.fromEntries([...prompt.matchAll(/^ {3}- (\w+): "([^"]*)"$/gm)].map((m) => [m[1], m[2]]));
-}
-
 function jobHost({
   rounds = 1, concurrency = 1, gameVariant = "classic", budget = 5, pinned = true, intercept, run, sleep, setup
 } = {}) {
@@ -439,12 +434,14 @@ function jobHost({
       listModels: async () => experiment.rounds[0].tasks.map(({ model, cli }) => ({ id: model, clis: [cli] })),
       runDoctor: async () => ({ images: { pi: { present: true } } }),
       async runSandbox(options) {
-        const name = options.prompt.match(/- name: "([^"]+)"/)[1];
+        // The prompt carries no name; the Runner's workspace is round-<N>/<competitorKey>.
+        const round = Number(path.basename(path.dirname(options.workspace)).slice("round-".length));
+        const name = current.rounds[round - 1].tasks.find((t) => t.competitorKey === path.basename(options.workspace)).strategyName;
         const root = path.join(options.workspace, "strategy.js");
         runs.push({ name, parent: files.get(root) });
-        // A faithful agent submits through its own seat; a foreign record carries no seat.
+        // A faithful agent submits through its own seat; a foreign record copies the seat's metadata but carries no seat.
         const submit = (submitted, code) => register({ code }, seatByName.get(submitted));
-        const foreign = (fields) => register({ ...promptMetadata(options.prompt), ...fields });
+        const foreign = (fields) => register({ ...seatByName.get(name).stamp, ...fields });
         if (run) return run({ options, name, files, root, submit, foreign });
         submit(name, `registered ${name}`);
         return { cost: { totalUsd: 0.25, source: "header" } };
@@ -1281,6 +1278,9 @@ test("S-01: a retry is admitted only after the failed attempt's bill settles and
   assert.equal(done.status, "completed");
   assert.deepEqual(host.runs.slice(3), [{ name: "a-R2", parent: "draft a-R2" }, { name: "b-R2", parent: "final b-R1" }]);
   assert.ok(prompts[3].startsWith(`${resumeNotice(false)}\n\n`));
+  // The resumed attempt gets the neutral notice before the same prompt the first attempt had.
+  assert.equal(prompts[3], `${resumeNotice(false)}\n\n${prompts[2]}`);
+  assert.match(prompts[2], /^NON-INTERACTIVE HEADLESS BENCHMARK RUN \(Iteration\)\./);
   assert.deepEqual(
     [done.rounds[1].tasks[0].status, done.rounds[1].tasks[0].attempts, done.rounds[1].tasks[0].costUsd],
     ["submitted", 2, 0.9]
@@ -1571,7 +1571,7 @@ test("E-06: only explicit transport failures qualify, and only for one retry", a
   }
 });
 
-test("prompts state the time budget, the deadline fallback and the network scope, but no round and no method", async () => {
+test("prompts state the time budget, the deadline fallback and the network scope, but no round, no identity and no method", async () => {
   const prompts = new Map();
   const { runner } = jobHost({
     rounds: 2,
@@ -1586,13 +1586,19 @@ test("prompts state the time budget, the deadline fallback and the network scope
   for (const [name, prompt] of prompts) {
     const iterate = name.endsWith("R2");
     assert.match(prompt, /Time budget: 5 minutes of wall-clock time for this run; the process is stopped at the limit\./);
-    assert.match(prompt, /the Runner registers the current \.\/strategy\.js with your assigned metadata, provided it passes validation/);
+    assert.match(prompt, /the Runner registers the current \.\/strategy\.js under your seat, provided it passes validation/);
     assert.equal(prompt.includes("and differs from the parent"), iterate, name);
     assert.match(prompt, /only your latest submission counts: later edits count only if you submit again/);
     assert.match(prompt, /The sandbox has no internet\./);
     assert.match(prompt, iterate ? /RUN \(Iteration\)/ : /RUN \(Initial Development\)/);
-    // Assigned names (and this harness's IDs, which repeat them) are the only place a round number may appear.
-    assert.doesNotMatch(prompt.replace(/[ab]-R\d/g, ""), /\bR(?:ound\s*)?\d|Cold-Start|Black-Box|last round|final round/i, name);
+    // The server stamps the seat's identity, guide and lineage, so the body lists only what the agent writes.
+    assert.ok(prompt.includes(`The server records this seat's assigned identity${iterate ? " and lineage" : ""}.`), name);
+    assert.deepEqual([...prompt.matchAll(/^ {3}- (\w+): /gm)].map((m) => m[1]),
+      ["gameVariant", "code", "description", ...(iterate ? ["iterationNotes"] : [])], name);
+    assert.ok(!prompt.includes(name), name);
+    assert.doesNotMatch(prompt, /\b(?:model|agentHarness|author|promptVersion|name|basedOnTournamentId|parentStrategyId)\b\s*:/, name);
+    // This harness's strategy IDs (s-a-R1) repeat the names; nothing else may carry a round number.
+    assert.doesNotMatch(prompt.replace(/s-[ab]-R\d/g, ""), /\bR(?:ound\s*)?\d|Cold-Start|Black-Box|last round|final round/i, name);
     assert.doesNotMatch(prompt, /spar|one .*request at a time|rival|keep time for submission/i, name);
     assert.deepEqual(prompt.match(/^\d\. /gm), ["1. ", "2. ", "3. ", "4. "], name);
   }

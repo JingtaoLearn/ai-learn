@@ -6,13 +6,24 @@ import {
   INIT_TIMEOUT_MS,
   TACTICAL_THINKING_CONFIG
 } from "../sandbox/genericDriver.js";
-import { MAX_SPARRING_SEEDS, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
+import { MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
 import {
   MAX_STRATEGY_BYTES,
   VALIDATION_DECISION_BUDGET_MS,
   VALIDATION_RUNS,
   VALIDATION_TICKS_PER_RUN
 } from "../sandbox/validator.js";
+import {
+  FINISHED_JOB_TTL_MS,
+  FINISHED_JOBS_PER_PRINCIPAL,
+  JOB_BUDGET_MS,
+  JOBS_PER_PRINCIPAL,
+  MAX_JOB_GAMES,
+  MAX_JOB_OPPONENTS,
+  MAX_JOB_SEEDS,
+  MAX_JOB_WAIT_MS,
+  SYNC_JOBS_PER_PRINCIPAL
+} from "../server/sparringJobs.js";
 import type { GameVariant, PromptKind } from "../shared/types.js";
 import { ENV_ID_PUBLIC, getGameVariantMeta } from "../shared/variants.js";
 import { BUILTIN_STRATEGIES } from "./strategies.js";
@@ -75,10 +86,6 @@ export function strategyLimits(variant: GameVariant): StrategyLimits {
   };
 }
 
-// Enforced by the blocking sparring route and the sparring job queue.
-const SYNC_SPARRING_OPPONENTS = 4;
-const JOB_LIMITS = { seeds: 20, opponents: 16, games: 400, budgetMin: 10, waitMs: 25_000, keptMin: 30 };
-
 const API = "{{ENV_API_BASE}}";
 const CODE = 'code: require("fs").readFileSync("strategy.js","utf8")';
 
@@ -107,17 +114,15 @@ function header(variant: GameVariant, kind: PromptKind, headless: boolean): stri
 }
 
 function workspace(kind: PromptKind, headless: boolean): string {
-  const run = "Run every command in this guide from the directory that contains `strategy.js`.";
+  const run = "Run every command in this guide from the directory that contains `strategy.js`. " +
+    "Any request, including replays and analyses, may answer HTTP 429 or 503 with `Retry-After`: wait that many seconds and retry the same request.";
   if (!headless) {
     const scope = kind === "initial"
       ? " Develop only from the rules, the built-in benchmarks and rivals you write yourself."
       : "";
     return `Work in your own isolated subfolder using \`strategy.js\`. Never inspect sibling folders or rival source code.${scope} ${run}`;
   }
-  const assigned = kind === "iterate"
-    ? "assigns `name`, `model` and `agentHarness` and places your registered parent in `./strategy.js` and `./prev-strategy.js`"
-    : "assigns `name`, `model` and `agentHarness`";
-  return `**Autonomous Headless Execution**: This is an assigned Eval Runner job. Work in \`./strategy.js\` in this workspace and finish without asking questions or waiting for confirmation. The job ${assigned}; if any of these is missing, stop and report what is missing instead of submitting. ${run}`;
+  return `**Autonomous Headless Execution**: This is an assigned Eval Runner job. Work in \`./strategy.js\` in this workspace and finish without asking questions or waiting for confirmation. ${run}`;
 }
 
 function goalSection(variant: GameVariant, kind: PromptKind, headless: boolean): string {
@@ -240,19 +245,18 @@ function testSection(variant: GameVariant, headless: boolean): string {
     ? " Rival strategies cannot be sparred."
     : " Pass only your own strategies' IDs in `opponentIds`, never rivals'.";
   const hidden = headless ? ", and the built-ins' code is hidden" : "";
-  const jobSeeds = `seeds: Array.from({ length: ${JOB_LIMITS.seeds} }, (_, i) => 1001 + i)`;
+  const jobSeeds = `seeds: Array.from({ length: ${MAX_JOB_SEEDS} }, (_, i) => 1001 + i)`;
   return `## Test
 Testing is unrestricted: play as many local and online games as you like.
 - **Local**: \`node reference/play.mjs --a <file> --b <file> --seeds 1-20 --swap\` plays two strategy files with the server's own engine and match driver and prints each game, then wins, draws, losses, score and decision times; \`./reference/README.md\` lists its options, and \`engine.mjs\` runs matches from your own scripts. \`--think-latency off\` charges every decision exactly one tick, so results do not depend on timing. Local results equal official ones only while every decision stays well under \`thinkingUnitMs\`, and only for code that does not use \`Math.random\`, which is unseeded.
 - **Online**: validation and games against the built-ins run only through the API${hidden}. Sparring plays \`code\` against built-ins named in \`opponentIds\`, inline \`baselineCode\` (any strategy source, reported as \`sparring-baseline\`) and \`selfPlay: true\` (a copy of \`code\`, reported as \`sparring-self\`). With none of the three it plays the built-ins ${codeList(defaults)}; \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces them.${byId}${opponents}
-  - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${SYNC_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s.
-  - Longer runs: \`POST ${API}/strategies/sparring/jobs\` queues the same body with up to ${JOB_LIMITS.seeds} seeds, ${JOB_LIMITS.opponents} opponents by ID and ${JOB_LIMITS.games} games, and stops after about ${JOB_LIMITS.budgetMin} min of match time. It answers 202 with \`job.id\` (use it as \`JOB_ID\`) and \`job.queuePosition\`. \`GET ${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${JOB_LIMITS.waitMs}\` returns when the job ends or after ${JOB_LIMITS.waitMs / 1000} s, with \`job.status\` (\`queued\`, \`running\`, \`succeeded\`, \`failed\` or \`cancelled\`), \`job.progress\` and \`job.report\`, which is partial until the job ends; a finished job stays readable for ${JOB_LIMITS.keptMin} min. \`DELETE ${API}/strategies/sparring/jobs/$JOB_ID\` cancels it.
+  - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s. At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.
+  - Longer runs: \`POST ${API}/strategies/sparring/jobs\` queues the same body with up to ${MAX_JOB_SEEDS} seeds, ${MAX_JOB_OPPONENTS} opponents by ID and ${MAX_JOB_GAMES} games, and stops after about ${JOB_BUDGET_MS / 60_000} min of match time. At most ${JOBS_PER_PRINCIPAL} of your jobs can be queued or running at once. It answers 202 with \`job.id\` (use it as \`JOB_ID\`) and \`job.queuePosition\`. \`GET ${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}\` returns when the job ends or after ${MAX_JOB_WAIT_MS / 1000} s, with \`job.status\` (\`queued\`, \`running\`, \`succeeded\`, \`failed\` or \`cancelled\`), \`job.progress\` and \`job.report\`, which is partial until the job ends; your ${FINISHED_JOBS_PER_PRINCIPAL} most recent finished jobs stay readable for ${FINISHED_JOB_TTL_MS / 60_000} min. \`DELETE ${API}/strategies/sparring/jobs/$JOB_ID\` cancels it.
   - Each seed is one map; \`seeds\` default to \`[101, 202]\`. Games use both seats unless \`swapSeats: false\`, and full-length matches unless \`maxTicks\` (120-2400) is set. \`report.winRate\` is a percentage counting a draw as half a win, \`report.byOpponent\` splits the results and \`report.matches\` lists every game with its faults and decision times. A report with \`truncated: true\` holds fewer games than \`requestedGames\`.
-  - On HTTP 429 or 503, wait the \`Retry-After\` seconds and retry the same request.
 \`\`\`bash
 ${postJson("/strategies/sparring", `gameVariant: "${variant}", ${CODE}, seeds: [101, 202, 303]`)}
 ${postJson("/strategies/sparring/jobs", `gameVariant: "${variant}", ${CODE}, ${jobSeeds}`)}
-curl -sS "${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${JOB_LIMITS.waitMs}"
+curl -sS "${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}"
 \`\`\``;
 }
 
@@ -263,13 +267,19 @@ function submitSection(variant: GameVariant, kind: PromptKind, headless: boolean
 \`\`\`bash
 ${postJson("/strategies/validate", `gameVariant: "${variant}", ${CODE}`)}
 \`\`\``;
-  const fields = `\`gameVariant: "${variant}"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, a short \`description\` and the complete \`code\``;
   if (headless) {
-    const lineage = iterate ? ", plus `parentStrategyId`, `basedOnTournamentId` and `iterationNotes` (what you changed and why)" : "";
+    // The server stamps identity, guide and lineage from the seat, so the body carries none of them.
+    const body = iterate
+      ? `\`gameVariant: "${variant}"\`, the complete \`code\`, a short \`description\` and \`iterationNotes\` (what you changed and why)`
+      : `\`gameVariant: "${variant}"\`, the complete \`code\` and a short \`description\``;
+    const recorded = iterate
+      ? "this seat's assigned identity and lineage (name, model, harness, guide version, parent and feedback tournament)"
+      : "this seat's assigned identity (name, model, harness and guide version)";
     return `## Validate and submit
 ${validate}
-2. **Submit ${iterate ? "Linked Child " : ""}Directly (No User Confirmation)**: POST JSON to \`${API}/strategies\` with the assigned \`name\`, \`model\` and \`agentHarness\`, \`author: "AutoEval"\`, ${fields}${lineage}. The server validates the code again, stamps the metadata from your seat and returns \`receipt.id\`. You may resubmit; only your latest submission counts.`;
+2. **Submit ${iterate ? "Linked Child " : ""}Directly (No User Confirmation)**: POST JSON to \`${API}/strategies\` with ${body}. The server validates the code again, records ${recorded} and returns \`receipt.id\`. You may resubmit; only your latest submission counts.`;
   }
+  const fields = `\`gameVariant: "${variant}"\`, \`promptVersion: "{{PROMPT_VERSION}}"\`, a short \`description\` and the complete \`code\``;
   const lineage = iterate
     ? " Include `parentStrategyId` and `iterationNotes` (what you changed and why). Send `basedOnTournamentId` only with the assigned tournament's ID; for all-match iteration omit both the `tournamentId` query parameter and the `basedOnTournamentId` field."
     : "";

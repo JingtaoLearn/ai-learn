@@ -294,7 +294,7 @@ function runConditions(timeoutSec, reference, iterate) {
     timeoutSec > 0
       ? `Time budget: ${Math.round(timeoutSec / 60)} minutes of wall-clock time for this run; the process is stopped at the limit.`
       : `Time budget: none set. Stop once further changes no longer improve your results.`,
-    `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js with your assigned metadata, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`,
+    `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`,
     `The sandbox has no internet. The arena API below is local to this seat; the guide lists what it allows.`,
     ...(reference
       ? [`./reference/ (read-only) holds the official engine, match driver, types, limits and scoring code with a local match runner for unlimited local games; start with ./reference/README.md.`]
@@ -302,13 +302,12 @@ function runConditions(timeoutSec, reference, iterate) {
   ];
 }
 
-// Two kinds, initial and iteration: neither states the round number or how many rounds remain.
+// Two kinds, initial and iteration, and no round number: the server stamps name, guide and lineage from the seat.
 export function buildHeadlessPrompt({
   serverUrl,
   envId,
   variant,
   round,
-  task,
   promptVersion,
   parentStrategyId,
   prevTournamentId,
@@ -337,25 +336,14 @@ export function buildHeadlessPrompt({
       ]
       : []),
     `[Required Steps]`,
-    `1. Read the assigned guide${iterate ? " and keep to it and this promptVersion even if the analysis links to a newer guide" : ""}: curl -fsS '${guideUrl}'`,
+    `1. Read the assigned guide${iterate ? " and keep to this revision even if the analysis links to a newer guide" : ""}: curl -fsS '${guideUrl}'`,
     `2. ${iterate ? "Improve" : `Write your ${variant === "tactical-fog" ? "decideSquad" : "decide"} strategy in`} ./strategy.js.`,
     `3. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `4. Submit to POST ${envApi}/strategies with this metadata, then print receipt.id:`,
+    `4. Submit via POST ${envApi}/strategies with this JSON body, then print receipt.id. The server records this seat's assigned identity${iterate ? " and lineage" : ""}.`,
     `   - gameVariant: "${variant}"`,
-    `   - name: "${task.strategyName}"`,
-    `   - model: "${task.model}"`,
-    `   - author: "AutoEval"`,
-    `   - agentHarness: "${task.cli}"`,
-    `   - promptVersion: "${promptVersion}"`,
-    ...(iterate
-      ? [
-        `   - parentStrategyId: "${parentStrategyId}"`,
-        `   - basedOnTournamentId: "${prevTournamentId}"`,
-        `   - iterationNotes: what you changed and why`
-      ]
-      : []),
+    `   - code: full contents of ./strategy.js`,
     `   - description: concise summary of your algorithm`,
-    `   - code: full contents of ./strategy.js`
+    ...(iterate ? [`   - iterationNotes: what you changed and why`] : [])
   ].join("\n");
 }
 

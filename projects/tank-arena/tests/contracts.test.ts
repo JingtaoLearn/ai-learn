@@ -16,8 +16,19 @@ import {
 } from "../src/sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
-import { runSparring } from "../src/sandbox/sparring.js";
+import { MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, runSparring } from "../src/sandbox/sparring.js";
 import { createServer } from "../src/server/index.js";
+import {
+  FINISHED_JOB_TTL_MS,
+  FINISHED_JOBS_PER_PRINCIPAL,
+  JOB_BUDGET_MS,
+  JOBS_PER_PRINCIPAL,
+  MAX_JOB_GAMES,
+  MAX_JOB_OPPONENTS,
+  MAX_JOB_SEEDS,
+  MAX_JOB_WAIT_MS,
+  SYNC_JOBS_PER_PRINCIPAL
+} from "../src/server/sparringJobs.js";
 import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
 import { GAME_VARIANTS } from "../src/shared/variants.js";
 import { profileValidationLatency } from "../src/sandbox/latencyProfile.js";
@@ -180,6 +191,14 @@ describe("published limits and guides", () => {
         expect(text.includes("the tournaments, matches and replays of this experiment's earlier rounds"), label).toBe(iterate);
         expect(text.includes("you learn about them only from feedback-tournament standings and replays"), label).toBe(iterate);
         expect(text, label).not.toMatch(/Environment:|public leaderboard|\*\*Confirm\*\*/);
+        // The seat's identity, guide and lineage are stamped by the server, so the guide asks for none of them.
+        const submit = text.slice(text.indexOf("Directly (No User Confirmation)**"));
+        expect(submit, label).toContain(iterate
+          ? "with `gameVariant: \"" + variant + "\"`, the complete `code`, a short `description` and `iterationNotes` (what you changed and why). " +
+            "The server validates the code again, records this seat's assigned identity and lineage"
+          : "with `gameVariant: \"" + variant + "\"`, the complete `code` and a short `description`. " +
+            "The server validates the code again, records this seat's assigned identity");
+        expect(text, label).not.toMatch(/`(?:name|model|agentHarness|author|promptVersion|parentStrategyId|basedOnTournamentId)`|PROMPT_VERSION\}\}"|missing, stop/);
       } else {
         expect(text, label).toMatch(/## Goal\nWin as many games as possible against the other strategies submitted to this environment\./);
         expect(text, label).toContain("Bradley-Terry rating (`./reference/src/server/rating.ts`), where a draw is half a win");
@@ -193,8 +212,15 @@ describe("published limits and guides", () => {
       expect(text.includes("prev-strategy.js"), label).toBe(headless && iterate);
       expect(text, label).toContain("Testing is unrestricted");
       expect(text, label).toContain("`--think-latency off` charges every decision exactly one tick");
-      expect(text, label).toContain("{{ENV_API_BASE}}/strategies/sparring/jobs/$JOB_ID?waitMs=25000");
-      expect(text, label).toContain("wait the `Retry-After` seconds and retry the same request");
+      expect(text, label).toContain(`{{ENV_API_BASE}}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}`);
+      expect(text, label).toContain(
+        "Any request, including replays and analyses, may answer HTTP 429 or 503 with `Retry-After`: wait that many seconds and retry the same request."
+      );
+      expect(text, label).toContain(`the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID`);
+      expect(text, label).toContain(`At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.`);
+      expect(text, label).toContain(`up to ${MAX_JOB_SEEDS} seeds, ${MAX_JOB_OPPONENTS} opponents by ID and ${MAX_JOB_GAMES} games`);
+      expect(text, label).toContain(`about ${JOB_BUDGET_MS / 60_000} min of match time. At most ${JOBS_PER_PRINCIPAL} of your jobs can be queued or running at once.`);
+      expect(text, label).toContain(`your ${FINISHED_JOBS_PER_PRINCIPAL} most recent finished jobs stay readable for ${FINISHED_JOB_TTL_MS / 60_000} min`);
       expect(text, label).toMatch(/`DELETE \{\{ENV_API_BASE\}\}\/strategies\/sparring\/jobs\/\$JOB_ID` cancels it/);
       expect(text, label).not.toMatch(/\bR(?:ound\s*)?\d|Cold-Start|Black-Box|champion/i);
       expect(text, label).not.toMatch(/one (sparring )?request at a time|server is shared|rival model|Rival runs|separate requests|evidence, not the goal/i);
@@ -217,9 +243,14 @@ describe("published limits and guides", () => {
       });
       expect(sparring.statusCode, sparring.body).toBe(200);
       expect(sparring.json().report.byOpponent.map((o: { opponentId: string }) => o.opponentId)).toEqual(GAME_VARIANTS.classic.defaultSparringOpponents);
-      const { seeds } = samples.get("/strategies/sparring/jobs");
-      expect(new Set(seeds).size).toBe(20);
-      expect(seeds.length * 2 * GAME_VARIANTS.classic.defaultSparringOpponents.length).toBeLessThanOrEqual(400);
+      const job = await app.inject({
+        method: "POST", url: `/api/env/${envId}/strategies/sparring/jobs`, payload: { ...samples.get("/strategies/sparring/jobs"), maxTicks: 120 }
+      });
+      expect(job.statusCode, job.body).toBe(202);
+      expect(new Set(job.json().job.seeds).size).toBe(MAX_JOB_SEEDS);
+      expect(job.json().job.opponentIds).toEqual(GAME_VARIANTS.classic.defaultSparringOpponents);
+      const cancelled = await app.inject({ method: "DELETE", url: `/api/env/${envId}/strategies/sparring/jobs/${job.json().job.id}` });
+      expect(cancelled.statusCode, cancelled.body).toBe(200);
     }
   });
 
