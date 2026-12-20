@@ -821,7 +821,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
           <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
             <strong>Isolated Blind Environment</strong> ·{" "}
             <code className="mono">{experiment.envId.slice(0, 12)}…{experiment.envId.slice(-6)}</code> ·
-            Competitor source code hidden by API; R2+ uses raw map + <code>actionTape</code> + black-box sparring.
+            Competitor source code is hidden. Agents spar only against built-ins and their own code; they study rivals through earlier rounds' feedback replays.
           </div>
 
           {actionError && <div className="alert alert-err" role="alert">{actionError}</div>}
