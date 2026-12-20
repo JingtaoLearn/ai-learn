@@ -5,7 +5,8 @@ import type {
   EvalExperimentRecord, EvalRoundSummary, EvalRunnerMemory, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
 } from "../src/shared/types";
 import {
-  evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, sandboxMemoryFit, tournamentGames, tournamentLimits
+  DEFAULT_SANDBOX_MEMORY_GB, evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, sandboxMemoryFit, tournamentGames,
+  tournamentLimits
 } from "../src/shared/evaluation";
 import { App } from "../web/src/App";
 import { api, type ApiSpec, type EvalConsoleStatus } from "../web/src/api";
@@ -322,6 +323,8 @@ it("says before launch when the sandboxes' memory cannot fit the target Runner's
       "a sandbox launches only while the running ones leave room for it."
   });
   expect(fit(4, 7, { totalGb: 31, availableGb: 21, reserveGb: 2 })).toBeNull();
+  // At the default limit, 8 sandboxes start at once on the 31 GB Local Runner.
+  expect(fit(DEFAULT_SANDBOX_MEMORY_GB, 8, { totalGb: 31, availableGb: 27, reserveGb: 2 })).toBeNull();
   expect(fit(4, 2, { totalGb: 7.7, availableGb: 5.8, reserveGb: 2 })).toEqual({
     level: "wait",
     message: "The Runner has 5.8 GB available now, less than one 4 GB sandbox plus its 2 GB reserve: " +
@@ -334,11 +337,12 @@ it("says before launch when the sandboxes' memory cannot fit the target Runner's
     const local = { online: true, runner: { ...desk.runners.local.runner, memory } };
     return consoleView({ ...desk, runners: { ...desk.runners, local } }, "local");
   };
-  // The form starts at 2 parallel 4 GB sandboxes.
+  // The form starts at 2 parallel 3 GB sandboxes.
   expect(withMemory()).not.toMatch(/alert-(warn|err)/);
   expect(withMemory({ totalGb: 31, availableGb: 20, reserveGb: 2 })).not.toMatch(/alert-(warn|err)/);
-  expect(withMemory({ totalGb: 7.7, availableGb: 5.8, reserveGb: 2 })).toMatch(/alert-warn[^>]*>The Runner has 5\.8 GB available now/);
-  expect(withMemory({ totalGb: 5, availableGb: 4, reserveGb: 2 })).toMatch(/alert-err[^>]*>A 4 GB sandbox plus the Runner&#x27;s 2 GB reserve never fits/);
+  expect(withMemory({ totalGb: 7.7, availableGb: 5.8, reserveGb: 2 })).toMatch(/alert-warn[^>]*>2 × 3 GB \+ 2 GB reserve is 8 GB/);
+  expect(withMemory({ totalGb: 7.7, availableGb: 4.5, reserveGb: 2 })).toMatch(/alert-warn[^>]*>The Runner has 4\.5 GB available now/);
+  expect(withMemory({ totalGb: 4, availableGb: 3, reserveGb: 2 })).toMatch(/alert-err[^>]*>A 3 GB sandbox plus the Runner&#x27;s 2 GB reserve never fits/);
 });
 
 it("starts every competitor at once by default and offers up to one sandbox per competitor", () => {
@@ -799,7 +803,7 @@ it("lists every attempt of a task, including one cut off with its Runner, and co
 it("offers a memory limit per sandbox next to the CPU limit and shows it on the run controls", () => {
   const portal = page(`/console/${"b".repeat(64)}`);
   expect(portal).toMatch(/<label for="eval-memory">Memory per sandbox<\/label>/);
-  expect(portal).toMatch(/<option value="4" selected="">4 GB, no swap<\/option>/);
+  expect(portal).toMatch(/<option value="3" selected="">3 GB, no swap<\/option>/);
   const controls = renderToStaticMarkup(createElement(EvalRunControls, {
     experiment: { executionTarget: "cloud", status: "running", concurrency: 2, sandboxCpus: 1, sandboxMemoryGb: 6, cpuStatus: "applied" },
     onAction: () => {}, pending: false

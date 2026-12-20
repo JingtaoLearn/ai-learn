@@ -242,12 +242,12 @@ it("stores a supported memory limit per sandbox and keeps it out of the Runner's
   expect((await a.post(`${portal}/experiments`, {
     competitors: ["A", "B"].map(model => ({ cli: "pi", model })), sandboxMemoryGb: 5
   })).statusCode).toBe(400);
-  expect((await a.create()).experiment.sandboxMemoryGb).toBe(4);
+  expect((await a.create()).experiment.sandboxMemoryGb).toBe(3);
   const { experiment } = await a.create({ sandboxMemoryGb: 8 });
   const claimed: EvalExperimentRecord = (await a.post("/api/eval/runner/claim", { runnerId: "vm" })).json().experiment;
   // The oldest queued experiment comes first.
-  expect(claimed.sandboxMemoryGb).toBe(4);
+  expect(claimed.sandboxMemoryGb).toBe(3);
   const report = await a.post(`/api/eval/runner/${claimed.id}/state`, { experiment: { ...claimed, sandboxMemoryGb: 16 } });
-  expect(report.json().experiment.sandboxMemoryGb).toBe(4);
+  expect(report.json().experiment.sandboxMemoryGb).toBe(3);
   expect((await a.view(experiment.envId)).sandboxMemoryGb).toBe(8);
 });
