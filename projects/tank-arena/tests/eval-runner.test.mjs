@@ -2410,6 +2410,38 @@ test("an interrupted attempt keeps its own record, and resumed work adds a secon
   assert.match(log, /=== attempt 2 started 2026-01-01T00:00:00\.000Z \(pi \/ a\) ===\n--- stdout ---\nresumed output\n/);
 });
 
+test("a receipt from a sandbox stopped after a lost claim keeps its attempt interrupted, with the CLI's own duration", async () => {
+  const pendingId = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+  const host = jobHost({
+    setup({ experiment }) {
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, costPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z", durationSec: 600,
+        promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
+        pendingBill: { id: pendingId, attempt: 1, observedUsd: 0, priorIncomplete: false },
+        attemptLog: [{
+          attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:10:00.000Z", activeSec: 600,
+          costUsd: null, exitCode: null, reason: "interrupted"
+        }]
+      });
+    },
+    run({ name, submit }) {
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  // The old Runner stopped this CLI seven minutes in, once it learned its claim was gone.
+  host.runner.fs.writeFileSync(path.join("memory", ".metering", `${pendingId}.json`), JSON.stringify({
+    exitCode: 143, timedOut: false, interrupted: true, durationMs: 420_000, cost: { source: "header", totalUsd: 0.2 }
+  }));
+  const done = await host.runner.pollOnce();
+  const a = done.rounds[0].tasks[0];
+  assert.deepEqual(a.attemptLog.map((r) => [r.attempt, r.reason, r.exitCode, r.activeSec, r.costUsd]), [
+    [1, "interrupted", 143, 420, 0.2],
+    [2, "completed", 0, 0, 0]
+  ]);
+  assert.equal(a.durationSec, 420);
+});
+
 test("the bill journal exists before the launch checkpoint, so a kill before any charge still settles", async () => {
   let lost = false;
   const host = jobHost({

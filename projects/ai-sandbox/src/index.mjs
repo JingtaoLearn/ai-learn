@@ -182,6 +182,7 @@ export async function runSandbox(rawOptions = {}) {
       stateDir: opts.stateDir || null,
       exitCode: execResult.exitCode,
       timedOut: execResult.timedOut,
+      interrupted: execResult.interrupted,
       durationMs: Date.now() - startedAt,
       usage: proxyMetrics.usage,
       cost: proxyMetrics.cost,

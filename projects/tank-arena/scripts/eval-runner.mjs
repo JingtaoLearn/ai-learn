@@ -85,7 +85,10 @@ function readSettlement(fs, bills, id, logger) {
 }
 
 function attemptEnd(result, thrown) {
-  if (thrown || (typeof result?.exitCode === "number" && result.exitCode !== 0 && !result.timedOut)) return "error";
+  if (thrown || (typeof result?.exitCode === "number" && result.exitCode !== 0 && !result.timedOut)) {
+    // A receipt from a CLI stopped from outside, e.g. after a lost claim, is an interruption.
+    return result?.interrupted ? "interrupted" : "error";
+  }
   return result?.timedOut ? "timeout" : "completed";
 }
 
@@ -747,6 +750,7 @@ async function executeExperiment(exp, runner) {
         await runner.refreshCapabilities();
       }
     };
+    // Experiments from before the setting keep the sandbox's earlier 2 GB default.
     const memoryGb = exp.sandboxMemoryGb ?? 2;
     // Every running sandbox and this one could each reach their limit; the host keeps a reserve on top.
     // The slot counts from the check itself, so parallel launches never pass it together.

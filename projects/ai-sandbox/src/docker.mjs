@@ -304,6 +304,8 @@ export function executeDockerRun(dockerArgs, {
         exitCode: timedOut ? 124 : code ?? (signal ? 1 : 0),
         signal: signal || null,
         timedOut,
+        // Stopped from outside (abort or host signal) instead of ending on its own.
+        interrupted: stopping && !timedOut,
         stdout,
         stderr,
       });

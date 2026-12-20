@@ -35,7 +35,8 @@ test('a live CPU adjustment keeps the job running and pause waits for the named 
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(finished, false);
   child.emit('close', 143);
-  assert.equal((await run).timedOut, false);
+  const result = await run;
+  assert.deepEqual([result.timedOut, result.interrupted], [false, true]);
   assert.equal(control, undefined);
   assert.deepEqual(commands, [
     ['docker', 'update', '--cpus', '0.5', 'test-sandbox'],
@@ -67,5 +68,6 @@ test('captured output reaches the observer while the container is still running'
   const result = await run;
   assert.equal(result.stdout, 'step 1\nstep 2\n');
   assert.equal(result.stderr, 'boom');
+  assert.equal(result.interrupted, false);
   assert.equal(seen.length, 3);
 });
