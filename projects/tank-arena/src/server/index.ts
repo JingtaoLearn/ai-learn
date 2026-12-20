@@ -27,10 +27,11 @@ import {
   parseGameVariant
 } from "../shared/variants.js";
 import {
-  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalFinalMatches, evalProvidersReady, evalTopUp,
-  finalEvalSizeIssue,
-  isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FINAL_SEED_COUNT, MIN_FINAL_SEED_COUNT,
-  SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
+  DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE,
+  evalFinalMatches, evalProvidersReady, evalTopUp, feedbackSeedCount, finalEvalSizeIssue, finalSeedsPerPair,
+  isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FEEDBACK_GAMES_PER_STRATEGY,
+  MAX_FINAL_GAMES_PER_STRATEGY, MIN_FEEDBACK_GAMES_PER_STRATEGY, MIN_FINAL_GAMES_PER_STRATEGY, SANDBOX_CPU_OPTIONS,
+  tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
 import { DEFAULT_EVAL_CLAIM_GRACE_MS, DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
@@ -48,7 +49,7 @@ import {
   MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, normalizeSparringSeeds, SPARRING_TIME_BUDGET_MS, sparringMaxTicks,
   validateSparringCode
 } from "../sandbox/sparring.js";
-import { ArenaDatabase } from "./db.js";
+import { ArenaDatabase, serverOwnedEvalFields } from "./db.js";
 import { createAnalysisReader, type AnalysisReaderOptions } from "./analysis.js";
 import { startHighlightBackfill } from "./highlightBackfill.js";
 import { createFullReplayRenderer, renderJsonText, type RenderedJson, type ReplayRendererOptions } from "./replayRender.js";
@@ -66,7 +67,7 @@ import {
   seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
-import { createFinalEvaluator, evalRole, finalEvaluationIssue } from "./finalEvaluation.js";
+import { createFinalEvaluator, evalRole, finalEvaluationIssue, finalStages } from "./finalEvaluation.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -207,6 +208,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
   const sparring = new SparringScheduler(sparringRelay, options.sparring);
   coordinator.onSlotsFreed = () => sparring.kick();
+  // Background chunks wait while sparring has a batch a remote worker could take.
+  coordinator.foregroundDemand = () => sparring.hasRemoteBacklog();
   // A revoked seat's agent is gone; its jobs would otherwise hold slots for up to their whole budget.
   db.onSeatsRevoked = (seatIds) => seatIds.forEach((id) => sparring.cancelPrincipal(seatPrincipal(id)));
   // Tournament help from the server stays out of the thread budget's share that sparring keeps for itself.
@@ -445,9 +448,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   };
 
   // Shared by the env route and the claim-scoped runner route; `authorized` gates blind rival execution.
+  // `feedbackGames` sizes an experiment's round tournament on the server, whatever seed count the Runner sends.
   const createTournament = async (
     req: FastifyRequest, reply: FastifyReply, envId: string, authorized: () => boolean,
-    pausingExperiment?: EvalExperimentRecord
+    pausingExperiment?: EvalExperimentRecord, feedbackGames?: number
   ) => {
     const body = (req.body || {}) as {
       name?: string;
@@ -474,7 +478,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       ? `tour-${crypto.createHash("sha256").update(JSON.stringify([envId, key])).digest("hex")}`
       : `tour-${crypto.randomUUID()}`;
     const previous = key ? db.getTournament(tournamentId, envId) : null;
-    const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
+    const seedCount = feedbackGames !== undefined
+      ? feedbackSeedCount(feedbackGames, rawIds.length)
+      : Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
     const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
       ? Math.floor(Math.abs(body.baseSeed)) % 1000000
       : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
@@ -1450,12 +1456,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       name?: string;
       gameVariant?: GameVariant;
       totalRounds?: number;
-      seedCount?: number;
+      feedbackGamesPerStrategy?: number;
+      finalGamesPerStrategy?: number;
       swapSeats?: boolean;
       concurrency?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
-      finalSeedCount?: number;
       competitors?: EvalCompetitorSpec[];
     };
   }>("/api/console/:token/experiments", async (req, reply) => {
@@ -1694,12 +1700,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       incoming.sandboxCpus = existing.sandboxCpus;
       incoming.sandboxMemoryGb = existing.sandboxMemoryGb;
       // Only the server sizes and records the official evaluation.
-      incoming.finalSeedCount = existing.finalSeedCount;
-      incoming.finalEvaluation = existing.finalEvaluation;
-      // The Runner is done after the last round; the server runs the official evaluation without it.
-      if (incoming.status === "completed") return { ok: true, experiment: finalEval.start(incoming, "auto") };
+      Object.assign(incoming, serverOwnedEvalFields(existing));
+      // The Runner is done after the last round; the server finishes the official evaluation without it.
+      if (incoming.status === "completed") return { ok: true, experiment: finalEval.finalize(incoming) };
       db.saveEvalExperiment(incoming);
-      return { ok: true, experiment: incoming };
+      // A round whose submissions are final adds its pairs; a failed experiment stops them.
+      return { ok: true, experiment: finalEval.refresh(incoming) };
     }
     return { ok: true, experiment: existing };
   });
@@ -1769,7 +1775,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (ids.some((id) => !own.has(id))) {
       return reply.code(403).send({ error: "Only this experiment's recorded submissions can enter its tournament." });
     }
-    return createTournament(req, reply, exp.envId, () => true, exp.status === "pausing" ? exp : undefined);
+    return createTournament(req, reply, exp.envId, () => true, exp.status === "pausing" ? exp : undefined, exp.feedbackGamesPerStrategy);
   });
 
   app.post<{
@@ -1795,21 +1801,27 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       name?: string;
       gameVariant?: GameVariant;
       totalRounds?: number;
-      seedCount?: number;
+      feedbackGamesPerStrategy?: number;
+      finalGamesPerStrategy?: number;
       swapSeats?: boolean;
       concurrency?: number;
       sandboxCpus?: number;
       sandboxMemoryGb?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
-      finalSeedCount?: number;
       competitors?: EvalCompetitorSpec[];
     };
     // Refuse before queueing: the Runner could not create the tournament after paid work.
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
     const gameVariant = parseVariant(body.gameVariant);
     const totalRounds = Math.min(5, Math.max(1, Math.floor(Number(body.totalRounds) || 2)));
-    const seedCount = Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 5)));
+    const feedbackGamesPerStrategy = body.feedbackGamesPerStrategy ?? DEFAULT_FEEDBACK_GAMES_PER_STRATEGY;
+    if (!Number.isInteger(feedbackGamesPerStrategy) || feedbackGamesPerStrategy < MIN_FEEDBACK_GAMES_PER_STRATEGY ||
+        feedbackGamesPerStrategy > MAX_FEEDBACK_GAMES_PER_STRATEGY) {
+      return reply.code(400).send({
+        error: `Feedback games per strategy must be a whole number from ${MIN_FEEDBACK_GAMES_PER_STRATEGY} to ${MAX_FEEDBACK_GAMES_PER_STRATEGY}.`
+      });
+    }
     const swapSeats = body.swapSeats !== false;
     const requestedConcurrency = Math.max(1, Math.floor(Number(body.concurrency) || 2));
     const sandboxCpus = body.sandboxCpus === undefined ? DEFAULT_SANDBOX_CPUS : body.sandboxCpus;
@@ -1829,10 +1841,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > MAX_EVAL_BUDGET_USD) {
       return reply.code(400).send({ error: `Cost cap must be between $1 and $${MAX_EVAL_BUDGET_USD}.` });
     }
-    const finalSeedCount = body.finalSeedCount ?? DEFAULT_FINAL_SEED_COUNT;
-    if (!Number.isInteger(finalSeedCount) || finalSeedCount < MIN_FINAL_SEED_COUNT || finalSeedCount > MAX_FINAL_SEED_COUNT) {
+    const finalGamesPerStrategy = body.finalGamesPerStrategy ?? DEFAULT_FINAL_GAMES_PER_STRATEGY;
+    if (!Number.isInteger(finalGamesPerStrategy) || finalGamesPerStrategy < MIN_FINAL_GAMES_PER_STRATEGY ||
+        finalGamesPerStrategy > MAX_FINAL_GAMES_PER_STRATEGY) {
       return reply.code(400).send({
-        error: `Final evaluation seeds must be a whole number from ${MIN_FINAL_SEED_COUNT} to ${MAX_FINAL_SEED_COUNT}.`
+        error: `Final games per strategy must be a whole number from ${MIN_FINAL_GAMES_PER_STRATEGY} to ${MAX_FINAL_GAMES_PER_STRATEGY}.`
       });
     }
 
@@ -1890,7 +1903,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (competitors.length < 2) {
       return reply.code(400).send({ error: "Select at least 2 valid Harness × Model competitors." });
     }
-    const finalSizeIssue = finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedCount));
+    // Planned for every competitor in every round; a round with failed tasks only shrinks it.
+    const seedsPerPair = finalSeedsPerPair(finalGamesPerStrategy, competitors.length * totalRounds);
+    const finalSizeIssue = finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, seedsPerPair));
     if (finalSizeIssue) return reply.code(400).send({ error: finalSizeIssue });
     // Up to one sandbox per competitor: the memory gate and the CPU limit protect the host.
     const concurrency = Math.min(requestedConcurrency, competitors.length);
@@ -1900,14 +1915,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       name: (body.name || "").trim() || `${gameVariant === "tactical-fog" ? "Tactical Fog" : "Classic"} Auto Eval`,
       gameVariant,
       totalRounds,
-      seedCount,
+      feedbackGamesPerStrategy,
+      finalGamesPerStrategy,
+      finalSeedsPerPair: seedsPerPair,
       swapSeats,
       concurrency,
       sandboxCpus,
       sandboxMemoryGb,
       timeoutSec,
       maxTotalCostUsd,
-      finalSeedCount,
       competitors
     });
 
@@ -1937,8 +1953,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!envId) return;
     const found = db.getEvalExperimentByEnv(envId);
     if (!found) return reply.code(404).send({ error: "No automated experiment in this environment." });
-    const experiment = finalEval.advance(found);
-    const tournaments = withEvalRoles(envId, db.listTournaments(20, experiment.gameVariant, envId));
+    const experiment = finalEval.refresh(found);
+    const latest = db.listTournaments(20, experiment.gameVariant, envId);
+    // Every stage's progress, however many tournaments came after it.
+    const stageIds = finalStages(experiment).map((s) => s.tournamentId).filter((id) => !latest.some((t) => t.id === id));
+    const tournaments = withEvalRoles(envId, [...latest, ...db.listTournamentsById(stageIds, envId)]);
     const strategies = db
       .listStrategies({ envId, gameVariant: experiment.gameVariant })
       .map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
@@ -2040,6 +2059,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       cpuCalibration?: unknown;
       slots?: number;
       threadBudget?: unknown;
+      background?: unknown;
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
     // Pre-chunk workers always send an id; the default only keeps their old fallback valid.
@@ -2061,7 +2081,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       cpuScale: body.cpuScale,
       cpuCalibration: body.cpuCalibration,
       slots: body.slots,
-      threadBudget: body.threadBudget
+      threadBudget: body.threadBudget,
+      background: body.background
     });
     return { ok: true, worker };
   });
@@ -2074,19 +2095,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       slots?: unknown;
       platform?: unknown;
       cpuScale?: unknown;
+      background?: unknown;
       cachedTournamentIds?: unknown;
       heldLeaseIds?: unknown;
     };
   }>("/api/compute/v2/lease", async (req, reply) => {
     const workerId = tournamentWorker(req, reply);
     if (!workerId) return reply;
-    const { session, slots, platform, cpuScale } = req.body;
+    const { session, slots, platform, cpuScale, background } = req.body;
     const res = coordinator.leaseChunk({
       workerId,
       session,
       slots,
       platform,
       cpuScale,
+      background,
       cachedTournamentIds: strings(req.body.cachedTournamentIds)?.slice(0, 16),
       heldLeaseIds: strings(req.body.heldLeaseIds)
     });

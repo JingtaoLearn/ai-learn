@@ -13,6 +13,7 @@ import type {
   StrategyRecord,
   ThreadBudgetStatus,
   ThreadClass,
+  TournamentPair,
   TournamentPlanItem,
   TournamentSummary
 } from "../shared/types.js";
@@ -84,6 +85,8 @@ interface InternalWorkerState {
   stopping: boolean;
   matchesRecorded: number;
   threadBudget: ThreadBudgetStatus | null;
+  /** False once the worker said `background: false` (`WORKER_BACKGROUND=0`); silent and older workers accept. */
+  acceptsBackground: boolean;
 }
 
 interface Lease {
@@ -107,6 +110,8 @@ interface JobRuntimeState {
   summary: TournamentSummary;
   plan: TournamentPlanItem[];
   remote: boolean;
+  /** Leased only to workers that accept background work and have nothing else to run; never run by the server. */
+  background: boolean;
   workload: Workload;
   /** Loaded from the database at first use, so a deleted strategy fails the tournament instead of a match. */
   strategies: StrategyRecord[] | null;
@@ -176,18 +181,31 @@ function matchesPlanItem(
 /**
  * Builds a Wave-First tournament match plan so every pair plays Seed 1 (Wave 1)
  * before any pair repeats on Seed 2. This gives statistically meaningful interim
- * standings after only ~10-15% of the tournament has finished.
+ * standings after only ~10-15% of the tournament has finished. With `pairs`, only
+ * those pairs play, each on its own seeds: wave w plays every pair's w-th seed.
  */
 export function buildTournamentPlan(
   mode: "1v1" | "ffa",
   strategyIds: string[],
   seeds: number[],
-  swapSeats: boolean
+  swapSeats: boolean,
+  pairs?: TournamentPair[] | null
 ): TournamentPlanItem[] {
   const items: TournamentPlanItem[] = [];
   let index = 0;
 
-  if (mode === "1v1") {
+  if (pairs) {
+    const passes = swapSeats ? [false, true] : [false];
+    const waves = pairs.reduce((most, pair) => Math.max(most, pair.seeds.length), 0);
+    for (let wave = 0; wave < waves; wave++) {
+      for (const swapped of passes) {
+        for (const { a, b, seeds: own } of pairs) {
+          if (wave >= own.length) continue;
+          items.push({ index: index++, seed: own[wave], mode: "1v1", strategyIds: swapped ? [b, a] : [a, b] });
+        }
+      }
+    }
+  } else if (mode === "1v1") {
     const passes = swapSeats ? [false, true] : [false];
     for (const seed of seeds) {
       for (const swapped of passes) {
@@ -249,8 +267,7 @@ function matchRowsToPlan(
   return matched;
 }
 
-function coversPlan(t: TournamentSummary, rows: MatchSummary[]): boolean {
-  const plan = buildTournamentPlan(t.mode, t.strategyIds, t.seeds, t.swapSeats);
+function coversPlan(t: TournamentSummary, plan: TournamentPlanItem[], rows: MatchSummary[]): boolean {
   return t.totalMatches === plan.length && rows.length === plan.length && matchRowsToPlan(plan, rows, t.gameVariant) !== null;
 }
 
@@ -323,10 +340,14 @@ export class TournamentCoordinator {
   private closed = false;
   /** Start tag of the latest grant; a tournament behind it (new, or one that had nothing to lease) rejoins here. */
   private fairClock = 0;
+  /** The same for background tournaments, which never compete with the rest. */
+  private backgroundClock = 0;
   /** Server slots the coordinator may lend to remote tournaments; the server keeps sparring's share out of it. */
   localAssistSlots: () => number = () => Number.POSITIVE_INFINITY;
   /** Leased matches left a worker, so sparring waiting for its free slots can be handed out. */
   onSlotsFreed: (() => void) | null = null;
+  /** Other work a remote worker could take, such as queued sparring; background chunks wait while there is some. */
+  foregroundDemand: () => boolean = () => false;
 
   constructor(db: ArenaDatabase, options: CoordinatorOptions = {}) {
     this.db = db;
@@ -378,10 +399,16 @@ export class TournamentCoordinator {
     for (const t of interrupted) this.resume(t);
   }
 
+  /** A tournament's plan as it was enqueued, from its stored pair list when it has one. */
+  private storedPlan(t: TournamentSummary): TournamentPlanItem[] {
+    const pairs = t.pairCount === undefined ? null : this.db.getTournamentPairs(t.id) ?? [];
+    return buildTournamentPlan(t.mode, t.strategyIds, t.seeds, t.swapSeats, pairs);
+  }
+
   private resume(t: TournamentSummary): void {
     const strategies = this.loadParticipants(t);
     if (!strategies) return;
-    const plan = buildTournamentPlan(t.mode, t.strategyIds, t.seeds, t.swapSeats);
+    const plan = this.storedPlan(t);
     const done = plan.length === t.totalMatches
       ? matchRowsToPlan(plan, this.db.listMatchesByTournament(t.id, t.envId), t.gameVariant)
       : null;
@@ -390,6 +417,7 @@ export class TournamentCoordinator {
       return;
     }
     const rt = this.newRuntime(t, plan, t.computeTarget === "remote", estimateTournamentCost(plan, strategies), strategies);
+    rt.background = Boolean(t.background);
     rt.strategies = strategies;
     rt.resumed = true;
     rt.fallbackAfter = Date.now() + this.workerOnlineTtlMs;
@@ -428,6 +456,7 @@ export class TournamentCoordinator {
     cpuCalibration?: unknown;
     slots?: number | null;
     threadBudget?: unknown;
+    background?: unknown;
   }): ComputeWorkerInfo {
     const now = Date.now();
     const w = this.workerState(input.workerId.trim() || "feng-learn", now);
@@ -447,7 +476,8 @@ export class TournamentCoordinator {
       cpuScale: chunked ? cleanScale(input.cpuScale) : null,
       cpuCalibration: chunked ? cleanCalibration(input.cpuCalibration) : null,
       slots: chunked ? cleanSlots(input.slots) : null,
-      threadBudget: cleanBudget(input.threadBudget)
+      threadBudget: cleanBudget(input.threadBudget),
+      acceptsBackground: input.background !== false
     });
     if (chunked) this.noteSession(w, input.session);
     return this.toWorkerInfo(w, now);
@@ -475,11 +505,12 @@ export class TournamentCoordinator {
     };
   }
 
-  /** Busy for sparring only while every tournament slot of the worker holds a leased match. */
+  /** Busy for sparring only while every tournament slot of the worker holds a leased match; background matches leave it idle. */
   isRunningRemoteJob(workerId: string): boolean {
     let leased = 0;
     let slots = this.workers.get(workerId)?.slots ?? 0;
-    for (const { lease } of this.leasesOf(workerId)) {
+    for (const { tournamentId, lease } of this.leasesOf(workerId)) {
+      if (this.jobs.get(tournamentId)?.background) continue;
       leased += lease.items.size;
       slots = Math.max(slots, lease.slots);
     }
@@ -497,26 +528,35 @@ export class TournamentCoordinator {
     strategies: StrategyRecord[];
     seeds: number[];
     swapSeats: boolean;
+    /** Only these pairs play, each on its own seeds; `seeds` is then unused. */
+    pairs?: TournamentPair[];
+    background?: boolean;
   }): TournamentSummary {
     const strategyIds = input.strategies.map((s) => s.id);
-    const plan = buildTournamentPlan(input.mode, strategyIds, input.seeds, input.swapSeats);
+    const pairs = input.pairs ?? null;
+    const plan = buildTournamentPlan(input.mode, strategyIds, input.seeds, input.swapSeats, pairs);
     const workload = estimateTournamentCost(plan, input.strategies);
     const heavyByCount = plan.length > this.heavyThreshold;
     const isHeavy = heavyByCount || workload.estTotalCpuSec >= this.heavyCpuSecThreshold;
+    const background = Boolean(input.background);
     const now = Date.now();
     // Only the size decides: light cups stay local however many workers are online.
-    const pool = isHeavy
+    const pool = isHeavy || background
       ? [...this.workers.values()]
-          .filter((w) => this.isOnline(w, now) && !w.stopping && !this.ineligibleReason(w))
+          .filter((w) => this.isOnline(w, now) && !w.stopping && !this.ineligibleReason(w) && (!background || w.acceptsBackground))
           .map((w) => ({ id: w.workerId, slots: this.workerSlots(w, workload) }))
       : [];
     const local = this.localConcurrency(workload);
     const localSec = Math.ceil(workload.estTotalCpuSec / local.concurrency);
     // A few games would only wait behind other tournaments' chunks, while the server could finish them at once.
-    const shortcut = pool.length > 0 && !heavyByCount && localSec <= LOCAL_SHORTCUT_SEC && this.remoteSaturated(now);
-    const remote = pool.length > 0 && !shortcut;
+    const shortcut = !background && pool.length > 0 && !heavyByCount && localSec <= LOCAL_SHORTCUT_SEC && this.remoteSaturated(now);
+    // Background work never runs on the server, so it waits for a worker even while none is online.
+    const remote = background || (pool.length > 0 && !shortcut);
     const size = `${plan.length} games, est ${workload.estTotalCpuSec}s CPU`;
-    const routingReason = remote
+    const routingReason = background
+      ? `Background work (${size}) -> remote workers that accept it, only while they have nothing else to run` +
+        (pool.length ? `: ${pool.map((w) => w.id).join(", ")}` : "; none online now")
+      : remote
       ? `Heavy workload (${size}) -> remote workers ${pool.map((w) => `${w.id} (${w.slots} slots)`).join(", ")}`
       : shortcut
         ? `Heavy workload (${size}) -> local, about ${localSec}s here (every remote slot is busy; ${local.reason})`
@@ -534,8 +574,10 @@ export class TournamentCoordinator {
       name: input.name,
       mode: input.mode,
       strategyIds,
-      seeds: input.seeds,
+      seeds: pairs ? [] : input.seeds,
       swapSeats: input.swapSeats,
+      ...(pairs ? { pairCount: pairs.length } : {}),
+      ...(background ? { background } : {}),
       status: "queued",
       totalMatches: plan.length,
       completedMatches: 0,
@@ -554,13 +596,27 @@ export class TournamentCoordinator {
       updatedAt: nowIso
     };
 
-    this.db.saveTournament(summary);
-    this.jobs.set(summary.id, this.newRuntime(summary, plan, remote, workload, input.strategies));
+    this.db.saveTournament(summary, pairs);
+    const rt = this.newRuntime(summary, plan, remote, workload, input.strategies);
+    rt.background = background;
+    this.jobs.set(summary.id, rt);
 
     if (remote) this.kickLocal();
     else this.scheduleLocal(summary.id);
 
     return summary;
+  }
+
+  /** Makes a background tournament ordinary remote work: shared fairly with the rest, and run here when no worker can. */
+  promote(tournamentId: string): void {
+    const rt = this.jobs.get(tournamentId);
+    if (!rt?.background || rt.ending) return;
+    rt.background = false;
+    // It joins the foreground share clock where that clock stands now.
+    rt.serviceTag = 0;
+    this.save(rt, { background: false, routingReason: `${rt.summary.routingReason ?? ""} Now ordinary remote work.`.trim() }, true);
+    this.fallBackWhereNeeded();
+    this.kickLocal();
   }
 
   private newRuntime(
@@ -574,6 +630,7 @@ export class TournamentCoordinator {
       summary,
       plan,
       remote,
+      background: false,
       workload,
       strategies: null,
       ratings: new RatingAccumulator(strategies),
@@ -605,6 +662,7 @@ export class TournamentCoordinator {
     slots?: unknown;
     platform?: unknown;
     cpuScale?: unknown;
+    background?: unknown;
     cachedTournamentIds?: string[];
     /** Chunks the worker is still running; with one lease request in flight, any other chunk of it was lost. */
     heldLeaseIds?: string[];
@@ -614,6 +672,7 @@ export class TournamentCoordinator {
     w.protocol = 2;
     if (input.platform !== undefined) w.platform = cleanPlatform(input.platform);
     if (input.cpuScale !== undefined) w.cpuScale = cleanScale(input.cpuScale);
+    w.acceptsBackground = input.background !== false;
     w.slots = cleanSlots(input.slots) ?? w.slots ?? 1;
     this.noteSession(w, input.session);
     this.notePoll(w, now);
@@ -631,7 +690,11 @@ export class TournamentCoordinator {
     const chunk = w.slots * CHUNK_MATCHES_PER_SLOT;
     // A worker keeps about one chunk queued behind its slots; more would starve the other workers.
     if (this.leasedCount(w.workerId) >= 2 * chunk) return { lease: null };
-    const granted = this.grant({ workerId: w.workerId, uncalibrated: w.cpuScale === null }, 2, () => ({ slots: w.slots!, size: chunk }), now);
+    // One background match per slot, so foreground work that arrives reaches the worker within about a match.
+    const granted = this.grant(
+      { workerId: w.workerId, uncalibrated: w.cpuScale === null, background: w.acceptsBackground }, 2,
+      (rt) => ({ slots: w.slots!, size: rt.background ? w.slots! : chunk }), now
+    );
     if (!granted) return { lease: null };
     const { rt, lease, strategies } = granted;
     const cached = input.cachedTournamentIds?.includes(rt.summary.id);
@@ -682,9 +745,9 @@ export class TournamentCoordinator {
     this.returnWorkerLeases(workerId, 1);
     if (this.ineligibleReason(w)) return { job: null };
 
-    const granted = this.grant({ workerId: w.workerId, uncalibrated: w.cpuScale === null }, 1, (rt) => {
+    const granted = this.grant({ workerId: w.workerId, uncalibrated: w.cpuScale === null, background: w.acceptsBackground }, 1, (rt) => {
       const slots = this.workerSlots(w, rt.workload);
-      return { slots, size: slots * LEGACY_CHUNK_MATCHES_PER_SLOT };
+      return { slots, size: rt.background ? slots : slots * LEGACY_CHUNK_MATCHES_PER_SLOT };
     }, now);
     if (!granted) return { job: null };
     const remainingItems = [...granted.lease.items].map((index) => granted.rt.plan[index]);
@@ -812,7 +875,8 @@ export class TournamentCoordinator {
   /** The server takes chunks of a remote tournament only while no remote worker can. */
   private maybeFallBack(rt: JobRuntimeState, now: number): void {
     const id = rt.summary.id;
-    if (this.closed || !rt.remote || rt.ending || rt.localRunning || this.localQueue.includes(id) || now < rt.fallbackAfter) return;
+    if (this.closed || !rt.remote || rt.background || rt.ending || rt.localRunning || this.localQueue.includes(id) ||
+        now < rt.fallbackAfter) return;
     if (!this.hasFreeItems(rt) || this.remoteCanServe(rt, now)) return;
     const previous = rt.summary.errorMessage;
     const note = "No remote worker can take it now; the server runs the remaining matches until one can.";
@@ -881,7 +945,7 @@ export class TournamentCoordinator {
     if (!this.localAssist || !this.remoteSaturated(now)) return null;
     const cap = Math.floor(this.localAssistSlots());
     if (cap < 1) return null;
-    const granted = this.grant({ workerId: LOCAL_WORKER_ID, uncalibrated: false }, 0, (rt) => {
+    const granted = this.grant({ workerId: LOCAL_WORKER_ID, uncalibrated: false, background: false }, 0, (rt) => {
       const slots = Math.min(this.localConcurrency(rt.workload).concurrency, cap);
       return { slots, size: slots * CHUNK_MATCHES_PER_SLOT };
     }, now);
@@ -909,7 +973,7 @@ export class TournamentCoordinator {
 
   private async executeLocally(tournamentId: string): Promise<void> {
     const rt = this.jobs.get(tournamentId);
-    if (!rt || rt.localRunning) return;
+    if (!rt || rt.localRunning || rt.background) return;
 
     rt.localRunning = true;
     let lease: Lease | null = null;
@@ -954,32 +1018,37 @@ export class TournamentCoordinator {
    * Fair share (start-time fair queuing by matches): the next chunk goes to the tournament with the lowest tag,
    * counted from the clock for one that fell behind it, so a newly queued cup is served next and two large ones
    * split the matches evenly. Ties go to fewer matches left to hand out, then the older tournament.
+   * Background tournaments keep a clock of their own and get a chunk only when nothing else is available.
    */
   private grant(
-    lessee: { workerId: string; uncalibrated: boolean },
+    lessee: { workerId: string; uncalibrated: boolean; background: boolean },
     protocol: 0 | 1 | 2,
     sizeFor: (rt: JobRuntimeState) => { slots: number; size: number },
     now: number
   ): { rt: JobRuntimeState; lease: Lease; strategies: StrategyRecord[] } | null {
     this.expireStaleLeases(now);
-    for (;;) {
-      let best: JobRuntimeState | null = null;
-      let bestTag = 0;
+    const pick = (background: boolean) => {
+      const clock = background ? this.backgroundClock : this.fairClock;
+      let best: { rt: JobRuntimeState; tag: number } | null = null;
       for (const rt of this.jobs.values()) {
-        if (!rt.remote || rt.ending || (rt.retryAfter.get(lessee.workerId) ?? 0) > now || !this.hasFreeItems(rt)) continue;
-        const tag = Math.max(rt.serviceTag, this.fairClock);
-        if (!best || tag < bestTag || (tag === bestTag && this.freeCount(rt) < this.freeCount(best))) {
-          best = rt;
-          bestTag = tag;
-        }
+        if (rt.background !== background || !rt.remote || rt.ending || (rt.retryAfter.get(lessee.workerId) ?? 0) > now ||
+            !this.hasFreeItems(rt)) continue;
+        const tag = Math.max(rt.serviceTag, clock);
+        if (!best || tag < best.tag || (tag === best.tag && this.freeCount(rt) < this.freeCount(best.rt))) best = { rt, tag };
       }
-      if (!best) return null;
+      return best;
+    };
+    for (;;) {
+      const chosen = pick(false) ?? (lessee.background && !this.foregroundDemand() ? pick(true) : null);
+      if (!chosen) return null;
+      const { rt: best, tag: bestTag } = chosen;
       // A tournament whose strategy vanished fails here, and the next one is considered.
       const strategies = this.participants(best);
       if (!strategies) continue;
       const { slots, size } = sizeFor(best);
       const lease = this.addLease(best, lessee.workerId, protocol, slots, this.freeItems(best, size), now);
-      this.fairClock = bestTag;
+      if (best.background) this.backgroundClock = bestTag;
+      else this.fairClock = bestTag;
       best.serviceTag = bestTag + lease.items.size;
       if (lessee.uncalibrated) best.uncalibrated.add(lessee.workerId);
       this.save(best, { status: "running", workerId: lessee.workerId }, best.summary.status !== "running");
@@ -1127,7 +1196,8 @@ export class TournamentCoordinator {
         lastProgressMs: 0,
         stopping: false,
         matchesRecorded: 0,
-        threadBudget: null
+        threadBudget: null,
+        acceptsBackground: true
       };
       this.workers.set(workerId, w);
     }
@@ -1165,7 +1235,7 @@ export class TournamentCoordinator {
   /** Online, eligible, not leaving, not waiting out a failure on this tournament, and still asking for work. */
   private remoteCanServe(rt: JobRuntimeState, now: number): boolean {
     for (const w of this.workers.values()) {
-      if (!this.isOnline(w, now) || w.stopping || this.ineligibleReason(w)) continue;
+      if (!this.isOnline(w, now) || w.stopping || this.ineligibleReason(w) || (rt.background && !w.acceptsBackground)) continue;
       if ((rt.retryAfter.get(w.workerId) ?? 0) > now) continue;
       if (now - w.lastPollMs <= this.workerOnlineTtlMs || this.leasesOf(w.workerId).length > 0) return true;
     }
@@ -1282,7 +1352,7 @@ export class TournamentCoordinator {
     let { status, errorMessage } = rt.ending!;
     const id = rt.summary.id;
     // The one full read of a tournament's matches; it only checks that the persisted rows cover the plan.
-    if (status === "completed" && !coversPlan(rt.summary, this.db.listMatchesByTournament(id, rt.summary.envId))) {
+    if (status === "completed" && !coversPlan(rt.summary, rt.plan, this.db.listMatchesByTournament(id, rt.summary.envId))) {
       status = "failed";
       errorMessage ??= "Persisted matches do not cover the tournament plan.";
     }
@@ -1321,7 +1391,7 @@ export class TournamentCoordinator {
       .map((id) => this.db.getStrategy(id, t.envId))
       .filter((s): s is StrategyRecord => Boolean(s));
     const { standings, matrix } = computeRatings(strategies, matches);
-    if (status === "completed" && !coversPlan(t, matches)) {
+    if (status === "completed" && !coversPlan(t, this.storedPlan(t), matches)) {
       status = "failed";
       errorMessage ??= "Persisted matches do not cover the tournament plan.";
     }
@@ -1364,7 +1434,8 @@ export class TournamentCoordinator {
       tournamentCount: tournamentIds.length,
       ...(details ? { tournamentIds } : {}),
       matchesRecorded: w.matchesRecorded,
-      threadBudget: w.threadBudget
+      threadBudget: w.threadBudget,
+      acceptsBackground: w.acceptsBackground
     };
   }
 }

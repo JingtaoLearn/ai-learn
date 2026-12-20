@@ -29,7 +29,7 @@ it("preserves a custom guide created in the same second as a shipped revision", 
   }
 });
 
-// Public and headless content hashes of earlier built-in releases.
+// Public and headless content hashes of earlier built-in releases; null where the public guide is still current.
 const RELEASES = {
   "8b56e50": [
     ["classic", "initial", "20261217-150000",
@@ -126,6 +126,17 @@ const RELEASES = {
     ["tactical-fog", "iterate", "20261220-230003",
       "5d21c207cff8229c3eccc956cdf5448125440878636a8649980277659bb2cac3",
       "4e702660b8a8ea9d2fee51d1baf741f0770b930d0482b4f5ff8552a57a33671c"]
+  ],
+  // The last guides that promised feedback after the last round.
+  "20261220-23300x": [
+    ["classic", "initial", "20261220-233000", null,
+      "5ce40b682ac3c0a522c161eb1251bcc4c3ca40ba7ebfc6d72a1366be8999b484"],
+    ["classic", "iterate", "20261220-233001", null,
+      "565c61c09c2e6201944bcfc0d9148274ade2732c3bd4819160b42980f15fd761"],
+    ["tactical-fog", "initial", "20261220-233002", null,
+      "cfc51dfb292f15d1962a9c1878dbadbfa386aa3f71dc5ee09006d59ad359f950"],
+    ["tactical-fog", "iterate", "20261220-233003", null,
+      "7991299dc0098f54f4c4d3913a17e6ae15bf7ea64f4323531345781fe0f89f9f"]
   ]
 } as const;
 
@@ -139,10 +150,11 @@ it.each(Object.entries(RELEASES))("promotes every %s built-in guide in public an
     initial.close();
 
     const legacy = new DatabaseSync(file);
-    const replace = legacy.prepare(`UPDATE prompts SET version = ?, content = 'prior',
-      content_hash = CASE WHEN env_id = 'public' THEN ? ELSE ? END WHERE game_variant = ? AND kind = ?`);
+    const replace = legacy.prepare(`UPDATE prompts SET version = ?, content = 'prior', content_hash = ?
+      WHERE env_id = ? AND game_variant = ? AND kind = ?`);
     for (const [variant, kind, version, interactive, headless] of previous) {
-      replace.run(version, interactive, headless, variant, kind);
+      if (interactive) replace.run(version, interactive, "public", variant, kind);
+      replace.run(version, headless, env.id, variant, kind);
     }
     legacy.close();
 
@@ -150,7 +162,8 @@ it.each(Object.entries(RELEASES))("promotes every %s built-in guide in public an
     try {
       for (const envId of ["public", env.id]) {
         db.seedPrompts(envId);
-        for (const [variant, kind, version] of previous) {
+        for (const [variant, kind, version, interactive] of previous) {
+          if (envId === "public" && !interactive) continue;
           expect(db.getActivePrompt(kind, variant, envId).version).not.toBe(version);
           expect(db.getPrompt(version, envId)?.content).toBe("prior");
         }

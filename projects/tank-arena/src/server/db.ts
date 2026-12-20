@@ -19,6 +19,7 @@ import type {
   PromptRecord,
   StrategyRecord,
   StrategyTelemetry,
+  TournamentPair,
   TournamentSummary,
   ValidationReport
 } from "../shared/types.js";
@@ -52,6 +53,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261220-233003": [
+    "0972db5d459d2ac7a84ee674933e70fccca21e652f7bfc0a24bcbdc5433aea34",
+    "7991299dc0098f54f4c4d3913a17e6ae15bf7ea64f4323531345781fe0f89f9f"
+  ],
+  "20261220-233002": [
+    "f8d5489e8aea8ec0320c98e379853a72b56d7c9e2c527a42b9bc6c5a182a8aa9",
+    "cfc51dfb292f15d1962a9c1878dbadbfa386aa3f71dc5ee09006d59ad359f950"
+  ],
+  "20261220-233001": [
+    "33bea33ef45234c9845e1132c16c9fca1764be7a4c350c98dc6e9d0f2e2e84f9",
+    "565c61c09c2e6201944bcfc0d9148274ade2732c3bd4819160b42980f15fd761"
+  ],
+  "20261220-233000": [
+    "22515924ce3d3e07524c1c22f76a8b6e6b92a1193ae880c0891020fa0a910d5d",
+    "5ce40b682ac3c0a522c161eb1251bcc4c3ca40ba7ebfc6d72a1366be8999b484"
+  ],
   "20261220-230003": [
     "5d21c207cff8229c3eccc956cdf5448125440878636a8649980277659bb2cac3",
     "4e702660b8a8ea9d2fee51d1baf741f0770b930d0482b4f5ff8552a57a33671c"
@@ -233,8 +250,8 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
 // Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
 // A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
 const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
-  "20261220-233000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
-  "20261220-233001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
+  "20261221-000000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261221-000001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 export { MAX_EVAL_AUTO_RESUMES };
@@ -530,6 +547,10 @@ export class ArenaDatabase {
     }
     if (!tCols.has("game_variant")) {
       this.db.exec("ALTER TABLE tournaments ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
+    }
+    // Written once: an explicit pair list as [i, j, ...seeds] rows indexing strategy_ids_json.
+    if (!tCols.has("pairs_json")) {
+      this.db.exec("ALTER TABLE tournaments ADD COLUMN pairs_json TEXT;");
     }
 
     this.db.exec(`
@@ -1319,13 +1340,19 @@ export class ArenaDatabase {
     };
   }
 
-  saveTournament(summary: TournamentSummary): void {
+  /** A pair list is stored once beside the summary, and its seeds join seeds_json so every later draw avoids them. */
+  saveTournament(summary: TournamentSummary, pairs: TournamentPair[] | null = null): void {
     const cleanEnv = normalizeEnvId(summary.envId);
     const normalized: TournamentSummary = { ...summary, envId: cleanEnv };
+    const at = new Map(normalized.strategyIds.map((id, i) => [id, i]));
+    const rows = pairs?.map(({ a, b, seeds }) => {
+      if (!at.has(a) || !at.has(b)) throw new Error(`Pair ${a} - ${b} is not among the tournament's strategies.`);
+      return [at.get(a)!, at.get(b)!, ...seeds];
+    });
     this.db
       .prepare(
-        `INSERT INTO tournaments (id, env_id, game_variant, name, mode, strategy_ids_json, seeds_json, swap_seats, status, summary_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tournaments (id, env_id, game_variant, name, mode, strategy_ids_json, seeds_json, swap_seats, status, summary_json, created_at, pairs_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         normalized.id,
@@ -1334,12 +1361,22 @@ export class ArenaDatabase {
         normalized.name,
         normalized.mode,
         JSON.stringify(normalized.strategyIds),
-        JSON.stringify(normalized.seeds),
+        JSON.stringify(pairs ? pairs.flatMap((pair) => pair.seeds) : normalized.seeds),
         normalized.swapSeats ? 1 : 0,
         normalized.status,
         JSON.stringify(normalized),
-        normalized.createdAt
+        normalized.createdAt,
+        rows ? JSON.stringify(rows) : null
       );
+  }
+
+  /** The explicit pair list a tournament was created with, or null for a full round-robin. */
+  getTournamentPairs(id: string): TournamentPair[] | null {
+    const row = this.db.prepare("SELECT strategy_ids_json, pairs_json FROM tournaments WHERE id = ?")
+      .get(id) as { strategy_ids_json: string; pairs_json: string | null } | undefined;
+    if (!row?.pairs_json) return null;
+    const ids = JSON.parse(row.strategy_ids_json) as string[];
+    return (JSON.parse(row.pairs_json) as number[][]).map(([i, j, ...seeds]) => ({ a: ids[i], b: ids[j], seeds }));
   }
 
   updateTournament(summary: TournamentSummary): void {
@@ -1361,6 +1398,15 @@ export class ArenaDatabase {
       : (this.db
           .prepare(`SELECT ${summary} FROM tournaments WHERE env_id = ? ORDER BY created_at DESC LIMIT ?`)
           .all(cleanEnv, limit) as Array<{ summary_json: string }>);
+    return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
+  }
+
+  /** These tournaments of one environment, without matchIds. */
+  listTournamentsById(ids: string[], envId: string): TournamentSummary[] {
+    if (!ids.length) return [];
+    const rows = this.db.prepare(`SELECT json_remove(summary_json, '$.matchIds') AS summary_json FROM tournaments
+      WHERE env_id = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY created_at DESC`)
+      .all(normalizeEnvId(envId), ...ids) as Array<{ summary_json: string }>;
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
@@ -1406,14 +1452,15 @@ export class ArenaDatabase {
     targetRunnerId?: string;
     gameVariant: GameVariant;
     totalRounds: number;
-    seedCount: number;
+    feedbackGamesPerStrategy: number;
+    finalGamesPerStrategy: number;
+    finalSeedsPerPair: number;
     swapSeats: boolean;
     concurrency: number;
     sandboxCpus: number;
     sandboxMemoryGb: number;
     timeoutSec: number;
     maxTotalCostUsd: number;
-    finalSeedCount: number;
     competitors: EvalCompetitorSpec[];
   }): EvalExperimentRecord {
     const env = this.createEnvironment({ label: input.name, blindMode: true });
@@ -1485,7 +1532,9 @@ export class ArenaDatabase {
       status: "queued",
       totalRounds: input.totalRounds,
       currentRound: 1,
-      seedCount: input.seedCount,
+      feedbackGamesPerStrategy: input.feedbackGamesPerStrategy,
+      finalGamesPerStrategy: input.finalGamesPerStrategy,
+      finalSeedsPerPair: input.finalSeedsPerPair,
       swapSeats: input.swapSeats,
       concurrency: input.concurrency,
       sandboxCpus: input.sandboxCpus,
@@ -1494,7 +1543,6 @@ export class ArenaDatabase {
       cpuStatus: "applied",
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
-      finalSeedCount: input.finalSeedCount,
       competitors: input.competitors,
       promptVersions: {
         initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
@@ -1523,14 +1571,15 @@ export class ArenaDatabase {
           executionTarget: record.executionTarget,
           targetRunnerId: record.targetRunnerId,
           totalRounds: record.totalRounds,
-          seedCount: record.seedCount,
+          feedbackGamesPerStrategy: record.feedbackGamesPerStrategy,
+          finalGamesPerStrategy: record.finalGamesPerStrategy,
+          finalSeedsPerPair: record.finalSeedsPerPair,
           swapSeats: record.swapSeats,
           concurrency: record.concurrency,
           sandboxCpus: record.sandboxCpus,
           sandboxMemoryGb: record.sandboxMemoryGb,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
-          finalSeedCount: record.finalSeedCount,
           competitors: record.competitors
         }),
         JSON.stringify(record),
@@ -1555,10 +1604,17 @@ export class ArenaDatabase {
     return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
   }
 
-  listEvalExperimentsByStatus(status: EvalExperimentRecord["status"]): EvalExperimentRecord[] {
+  listEvalExperimentsByStatus(...statuses: Array<EvalExperimentRecord["status"]>): EvalExperimentRecord[] {
     const rows = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status = ? ORDER BY created_at")
-      .all(status) as Array<{ state_json: string }>;
+      .prepare(`SELECT state_json FROM eval_experiments WHERE status IN (${statuses.map(() => "?").join(", ")}) ORDER BY created_at`)
+      .all(...statuses) as Array<{ state_json: string }>;
+    return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
+  }
+
+  /** Ended experiments whose final evaluation still counts as running, so its tournaments can be stopped. */
+  listEndedEvalExperimentsWithRunningFinal(): EvalExperimentRecord[] {
+    const rows = this.db.prepare(`SELECT state_json FROM eval_experiments WHERE status IN ('failed', 'cancelled')
+      AND json_extract(state_json, '$.finalEvaluation.status') = 'running' ORDER BY created_at`).all() as Array<{ state_json: string }>;
     return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
   }
 
@@ -1652,9 +1708,7 @@ export class ArenaDatabase {
       cpuRevision: existing.cpuRevision,
       sandboxCpus: existing.sandboxCpus,
       sandboxMemoryGb: existing.sandboxMemoryGb,
-      // Only the server sizes and records the official evaluation.
-      finalSeedCount: existing.finalSeedCount,
-      finalEvaluation: existing.finalEvaluation,
+      ...serverOwnedEvalFields(existing),
       cpuStatus: "applied",
       errorMessage: null,
       // An accepted tournament stays attached: compute may finish it while the claim is away.
@@ -1993,6 +2047,18 @@ export class ArenaDatabase {
       createdAt: String(r.created_at)
     };
   }
+}
+
+/** Settings and records only the server sizes or writes, whatever a Runner reports. */
+export function serverOwnedEvalFields(exp: EvalExperimentRecord): Partial<EvalExperimentRecord> {
+  return {
+    seedCount: exp.seedCount,
+    feedbackGamesPerStrategy: exp.feedbackGamesPerStrategy,
+    finalGamesPerStrategy: exp.finalGamesPerStrategy,
+    finalSeedsPerPair: exp.finalSeedsPerPair,
+    finalSeedCount: exp.finalSeedCount,
+    finalEvaluation: exp.finalEvaluation
+  };
 }
 
 function formatHarnessTag(cli: string): string {

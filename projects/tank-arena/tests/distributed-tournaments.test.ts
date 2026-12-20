@@ -626,6 +626,101 @@ describe("fair share across tournaments", () => {
   });
 });
 
+describe("pair lists and background tournaments", () => {
+  const leaseAs = (c: TournamentCoordinator, workerId: string, slots = 1, background?: boolean) =>
+    c.leaseChunk({ workerId, session: `${workerId}-1`, slots, platform: "linux", cpuScale: 1, background });
+
+  it("plays only an explicit pair list, each pair on its own seeds, and resumes it after a restart", async () => {
+    const [a, b, x, y] = BUILTINS;
+    const pairs = [{ a, b, seeds: [11, 12] }, { a: x, b: y, seeds: [21] }];
+    const before = start();
+    heartbeat(before, "w");
+    const t = before.enqueueTournament({ ...cup("pairs", 4), seeds: [], pairs });
+    expect(t).toMatchObject({ pairCount: 2, seeds: [], totalMatches: 6, computeTarget: "remote" });
+    expect(db.getTournamentPairs(t.id)).toEqual(pairs);
+    expect(db.listTournamentSeeds("public")).toEqual(expect.arrayContaining([11, 12, 21]));
+    const chunk = lease(before, "w");
+    // Wave by wave: every pair's first seed in both seats, then the next seeds.
+    expect(chunk.items.map((item) => [item.seed, ...item.strategyIds])).toEqual([[11, a, b], [21, x, y], [11, b, a], [21, y, x]]);
+    await report(before, t.id, "w", chunk, chunk.items[0]);
+    before.close();
+
+    const after = start();
+    after.recoverInterruptedJobs();
+    expect(db.getTournament(t.id)).toMatchObject({ status: "running", completedMatches: 1 });
+    heartbeat(after, "w", { session: "w-2" });
+    await drain(after, "w", "w-2");
+    expect(db.getTournament(t.id)).toMatchObject({ status: "completed", completedMatches: 6, errorMessage: null });
+    expect(db.listTournamentGames(t.id).map((g) => g.seed).sort()).toEqual([11, 11, 12, 12, 21, 21]);
+  });
+
+  it("leases background work only to accepting workers with nothing else to run, one match per slot", async () => {
+    const c = start();
+    heartbeat(c, "any");
+    heartbeat(c, "desk", { background: false });
+    const bg = c.enqueueTournament({ ...cup("background", 3), background: true });
+    expect(bg).toMatchObject({ computeTarget: "remote", background: true });
+    expect(bg.routingReason).toMatch(/^Background work \(12 games, .+\) -> remote workers that accept it, only while they have nothing else to run: any$/);
+    // A worker started with WORKER_BACKGROUND=0 never gets it.
+    expect(leaseAs(c, "desk", 2, false)).toEqual({ lease: null });
+    const first = leaseAs(c, "any", 2);
+    expect("lease" in first && first.lease?.items.map((item) => item.index)).toEqual([0, 1]);
+    // Background matches leave the worker idle for sparring.
+    expect(c.isRunningRemoteJob("any")).toBe(false);
+
+    // Foreground work comes first, for every worker, whenever it was queued.
+    const fg = c.enqueueTournament(cup("foreground", 2));
+    const next = leaseAs(c, "any", 2);
+    expect("lease" in next && next.lease).toMatchObject({ tournamentId: fg.id });
+    expect("lease" in next && next.lease!.items).toHaveLength(4);
+    expect(c.isRunningRemoteJob("any")).toBe(true);
+    // So does sparring a remote worker could take.
+    c.foregroundDemand = () => true;
+    expect(leaseAs(c, "any", 2)).toEqual({ lease: null });
+    c.foregroundDemand = () => false;
+    const later = leaseAs(c, "any", 2);
+    expect("lease" in later && later.lease).toMatchObject({ tournamentId: bg.id, items: [{ index: 2 }, { index: 3 }] });
+    expect(c.getComputeStatus(true).workers.map((w) => [w.workerId, w.acceptsBackground]).sort()).toEqual([["any", true], ["desk", false]]);
+  });
+
+  it("never lends the server to background work or falls back to it until it is promoted", async () => {
+    const c = start({ localAssist: true, localConcurrency: 1 });
+    heartbeat(c, "w");
+    const bg = c.enqueueTournament({ ...cup("background", 2, [101]), background: true });
+    const fg = c.enqueueTournament(cup("foreground", 3));
+    const held = lease(c, "w");
+    expect(held.tournamentId).toBe(fg.id);
+    // Every remote slot holds foreground work: the server helps with the rest of it, and with nothing else.
+    await vi.waitFor(() => expect(db.getTournament(fg.id)?.completedMatches).toBe(8));
+    for (const item of held.items) await report(c, fg.id, "w", held, item);
+    expect(db.getTournament(fg.id)?.status).toBe("completed");
+    // With no worker left to take it, the server still leaves background work alone.
+    c.releaseLease(bg.id, { workerId: "w", leaseId: "none", stopping: true });
+    c.checkStaleRemoteJobs();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(db.getTournament(bg.id)).toMatchObject({ status: "queued", completedMatches: 0, workerMatches: {} });
+
+    // Promoted, it is ordinary remote work, which the server runs while no worker can.
+    c.promote(bg.id);
+    await vi.waitFor(() => expect(db.getTournament(bg.id)?.status).toBe("completed"));
+    expect(db.getTournament(bg.id)).toMatchObject({ background: false, workerMatches: { [LOCAL_WORKER_ID]: 2 } });
+  });
+
+  it("keeps a tournament in the background across a restart until it is promoted", () => {
+    const before = start();
+    const bg = before.enqueueTournament({ ...cup("background-restart", 2, [101]), background: true });
+    before.close();
+    const after = start();
+    after.recoverInterruptedJobs();
+    heartbeat(after, "desk", { background: false });
+    expect(leaseAs(after, "desk", 1, false)).toEqual({ lease: null });
+    after.promote(bg.id);
+    const promoted = leaseAs(after, "desk", 1, false);
+    expect("lease" in promoted && promoted.lease).toMatchObject({ tournamentId: bg.id });
+    expect(db.getTournament(bg.id)).toMatchObject({ background: false });
+  });
+});
+
 describe("chunk-leasing workers over HTTP", () => {
   // Worker routes have no open mode, so every worker and direct call carries the shared token.
   const token = "distributed-worker-token".padEnd(32, "-");
@@ -684,6 +779,21 @@ describe("chunk-leasing workers over HTTP", () => {
       expect(new Set(matches.map((m) => `${m.seed}:${m.participants.map((p) => p.strategyId)}`)).size).toBe(12);
       const single = await app.inject({ method: "GET", url: `/api/matches/${matches[0].id}?compact=1` });
       expect(single.json().summary.workerId).toBe(matches[0].workerId);
+    });
+  });
+
+  it("reports a worker started with WORKER_BACKGROUND=0 as refusing background work, and others as accepting it", async () => {
+    await withServer(anyPlatform, async (app, baseUrl) => {
+      const desk = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "desk", concurrency: 1, background: false });
+      const spare = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "spare", concurrency: 1 });
+      await Promise.all([desk.sendHeartbeat(), spare.sendHeartbeat()]);
+      // A worker older than background work sends nothing and accepts it.
+      await app.inject({
+        method: "POST", url: "/api/compute/heartbeat", headers: auth,
+        payload: { workerId: "old", hostname: "old", cores: 1, memoryMb: 2048, busy: false, activeJobId: null }
+      });
+      const { workers } = (await app.inject({ url: "/api/compute/status", headers: auth })).json() as { workers: ComputeWorkerInfo[] };
+      expect(workers.map((w) => [w.workerId, w.acceptsBackground]).sort()).toEqual([["desk", false], ["old", true], ["spare", true]]);
     });
   });
 

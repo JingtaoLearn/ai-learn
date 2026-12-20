@@ -741,6 +741,7 @@ test("cancellation acknowledged while competitors start serializes state and pre
 test("a terminal response to the tournament transition prevents creation and cannot be overwritten", async () => {
   for (const status of ["cancelled", "completed", "failed"]) {
     const { runner, requests, states } = jobHost({
+      rounds: 2,
       intercept({ path, body }) {
         if (path.endsWith("/state") && body.experiment.rounds[0].status === "tournament") {
           return { experiment: { ...body.experiment, status, errorMessage: "Stopped on server." } };
@@ -762,6 +763,7 @@ test("pausing at a tournament boundary never duplicates the tournament or runs i
   for (const stage of ["before", "waiting"]) {
     let requested = false;
     const host = jobHost({
+      rounds: 2,
       intercept({ path, body }, current) {
         if (path.endsWith("/claim") && current.status === "paused") {
           return { experiment: { ...current, status: "running", claimGeneration: 1 } };
@@ -780,8 +782,9 @@ test("pausing at a tournament boundary never duplicates the tournament or runs i
     assert.equal(host.requests.filter(r => r.path.endsWith("/tournaments")).length, stage === "before" ? 0 : 1);
     const finished = await host.runner.pollOnce();
     assert.equal(finished.status, "completed");
-    assert.equal(finished.totalCostUsd, 0.5);
-    assert.equal(host.runs.length, 2);
+    assert.equal(finished.totalCostUsd, 1);
+    assert.equal(host.runs.length, 4);
+    // Round 1's tournament, created once; the last round has none.
     assert.equal(host.requests.filter(r => r.path.endsWith("/tournaments")).length, 1);
   }
 });
@@ -790,6 +793,7 @@ test("a lost tournament receipt reuses the same key across a runner restart", as
   const keys = [];
   const accepted = new Map();
   const host = jobHost({
+    rounds: 2,
     intercept({ path, body, headers }, current) {
       if (path.endsWith("/claim") && keys.length) {
         return { experiment: { ...current, runnerId: "restarted", claimGeneration: 1 } };
@@ -797,7 +801,12 @@ test("a lost tournament receipt reuses the same key across a runner restart", as
       if (path.endsWith("/tournaments")) {
         const key = headers["Idempotency-Key"];
         keys.push(key);
-        if (!accepted.has(key)) accepted.set(key, { id: `accepted-${accepted.size}`, status: "completed" });
+        const { strategyIds } = body;
+        if (!accepted.has(key)) {
+          accepted.set(key, {
+            id: `accepted-${accepted.size}`, status: "completed", strategyIds, standings: strategyIds.map((strategyId) => ({ strategyId }))
+          });
+        }
         return { tournament: accepted.get(key) };
       }
       if (path.includes("/tournaments/accepted-")) {
@@ -817,13 +826,14 @@ test("a lost tournament receipt reuses the same key across a runner restart", as
   assert.equal(accepted.size, 1);
   assert.ok(keys[0]);
   assert.deepEqual(keys, [keys[0], keys[0]]);
-  assert.equal(host.runs.length, 2);
+  assert.equal(host.runs.length, 4);
 });
 
 test("pausing during a replacement tournament does not grant a third attempt", async () => {
   let creates = 0;
   let suspended = false;
   const host = jobHost({
+    rounds: 2,
     intercept({ path }, current) {
       if (path.endsWith("/claim") && current.status === "paused") {
         return { experiment: { ...current, status: "running", claimGeneration: 1 } };
@@ -846,6 +856,7 @@ test("pausing during a replacement tournament does not grant a third attempt", a
 test("a tournament result racing user cancellation never turns the experiment into a failure or success", async () => {
   for (const status of ["running", "completed", "failed"]) {
     const { runner, states, errors } = jobHost({
+      rounds: 2,
       intercept({ path }, current) {
         if (path.endsWith("/tour-1")) return { tournament: { id: "tour-1", status } };
         if (path === `${jobApi}/eval`) {
@@ -861,10 +872,10 @@ test("a tournament result racing user cancellation never turns the experiment in
   }
 });
 
-test("each round creates one keyed tournament across retries and seats every previous-round strategy", async () => {
+test("each round but the last creates one keyed tournament across retries and seats every previous-round strategy", async () => {
   let tries = 0;
   const { runner, requests } = jobHost({
-    rounds: 2,
+    rounds: 3,
     intercept({ path }) {
       if (path.endsWith("/tournaments") && ++tries <= 3) {
         return new Response(null, { status: [429, 503, 504][tries - 1] });
@@ -887,11 +898,25 @@ test("R2+ tournaments seat this round's and the previous round's submissions onl
   const seated = requests.filter((r) => r.method === "POST" && r.path.endsWith("/tournaments")).map((r) => r.body.strategyIds);
   assert.deepEqual(seated, [
     ["s-a-R1", "s-b-R1"],
-    ["s-a-R2", "s-b-R2", "s-a-R1", "s-b-R1"],
-    ["s-a-R3", "s-b-R3", "s-a-R2", "s-b-R2"]
+    ["s-a-R2", "s-b-R2", "s-a-R1", "s-b-R1"]
   ]);
   const polls = requests.filter((r) => r.path.startsWith(`${jobApi}/tournaments/`));
-  assert.ok(polls.length >= 3 && polls.every((r) => r.search === "?matches=0"));
+  assert.ok(polls.length >= 2 && polls.every((r) => r.search === "?matches=0"));
+});
+
+test("the last round holds no feedback tournament and hands the experiment to the server at once", async () => {
+  for (const rounds of [1, 2]) {
+    const { runner, requests, states } = jobHost({ rounds });
+    const result = await runner.pollOnce();
+    assert.equal(result.status, "completed");
+    const last = result.rounds.at(-1);
+    assert.deepEqual([last.status, last.tournamentId], ["completed", null]);
+    assert.equal(requests.filter((r) => r.method === "POST" && r.path.endsWith("/tournaments")).length, rounds - 1);
+    // The last round goes from coding straight to completed.
+    assert.ok(!states().some((s) => s.rounds.at(-1).status === "tournament"));
+    const finished = states().findIndex((s) => s.rounds.at(-1).status === "completed");
+    assert.deepEqual(states().slice(finished).map((s) => s.status), ["running", "completed"]);
+  }
 });
 
 test("a later round without a new strategy fails instead of replaying only carried ones", async () => {
@@ -955,7 +980,7 @@ test("iteration uses registered direct submissions, not stale files or a carried
   assert.equal(result.rounds[2].tasks[1].parentStrategyId, "s-b-R2");
   // R1 strategies are carried into R2 only, never two rounds ahead.
   const seated = requests.filter((r) => r.method === "POST" && r.path.endsWith("/tournaments")).map((r) => r.body.strategyIds);
-  assert.deepEqual(seated, [["s-a-R1", "s-b-R1"], ["s-b-R2", "s-a-R1", "s-b-R1"], ["s-b-R3", "s-b-R2"]]);
+  assert.deepEqual(seated, [["s-a-R1", "s-b-R1"], ["s-b-R2", "s-a-R1", "s-b-R1"]]);
 });
 
 test("fallback skips non-regular files and unreadable entries while preserving a usable submission", async () => {
@@ -1031,9 +1056,10 @@ test("missing charges leave a known subtotal and do not stop sibling processes o
   }
 });
 
-test("running processes finish beyond the budget and the final tournament still runs", async () => {
+test("running processes finish beyond the budget and the round's feedback tournament still runs", async () => {
   const calls = [];
   const { runner } = jobHost({
+    rounds: 2,
     concurrency: 2,
     async run({ name, options, submit }) {
       await new Promise(setImmediate);
@@ -1048,8 +1074,9 @@ test("running processes finish beyond the budget and the final tournament still 
   const result = await runner.pollOnce();
   assert.equal(calls.length, 2);
   assert.equal(result.totalCostUsd, 7);
-  assert.equal(result.status, "completed");
-  assert.equal(result.rounds[0].tournamentId, "tour-1");
+  // The tournament costs no AI budget; only round 2's launches wait for a top-up.
+  assert.equal(result.status, "awaiting_budget");
+  assert.deepEqual([result.rounds[0].status, result.rounds[0].tournamentId], ["completed", "tour-1"]);
   assert.deepEqual(result.rounds[0].tasks.map((t) => t.costUsd), [3.5, 3.5]);
   assert.ok(!result.costIncomplete);
 });
@@ -1416,7 +1443,7 @@ test("S-04: an uncharged provider error followed by a priced retry is a complete
 
 test("E-01: a namesake without this task's seat is never attached, even with the exact metadata and code", async () => {
   const { runner, requests, strategies } = jobHost({
-    rounds: 2,
+    rounds: 3,
     run({ name, submit, foreign, files, root }) {
       files.set(root, `final ${name}`);
       if (name === "a-R2") foreign({ name, code: `final ${name}` });
@@ -1436,6 +1463,7 @@ test("E-01: a namesake without this task's seat is never attached, even with the
 
 test("E-01: a newer foreign namesake never supersedes the seat's own submission", async () => {
   const { runner, requests } = jobHost({
+    rounds: 2,
     run({ name, submit, foreign }) {
       submit(name, `own ${name}`);
       // Before seats, the newest record with the assigned metadata won.
@@ -1742,10 +1770,12 @@ test("a resumed task reconciles its earlier submission even when the budget is u
 test("a resumed round waits for its existing tournament and a failed tournament reruns once", async () => {
   const created = [];
   const { runner } = jobHost({
-    setup({ experiment }) {
+    rounds: 2,
+    setup({ experiment, strategies }) {
       Object.assign(experiment.rounds[0], { status: "tournament", tournamentId: "tour-old" });
       for (const task of experiment.rounds[0].tasks) {
         Object.assign(task, { status: "submitted", strategyId: `s-${task.strategyName}`, costUsd: 0 });
+        strategies.push({ id: task.strategyId, name: task.strategyName, code: `registered ${task.strategyName}` });
       }
     },
     intercept({ path: url, method, body }) {
@@ -1757,7 +1787,8 @@ test("a resumed round waits for its existing tournament and a failed tournament 
         return { tournament: { ...body, id: "tour-new", status: "queued" } };
       }
       if (url === `${jobApi}/tournaments/tour-new`) {
-        return { tournament: { id: "tour-new", status: "completed", standings: [{ strategyId: "s-a-R1" }] } };
+        const strategyIds = ["s-a-R1", "s-b-R1"];
+        return { tournament: { id: "tour-new", status: "completed", strategyIds, standings: strategyIds.map((strategyId) => ({ strategyId })) } };
       }
       return undefined;
     }

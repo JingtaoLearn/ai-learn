@@ -498,6 +498,16 @@ export const TournamentTab: React.FC<Props> = ({
                   {activeTour.status.toUpperCase()} · {activeTour.completedMatches}/{activeTour.totalMatches}
                 </span>
                 <span className="badge badge-blue mono">{activeTour.computeTarget}</span>
+                {activeTour.background && (activeTour.status === "queued" || activeTour.status === "running") && (
+                  <span className="badge badge-neutral" title="Leased only to workers with nothing else to run; never run by the server">
+                    Background
+                  </span>
+                )}
+                {activeTour.pairCount !== undefined && (
+                  <span className="badge badge-neutral mono" title="Only these pairs play, each on seeds of its own">
+                    {activeTour.pairCount} pairs
+                  </span>
+                )}
                 {activeTour.uncalibratedWorkers?.length ? (
                   <span
                     className="badge badge-amber"

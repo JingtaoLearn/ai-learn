@@ -12,15 +12,16 @@ import type {
   TournamentSummary
 } from "../../../src/shared/types";
 import {
-  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, evalFinalMatches, evalRoundMatches, evalTopUp, finalEvalSizeIssue,
-  isEvalModelCompatible,
-  maxEvalCompetitors, MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
+  DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, evalFeedbackGames,
+  evalFinalMatches, evalFinalStageGames, evalTopUp, FEEDBACK_GAMES_OPTIONS, feedbackEntries, feedbackSeedCount,
+  FINAL_GAMES_OPTIONS, finalEvalSizeIssue, finalSeedsPerPair, isEvalModelCompatible, maxEvalCompetitors,
+  MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type EvalLaunchInput } from "../api";
 import { formatDurationSec } from "../format";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
-import { EvalFinalSection, finalEvaluationSize } from "./FinalEvaluation";
+import { EvalFinalSection, finalEvaluationProgress, finalEvaluationSize } from "./FinalEvaluation";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
   FEEDBACK_HINT, meanScore, PARENT_DELTA_HINT, ParentDelta, rankLabels, RoundBadge, signedDelta
@@ -98,8 +99,6 @@ function statusLabel(status: string): string {
   if (status === "evaluating") return "Final evaluation";
   return status === "awaiting_budget" ? "Paused: awaiting budget" : status;
 }
-
-const FINAL_SEED_OPTIONS = [4, 8, 16, 32];
 
 type EvalAction = "cancel" | "pause" | { sandboxCpus: number } | { concurrency: number; additionalUsd?: number };
 
@@ -710,10 +709,11 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
     const round = Math.max(1, experiment.currentRound);
     const currentTourId = experiment.rounds.find((r) => r.round === round)?.tournamentId;
     const currentTour = tournaments.find((t) => t.id === currentTourId);
-    const roundEstimate = (n: number) =>
-      evalRoundMatches(experiment.competitors.length, experiment.seedCount, experiment.swapSeats, n);
-    const finalTour = tournaments.find((t) => t.id === experiment.finalEvaluation?.tournamentId);
-    const showFinal = experiment.status === "evaluating" || experiment.status === "completed";
+    const roundEstimate = (n: number) => evalFeedbackGames({ ...experiment, players: experiment.competitors.length }, n);
+    // Experiments sized by games per strategy hold no feedback tournament after their last round.
+    const noFeedback = (n: number) => experiment.feedbackGamesPerStrategy !== undefined && n >= experiment.totalRounds;
+    const finalProgress = finalEvaluationProgress(experiment, tournaments);
+    const showFinal = experiment.status === "evaluating" || experiment.status === "completed" || (noFeedback(round) && !currentTour);
 
     const isExpTerminal =
       experiment.status === "completed" || experiment.status === "failed" || experiment.status === "cancelled";
@@ -798,9 +798,9 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
             {showFinal ? (
               <div className="metric-box">
                 <div className="metric-val">
-                  {finalTour ? `${finalTour.completedMatches}/${finalTour.totalMatches}` : finalEvaluationSize(experiment).games}
+                  {finalProgress.total ? `${finalProgress.played}/${finalProgress.total}` : finalEvaluationSize(experiment).games}
                 </div>
-                <div className="metric-lbl">{!finalTour && "Est. "}Final Evaluation Games</div>
+                <div className="metric-lbl">{!finalProgress.total && "Est. "}Final Evaluation Games</div>
               </div>
             ) : (
               <div className="metric-box">
@@ -836,7 +836,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
 
         <EvalFinalSection
           experiment={experiment}
-          tournament={finalTour}
+          tournaments={tournaments}
           onRun={canManage ? handleFinalEvaluation : undefined}
           onCancel={canManage && rememberedConsoleToken ? () => handleAction("cancel") : undefined}
           pending={actionPending}
@@ -876,6 +876,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                   >
                     Feedback tournament: {tour.completedMatches}/{tour.totalMatches} →
                   </a>
+                ) : noFeedback(r.round) ? (
+                  <span className="badge badge-neutral" title="Feedback informs the next round; the final evaluation follows the last round.">
+                    No feedback tournament: the final evaluation follows
+                  </span>
                 ) : (
                   <span className="badge badge-neutral">Est. {roundEstimate(r.round)} matches</span>
                 )}
@@ -1075,8 +1079,8 @@ export const EvalConsole: React.FC<{
 }> = ({ status, executionTarget, onTargetChange, onLaunch, runnerError, runnerSyncedAt = null, recentCount = 0 }) => {
   const [expVariant, setExpVariant] = useState<GameVariant>("tactical-fog");
   const [totalRounds, setTotalRounds] = useState(3);
-  const [seedCount, setSeedCount] = useState(5);
-  const [finalSeedCount, setFinalSeedCount] = useState(DEFAULT_FINAL_SEED_COUNT);
+  const [feedbackGames, setFeedbackGames] = useState(DEFAULT_FEEDBACK_GAMES_PER_STRATEGY);
+  const [finalGames, setFinalGames] = useState(DEFAULT_FINAL_GAMES_PER_STRATEGY);
   const [concurrencyChoice, setConcurrency] = useState<number | null>(null);
   const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
   const [sandboxMemoryGb, setSandboxMemoryGb] = useState(DEFAULT_SANDBOX_MEMORY_GB);
@@ -1127,7 +1131,7 @@ export const EvalConsole: React.FC<{
     : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
       ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
-    : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedCount)));
+    : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedsPerPair(finalGames, competitors.length * totalRounds))));
 
   const addCompetitor = () => {
     const cli = activeClis[0];
@@ -1166,14 +1170,14 @@ export const EvalConsole: React.FC<{
         name: expName.trim() || `${expVariant} Auto Eval`,
         gameVariant: expVariant,
         totalRounds,
-        seedCount,
+        feedbackGamesPerStrategy: feedbackGames,
+        finalGamesPerStrategy: finalGames,
         swapSeats: true,
         concurrency,
         sandboxCpus,
         sandboxMemoryGb,
         timeoutSec,
         maxTotalCostUsd: maxCostUsd,
-        finalSeedCount,
         competitors
       });
     } catch (err) {
@@ -1183,13 +1187,21 @@ export const EvalConsole: React.FC<{
     }
   };
 
-  const estimate = (seeds: number) => {
-    const feedback = Array.from({ length: totalRounds }, (_, i) => evalRoundMatches(competitors.length, seeds, true, i + 1));
-    const final = evalFinalMatches(competitors.length, totalRounds, finalSeedCount);
-    return `R1: ${feedback[0]} matches` +
-      (totalRounds > 1 ? ` · R2+: ${feedback[1]} matches each` : "") +
-      ` · Final: ${final} · Total: ${feedback.reduce((a, b) => a + b, final)} matches`;
-  };
+  const players = competitors.length;
+  const plan = { players, totalRounds, swapSeats: true, feedbackGamesPerStrategy: feedbackGames };
+  const feedback = Array.from({ length: totalRounds }, (_, i) => evalFeedbackGames(plan, i + 1));
+  const feedbackSeeds = (round: number) => feedbackSeedCount(feedbackGames, feedbackEntries(players, round));
+  const finalSeeds = finalSeedsPerPair(finalGames, players * totalRounds);
+  const finalTotal = evalFinalMatches(players, totalRounds, finalSeeds);
+  const finalSplit = evalFinalStageGames(players, totalRounds, finalSeeds);
+  const middle = totalRounds === 3 ? "R2" : `R2–R${totalRounds - 1}`;
+  const feedbackText = totalRounds === 1 ? "No feedback (one round)"
+    : `Feedback R1: ${feedback[0]} games (${feedbackSeeds(1)} seeds per pair)` +
+      (totalRounds > 2 ? ` · ${middle}: ${feedback[1]} games${totalRounds > 3 ? " each" : ""} (${feedbackSeeds(2)} seeds)` : "") +
+      ` · R${totalRounds}: none`;
+  const finalText = `Final: ${finalSeeds} fresh seeds per pair, ${finalTotal} games` +
+    (totalRounds > 1 ? ` (${finalSplit.during} during later rounds, ${finalSplit.after} after the last)` : "");
+  const estimate = `${feedbackText} · ${finalText} · Total: ${feedback.reduce((a, b) => a + b, finalTotal)} games`;
 
   return (
     <div className="grid-main eval-console-grid">
@@ -1284,27 +1296,28 @@ export const EvalConsole: React.FC<{
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Feedback Seeds / Round</label>
-            <select value={seedCount} onChange={(e) => setSeedCount(Number(e.target.value))}>
-              {[2, 3, 5, 8].map((n) => (
+            <label htmlFor="eval-feedback-games" title="Games each strategy plays in a round's feedback tournament; the server sizes its seeds from the entries">
+              Feedback Games / Strategy
+            </label>
+            <select id="eval-feedback-games" value={feedbackGames} onChange={(e) => setFeedbackGames(Number(e.target.value))}>
+              {FEEDBACK_GAMES_OPTIONS.map((n) => (
                 <option key={n} value={n}>
-                  {n} Seeds
+                  {n} games
                 </option>
               ))}
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label htmlFor="eval-final-seeds" title="The official score: every strategy of every round plays every other on these fresh seeds, both seats">
-              Final Evaluation Seeds
+            <label htmlFor="eval-final-games" title="The official score: games each strategy plays against every strategy of every round, each pair on fresh seeds of its own, both seats">
+              Final Games / Strategy
             </label>
-            <select id="eval-final-seeds" value={finalSeedCount} onChange={(e) => setFinalSeedCount(Number(e.target.value))}>
-              {FINAL_SEED_OPTIONS.map((n) => (
+            <select id="eval-final-games" value={finalGames} onChange={(e) => setFinalGames(Number(e.target.value))}>
+              {FINAL_GAMES_OPTIONS.map((n) => (
                 <option key={n} value={n}>
-                  {n} Seeds
+                  {n} games
                 </option>
               ))}
             </select>
-            {finalSeedCount < DEFAULT_FINAL_SEED_COUNT && <small>Fewer than {DEFAULT_FINAL_SEED_COUNT} seeds give wide intervals.</small>}
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="eval-parallel">Parallel Sandboxes</label>
@@ -1363,15 +1376,16 @@ export const EvalConsole: React.FC<{
         <div className="field" style={{ marginTop: 14 }}>
           <div className="row" style={{ justifyContent: "space-between", marginBottom: 8 }}>
             <label style={{ margin: 0 }}>
-              Harness × Model Competitor Matrix ({competitors.length}/{limit} competitors · {estimate(seedCount)})
+              Harness × Model Competitor Matrix ({competitors.length}/{limit} competitors)
             </label>
             <button type="button" className="btn btn-sm btn-secondary"
               disabled={competitors.length >= limit || !activeClis.length} onClick={addCompetitor}>
               + Add Competitor
             </button>
           </div>
+          <div role="status" aria-label="Launch estimate"><small className="mono">{estimate}</small></div>
           {totalRounds > 1 && <small>R2+ also seats every strategy from the previous round, so each child plays its own parent.</small>}
-          <small> Round tournaments are feedback for the agents; the final evaluation after the last round is the official score.</small>
+          <small> Round tournaments are feedback for the agents, except after the last round; the final evaluation is the official score.</small>
 
           <div className="eval-comp-list">
             {competitors.map((c, idx) => {

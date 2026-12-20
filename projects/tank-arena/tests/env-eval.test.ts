@@ -200,7 +200,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         name: "Pi vs Codex Top Models",
         gameVariant: "tactical-fog",
         totalRounds: 2,
-        seedCount: 3,
+        feedbackGamesPerStrategy: 40,
         concurrency: 2,
         timeoutSec: 600,
         maxTotalCostUsd: 15,
@@ -214,6 +214,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(createRes.statusCode).toBe(201);
     const { experiment, urls } = createRes.json();
     expect(experiment.envId).toMatch(/^[0-9a-f]{64}$/);
+    // 240 final games over 2 × 5 opponents of 3 competitors × 2 rounds: 24 fresh seeds per pair.
+    expect(experiment).toMatchObject({ feedbackGamesPerStrategy: 40, finalGamesPerStrategy: 240, finalSeedsPerPair: 24 });
+    expect(experiment.seedCount).toBeUndefined();
     expect(experiment.rounds.length).toBe(2);
     expect(experiment.rounds[0].tasks.length).toBe(3);
     expect(experiment.competitors.some((c: { cli: string }) => c.cli === "antigravity")).toBe(true);
@@ -346,7 +349,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.start();
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
-        payload: { totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 2, finalSeedCount: 4,
+        payload: { totalRounds: 1, swapSeats: false, concurrency: 2, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
           competitors: ["A", "B", "C"].map(model => ({ cli: "pi", model })) }
       })).json();
       const path = `${portal}/env/${experiment.envId}`;
@@ -406,7 +409,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const [a, b, c] = finished.experiment.rounds[0].tasks;
       expect(a.strategyId).toBe(paused.rounds[0].tasks[0].strategyId);
       for (const task of [b, c]) expect(task).toMatchObject({ attempts: 2, inputTokens: 20, costUsd: 0.3 });
-      expect(finished.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(1);
+      // The only round is the last: no feedback tournament.
+      expect(finished.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(0);
     } finally {
       drained.resolve();
       await arena.close();
@@ -453,13 +457,19 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
         payload: {
-          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 4,
+          totalRounds: 2, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }]
         }
       })).json();
       const paused = await runner.pollOnce();
       expect(paused).toMatchObject({ status: "awaiting_budget", currentRound: 2, totalCostUsd: 1.2 });
       expect(paused.rounds[1].tasks.map(t => t.status), paused.rounds[1].tasks[0].error).toEqual(["submitted", "queued"]);
+      // Round 1's pair waits in the background for a worker while round 2 is parked.
+      const during = (await arena.inject(`/api/env/${experiment.envId}/eval`)).json();
+      expect(during.experiment.finalEvaluation).toMatchObject({ status: "running", stages: [{ round: 1, pairs: 1, status: "running" }] });
+      const stage1 = during.experiment.finalEvaluation.stages[0].tournamentId;
+      expect(during.tournaments.find((t: { id: string }) => t.id === stage1))
+        .toMatchObject({ evalRole: "final", background: true, pairCount: 1, totalMatches: 4, completedMatches: 0 });
       expect(await runner.pollOnce()).toBeNull();
       const remove = await arena.inject({
         method: "DELETE", url: `/api/env/${experiment.envId}/strategies/${paused.rounds[1].tasks[0].strategyId}`,
@@ -490,12 +500,14 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(launches).toEqual(["round:1 A", "round:1 B", "round:2 A", "round:2 B"]);
       expect(dropped.size).toBe(2);
       expect(view.experiment).toMatchObject({ status: "evaluating", totalCostUsd: 1.6 });
-      expect(view.tournaments.filter(t => t.evalRole === "feedback").map(t => t.completedMatches).sort()).toEqual([1, 6]);
+      // 10 games per strategy against one rival: 5 seeds, one seat each. The last round has no feedback.
+      expect(view.tournaments.filter(t => t.evalRole === "feedback").map(t => t.completedMatches)).toEqual([5]);
       const [initial, child] = view.experiment.rounds;
       expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
-      // Each child faces its own parent: R2 seats both rounds' submissions, current round first.
-      const seated = view.tournaments.find((t: { id: string }) => t.id === child.tournamentId).strategyIds;
-      expect(seated).toEqual([...child.tasks, ...initial.tasks].map((t: { strategyId: string }) => t.strategyId));
+      expect(child).toMatchObject({ status: "completed", tournamentId: null });
+      // The last stage plays the five pairs round 2 added; round 1's stage is ordinary work now.
+      expect(view.experiment.finalEvaluation.stages.map((s: { round: number; pairs: number }) => [s.round, s.pairs])).toEqual([[1, 1], [2, 5]]);
+      expect(view.tournaments.find((t: { id: string }) => t.id === stage1)).toMatchObject({ background: false });
       expect(view.tournaments.some((t: object) => "matchIds" in t)).toBe(false);
       const versionOf = (id: string) => view.strategies.find((s: { id: string }) => s.id === id).promptVersion;
       expect(child.tasks.map((t: { strategyId: string }) => versionOf(t.strategyId))).toEqual([pinned.iterate, pinned.iterate]);
@@ -578,7 +590,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.start();
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
-        payload: { totalRounds: 1, seedCount: 1, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 4,
+        payload: { totalRounds: 1, concurrency: 1, maxTotalCostUsd: 1, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
       })).json();
       await runner.pollOnce();
@@ -604,7 +616,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(launches).toEqual(["A", "B"]);
       expect(finished.experiment).toMatchObject({ status: "evaluating", totalCostUsd: 0.4 });
       expect(finished.experiment.rounds[0].tasks[0].strategyId).toBe(paused.rounds[0].tasks[0].strategyId);
-      expect(finished.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(1);
+      expect(finished.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(0);
     } finally {
       await arena.close();
       rmSync(workspaceRoot, { recursive: true, force: true });
@@ -983,7 +995,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(await limits()).toEqual({ maxStrategies: 10, maxGames: 2000 });
     expect(await limits(operator)).toEqual({ maxStrategies: 48, maxGames: null });
 
-    // The Runner seats a doubled R2 field (24 competitors) of its own submissions: 9,024 games at 4 seeds.
+    // The Runner seats a doubled R2 field (24 competitors) of its own submissions.
     const { experiment } = (await arena.inject({
       method: "POST", url: `${portal}/experiments`,
       payload: { totalRounds: 2, competitors: ids(24, "model").map(model => ({ cli: "pi", model })) }
@@ -1045,7 +1057,6 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
           name: "Console Token Run",
           gameVariant: "tactical-fog",
           totalRounds: 1,
-          seedCount: 2,
           competitors: [
             { key: "pi-neon", cli: "pi", model: "gemini-4-neon" },
             { key: "agy-neon", cli: "antigravity", model: "gemini-4-neon" }
@@ -1063,7 +1074,6 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
           name: "Bad Combo",
           gameVariant: "tactical-fog",
           totalRounds: 1,
-          seedCount: 2,
           competitors: [
             { key: "pi-neon", cli: "pi", model: "gemini-4-neon" },
             { key: "agy-gpt", cli: "antigravity", model: "gpt-6.3-astra" }
@@ -1080,7 +1090,6 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
           name: "Effort Matrix",
           gameVariant: "classic",
           totalRounds: 1,
-          seedCount: 2,
           competitors: [
             { key: "pi-neon-low", cli: "pi", model: "gemini-4-neon", reasoningEffort: "low" },
             { key: "pi-neon-high", cli: "pi", model: "gemini-4-neon", reasoningEffort: "high" }

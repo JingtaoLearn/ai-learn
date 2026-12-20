@@ -34,7 +34,7 @@ export function readme(variant) {
     ["Normalizing measured CPU time to a reference CPU (`cpuScale`)", "`src/sandbox/cpuCalibration.ts`"],
     ["The seed of each seat's `Math.random`", "`src/engine/prng.ts` (`strategyRandomSeed`)"],
     ["Limits (the spec's `limits`)", "`limits.json`"],
-    ["Official score: the final evaluation's mean score (win 1, draw ½, loss 0) against every other strategy of every round, with seed-bootstrap intervals", "`src/server/scoring.ts` (`scoreFinalEvaluation`)"],
+    ["Official score: the final evaluation's mean score (win 1, draw ½, loss 0) against every other strategy of every round, with intervals from a bootstrap of each pair's seeds", "`src/server/scoring.ts` (`scoreFinalEvaluation`)"],
     ["Bradley-Terry ratings: a companion scale; round tournaments are feedback", "`src/server/rating.ts` (`computeRatings`)"],
     ["Tournament schedule", "`src/server/tournamentPlan.ts` (`buildTournamentPlan`)"]
   ];

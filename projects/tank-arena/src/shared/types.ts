@@ -652,7 +652,14 @@ export interface EvalExperimentRecord {
   status: EvalRunStatus;
   totalRounds: number;
   currentRound: number;
-  seedCount: number;
+  /** Feedback seeds per pair; only experiments created before feedbackGamesPerStrategy have it. */
+  seedCount?: number;
+  /** Games each strategy plays in a feedback tournament; the server sizes each tournament's seeds from it. */
+  feedbackGamesPerStrategy?: number;
+  /** Games each strategy plays in the final evaluation, planned for every competitor in every round. */
+  finalGamesPerStrategy?: number;
+  /** Fresh seeds each pair plays in the final evaluation (both seats), fixed at creation from finalGamesPerStrategy. */
+  finalSeedsPerPair?: number;
   swapSeats: boolean;
   concurrency: number;
   /** Older records used the sandbox's two-CPU default. */
@@ -679,7 +686,7 @@ export interface EvalExperimentRecord {
   claimGeneration?: number;
   /** An outage is latched until an operator resumes the original matrix. */
   unavailableModels?: string[];
-  /** Seeds per pair (both seats) in the final evaluation; absent on experiments created before it. */
+  /** Seeds per pair (both seats) in the final evaluation of experiments created before finalSeedsPerPair. */
   finalSeedCount?: number;
   /** The only official score. Round tournaments are feedback for the agents. */
   finalEvaluation?: EvalFinalEvaluation;
@@ -717,7 +724,7 @@ export interface EvalSeat {
   createdAt: string;
 }
 
-/** A point estimate and its 95% percentile interval from the seed-cluster bootstrap. */
+/** A point estimate and its 95% percentile interval from the (pair, seed) cluster bootstrap. */
 export interface EvalEstimate {
   value: number;
   lo: number;
@@ -753,7 +760,7 @@ export interface EvalFinalLineage {
   harness: string;
   /** The lineage's R1 score: its starting level. */
   r1: EvalEstimate | null;
-  /** score(child) − score(parent) for rounds 2+, with a seed-paired interval; null where the lineage stopped. */
+  /** score(child) − score(parent) for rounds 2+, with both scores from the same replicates; null where the lineage stopped. */
   gains: Array<{ round: number; gain: EvalEstimate | null }>;
   /** Score of the lineage's last-round strategy; null if it did not reach the last round. */
   final: EvalEstimate | null;
@@ -779,7 +786,10 @@ export interface EvalFinalHarness {
 export interface EvalFinalResults {
   computedAt: string;
   replicates: number;
+  /** Distinct seeds across all pairs. */
   seeds: number;
+  /** (pair, seed) clusters the bootstrap resamples; absent from results scored on whole seeds. */
+  clusters?: number;
   games: number;
   /** Every Bradley-Terry fit, the point and each replicate, met its tolerance. */
   btConverged: boolean;
@@ -789,20 +799,36 @@ export interface EvalFinalResults {
   harnesses: EvalFinalHarness[];
 }
 
+/**
+ * Part of the final evaluation: the pairs new once a round's submissions are final, each on fresh seeds of its own.
+ * The last round's stage holds every pair no earlier stage covers.
+ */
+export interface EvalFinalStage {
+  round: number;
+  tournamentId: string;
+  pairs: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  /** Tournament runs of these pairs and seeds so far; only a failed run is rerun, a restart resumes one. */
+  attempts: number;
+}
+
 export interface EvalFinalEvaluation {
   /** A failed or cancelled evaluation can be started again. */
   status: "running" | "completed" | "failed" | "cancelled";
   trigger: "auto" | "manual";
-  /** Cryptographically random, drawn after the last submission and unused by any feedback tournament. */
-  seeds: number[];
+  /** The single tournament's seeds, shared by every pair; only evaluations from before stages have them. */
+  seeds?: number[];
+  /** Strategies the evaluation covers so far; all submissions once the last round ends. */
   strategyIds: string[];
-  tournamentId: string;
-  /** Tournament runs on these seeds so far; only a failed run is rerun, a restart resumes one. */
-  attempts: number;
+  /** The single tournament of an evaluation from before stages. */
+  tournamentId?: string;
+  attempts?: number;
+  /** In creation order; seeds are crypto-random, drawn after both strategies of a pair were submitted, and new to the environment. */
+  stages?: EvalFinalStage[];
   startedAt: string;
   finishedAt: string | null;
   errorMessage: string | null;
-  /** Computed once from the completed tournament. */
+  /** Computed once, from every stage's completed tournament. */
   results?: EvalFinalResults;
 }
 
@@ -1103,6 +1129,13 @@ export interface TournamentPlanItem {
   strategyIds: string[];
 }
 
+/** One pair of an explicit pair list and the seeds it plays (each in both seats). */
+export interface TournamentPair {
+  a: string;
+  b: string;
+  seeds: number[];
+}
+
 /** What a CPU-bound thread runs; each class gets a fair share of its host's thread budget. */
 export type ThreadClass = "tournament" | "sparring" | "validation" | "match";
 
@@ -1153,6 +1186,8 @@ export interface ComputeWorkerInfo {
   tournamentIds?: string[];
   /** Tournament matches it reported since the server started. */
   matchesRecorded?: number;
+  /** False for a worker started with `WORKER_BACKGROUND=0`, which never gets background chunks. */
+  acceptsBackground?: boolean;
   /** The worker's own thread budget as of its last heartbeat; absent from workers that predate it. */
   threadBudget?: ThreadBudgetStatus | null;
 }
@@ -1217,8 +1252,13 @@ export interface TournamentSummary {
   name: string;
   mode: "1v1" | "ffa";
   strategyIds: string[];
+  /** Shared by every pair; empty for a tournament with an explicit pair list. */
   seeds: number[];
   swapSeats: boolean;
+  /** Set when the tournament plays only an explicit list of pairs, each on its own seeds. */
+  pairCount?: number;
+  /** Background work: leased only to remote workers that have nothing else to run, never run by the server. */
+  background?: boolean;
   status: "queued" | "running" | "completed" | "failed";
   totalMatches: number;
   completedMatches: number;

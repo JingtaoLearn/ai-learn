@@ -6,8 +6,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { FastifyRequest } from "fastify";
 import { createServer, type ServerOptions } from "../src/server/index.js";
 import { requestPrincipal } from "../src/server/seats.js";
+import { runMatch } from "../src/sandbox/runner.js";
+import { compactReplayForStorage } from "../src/engine/hydrateReplay.js";
 import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
-import type { EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
+import type { ComputeLease, EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
 
 const consoleToken = "c".repeat(64);
 const workerSecret = "seat-test-worker".padEnd(32, "-");
@@ -25,7 +27,7 @@ async function world(onTestFinished: OnFinished, { rounds = 1, server = {} as Se
   const created = await arena.inject({
     method: "POST", url: `${portal}/experiments`,
     payload: {
-      totalRounds: rounds, seedCount: 1, swapSeats: false, timeoutSec: 600,
+      totalRounds: rounds, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10, swapSeats: false, timeoutSec: 600,
       competitors: ["A", "B"].map(model => ({ key: model.toLowerCase(), cli: "pi", model }))
     }
   });
@@ -422,6 +424,57 @@ describe("Auto Eval seat keys", () => {
     expect(games[1].signal?.aborted).toBe(true);
     await vi.waitFor(async () => expect(await sparring()).toMatchObject({ activePrincipals: 0, busyLocalSlots: 0 }));
     expect(games).toHaveLength(2);
+  });
+
+  it("never reaches the final evaluation: its stage tournaments, their matches and replays, or the experiment's record", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished, { rounds: 3 });
+    const { ids: [parent], tournamentId, matchId } = await secondRound(w);
+    // Round 1's submissions are final, so its pair plays in the background while round 2 codes.
+    const stageOf = async () => (await w.arena.inject(`${w.env}/eval`)).json().experiment.finalEvaluation.stages[0].tournamentId as string;
+    const stageId = await stageOf();
+    const { key } = await w.seat(2, "a");
+    const denied = async (when: string, ...extra: string[]) => {
+      for (const url of [
+        `${w.env}/tournaments/${stageId}`, `${w.env}/tournaments/${stageId}?matches=0`,
+        `${w.env}/strategies/${parent}/analysis?tournamentId=${stageId}`, `${w.env}/eval`, w.env,
+        `${w.env}/games/classic/tournaments`, `${w.env}/tournaments`, `${w.env}/games/classic/matches`, `${w.env}/matches`,
+        `${w.env}/games/classic/leaderboard`, `${w.env}/leaderboard`, `${w.env}/games/classic/strategies`, ...extra
+      ]) {
+        const res = await w.as(key, "GET", url);
+        expect(res.statusCode, `${when}: ${url}`).toBe(403);
+        expect(res.body).not.toContain(stageId);
+      }
+    };
+    await denied("queued");
+
+    // A remote worker with nothing else to run takes the background chunk and records a game.
+    const lease = await w.runner("/api/compute/v2/lease", { workerId: "bg", session: "bg-1", slots: 1, platform: "linux", cpuScale: 1 });
+    const chunk = lease.json().lease as ComputeLease;
+    expect(chunk).toMatchObject({ tournamentId: stageId, items: [{ index: 0 }] });
+    const [item] = chunk.items;
+    const strategies = new Map(chunk.strategies!.map((s) => [s.id, s]));
+    const { replay, durationMs } = await runMatch(item.strategyIds.map((id) => strategies.get(id)!), item.seed, 120);
+    const recorded = await w.runner(`/api/compute/v2/jobs/${stageId}/match`, {
+      workerId: "bg", leaseId: chunk.leaseId, planIndex: item.index, mode: item.mode, replay: compactReplayForStorage(replay), durationMs
+    });
+    expect(recorded.json()).toMatchObject({ recorded: true, completedMatches: 1 });
+    const stageMatch: string = (await w.arena.inject(`${w.env}/tournaments/${stageId}`)).json().matches[0].id;
+    await denied("running", `${w.env}/matches/${stageMatch}`, `${w.env}/matches/${stageMatch}?compact=1`);
+
+    // The parent's own analysis counts only the feedback tournament it was seated in.
+    const scoped = (await w.as(key, "GET", `${w.env}/strategies/${parent}/analysis`)).json().analysis;
+    const feedbackGames = (await w.arena.inject(`${w.env}/tournaments/${tournamentId}`)).json().matches
+      .filter((m: { participants: Array<{ strategyId: string }> }) => m.participants.some((p) => p.strategyId === parent)).length;
+    expect(scoped.scope).toMatchObject({ tournamentId, eligibleMatches: feedbackGames });
+    expect(scoped.byOpponent.reduce((sum: number, o: { games: number }) => sum + o.games, 0)).toBe(feedbackGames);
+    expect(JSON.stringify(scoped)).not.toContain(stageId);
+    expect(JSON.stringify(scoped)).not.toContain(stageMatch);
+    expect(JSON.stringify((await w.as(key, "GET", `${w.env}/strategies/${parent}`)).json())).not.toContain(stageId);
+    // Feedback stays open to the seat.
+    expect((await w.as(key, "GET", `${w.env}/matches/${matchId}`)).statusCode).toBe(200);
+    // The owner sees the stage and its game.
+    expect((await w.arena.inject(`${w.env}/tournaments/${stageId}?matches=0`)).json().tournament)
+      .toMatchObject({ evalRole: "final", background: true, completedMatches: 1 });
   });
 
   it("names a request's principal by its seat, otherwise by its environment", () => {

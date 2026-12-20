@@ -36,25 +36,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261220-233000";
+export const DEFAULT_PROMPT_VERSION = "20261221-000000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "Math.random is seeded from the match seed and seat, locally and in official matches.";
+  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261220-233001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261221-000001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "Math.random is seeded from the match seed and seat, locally and in official matches.";
+  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261220-233002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261221-000002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "Math.random is seeded from the match seed and seat, locally and in official matches.";
+  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261220-233003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261221-000003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "Math.random is seeded from the match seed and seat, locally and in official matches.";
+  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -139,8 +139,8 @@ Win as many games as possible against the other strategies submitted to this env
   const field = tactical ? "on hidden maps, playing each map as both teams" : "in 1v1 games on hidden maps, playing both seats of each map";
   return `## Goal
 Your strategy is scored by its average result (win 1, draw ½, loss 0) against every other strategy in this experiment — all harnesses and all rounds, including stronger later-round strategies you will never see — ${field}. Maximise expected score against a broad, strong, unknown field; exploiting one particular opponent earns little.${iterate ? " Your submission is scored like any other strategy, against that whole field." : ""}
-- **Official score**: after the experiment's last round, a final evaluation plays every strategy submitted in any round against every other one, ${tactical ? "as both teams" : "in both seats"}, on fresh seeds drawn after all submissions. \`./reference/src/server/scoring.ts\` (\`scoreFinalEvaluation\`) computes the score.
-- **Feedback**: after each round, a tournament seats that round's new strategies plus every strategy submitted in the round before it. Its standings and replays inform the next round's agents and do not count toward the score.
+- **Official score**: a final evaluation plays every strategy submitted in any round against every other one, ${tactical ? "as both teams" : "in both seats"}. Each pair plays fresh seeds of its own, drawn after both strategies were submitted, which no agent ever sees. \`./reference/src/server/scoring.ts\` (\`scoreFinalEvaluation\`) computes the score.
+- **Feedback**: after every round except the last, a tournament seats that round's new strategies plus every strategy submitted in the round before it. Its standings and replays inform the next round's agents and do not count toward the score.
 - **Built-in strategies** are not in the field and do not count; beating them is only a floor.`;
 }
 

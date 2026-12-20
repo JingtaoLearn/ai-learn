@@ -9,8 +9,9 @@ import { build } from "esbuild";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type {
-  EvalCompetitorSpec, EvalExperimentRecord, EvalFinalResults, RatingEntry, StrategyRecord, TournamentSummary
+  EvalCompetitorSpec, EvalExperimentRecord, EvalFinalResults, RatingEntry, StrategyRecord, TournamentPair, TournamentSummary
 } from "../src/shared/types";
+import { createPrng } from "../src/engine/prng.js";
 import { evalFinalMatches } from "../src/shared/evaluation";
 import {
   BT_LIVE_STEPS, BT_PRIOR_GAMES, computeRatings, fitBradleyTerry, RatingAccumulator, type BradleyTerryData
@@ -50,7 +51,7 @@ describe("Final evaluation scoring", () => {
       key: "tour-final-x", entrants: ["A", "B", "C"].map((id) => entrant(id, id)), games, lastRound: 1, replicates: 200
     });
     const byId = Object.fromEntries(out.strategies.map((s) => [s.strategyId, s]));
-    expect(out).toMatchObject({ replicates: 200, seeds: 4, games: 24, btConverged: true });
+    expect(out).toMatchObject({ replicates: 200, seeds: 4, clusters: 12, games: 24, btConverged: true });
     expect(byId.A).toMatchObject({ rank: 1, tied: true, wins: 8, draws: 8, losses: 0, games: 16, score: { value: 0.75, lo: 0.75, hi: 0.75 } });
     expect(byId.C).toMatchObject({ rank: 1, tied: true, score: { value: 0.75 } });
     expect(byId.B).toMatchObject({ rank: 3, score: { value: 0, lo: 0, hi: 0 }, pFirst: 0 });
@@ -110,8 +111,8 @@ describe("Final evaluation scoring", () => {
     expect(byId.U.bt.lo).toBeGreaterThan(byId.D.bt.value);
   });
 
-  it("pairs a child's gain with its parent by seed and averages harnesses over the lineages each column has", () => {
-    // Parent and child both win every game on odd seeds and lose on even ones: their levels swing, their gap does not.
+  it("takes a child's gain from the same resamples as its parent and averages harnesses over the lineages each column has", () => {
+    // Parent and child both win every game on odd seeds and lose on even ones, but against X on clusters of their own.
     const games = [
       ...duel("P", "X", bySeed(6, (seed) => seed % 2)),
       ...duel("C", "X", bySeed(6, (seed) => seed % 2)),
@@ -131,7 +132,10 @@ describe("Final evaluation scoring", () => {
       replicates: 500
     });
     const a1 = out.lineages.find((l) => l.lineage === "a1")!;
-    expect(a1.gains).toEqual([{ round: 2, gain: { value: 0, lo: 0, hi: 0 } }]);
+    const [{ round: gainRound, gain }] = a1.gains;
+    expect([gainRound, gain!.value]).toEqual([2, 0]);
+    expect(gain!.lo).toBeLessThan(0);
+    expect(gain!.hi).toBeGreaterThan(0);
     expect(a1.r1!.hi - a1.r1!.lo).toBeGreaterThan(0.1);
     expect(a1.final).toEqual(out.strategies.find((s) => s.strategyId === "C")!.score);
     // a2 stopped after R1: no gain and no final-round score.
@@ -144,6 +148,39 @@ describe("Final evaluation scoring", () => {
     expect(pi.gain!.value).toBeCloseTo(a1.final!.value - a1.r1!.value, 3);
     expect(pi.mean.value).toBeCloseTo((a1.mean.value + out.lineages[1].mean.value) / 2, 3);
     expect(pi.mean.lo).toBeLessThan(pi.mean.hi);
+  });
+
+  it("gives intervals whose width matches the score's true standard error, even with two seeds per pair", () => {
+    // 40 strategies with known win probabilities; each game an independent draw, both seats of every seed.
+    const n = 40;
+    const ids = Array.from({ length: n }, (_, i) => `S${i}`);
+    const strength = ids.map((_, i) => -1 + (2 * i) / (n - 1));
+    const p = (i: number, j: number) => 1 / (1 + Math.exp(strength[j] - strength[i]));
+    for (const k of [2, 4]) {
+      const rng = createPrng(1000 + k);
+      const games: FinalGame[] = [];
+      let seed = 0;
+      for (let i = 0; i < n; i++) {
+        for (let j = i + 1; j < n; j++) {
+          for (let c = 0; c < k; c++) {
+            seed++;
+            games.push({ a: ids[i], b: ids[j], seed, scoreA: rng() < p(i, j) ? 1 : 0 });
+            games.push({ a: ids[j], b: ids[i], seed, scoreA: rng() < p(j, i) ? 1 : 0 });
+          }
+        }
+      }
+      const out = scoreFinalEvaluation({ key: `se-${k}`, entrants: ids.map((id) => entrant(id, id)), games, lastRound: 1 });
+      const ratios = out.strategies.map((s) => {
+        const i = ids.indexOf(s.strategyId);
+        // 2k games against each of the n − 1 others.
+        const variance = ids.reduce((sum, _, j) => (j === i ? sum : sum + p(i, j) * (1 - p(i, j))), 0) / (2 * k * (n - 1) ** 2);
+        return (s.score.hi - s.score.lo) / (2 * 1.959964) / Math.sqrt(variance);
+      });
+      const mean = ratios.reduce((sum, r) => sum + r, 0) / n;
+      // Resampling without the correction would give sqrt((k − 1)/k): 0.71 at two seeds, 0.87 at four.
+      expect(mean, `k = ${k}`).toBeGreaterThan(0.93);
+      expect(mean, `k = ${k}`).toBeLessThan(1.07);
+    }
   });
 });
 
@@ -241,14 +278,16 @@ const CODES = [
   "function decide() { return { drive: -1, turn: 0.2, fire: true }; }"
 ];
 
-/** Registers each task's strategy as the Runner would have, skipping the `competitorKey-Rn` tasks in `skip`. */
-function submitAll(db: ArenaDatabase, exp: EvalExperimentRecord, skip: string[] = []) {
-  exp.rounds.forEach((round, r) => round.tasks.forEach((task, i) => {
-    if (skip.includes(`${task.competitorKey}-R${round.round}`)) {
+/** Registers one round's strategies as the Runner would have, skipping the `competitorKey-Rn` tasks in `skip`. */
+function submitRound(db: ArenaDatabase, exp: EvalExperimentRecord, round: number, skip: string[] = []) {
+  const r = round - 1;
+  const rd = exp.rounds[r];
+  rd.tasks.forEach((task, i) => {
+    if (skip.includes(`${task.competitorKey}-R${rd.round}`)) {
       task.status = "failed";
       return;
     }
-    const code = `${CODES[(r * round.tasks.length + i) % CODES.length]}\n// ${task.strategyName}`;
+    const code = `${CODES[(r * rd.tasks.length + i) % CODES.length]}\n// ${task.strategyName}`;
     const parent = exp.rounds[r - 1]?.tasks.find((t) => t.competitorKey === task.competitorKey)?.strategyId ?? null;
     const { record } = db.createStrategy({
       envId: exp.envId, gameVariant: "classic", name: task.strategyName, model: task.model, author: "AutoEval",
@@ -256,45 +295,64 @@ function submitAll(db: ArenaDatabase, exp: EvalExperimentRecord, skip: string[] 
       validation: { valid: true, codeHash: hashCode(code), byteLength: code.length, stages: [], metrics: { avgTickMs: 0.1 } } as never
     });
     Object.assign(task, { strategyId: record.id, parentStrategyId: parent, status: "submitted" });
-  }));
+  });
+  // Submissions are final: a round before the last moves on to its feedback tournament.
+  rd.status = rd.round < exp.totalRounds ? "tournament" : "completed";
+  db.saveEvalExperiment(exp);
+}
+
+/** Every round submitted and the experiment reported complete. */
+function submitAll(db: ArenaDatabase, exp: EvalExperimentRecord, skip: string[] = []) {
+  for (const rd of exp.rounds) submitRound(db, exp, rd.round, skip);
+  exp.rounds.forEach((rd) => { rd.status = "completed"; });
   exp.status = "completed";
   db.saveEvalExperiment(exp);
 }
+
+const pairIds = (pairs: TournamentPair[]) => pairs.map(({ a, b }) => [a, b].sort().join(" "));
 
 describe("Final evaluator", () => {
   const scored: Omit<EvalFinalResults, "computedAt"> = {
     replicates: 1, seeds: 4, games: 0, btConverged: true, strategies: [], lineages: [], harnesses: []
   };
 
-  /** A completed two-round experiment whose final tournaments a fake coordinator records; tests set their outcome. */
-  function fixture(options: { competitors?: EvalCompetitorSpec[]; skip?: string[]; score?: FinalScorer } = {}) {
+  /** An experiment whose stage tournaments a fake coordinator records; tests set their outcome. */
+  function fixture(options: {
+    competitors?: EvalCompetitorSpec[]; skip?: string[]; score?: FinalScorer; rounds?: number; submit?: boolean
+  } = {}) {
     const db = new ArenaDatabase(":memory:");
     const exp = db.createEvalExperiment({
-      name: "Unit", gameVariant: "classic", totalRounds: 2, seedCount: 1, swapSeats: true, concurrency: 1,
-      sandboxCpus: 1, timeoutSec: 0, maxTotalCostUsd: 5, finalSeedCount: 4,
+      name: "Unit", gameVariant: "classic", totalRounds: options.rounds ?? 2, feedbackGamesPerStrategy: 10,
+      finalGamesPerStrategy: 10, finalSeedsPerPair: 2, swapSeats: true, concurrency: 1, sandboxCpus: 1, sandboxMemoryGb: 3,
+      timeoutSec: 0, maxTotalCostUsd: 5,
       competitors: options.competitors ?? [{ key: "x", cli: "pi", model: "A" }, { key: "y", cli: "pi", model: "A" }]
     });
-    submitAll(db, exp, options.skip);
+    if (options.submit !== false) submitAll(db, exp, options.skip);
     const setTournament = (id: string, status: TournamentSummary["status"], errorMessage: string | null = null) =>
       db.updateTournament({ ...db.getTournament(id)!, status, errorMessage });
     const coordinator = {
-      enqueued: [] as Array<{ id: string; seeds: number[]; strategies: number }>,
+      enqueued: [] as Array<{ id: string; pairs: TournamentPair[]; background: boolean }>,
       cancelled: [] as string[],
-      enqueueTournament(input: { id: string; envId?: string; name: string; seeds: number[]; strategies: StrategyRecord[] }) {
+      promoted: [] as string[],
+      enqueueTournament(input: { id: string; envId?: string; name: string; strategies: StrategyRecord[]; pairs?: TournamentPair[]; background?: boolean }) {
         const now = new Date().toISOString();
         const summary = {
           id: input.id, envId: input.envId, gameVariant: "classic", name: input.name, mode: "1v1",
-          strategyIds: input.strategies.map((s) => s.id), seeds: input.seeds, swapSeats: true, status: "queued",
-          totalMatches: 0, completedMatches: 0, errorMessage: null, standings: [], matrix: {}, matchIds: [], createdAt: now, updatedAt: now
+          strategyIds: input.strategies.map((s) => s.id), seeds: [], swapSeats: true, pairCount: input.pairs?.length,
+          background: input.background, status: "queued", totalMatches: 0, completedMatches: 0, errorMessage: null,
+          standings: [], matrix: {}, matchIds: [], createdAt: now, updatedAt: now
         } as unknown as TournamentSummary;
-        db.saveTournament(summary);
-        coordinator.enqueued.push({ id: input.id, seeds: input.seeds, strategies: input.strategies.length });
+        db.saveTournament(summary, input.pairs ?? null);
+        coordinator.enqueued.push({ id: input.id, pairs: input.pairs ?? [], background: Boolean(input.background) });
         return summary;
       },
       cancelTournament(id: string, reason: string) {
         coordinator.cancelled.push(id);
-        setTournament(id, "failed", reason);
+        if (db.getTournament(id)) setTournament(id, "failed", reason);
         return null;
+      },
+      promote(id: string) {
+        coordinator.promoted.push(id);
       }
     };
     // Polls stay out of the way: each test advances the experiment itself.
@@ -305,42 +363,154 @@ describe("Final evaluator", () => {
       evaluator.close();
       db.close();
     });
-    return { db, exp, coordinator, evaluator, setTournament, current: () => db.getEvalExperiment(exp.id)! };
+    const current = () => db.getEvalExperiment(exp.id)!;
+    const stages = () => current().finalEvaluation?.stages ?? [];
+    return { db, exp, coordinator, evaluator, setTournament, current, stages };
   }
 
-  it("reruns a failed final on its seeds at most three times, and a manual run starts over", async () => {
-    const { exp, coordinator, evaluator, setTournament, current } = fixture();
-    const started = evaluator.start(exp, "auto");
-    expect(started).toMatchObject({ status: "evaluating", finalEvaluation: { status: "running", trigger: "auto", attempts: 1 } });
-    const { seeds } = started.finalEvaluation!;
-    expect(new Set(seeds).size).toBe(4);
+  it("reruns a failed stage on its pairs and seeds at most three times, and a manual run starts over", async () => {
+    const { exp, coordinator, evaluator, setTournament, current, stages } = fixture();
+    const started = evaluator.finalize(exp);
+    expect(started).toMatchObject({
+      status: "evaluating", finalEvaluation: { status: "running", trigger: "auto", stages: [{ round: 2, pairs: 6, attempts: 1 }] }
+    });
+    const [{ pairs }] = coordinator.enqueued;
+    const seeds = pairs.flatMap((pair) => pair.seeds);
+    // Two fresh seeds of its own per pair, above every seed a feedback or manual tournament can use.
+    expect(pairs.map((pair) => pair.seeds.length)).toEqual(Array(6).fill(2));
+    expect(new Set(seeds).size).toBe(12);
+    expect(seeds.every((seed) => seed >= 2 ** 21)).toBe(true);
     for (const attempt of [2, 3]) {
-      setTournament(current().finalEvaluation!.tournamentId, "failed", "Worker lost");
-      expect(evaluator.advance(current()).finalEvaluation).toMatchObject({ status: "running", attempts: attempt, seeds });
+      setTournament(stages()[0].tournamentId, "failed", "Worker lost");
+      expect(evaluator.advance(current()).finalEvaluation!.stages).toMatchObject([{ status: "running", attempts: attempt }]);
     }
     expect(new Set(coordinator.enqueued.map((t) => t.id)).size).toBe(3);
-    expect(coordinator.enqueued.map((t) => [t.seeds, t.strategies])).toEqual(Array(3).fill([seeds, 4]));
-    setTournament(current().finalEvaluation!.tournamentId, "failed", "Disk full");
+    expect(coordinator.enqueued.map((t) => t.pairs)).toEqual(Array(3).fill(pairs));
+    setTournament(stages()[0].tournamentId, "failed", "Disk full");
     expect(evaluator.advance(current())).toMatchObject({
       status: "completed",
-      finalEvaluation: { status: "failed", attempts: 3, errorMessage: "The final evaluation tournament failed 3 times: Disk full" }
+      finalEvaluation: {
+        status: "failed", errorMessage: "The final evaluation tournament failed 3 times: Disk full", stages: [{ status: "failed", attempts: 3 }]
+      }
     });
     expect(coordinator.enqueued).toHaveLength(3);
 
     const retried = evaluator.start(current(), "manual");
-    expect(retried.finalEvaluation).toMatchObject({ status: "running", trigger: "manual", attempts: 1, errorMessage: null });
-    expect(retried.finalEvaluation!.seeds.filter((s) => seeds.includes(s))).toEqual([]);
-    setTournament(retried.finalEvaluation!.tournamentId, "completed");
+    expect(retried.finalEvaluation).toMatchObject({ status: "running", trigger: "manual", errorMessage: null, stages: [{ pairs: 6, attempts: 1 }] });
+    expect(coordinator.enqueued[3].pairs.flatMap((pair) => pair.seeds).filter((seed) => seeds.includes(seed))).toEqual([]);
+    setTournament(stages()[0].tournamentId, "completed");
     evaluator.advance(current());
     await vi.waitFor(() => expect(current().status).toBe("completed"));
-    expect(current().finalEvaluation).toMatchObject({ status: "completed", attempts: 1, results: scored });
+    expect(current().finalEvaluation).toMatchObject({ status: "completed", results: scored, stages: [{ status: "completed", attempts: 1 }] });
+  });
+
+  it("plays each round's new pairs in the background once its submissions are final, and the rest after the last round", async () => {
+    const score = vi.fn<FinalScorer>(() => Promise.resolve(scored));
+    const { db, exp, coordinator, evaluator, setTournament, current, stages } = fixture({ rounds: 3, submit: false, score });
+    expect(evaluator.sync(current()).finalEvaluation).toBeUndefined();
+    submitRound(db, exp, 1);
+    expect(evaluator.sync(current()).finalEvaluation).toMatchObject({ status: "running", trigger: "auto", stages: [{ round: 1, pairs: 1 }] });
+    // Repeating it, as every Runner report and poll does, adds nothing.
+    evaluator.sync(current());
+    expect(coordinator.enqueued).toHaveLength(1);
+    // A round still coding adds nothing either.
+    const coding = current();
+    coding.rounds[1].status = "coding";
+    evaluator.sync(coding);
+    expect(coordinator.enqueued).toHaveLength(1);
+    submitRound(db, current(), 2);
+    evaluator.sync(current());
+    // R2 against itself and against both R1 strategies.
+    expect(stages().map((s) => [s.round, s.pairs])).toEqual([[1, 1], [2, 5]]);
+    const [r1, r2] = current().rounds.map((rd) => rd.tasks.map((t) => t.strategyId!));
+    expect(pairIds(coordinator.enqueued[1].pairs).sort()).toEqual(
+      [[r2[0], r2[1]], ...r2.flatMap((a) => r1.map((b) => [a, b]))].map((p) => p.sort().join(" ")).sort()
+    );
+    expect(coordinator.enqueued.map((t) => t.background)).toEqual([true, true]);
+    expect(current().finalEvaluation!.strategyIds).toHaveLength(4);
+
+    submitRound(db, current(), 3);
+    const done = current();
+    done.status = "completed";
+    const finished = evaluator.finalize(done);
+    expect(finished).toMatchObject({ status: "evaluating" });
+    expect(stages().map((s) => [s.round, s.pairs])).toEqual([[1, 1], [2, 5], [3, 9]]);
+    expect(coordinator.enqueued.map((t) => t.background)).toEqual([true, true, false]);
+    expect(coordinator.promoted).toEqual(coordinator.enqueued.map((t) => t.id));
+    // Every pair exactly once, each on two seeds of its own.
+    const all = coordinator.enqueued.flatMap((t) => t.pairs);
+    expect(new Set(pairIds(all)).size).toBe(15);
+    expect(all).toHaveLength(15);
+    const seeds = all.flatMap((pair) => pair.seeds);
+    expect(new Set(seeds).size).toBe(30);
+    expect(current().finalEvaluation!.strategyIds).toHaveLength(6);
+
+    // Scoring waits for every stage, then reads all of them.
+    for (const stage of stages().slice(0, 2)) setTournament(stage.tournamentId, "completed");
+    evaluator.advance(current());
+    expect(score).not.toHaveBeenCalled();
+    expect(stages().map((s) => s.status)).toEqual(["completed", "completed", "running"]);
+    setTournament(stages()[2].tournamentId, "completed");
+    evaluator.advance(current());
+    await vi.waitFor(() => expect(current().status).toBe("completed"));
+    expect(score).toHaveBeenCalledTimes(1);
+    expect(score.mock.calls[0][0]).toMatchObject({ tournamentIds: coordinator.enqueued.map((t) => t.id), lastRound: 3 });
+  });
+
+  it("reruns a failed background stage on its seeds, recreates one that was never enqueued and lets the last stage cover a lost one", () => {
+    const { db, exp, coordinator, evaluator, setTournament, current, stages } = fixture({ rounds: 2, submit: false });
+    submitRound(db, exp, 1);
+    evaluator.sync(current());
+    const [first] = coordinator.enqueued;
+    setTournament(first.id, "failed", "Strategy crashed the pool");
+    evaluator.sync(current());
+    expect(stages()).toMatchObject([{ round: 1, status: "running", attempts: 2 }]);
+    expect(coordinator.enqueued[1]).toMatchObject({ pairs: first.pairs, background: true });
+
+    // A stage recorded just before a crash has no tournament: it is created again on fresh seeds.
+    const lost = current();
+    lost.finalEvaluation!.stages![0].tournamentId = "tour-final-lost";
+    db.saveEvalExperiment(lost);
+    evaluator.sync(current());
+    expect(coordinator.enqueued[2]).toMatchObject({ id: "tour-final-lost", background: true });
+    expect(pairIds(coordinator.enqueued[2].pairs)).toEqual(pairIds(first.pairs));
+
+    // At the last round a stage still without a tournament is dropped; the last stage plays its pair too.
+    const gone = current();
+    gone.finalEvaluation!.stages![0].tournamentId = "tour-final-gone";
+    submitRound(db, gone, 2);
+    const done = current();
+    done.status = "completed";
+    evaluator.finalize(done);
+    expect(stages().map((s) => [s.round, s.pairs])).toEqual([[2, 6]]);
+  });
+
+  it("stops the stages of an experiment that fails or is cancelled before its last round", () => {
+    for (const status of ["failed", "cancelled"] as const) {
+      const { db, exp, coordinator, evaluator, current } = fixture({ rounds: 3, submit: false });
+      submitRound(db, exp, 1);
+      evaluator.sync(current());
+      const ended = current();
+      ended.status = status;
+      db.saveEvalExperiment(ended);
+      const stopped = status === "failed" ? evaluator.refresh(current()) : evaluator.cancel(current());
+      expect(stopped).toMatchObject({
+        status,
+        finalEvaluation: {
+          status: "cancelled", stages: [{ status: "cancelled" }],
+          errorMessage: status === "failed" ? "The experiment failed before its last round ended." : "The experiment was cancelled."
+        }
+      });
+      expect(coordinator.cancelled).toEqual(coordinator.enqueued.map((t) => t.id));
+      expect(evaluator.sync(current()).finalEvaluation!.stages).toHaveLength(1);
+    }
   });
 
   it("records a scoring failure once and leaves the experiment ready for a new run", async () => {
     const score = vi.fn<FinalScorer>(() => Promise.reject(new Error("worker crashed")));
-    const { exp, evaluator, setTournament, current } = fixture({ score });
-    evaluator.start(exp, "auto");
-    setTournament(current().finalEvaluation!.tournamentId, "completed");
+    const { exp, evaluator, setTournament, current, stages } = fixture({ score });
+    evaluator.finalize(exp);
+    setTournament(stages()[0].tournamentId, "completed");
     evaluator.advance(current());
     // A poll while scoring runs does not score again.
     evaluator.advance(current());
@@ -352,7 +522,7 @@ describe("Final evaluator", () => {
 
   it("is passed by when claims are recovered", () => {
     const { db, exp, evaluator, current } = fixture();
-    evaluator.start(exp, "auto");
+    evaluator.finalize(exp);
     expect(db.recoverInterruptedEvalExperiments(0)).toBe(0);
     expect(current()).toMatchObject({ status: "evaluating", finalEvaluation: { status: "running" } });
   });
@@ -361,15 +531,16 @@ describe("Final evaluator", () => {
     const { db, exp, coordinator, evaluator } = fixture({ skip: ["y-R1", "x-R2", "y-R2"] });
     const issue = "The final evaluation needs at least 2 submitted strategies.";
     expect(finalEvaluationIssue(db, exp)).toBe(issue);
-    expect(evaluator.start(exp, "auto")).toMatchObject({ status: "completed", finalEvaluation: { status: "failed", errorMessage: issue } });
+    expect(evaluator.finalize(exp)).toMatchObject({ status: "completed", finalEvaluation: { status: "failed", errorMessage: issue } });
     expect(coordinator.enqueued).toEqual([]);
   });
 
   it("cancels a running final for good and gives an evaluating experiment without one a run", () => {
     const { coordinator, evaluator, exp, current } = fixture();
-    const { tournamentId } = evaluator.start(exp, "auto").finalEvaluation!;
+    const [{ tournamentId }] = evaluator.finalize(exp).finalEvaluation!.stages!;
     expect(evaluator.cancel(current())).toMatchObject({
-      status: "completed", finalEvaluation: { status: "cancelled", errorMessage: "Cancelled by the operator." }
+      status: "completed",
+      finalEvaluation: { status: "cancelled", errorMessage: "Cancelled by the operator.", stages: [{ status: "cancelled" }] }
     });
     expect(coordinator.cancelled).toEqual([tournamentId]);
     evaluator.advance(current());
@@ -378,7 +549,7 @@ describe("Final evaluator", () => {
     const broken = current();
     broken.status = "evaluating";
     delete broken.finalEvaluation;
-    expect(evaluator.advance(broken)).toMatchObject({ status: "evaluating", finalEvaluation: { status: "running", attempts: 1 } });
+    expect(evaluator.advance(broken)).toMatchObject({ status: "evaluating", finalEvaluation: { status: "running", stages: [{ attempts: 1 }] } });
     expect(coordinator.enqueued).toHaveLength(2);
   });
 
@@ -392,14 +563,14 @@ describe("Final evaluator", () => {
       // y's lineage breaks after R1.
       skip: ["y-R2"]
     });
-    evaluator.start(exp, "auto");
+    evaluator.finalize(exp);
     const job = finalScoringJob(db, current(), ":memory:");
     expect(job.entrants.map((e) => [e.lineage, e.round, e.harness])).toEqual([
       ["x", 1, "pi / A @ high"], ["x", 2, "pi / A @ high"], ["y", 1, "pi / A @ high"], ["z", 1, "pi / A @ low"], ["z", 2, "pi / A @ low"]
     ]);
     const games = job.entrants.flatMap((a, i) => job.entrants.slice(i + 1).flatMap((b, j) =>
       duel(a.id, b.id, bySeed(4, (seed) => [1, 0.5, 0][(seed + i + 2 * j) % 3]))));
-    const out = scoreFinalEvaluation({ key: job.tournamentId, entrants: job.entrants, games, lastRound: job.lastRound, replicates: 200 });
+    const out = scoreFinalEvaluation({ key: job.key, entrants: job.entrants, games, lastRound: job.lastRound, replicates: 200 });
     const x = out.lineages.find((l) => l.lineage === "x")!;
     expect(out.lineages.find((l) => l.lineage === "y")).toMatchObject({ final: null, gains: [{ round: 2, gain: null }] });
     // One lineage at low effort has no harness mean of its own, and is not pooled with high.
@@ -442,12 +613,21 @@ async function untilStatus(arena: FastifyInstance, envId: string, status: EvalEx
 const startFinal = (arena: FastifyInstance, envId: string, headers: Record<string, string> = owner) =>
   arena.inject({ method: "POST", url: `/api/env/${envId}/eval/final-evaluation`, headers });
 
-/** Plays every round through the Runner API, then reports the experiment complete as the Runner does. */
+/** Matches of tournaments, as the owner reads them. */
+async function matchesOf(arena: FastifyInstance, envId: string, ids: string[]) {
+  const pages = await Promise.all(ids.map((id) => arena.inject(`/api/env/${envId}/tournaments/${id}`)));
+  return pages.flatMap((page) => page.json().matches as Array<{ seed: number; participants: Array<{ strategyId: string }> }>);
+}
+
+/** Plays every round through the Runner API as the Runner does: only rounds before the last get feedback. */
 async function finishRounds(arena: FastifyInstance, payload: Record<string, unknown>) {
   const { experiment } = (await arena.inject({ method: "POST", url: `${portal}/experiments`, payload })).json();
   const claimed: EvalExperimentRecord = (await arena.inject({
     method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "fixture" }
   })).json().experiment;
+  const report = () => arena.inject({
+    method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
+  });
   let n = 0;
   for (const round of claimed.rounds) {
     for (const task of round.tasks) {
@@ -463,9 +643,10 @@ async function finishRounds(arena: FastifyInstance, payload: Record<string, unkn
       });
       Object.assign(task, { strategyId: res.json().strategy.id, parentStrategyId: parent?.strategyId ?? null, status: "submitted" });
     }
-    await arena.inject({
-      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
-    });
+    const last = round.round === claimed.totalRounds;
+    round.status = last ? "completed" : "tournament";
+    await report();
+    if (last) break;
     const strategyIds = [round, claimed.rounds[round.round - 2]].flatMap((r) => r?.tasks.map((t) => t.strategyId!) ?? []);
     const tour = (await arena.inject({
       method: "POST", url: `/api/eval/runner/${experiment.id}/tournaments`, headers: worker,
@@ -478,10 +659,10 @@ async function finishRounds(arena: FastifyInstance, payload: Record<string, unkn
     Object.assign(round, { tournamentId: tour.id, status: "completed" });
   }
   // A Runner cannot size or forge the official evaluation.
-  Object.assign(claimed, { status: "completed", finalSeedCount: 32, finalEvaluation: { status: "completed" } });
-  const done = await arena.inject({
-    method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: claimed }
+  Object.assign(claimed, {
+    status: "completed", finalSeedsPerPair: 32, finalGamesPerStrategy: 2000, finalEvaluation: { status: "completed" }
   });
+  const done = await report();
   return {
     envId: experiment.envId as string, experimentId: experiment.id as string, claimed, reported: done.json().experiment as EvalExperimentRecord
   };
@@ -506,30 +687,33 @@ function restartable(name: string) {
   };
 }
 
-const threeModels = { totalRounds: 1, seedCount: 1, swapSeats: false, finalSeedCount: 4,
+// 10 final games per strategy against 2 others: 3 seeds per pair, 18 games in all.
+const threeModels = { totalRounds: 1, swapSeats: false, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
   competitors: ["A", "B", "C"].map((model) => ({ cli: "pi", model })) };
 
 describe("Final evaluation lifecycle", () => {
-  it("evaluates every round's submissions on fresh seeds after the last round, with no Runner or page view", { timeout: 120_000 }, async () => {
+  it("plays round stages during later rounds and the rest after the last, each pair on fresh seeds of its own", { timeout: 120_000 }, async () => {
     const arena = await arenaServer();
     onTestFinished(() => arena.close());
     const { envId, experimentId, claimed, reported } = await finishRounds(arena, {
-      totalRounds: 2, seedCount: 1, swapSeats: false, finalSeedCount: 4,
+      totalRounds: 2, swapSeats: false, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
       competitors: [{ key: "a1", cli: "pi", model: "A" }, { key: "a2", cli: "pi", model: "A" }]
     });
-    expect(reported).toMatchObject({ status: "evaluating", finalSeedCount: 4 });
+    // 10 games against 3 others: the minimum of 2 seeds per pair.
+    expect(reported).toMatchObject({ status: "evaluating", finalSeedsPerPair: 2, finalGamesPerStrategy: 10 });
     const fe = reported.finalEvaluation!;
-    expect(fe).toMatchObject({ status: "running", trigger: "auto", attempts: 1 });
+    expect(fe).toMatchObject({ status: "running", trigger: "auto" });
+    // R1's pair ran in the background during R2; the last stage holds the five pairs R2 added.
+    expect(fe.stages!.map((s) => [s.round, s.pairs, s.attempts])).toEqual([[1, 1, 1], [2, 5, 1]]);
     // A replayed last report and a Runner's release on shutdown leave the evaluation running.
     for (const route of ["state", "release"]) {
       const res = await arena.inject({
         method: "POST", url: `/api/eval/runner/${experimentId}/${route}`, headers: worker, payload: { experiment: claimed }
       });
-      expect(res.json().experiment).toMatchObject({ status: "evaluating", finalEvaluation: { tournamentId: fe.tournamentId, attempts: 1 } });
+      expect(res.json().experiment).toMatchObject({ status: "evaluating", finalEvaluation: { stages: fe.stages } });
     }
     const submitted = reported.rounds.flatMap((r) => r.tasks.map((t) => t.strategyId));
     expect([...fe.strategyIds].sort()).toEqual([...submitted].sort());
-    expect(new Set(fe.seeds).size).toBe(4);
 
     // Only the server's own poll moves it on: the Console list never advances an experiment.
     await vi.waitFor(async () => {
@@ -537,15 +721,26 @@ describe("Final evaluation lifecycle", () => {
       expect(experiments.find((e) => e.id === experimentId)).toMatchObject({ status: "completed", finalEvaluation: { status: "completed" } });
     }, { timeout: 90_000, interval: 100 });
     const { experiment, tournaments } = await view(arena, envId);
-    const feedbackSeeds = tournaments.filter((t) => t.evalRole === "feedback").flatMap((t) => t.seeds);
-    expect(feedbackSeeds).toHaveLength(2);
-    expect(fe.seeds.filter((s) => feedbackSeeds.includes(s))).toEqual([]);
-    const final = tournaments.find((t) => t.id === fe.tournamentId)!;
-    expect(final).toMatchObject({ evalRole: "final", seeds: fe.seeds, swapSeats: true, totalMatches: evalFinalMatches(2, 2, 4) });
+    // Feedback only after R1: 10 games against one rival is 5 seeds, one seat each.
+    const feedback = tournaments.filter((t) => t.evalRole === "feedback");
+    expect(feedback.map((t) => t.seeds.length)).toEqual([5]);
+    const stageIds = fe.stages!.map((s) => s.tournamentId);
+    expect(tournaments.filter((t) => t.evalRole === "final").map((t) => [t.id, t.pairCount, t.totalMatches, t.swapSeats]).sort())
+      .toEqual([[stageIds[0], 1, 4, true], [stageIds[1], 5, 20, true]].sort());
+    const seedsByPair = new Map<string, Set<number>>();
+    for (const m of await matchesOf(arena, envId, stageIds)) {
+      const key = m.participants.map((p) => p.strategyId).sort().join(" ");
+      seedsByPair.set(key, (seedsByPair.get(key) ?? new Set()).add(m.seed));
+    }
+    expect(seedsByPair.size).toBe(6);
+    const finalSeeds = [...seedsByPair.values()].flatMap((seeds) => [...seeds]);
+    expect([...seedsByPair.values()].map((seeds) => seeds.size)).toEqual(Array(6).fill(2));
+    expect(new Set(finalSeeds).size).toBe(12);
+    expect(finalSeeds.filter((seed) => feedback[0].seeds.includes(seed))).toEqual([]);
 
     const { results, ...rest } = experiment.finalEvaluation!;
-    expect(rest).toMatchObject({ status: "completed", seeds: fe.seeds, errorMessage: null });
-    expect(results).toMatchObject({ replicates: 2000, seeds: 4, games: 48, btConverged: true });
+    expect(rest).toMatchObject({ status: "completed", errorMessage: null, stages: fe.stages!.map((s) => ({ ...s, status: "completed" })) });
+    expect(results).toMatchObject({ replicates: 2000, seeds: 12, clusters: 12, games: 24, btConverged: true });
     expect(results!.strategies.map((s) => [s.round, s.harness]).sort()).toEqual([
       [1, "pi / A @ high"], [1, "pi / A @ high"], [2, "pi / A @ high"], [2, "pi / A @ high"]
     ]);
@@ -588,37 +783,48 @@ describe("Final evaluation lifecycle", () => {
     expect((await startFinal(arena, experiment.envId)).json())
       .toMatchObject({ error: "Only a completed experiment without a final evaluation can start one." });
 
-    // Handing the claim back cannot size or record the official evaluation either.
-    const released = await arena.inject({
-      method: "POST", url: `/api/eval/runner/${experiment.id}/release`, headers: worker,
-      payload: { experiment: { ...claimed, finalSeedCount: 32, finalEvaluation: { status: "completed" } } }
+    // Neither a progress report nor handing the claim back can size or record the official evaluation.
+    const forged = { finalSeedsPerPair: 32, finalGamesPerStrategy: 2000, feedbackGamesPerStrategy: 200, finalEvaluation: { status: "completed" } };
+    const reported = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/state`, headers: worker, payload: { experiment: { ...claimed, ...forged } }
     });
-    expect(released.json().experiment).toMatchObject({ status: "queued", finalSeedCount: 4 });
-    expect((await view(arena, experiment.envId)).experiment).toMatchObject({ status: "queued", finalSeedCount: 4 });
+    expect(reported.json().experiment).toMatchObject({ status: "running", finalSeedsPerPair: 3, feedbackGamesPerStrategy: 10 });
+    const released = await arena.inject({
+      method: "POST", url: `/api/eval/runner/${experiment.id}/release`, headers: worker, payload: { experiment: { ...claimed, ...forged } }
+    });
+    expect(released.json().experiment).toMatchObject({ status: "queued", finalSeedsPerPair: 3, finalGamesPerStrategy: 10 });
+    expect((await view(arena, experiment.envId)).experiment).toMatchObject({ status: "queued", finalSeedsPerPair: 3 });
     expect((await view(arena, experiment.envId)).experiment.finalEvaluation).toBeUndefined();
   });
 
-  it("refuses a final evaluation with too few seeds or more games than the limit", async () => {
+  it("refuses game targets outside their ranges and a final of more games than the limit", async () => {
     const arena = await arenaServer();
     onTestFinished(() => arena.close());
     const create = (payload: Record<string, unknown>) => arena.inject({ method: "POST", url: `${portal}/experiments`, payload });
     const competitors = Array.from({ length: 24 }, (_, i) => ({ key: `c${i}`, cli: "pi", model: "A" }));
-    expect((await create({ ...threeModels, finalSeedCount: 2 })).json())
-      .toMatchObject({ error: "Final evaluation seeds must be a whole number from 4 to 32." });
-    // 120 strategies on 8 seeds in both seats.
-    const big = await create({ totalRounds: 5, seedCount: 1, competitors });
+    expect((await create({ ...threeModels, finalGamesPerStrategy: 5 })).json())
+      .toMatchObject({ error: "Final games per strategy must be a whole number from 10 to 2000." });
+    expect((await create({ ...threeModels, feedbackGamesPerStrategy: 60.5 })).json())
+      .toMatchObject({ error: "Feedback games per strategy must be a whole number from 10 to 200." });
+    // 120 strategies: 2000 games against 119 others is 9 seeds per pair, both seats.
+    const big = await create({ totalRounds: 5, competitors, finalGamesPerStrategy: 2000 });
     expect(big.statusCode).toBe(400);
     expect(big.json().error).toBe(
-      "The final evaluation would play 114,240 games; the limit is 100,000. Choose fewer final seeds, rounds or competitors."
+      "The final evaluation would play 128,520 games; the limit is 100,000. Choose fewer final games per strategy, rounds or competitors."
     );
-    expect((await create({ totalRounds: 5, seedCount: 1, competitors, finalSeedCount: 4 })).statusCode).toBe(201);
+    // The default 240 needs only the minimum of 2 seeds per pair.
+    const fits = await create({ totalRounds: 5, competitors });
+    expect(fits.statusCode).toBe(201);
+    expect(fits.json().experiment).toMatchObject({ feedbackGamesPerStrategy: 60, finalGamesPerStrategy: 240, finalSeedsPerPair: 2 });
   });
 
   it("refuses a pause, stops the final on cancel and runs it again on request", { timeout: 120_000 }, async () => {
     const arena = await arenaServer();
     onTestFinished(() => arena.close());
     const { envId, reported } = await finishRounds(arena, threeModels);
-    const cancelledId = reported.finalEvaluation!.tournamentId;
+    // One round: no feedback tournament, and one stage with every pair.
+    expect(reported.finalEvaluation!.stages).toMatchObject([{ round: 1, pairs: 3 }]);
+    const cancelledId = reported.finalEvaluation!.stages![0].tournamentId;
     const pause = await arena.inject({ method: "POST", url: `${portal}/env/${envId}/pause` });
     expect(pause.statusCode).toBe(409);
     expect(pause.json().error).toBe("The final evaluation spends no AI budget and has nothing to pause; cancel it to stop it.");
@@ -634,13 +840,15 @@ describe("Final evaluation lifecycle", () => {
     const restarted = await startFinal(arena, envId);
     expect(restarted.statusCode).toBe(202);
     const fe = restarted.json().experiment.finalEvaluation;
-    expect(fe).toMatchObject({ status: "running", trigger: "manual", attempts: 1 });
-    expect(fe.tournamentId).not.toBe(cancelledId);
-    expect(fe.seeds.filter((s: number) => reported.finalEvaluation!.seeds.includes(s))).toEqual([]);
-    const { experiment } = await untilStatus(arena, envId, "completed");
-    expect(experiment.finalEvaluation).toMatchObject({ status: "completed", tournamentId: fe.tournamentId });
-    expect(experiment.finalEvaluation!.results!.games).toBe(24);
-    // The cancelled tournament recorded nothing more.
+    expect(fe).toMatchObject({ status: "running", trigger: "manual", stages: [{ pairs: 3, attempts: 1 }] });
+    expect(fe.stages[0].tournamentId).not.toBe(cancelledId);
+    const { experiment, tournaments } = await untilStatus(arena, envId, "completed");
+    expect(experiment.finalEvaluation).toMatchObject({ status: "completed", stages: [{ tournamentId: fe.stages[0].tournamentId }] });
+    expect(experiment.finalEvaluation!.results!.games).toBe(18);
+    expect(tournaments.filter((t) => t.evalRole === "feedback")).toEqual([]);
+    // The rerun drew new seeds, and the cancelled tournament recorded nothing more.
+    const before = new Set((await matchesOf(arena, envId, [cancelledId])).map((m) => m.seed));
+    expect((await matchesOf(arena, envId, [fe.stages[0].tournamentId])).filter((m) => before.has(m.seed))).toEqual([]);
     expect((await tournament()).completedMatches).toBe(stopped.completedMatches);
   });
 
@@ -648,7 +856,7 @@ describe("Final evaluation lifecycle", () => {
     const { boot } = restartable("arena-resume-");
     const first = await boot();
     const { envId, reported } = await finishRounds(first, threeModels);
-    const finalId = reported.finalEvaluation!.tournamentId;
+    const finalId = reported.finalEvaluation!.stages![0].tournamentId;
     let early = "";
     await vi.waitFor(async () => {
       const { matches } = (await first.inject(`/api/env/${envId}/tournaments/${finalId}`)).json();
@@ -661,19 +869,19 @@ describe("Final evaluation lifecycle", () => {
     const second = await boot();
     const { experiment, tournaments } = await untilStatus(second, envId, "completed");
     // The same run continued: no rerun, the same tournament, and the game recorded before the restart counts.
-    expect(experiment.finalEvaluation).toMatchObject({ status: "completed", attempts: 1, tournamentId: finalId });
+    expect(experiment.finalEvaluation).toMatchObject({ status: "completed", stages: [{ attempts: 1, tournamentId: finalId }] });
     expect(tournaments.filter((t) => t.evalRole === "final").map((t) => t.id)).toEqual([finalId]);
     const final = (await second.inject(`/api/env/${envId}/tournaments/${finalId}`)).json();
-    expect(final.tournament).toMatchObject({ status: "completed", completedMatches: 24 });
+    expect(final.tournament).toMatchObject({ status: "completed", completedMatches: 18, pairCount: 3 });
     expect(final.matches.map((m: { id: string }) => m.id)).toContain(early);
-    expect(experiment.finalEvaluation!.results!.games).toBe(24);
+    expect(experiment.finalEvaluation!.results!.games).toBe(18);
   });
 
-  it("reruns only a final tournament that really failed, on the same seeds", { timeout: 120_000 }, async () => {
+  it("reruns only a final tournament that really failed, on the same pairs and seeds", { timeout: 120_000 }, async () => {
     const { dbPath, boot } = restartable("arena-rerun-");
     const first = await boot();
     const { envId, reported } = await finishRounds(first, threeModels);
-    const failedId = reported.finalEvaluation!.tournamentId;
+    const failedId = reported.finalEvaluation!.stages![0].tournamentId;
     await first.close();
     // The run failed before the restart, so the coordinator leaves it alone.
     const raw = new DatabaseSync(dbPath);
@@ -683,22 +891,31 @@ describe("Final evaluation lifecycle", () => {
 
     const waiting = await boot(60_000);
     // Remote workers get a grace period to reconnect before a rerun is routed.
-    expect((await view(waiting, envId)).experiment.finalEvaluation).toMatchObject({ attempts: 1, status: "running", tournamentId: failedId });
+    expect((await view(waiting, envId)).experiment.finalEvaluation)
+      .toMatchObject({ status: "running", stages: [{ attempts: 1, status: "running", tournamentId: failedId }] });
     await waiting.close();
 
     const second = await boot();
     const { experiment, tournaments } = await untilStatus(second, envId, "completed");
-    expect(experiment.finalEvaluation).toMatchObject({ status: "completed", attempts: 2, seeds: reported.finalEvaluation!.seeds });
-    expect(experiment.finalEvaluation!.tournamentId).not.toBe(failedId);
+    const [stage] = experiment.finalEvaluation!.stages!;
+    expect(stage).toMatchObject({ status: "completed", attempts: 2 });
+    expect(stage.tournamentId).not.toBe(failedId);
     expect(tournaments.find((t) => t.id === failedId)).toMatchObject({ status: "failed", evalRole: "final" });
     expect(experiment.finalEvaluation!.results!.strategies).toHaveLength(3);
+    const stored = new ArenaDatabase(dbPath, { readOnly: true });
+    try {
+      expect(stored.getTournamentPairs(stage.tournamentId)).toEqual(stored.getTournamentPairs(failedId));
+    } finally {
+      stored.close();
+    }
   });
 
   it("scores a stored final in the compiled worker exactly as the server did", { timeout: 120_000 }, async () => {
     const { dbPath, boot } = restartable("arena-worker-");
     const arena = await boot();
-    const { envId } = await finishRounds(arena, threeModels);
+    const { envId } = await finishRounds(arena, { ...threeModels, totalRounds: 2 });
     const { experiment } = await untilStatus(arena, envId, "completed");
+    expect(experiment.finalEvaluation!.stages).toHaveLength(2);
     const out = mkdtempSync(join(tmpdir(), "scoring-worker-"));
     onTestFinished(() => rmSync(out, { recursive: true, force: true }));
     // The server runs the compiled worker; Vitest cannot load TypeScript in a worker thread, so bundle it.
@@ -728,11 +945,15 @@ describe("Final evaluation lifecycle", () => {
     const db = new ArenaDatabase(dbPath);
     await db.seedBuiltins();
     const legacy = db.createEvalExperiment({
-      name: "Legacy", gameVariant: "classic", totalRounds: 1, seedCount: 1, swapSeats: true, concurrency: 1,
-      sandboxCpus: 1, timeoutSec: 0, maxTotalCostUsd: 5, finalSeedCount: 4,
+      name: "Legacy", gameVariant: "classic", totalRounds: 1, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
+      finalSeedsPerPair: 2, swapSeats: true, concurrency: 1, sandboxCpus: 1, sandboxMemoryGb: 3, timeoutSec: 0, maxTotalCostUsd: 5,
       competitors: [{ key: "x", cli: "pi", model: "A" }, { key: "y", cli: "codex", model: "B" }]
     });
-    delete legacy.finalSeedCount;
+    // Stored before game targets and final evaluations: a feedback seed count and nothing else.
+    delete legacy.feedbackGamesPerStrategy;
+    delete legacy.finalGamesPerStrategy;
+    delete legacy.finalSeedsPerPair;
+    legacy.seedCount = 1;
     submitAll(db, legacy);
     db.close();
 
@@ -741,9 +962,11 @@ describe("Final evaluation lifecycle", () => {
     expect((await startFinal(arena, legacy.envId, {})).statusCode).toBe(403);
     const started = await startFinal(arena, legacy.envId);
     expect(started.statusCode).toBe(202);
-    expect(started.json().experiment).toMatchObject({ status: "evaluating", finalEvaluation: { trigger: "manual", attempts: 1 } });
+    expect(started.json().experiment).toMatchObject({ status: "evaluating", finalEvaluation: { trigger: "manual", stages: [{ pairs: 1, attempts: 1 }] } });
     // Old experiments use the default of 8 seeds per pair.
-    expect(started.json().experiment.finalEvaluation.seeds).toHaveLength(8);
+    const stageId = started.json().experiment.finalEvaluation.stages[0].tournamentId;
+    expect((await arena.inject(`/api/env/${legacy.envId}/tournaments/${stageId}?matches=0`)).json().tournament)
+      .toMatchObject({ pairCount: 1, totalMatches: 16 });
     // A second click gets the run already under way.
     const again = await startFinal(arena, legacy.envId);
     expect(again.statusCode).toBe(409);
@@ -795,6 +1018,10 @@ describe("Final evaluation UI", () => {
     expect(html).toMatch(/\[\+0\.600, \+0\.750\] n=1/);
     expect(html).not.toContain("did not converge");
     expect(html).not.toContain("Run final evaluation");
+    // Results scored before (pair, seed) clusters resampled whole seeds.
+    expect(html).toContain("bootstrap resamples of whole seeds");
+    expect(render({ experiment: { ...experiment, finalEvaluation: { ...running, status: "completed", finishedAt: "", results: { ...results, clusters: 16 } } } }))
+      .toContain("bootstrap resamples of each pair&#x27;s seeds");
     const unsure = render({ experiment: { ...experiment, finalEvaluation: { ...running, status: "completed", finishedAt: "",
       results: { ...results, btConverged: false, harnesses: [] } } } });
     expect(unsure).toContain("Some Bradley-Terry fits did not converge");
@@ -803,12 +1030,14 @@ describe("Final evaluation UI", () => {
 
   it("shows progress and scoring, and offers run and cancel only to operators", () => {
     const evaluating = { ...experiment, status: "evaluating", finalEvaluation: running } as EvalExperimentRecord;
-    const html = render({ experiment: evaluating, tournament: { status: "running", completedMatches: 3, totalMatches: 4 } as TournamentSummary });
+    const tour = (status: TournamentSummary["status"], completedMatches: number) =>
+      [{ id: "tour-final-1", status, completedMatches, totalMatches: 4 } as TournamentSummary];
+    const html = render({ experiment: evaluating, tournaments: tour("running", 3) });
     expect(html).toContain("EVALUATING");
     expect(html).toContain("3 of 4 games (75%) · run 2, same seeds");
     expect(html).not.toContain("Cancel final evaluation");
     expect(render({ experiment: evaluating, onCancel: () => undefined })).toMatch(/<button[^>]*>Cancel final evaluation<\/button>/);
-    const scoring = render({ experiment: evaluating, tournament: { status: "completed", completedMatches: 4, totalMatches: 4 } as TournamentSummary });
+    const scoring = render({ experiment: evaluating, tournaments: tour("completed", 4) });
     expect(scoring).toContain("SCORING");
     expect(scoring).toContain("All games are played; scoring them…");
 
@@ -821,9 +1050,32 @@ describe("Final evaluation UI", () => {
       finalEvaluation: { ...running, seeds: [1, 2, 3, 4], status: "cancelled", errorMessage: "Cancelled by the operator." } }, onRun });
     expect(cancelled).toContain("CANCELLED");
     expect(cancelled).toContain("Cancelled by the operator.");
-    expect(cancelled).toContain("Fewer than 8 seeds give wide intervals.");
     expect(cancelled).toMatch(/<button[^>]*>Run final evaluation<\/button>/);
     expect(render({ experiment: { ...experiment, status: "running" } })).toBe("");
+  });
+
+  it("shows each stage's progress, in the background during rounds, and offers cancel only once the last round ended", () => {
+    const stage = (round: number, tournamentId: string, pairs: number) => ({ round, tournamentId, pairs, status: "running" as const, attempts: 1 });
+    const staged = {
+      ...experiment, status: "running", competitors: [{ key: "a" }, { key: "b" }], finalSeedsPerPair: 2,
+      finalEvaluation: { status: "running", trigger: "auto", strategyIds: ["s1"], stages: [stage(1, "tour-final-a", 1)], startedAt: "", finishedAt: null, errorMessage: null }
+    } as unknown as EvalExperimentRecord;
+    const a = { id: "tour-final-a", status: "running", background: true, completedMatches: 1, totalMatches: 4 } as TournamentSummary;
+    const during = render({ experiment: staged, tournaments: [a], onCancel: () => undefined });
+    expect(during).toContain("DURING ROUNDS");
+    expect(during).toContain("Running in the background during later rounds: 1 of 4 games (25%).");
+    // Two competitors over two rounds at 2 seeds per pair: R1's pair while R2 codes, R2's five pairs after it.
+    expect(during).toContain("Planned: 4 games run in the background while later rounds code, 20 after the last round.");
+    expect(during).toContain("each pair on 2 fresh seeds of its own (4 strategies, 24 games)");
+    expect(during).not.toContain("Cancel final evaluation");
+
+    const fe = { ...staged.finalEvaluation!, strategyIds: ["s1", "s2", "s3", "s4"], stages: [stage(1, "tour-final-a", 1), stage(2, "tour-final-b", 5)] };
+    const b = { id: "tour-final-b", status: "running", completedMatches: 5, totalMatches: 20 } as TournamentSummary;
+    const after = render({ experiment: { ...staged, status: "evaluating", finalEvaluation: fe }, tournaments: [{ ...a, background: false }, b], onCancel: () => undefined });
+    expect(after).toContain("Running on the server, no Runner needed: 6 of 24 games (25%).");
+    expect(after).toMatch(/<td><a[^>]*>R1 pairs<\/a><\/td><td class="mono">1<\/td><td class="mono">1\/4<\/td><td class="mono">running<\/td>/);
+    expect(after).toMatch(/<td><a[^>]*>Remaining pairs<\/a><\/td><td class="mono">5<\/td><td class="mono">5\/20<\/td>/);
+    expect(after).toMatch(/<button[^>]*>Cancel final evaluation<\/button>/);
   });
 
   it("labels round standings as feedback with the mean score", () => {
@@ -835,12 +1087,12 @@ describe("Final evaluation UI", () => {
     expect(html).toContain(">0.875<");
   });
 
-  it("counts final-evaluation matches in the launch estimate", () => {
+  it("counts final-evaluation games in the launch estimate", () => {
     const html = renderToStaticMarkup(createElement(EvalConsole, {
       status: null, executionTarget: "cloud", onTargetChange: () => undefined, onLaunch: async () => undefined
     }));
-    // The default matrix: 5 competitors, 3 rounds, 5 feedback seeds and 8 final seeds.
-    expect(html).toContain(`Final: ${evalFinalMatches(5, 3, 8)} · Total: ${100 + 450 + 450 + evalFinalMatches(5, 3, 8)} matches`);
-    expect(html).toMatch(/<option[^>]*value="8"[^>]*selected[^>]*>8 Seeds/);
+    // The default matrix: 5 competitors over 3 rounds, 240 final games against 14 others.
+    expect(html).toContain(`Final: 9 fresh seeds per pair, ${evalFinalMatches(5, 3, 9)} games`);
+    expect(html).toMatch(/<option[^>]*value="240"[^>]*selected[^>]*>240 games/);
   });
 });

@@ -171,7 +171,7 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
 it("reconciles a seat's direct submission before the receipt was journaled, independent of workstation time", async ({ onTestFinished }) => {
   const { arena, post, runner, launches } = await runnerFixture(onTestFinished);
   const exp = (await post(`${portal}/experiments`, {
-    executionTarget: "local", totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 1,
+    executionTarget: "local", totalRounds: 1, swapSeats: false, concurrency: 1,
     competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
   })).json().experiment;
   const first = exp.rounds[0].tasks[0];
@@ -217,7 +217,7 @@ it("parks on lost Local receipts and parent reads; fresh approvals reconcile wit
   async ({ onTestFinished }) => {
     const { arena, post, runner, launches, faults } = await runnerFixture(onTestFinished);
     const exp = (await post(`${portal}/experiments`, {
-      executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, finalSeedCount: 4,
+      executionTarget: "local", totalRounds: 2, swapSeats: false, concurrency: 1, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
       competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
     })).json().experiment;
     for (const fault of ["refuseTimeoutDraft", "dropSubmission", "loseTelemetry", "loseTournament", "loseParent"] as const) {
@@ -228,7 +228,7 @@ it("parks on lost Local receipts and parent reads; fresh approvals reconcile wit
       const beforeTournament = fault !== "loseTournament" && fault !== "loseParent";
       expect(parked.status).toBe("paused");
       expect(view.experiment).toMatchObject({ status: "paused", totalCostUsd: beforeTournament ? 0.1 : 0.2 });
-      expect(view.tournaments).toHaveLength(beforeTournament ? 0 : 1);
+      expect(view.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(beforeTournament ? 0 : 1);
       expect(view.strategies.filter(s => !s.isBuiltin)).toHaveLength(fault === "refuseTimeoutDraft" ? 0 : beforeTournament ? 1 : 2);
       await runner.refreshCapabilities();
       await runner.sendHeartbeat();
@@ -238,7 +238,8 @@ it("parks on lost Local receipts and parent reads; fresh approvals reconcile wit
     expect(await runner.pollOnce(exp.id)).toMatchObject({ status: "completed", totalCostUsd: 0.4 });
     expect(launches).toHaveLength(4);
     const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
-    expect(view.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(2);
+    // Only round 1 has feedback; the last round hands over to the final evaluation.
+    expect(view.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(1);
     const submitted = view.strategies.filter(s => !s.isBuiltin);
     expect(submitted).toHaveLength(4);
     expect(submitted.every(s => s.telemetry?.costUsd === 0.1)).toBe(true);
@@ -259,11 +260,11 @@ it("a manual Local stop interrupts active work and checkpoints its spend without
   expect(view.experiment.rounds[0].tasks[0]).toMatchObject({ status: "queued", retryPending: true });
 });
 
-it("only runs the locally approved ID, including parent retrieval, telemetry and both tournaments", async ({ onTestFinished }) => {
+it("only runs the locally approved ID, including parent retrieval, telemetry and its feedback tournament", async ({ onTestFinished }) => {
   const { arena, post, create, runner, launches } = await runnerFixture(onTestFinished);
   const waiting = (await create("local", "desk-model")).json().experiment;
   const selected = (await post(`${portal}/experiments`, {
-    executionTarget: "local", totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, finalSeedCount: 4,
+    executionTarget: "local", totalRounds: 2, swapSeats: false, concurrency: 1, feedbackGamesPerStrategy: 10, finalGamesPerStrategy: 10,
     competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
   })).json().experiment;
   expect(await runner.pollOnce()).toBeNull();
@@ -274,7 +275,7 @@ it("only runs the locally approved ID, including parent retrieval, telemetry and
   const view = (await arena.inject(`/api/env/${selected.envId}/eval`)).json();
   // The server, not the Local Runner, runs the final evaluation.
   expect(view.experiment.status).toBe("evaluating");
-  expect(view.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(2);
+  expect(view.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(1);
   const submitted = view.strategies.filter(s => !s.isBuiltin);
   expect(submitted).toHaveLength(4);
   expect(submitted.every(s => s.telemetry?.costUsd === 0.1)).toBe(true);
