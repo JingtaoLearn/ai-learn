@@ -2,10 +2,10 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
-  EvalExperimentRecord, EvalRoundSummary, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
+  EvalExperimentRecord, EvalRoundSummary, EvalRunnerMemory, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
 } from "../src/shared/types";
 import {
-  evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, tournamentGames, tournamentLimits
+  evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, sandboxMemoryFit, tournamentGames, tournamentLimits
 } from "../src/shared/evaluation";
 import { App } from "../web/src/App";
 import { api, type ApiSpec, type EvalConsoleStatus } from "../web/src/api";
@@ -311,6 +311,34 @@ it("offers a launchable Local matrix from its own catalog even with Cloud offlin
   expect(portal.match(/<option\b[^>]*\bvalue="fixture-/g)).toHaveLength(2);
   expect(portal).not.toMatch(/value="codex"|gemini-4-neon|gpt-6\.3-astra/);
   expect(buttonDisabled(portal, /Launch/)).toBe(false);
+});
+
+it("says before launch when the sandboxes' memory cannot fit the target Runner's host", () => {
+  const fit = (memoryGb: number, concurrency: number, memory: EvalRunnerMemory) =>
+    sandboxMemoryFit(memoryGb, concurrency, memory);
+  expect(fit(4, 8, { totalGb: 31, availableGb: 21, reserveGb: 2 })).toEqual({
+    level: "wait",
+    message: "8 × 4 GB + 2 GB reserve is 34 GB, more than the Runner's 31 GB: " +
+      "a sandbox launches only while the running ones leave room for it."
+  });
+  expect(fit(4, 7, { totalGb: 31, availableGb: 21, reserveGb: 2 })).toBeNull();
+  expect(fit(4, 2, { totalGb: 7.7, availableGb: 5.8, reserveGb: 2 })).toEqual({
+    level: "wait",
+    message: "The Runner has 5.8 GB available now, less than one 4 GB sandbox plus its 2 GB reserve: " +
+      "launches wait until memory frees up."
+  });
+  expect(fit(16, 1, { totalGb: 7.7, reserveGb: 1 })?.level).toBe("never");
+  expect(sandboxMemoryFit(16, 1, null)).toBeNull();
+
+  const withMemory = (memory?: EvalRunnerMemory) => {
+    const local = { online: true, runner: { ...desk.runners.local.runner, memory } };
+    return consoleView({ ...desk, runners: { ...desk.runners, local } }, "local");
+  };
+  // The form starts at 2 parallel 4 GB sandboxes.
+  expect(withMemory()).not.toMatch(/alert-(warn|err)/);
+  expect(withMemory({ totalGb: 31, availableGb: 20, reserveGb: 2 })).not.toMatch(/alert-(warn|err)/);
+  expect(withMemory({ totalGb: 7.7, availableGb: 5.8, reserveGb: 2 })).toMatch(/alert-warn[^>]*>The Runner has 5\.8 GB available now/);
+  expect(withMemory({ totalGb: 5, availableGb: 4, reserveGb: 2 })).toMatch(/alert-err[^>]*>A 4 GB sandbox plus the Runner&#x27;s 2 GB reserve never fits/);
 });
 
 it("blocks an unavailable or catalog-less Local selection instead of falling back to a busy Cloud Runner", () => {

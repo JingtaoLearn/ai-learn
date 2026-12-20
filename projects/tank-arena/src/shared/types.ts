@@ -551,6 +551,14 @@ export type EvalTaskStatus =
   | "failed"
   | "cancelled";
 
+/** A Runner host's memory as its last heartbeat reported it. */
+export interface EvalRunnerMemory {
+  totalGb: number;
+  availableGb?: number;
+  /** Kept free on top of the sandboxes (`EVAL_MEMORY_RESERVE_GB`). */
+  reserveGb?: number;
+}
+
 /** One sandbox launch of a task. */
 export interface EvalTaskAttempt {
   attempt: number;

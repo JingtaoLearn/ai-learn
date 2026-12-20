@@ -34,7 +34,7 @@ import {
   type SavedEvalLink
 } from "../storage";
 import { AutoResumes, TaskAttempts } from "./EvalAttempts";
-import { DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS } from "../../../src/shared/evaluation";
+import { DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS, sandboxMemoryFit } from "../../../src/shared/evaluation";
 
 interface Props {
   isCurrent: () => boolean;
@@ -1090,6 +1090,7 @@ export const EvalConsole: React.FC<{
     : !runner ? `Cloud Runner is offline. Wait for it to reconnect${runners?.local?.online ? " or choose Local" : ""}.`
     : isLocal && !runner.modelClis ? "Local Runner has not reported its catalog. Wait for a fresh catalog before launching."
     : null);
+  const memoryFit = sandboxMemoryFit(sandboxMemoryGb, concurrency, runner?.memory);
   const modelsFor = (cli: EvalCli) => !runnerIssue && runner?.clis.includes(cli)
     ? runner.models.filter((m) => m && m === m.trim() && m.length <= 64 && isEvalModelCompatible(cli, m, runner.modelClis))
     : [];
@@ -1337,6 +1338,12 @@ export const EvalConsole: React.FC<{
             />
           </div>
         </div>
+        {memoryFit && (
+          <div className={`alert ${memoryFit.level === "never" ? "alert-err" : "alert-warn"}`} role="status"
+            style={{ marginTop: 10 }}>
+            {memoryFit.message}
+          </div>
+        )}
         <small>
           Only known costs count toward starting new AI tasks. Running AI tasks finish and can exceed the threshold.
         </small>
