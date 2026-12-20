@@ -21,6 +21,9 @@ import {
 } from './gemini-bridge.mjs';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB safety limit for inference payloads
+// Per session: a runner hosts many sessions in one heap, and a held body lives as long as its response.
+const MAX_INFLIGHT_REQUESTS = 32;
+const MAX_BUFFERED_BYTES = 64 * 1024 * 1024;
 const MAX_TRACE_ENTRIES = 500;
 const METERING_DRAIN_MS = 20_000;
 
@@ -38,6 +41,29 @@ const ALLOWED_POST_PATHS = new Set([
 
 // Google Gemini native API paths: /v1beta/models/<model>:generateContent | :streamGenerateContent | :countTokens
 const GEMINI_POST_PATH_RE = /^\/v1(?:beta)?\/models\/([^/:]+):(generateContent|streamGenerateContent|countTokens)$/;
+
+// LiteLLM reads these from the body to reroute, mock or reconfigure a call past the model allowlist.
+const LITELLM_CONTROL_KEYS = new Set([
+  'fallbacks',
+  'context_window_fallbacks',
+  'content_policy_fallbacks',
+  'user_config',
+  'model_list',
+  'api_base',
+  'base_url',
+  'api_key',
+  'api_version',
+  'custom_llm_provider',
+  'num_retries',
+]);
+const LITELLM_CONTROL_PREFIXES = ['mock_', 'litellm_'];
+
+function findControlKey(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
+  return Object.keys(body).find((key) =>
+    LITELLM_CONTROL_KEYS.has(key) || LITELLM_CONTROL_PREFIXES.some((prefix) => key.startsWith(prefix))
+  ) ?? null;
+}
 
 const STRIP_REQUEST_HEADERS = new Set([
   'host',
@@ -107,16 +133,26 @@ function sendJson(res, statusCode, payload) {
   res.end(body);
 }
 
-function readBody(req, maxBytes = MAX_BODY_BYTES) {
+function bodyError(statusCode, message) {
+  return Object.assign(new Error(message), { statusCode });
+}
+
+// `reserve(n)` charges the session budget and returns false once it is spent.
+function readBody(req, reserve, maxBytes = MAX_BODY_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    const refuse = (err) => {
+      // Drain the rest unbuffered so the client still receives the status.
+      req.removeAllListeners('data');
+      req.resume();
+      reject(err);
+    };
     req.on('data', (chunk) => {
       total += chunk.length;
-      if (total > maxBytes) {
-        req.destroy();
-        reject(Object.assign(new Error('Request body exceeds limit'), { statusCode: 413 }));
-        return;
+      if (total > maxBytes) return refuse(bodyError(413, 'Request body exceeds limit'));
+      if (!reserve(chunk.length)) {
+        return refuse(bodyError(429, 'Too much request data in flight for this sandbox session; retry shortly.'));
       }
       chunks.push(chunk);
     });
@@ -330,21 +366,24 @@ function isGeminiPath(pathname) {
   return pathname === '/v1beta/models' || GEMINI_POST_PATH_RE.test(pathname);
 }
 
-function parseGeminiPostPath(pathname) {
-  const match = GEMINI_POST_PATH_RE.exec(pathname);
-  if (!match) return null;
-  return {
-    model: decodeURIComponent(match[1]),
-    action: match[2],
-  };
+function safeDecode(text) {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return null;
+  }
 }
 
-function stripKeyQueryParam(search) {
-  if (!search) return '';
-  const params = new URLSearchParams(search);
-  params.delete('key');
-  const s = params.toString();
-  return s ? `?${s}` : '';
+function parseGeminiPostPath(pathname) {
+  const match = GEMINI_POST_PATH_RE.exec(pathname);
+  const model = match && safeDecode(match[1]);
+  return model ? { model, action: match[2] } : null;
+}
+
+// LiteLLM reads ?model= ahead of the body; forward only Claude Code's ?beta=true.
+function inferenceQuery(search) {
+  const beta = new URLSearchParams(search).get('beta');
+  return beta === null ? '' : `?${new URLSearchParams({ beta })}`;
 }
 
 function isChatCompletionsPath(pathname) {
@@ -382,6 +421,8 @@ export async function startLlmProxy({
   pricingMap = null,
   onInferenceCost,
   onProviderOffline,
+  maxInflightRequests = MAX_INFLIGHT_REQUESTS,
+  maxBufferedBytes = MAX_BUFFERED_BYTES,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
   const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
@@ -685,7 +726,8 @@ export async function startLlmProxy({
   }
 
   async function handleModelsGet(req, res, parsedUrl) {
-    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, '/v1/models', parsedUrl.search);
+    // The query can carry the session token (?key=) and nothing LiteLLM needs.
+    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, '/v1/models', '');
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(req.headers, '/v1/models');
 
@@ -745,11 +787,11 @@ export async function startLlmProxy({
     });
   }
 
-  async function handleGeminiBridgePost(req, res, parsedUrl, geminiInfo) {
+  async function handleGeminiBridgePost(req, res, parsedUrl, geminiInfo, reserve) {
     const startMs = Date.now();
     let bodyBuf;
     try {
-      bodyBuf = await readBody(req);
+      bodyBuf = await readBody(req, reserve);
     } catch (err) {
       sendJson(res, err.statusCode || 400, {
         error: { type: 'invalid_request_error', message: err.message },
@@ -815,6 +857,7 @@ export async function startLlmProxy({
     metrics.allowedRequests += 1;
 
     return new Promise((resolve) => {
+      let translator = null;
       const upstreamReq = transport.request(
         upstreamUrl,
         { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
@@ -825,7 +868,11 @@ export async function startLlmProxy({
 
           upstreamRes.on('error', () => {
             metrics.upstreamErrors += 1;
-            if (!res.writableEnded) res.end();
+            if (!res.headersSent) {
+              sendJson(res, 502, { error: { code: 502, message: 'Upstream response failed before completion.', status: 'INTERNAL' } });
+            } else if (!res.writableEnded) {
+              res.end(translator?.fail('Upstream stream failed before completion.'));
+            }
             resolve();
           });
 
@@ -846,7 +893,7 @@ export async function startLlmProxy({
           }
 
           if (isStreamRequest) {
-            const translator = createOpenAISseToGeminiSseTranslator();
+            translator = createOpenAISseToGeminiSseTranslator();
             res.writeHead(200, {
               'content-type': 'text/event-stream; charset=utf-8',
               'cache-control': 'no-cache',
@@ -906,7 +953,7 @@ export async function startLlmProxy({
             },
           });
         } else if (!res.writableEnded) {
-          res.end();
+          res.end(translator?.fail('Upstream request failed before completion.'));
         }
         resolve();
       });
@@ -914,11 +961,11 @@ export async function startLlmProxy({
     });
   }
 
-  async function handleInferencePost(req, res, parsedUrl, geminiInfo = null) {
+  async function handleInferencePost(req, res, parsedUrl, reserve) {
     const startMs = Date.now();
     let bodyBuf;
     try {
-      bodyBuf = await readBody(req);
+      bodyBuf = await readBody(req, reserve);
     } catch (err) {
       sendJson(res, err.statusCode || 400, {
         error: { type: 'invalid_request_error', message: err.message },
@@ -936,11 +983,7 @@ export async function startLlmProxy({
       return;
     }
 
-    const requestedModel = geminiInfo
-      ? geminiInfo.model
-      : typeof parsedBody?.model === 'string'
-        ? parsedBody.model.trim()
-        : '';
+    const requestedModel = typeof parsedBody?.model === 'string' ? parsedBody.model.trim() : '';
     if (!requestedModel) {
       sendJson(res, 400, {
         error: { type: 'invalid_request_error', message: 'Request JSON must include a non-empty "model" field.' },
@@ -961,11 +1004,22 @@ export async function startLlmProxy({
       return;
     }
 
+    const controlKey = findControlKey(parsedBody);
+    if (controlKey) {
+      recordBlocked({ reason: 'param', method: req.method, path: parsedUrl.pathname, model: requestedModel, param: controlKey });
+      sendJson(res, 400, {
+        error: {
+          type: 'invalid_request_error',
+          code: 'param_not_allowed',
+          message: `Request field "${controlKey}" is not allowed in this sandbox.`,
+        },
+      });
+      return;
+    }
+
     if (refuseReplay(requestedModel, res)) return;
     let requestedEffort = extractRequestEffort(parsedBody);
-    const isStreamRequest = geminiInfo
-      ? geminiInfo.action === 'streamGenerateContent'
-      : Boolean(parsedBody?.stream);
+    const isStreamRequest = Boolean(parsedBody?.stream);
 
     // Patch /v1/chat/completions requests when needed:
     // 1) Auto-enable stream_options.include_usage for streaming token/cost accounting.
@@ -1030,8 +1084,7 @@ export async function startLlmProxy({
       }
     }
 
-    const upstreamSearch = stripKeyQueryParam(parsedUrl.search);
-    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, upstreamSearch);
+    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, inferenceQuery(parsedUrl.search));
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
     const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
 
@@ -1148,7 +1201,53 @@ export async function startLlmProxy({
     });
   }
 
-  const server = http.createServer(async (req, res) => {
+  let inflightRequests = 0;
+  let bufferedBytes = 0;
+
+  // Bounds what one session can hold in the shared runner's memory at a time.
+  async function handleLimitedPost(req, res, pathname, handler) {
+    if (inflightRequests >= maxInflightRequests) {
+      recordBlocked({ reason: 'busy', method: req.method, path: pathname });
+      sendJson(res, 429, {
+        error: { type: 'rate_limit_error', message: 'Too many concurrent requests for this sandbox session; retry shortly.' },
+      });
+      req.resume();
+      return;
+    }
+    inflightRequests += 1;
+    let reserved = 0;
+    const reserve = (bytes) => {
+      if (bufferedBytes + bytes > maxBufferedBytes) return false;
+      bufferedBytes += bytes;
+      reserved += bytes;
+      return true;
+    };
+    try {
+      await handler(reserve);
+    } finally {
+      inflightRequests -= 1;
+      bufferedBytes -= reserved;
+    }
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      // One bad request must never become an unhandled rejection in the shared runner.
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
+      const statusCode = err?.statusCode >= 400 && err.statusCode < 500 ? err.statusCode : 500;
+      sendJson(res, statusCode, {
+        error: {
+          type: statusCode === 500 ? 'proxy_error' : 'invalid_request_error',
+          message: statusCode === 500 ? 'Internal proxy error.' : redactSecret(err.message, litellmApiKey),
+        },
+      });
+    });
+  });
+
+  async function handleRequest(req, res) {
     metrics.totalRequests += 1;
 
     let parsedUrl;
@@ -1167,8 +1266,16 @@ export async function startLlmProxy({
       return;
     }
 
+    const decodedPath = safeDecode(pathname);
+    if (decodedPath === null) {
+      metrics.blockedPathRequests += 1;
+      recordBlocked({ reason: 'path', method: req.method, path: pathname });
+      sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'Malformed request path.' } });
+      return;
+    }
+
     // Reject path traversal attempts immediately
-    if (pathname.includes('..') || decodeURIComponent(pathname).includes('..')) {
+    if (pathname.includes('..') || decodedPath.includes('..')) {
       metrics.blockedPathRequests += 1;
       recordBlocked({ reason: 'path', method: req.method, path: pathname });
       sendJson(res, 403, { error: { type: 'permission_error', message: 'Path not allowed.' } });
@@ -1194,13 +1301,13 @@ export async function startLlmProxy({
     }
 
     if (req.method === 'POST' && ALLOWED_POST_PATHS.has(pathname)) {
-      await handleInferencePost(req, res, parsedUrl);
+      await handleLimitedPost(req, res, pathname, (reserve) => handleInferencePost(req, res, parsedUrl, reserve));
       return;
     }
 
     const geminiInfo = req.method === 'POST' ? parseGeminiPostPath(pathname) : null;
     if (geminiInfo) {
-      await handleGeminiBridgePost(req, res, parsedUrl, geminiInfo);
+      await handleLimitedPost(req, res, pathname, (reserve) => handleGeminiBridgePost(req, res, parsedUrl, geminiInfo, reserve));
       return;
     }
 
@@ -1213,7 +1320,7 @@ export async function startLlmProxy({
         message: `Endpoint ${req.method} ${pathname} is blocked by sandbox proxy policy.`,
       },
     });
-  });
+  }
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);

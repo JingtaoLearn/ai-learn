@@ -68,9 +68,19 @@ export function dockerImageExists(image) {
   }
 }
 
+// Passed by name only so their values stay out of `ps`; docker reads them from its own environment.
+const SECRET_ENV_KEYS = ['LLM_SESSION_TOKEN', 'SANDBOX_PROMPT'];
+
+/**
+ * Values for the name-only secret `-e` flags, for the environment of the docker CLI process.
+ */
+export function buildDockerRunEnv({ sessionToken, prompt = '' }) {
+  return { LLM_SESSION_TOKEN: sessionToken, SANDBOX_PROMPT: prompt };
+}
+
 /**
  * Build hardened `docker run` argument list.
- * Real LiteLLM credentials MUST NEVER appear here.
+ * Real LiteLLM credentials MUST NEVER appear here, nor the session token or prompt values.
  */
 export function buildDockerRunArgs({
   image,
@@ -85,13 +95,11 @@ export function buildDockerRunArgs({
   allowedList = [],
   modelLimits = {},
   wireApi = 'auto',
-  prompt = '',
   reasoningEffort = '',
   extraArgs = [],
   passthroughArgs = [],
   proxyUrl,
   proxySocketHostPath = '',
-  sessionToken,
   dockerNetwork = 'bridge',
   addHostGateway = false,
   memory = '2g',
@@ -144,14 +152,12 @@ export function buildDockerRunArgs({
   const envMap = {
     LLM_PROXY_URL: proxyUrl,
     LLM_PROXY_SOCK: proxySocketHostPath ? '/run/ai-sandbox/llm-proxy.sock' : '',
-    LLM_SESSION_TOKEN: sessionToken,
     SANDBOX_MODEL: model,
     SANDBOX_ALLOWED_MODELS: allowedList.join(','),
     SANDBOX_MODEL_LIMITS: Object.keys(modelLimits).length > 0 ? JSON.stringify(modelLimits) : '',
     SANDBOX_ALLOW_ALL: allowAll ? 'true' : 'false',
     SANDBOX_READ_ONLY: readOnly ? 'true' : 'false',
     SANDBOX_WIRE_API: wireApi,
-    SANDBOX_PROMPT: prompt,
     SANDBOX_REASONING_EFFORT: reasoningEffort,
     SANDBOX_EXTRA_ARGS: extraArgs.length > 0 ? JSON.stringify(extraArgs) : '',
   };
@@ -164,6 +170,7 @@ export function buildDockerRunArgs({
   for (const [k, v] of Object.entries(envMap)) {
     args.push('-e', `${k}=${v}`);
   }
+  for (const k of SECRET_ENV_KEYS) args.push('-e', k);
 
   args.push(image);
   if (passthroughArgs.length > 0) {
@@ -177,7 +184,7 @@ export function buildDockerRunArgs({
  * Spawn docker run and wait for completion (with optional timeout & output capture).
  */
 export function executeDockerRun(dockerArgs, {
-  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl,
+  containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl, env = {},
 } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
@@ -190,7 +197,7 @@ export function executeDockerRun(dockerArgs, {
         ? ['ignore', 'pipe', 'pipe']
         : ['ignore', 'inherit', 'inherit'];
 
-    const child = spawn('docker', dockerArgs, { stdio });
+    const child = spawn('docker', dockerArgs, { stdio, env: { ...process.env, ...env } });
 
     let stdout = '';
     let stderr = '';
