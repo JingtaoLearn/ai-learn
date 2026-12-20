@@ -1,6 +1,6 @@
 import type { EvalCli, EvalCompetitorSpec } from "./types.js";
 
-export const MAX_TOURNAMENT_STRATEGIES = 10;
+export const MAX_TOURNAMENT_STRATEGIES = 48;
 export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
 export const DEFAULT_SANDBOX_CPUS = 1;
 export const MAX_EVAL_BUDGET_USD = 500;
@@ -17,13 +17,13 @@ export function evalTopUp(threshold: number, spent: number, additional: number) 
   return { maximum, nextThreshold, issue };
 }
 
-// R2+ includes the previous champion as a separate reference entry.
+// R2+ also seats every strategy from the previous round, doubling the entries.
 export function maxEvalCompetitors(rounds: number): number {
-  return MAX_TOURNAMENT_STRATEGIES - (rounds > 1 ? 1 : 0);
+  return rounds > 1 ? MAX_TOURNAMENT_STRATEGIES / 2 : MAX_TOURNAMENT_STRATEGIES;
 }
 
 export function evalRoundMatches(players: number, seeds: number, swapSeats: boolean, round: number): number {
-  const entries = players + (round > 1 ? 1 : 0);
+  const entries = round > 1 ? players * 2 : players;
   return (entries * (entries - 1) / 2) * seeds * (swapSeats ? 2 : 1);
 }
 

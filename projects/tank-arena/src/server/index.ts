@@ -1120,6 +1120,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const id = (req.params as { id: string }).id;
       const t = db.getTournament(id, envId);
       if (!t) return reply.code(404).send({ error: "Tournament not found." });
+      // Pollers skip match data that grows with entries squared.
+      if ((req.query as { matches?: string }).matches === "0") return { tournament: { ...t, matchIds: undefined } };
       const matches = db.listMatchesByTournament(t.id, envId);
       return { tournament: t, matches };
     });
@@ -1546,7 +1548,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (rawCompetitors.length > limit) {
       return reply.code(400).send({
         error: `At most ${limit} competitors are allowed.` +
-          (totalRounds > 1 ? " Later rounds reserve a seat for the previous champion." : "")
+          (totalRounds > 1 ? " Rounds 2+ also seat every strategy from the previous round." : "")
       });
     }
     const target = body.executionTarget ?? "cloud";

@@ -50,7 +50,8 @@ function runnerHost({ sandbox = {}, fs, respond = () => ({ ok: true }), sleep } 
       ...sandbox
     },
     async fetch(url, { method = "GET", body, headers, signal }) {
-      const request = { path: new URL(url).pathname, method, body: body && JSON.parse(body), headers, signal };
+      const { pathname, search } = new URL(url);
+      const request = { path: pathname, search, method, body: body && JSON.parse(body), headers, signal };
       requests.push(request);
       const reply = await respond(request);
       return reply instanceof Response ? reply : Response.json(reply);
@@ -721,7 +722,7 @@ test("a tournament result racing user cancellation never turns the experiment in
   }
 });
 
-test("each round creates one keyed tournament across retries and seats the previous champion", async () => {
+test("each round creates one keyed tournament across retries and seats every previous-round strategy", async () => {
   let tries = 0;
   const { runner, requests } = jobHost({
     rounds: 2,
@@ -738,7 +739,33 @@ test("each round creates one keyed tournament across retries and seats the previ
   const keys = creates.map((r) => r.headers["Idempotency-Key"]);
   assert.ok(keys[0] && keys[4] && keys[0] !== keys[4]);
   assert.ok(keys.slice(0, 4).every((k) => k === keys[0]));
-  assert.deepEqual(creates.at(-1).body.strategyIds, ["s-a-R2", "s-b-R2", "s-a-R1"]);
+  assert.deepEqual(creates.at(-1).body.strategyIds, ["s-a-R2", "s-b-R2", "s-a-R1", "s-b-R1"]);
+});
+
+test("R2+ tournaments seat this round's and the previous round's submissions only and poll without match lists", async () => {
+  const { runner, requests } = jobHost({ rounds: 3 });
+  assert.equal((await runner.pollOnce()).status, "completed");
+  const seated = requests.filter((r) => r.method === "POST" && r.path.endsWith("/tournaments")).map((r) => r.body.strategyIds);
+  assert.deepEqual(seated, [
+    ["s-a-R1", "s-b-R1"],
+    ["s-a-R2", "s-b-R2", "s-a-R1", "s-b-R1"],
+    ["s-a-R3", "s-b-R3", "s-a-R2", "s-b-R2"]
+  ]);
+  const polls = requests.filter((r) => r.path.startsWith(`${jobApi}/tournaments/`));
+  assert.ok(polls.length >= 3 && polls.every((r) => r.search === "?matches=0"));
+});
+
+test("a later round without a new strategy fails instead of replaying only carried ones", async () => {
+  const { runner, requests } = jobHost({
+    rounds: 2,
+    run({ name, submit }) {
+      if (name.endsWith("R1")) submit(name, `final ${name}`);
+      return { cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.deepEqual([result.status, result.rounds[1].status, result.errorMessage], ["failed", "failed", "Round 2 produced no valid strategies."]);
+  assert.equal(requests.filter((r) => r.method === "POST" && r.path.endsWith("/tournaments")).length, 1);
 });
 
 test("already-running work reports late metering on cancellation without submitting more strategies", async () => {
@@ -768,8 +795,8 @@ test("already-running work reports late metering on cancellation without submitt
   assert.equal(requests.some((r) => r.method === "POST" && r.path.endsWith("/strategies")), false);
 });
 
-test("iteration uses registered direct submissions, not stale files or an old champion after a failed round", async () => {
-  const { runner, runs } = jobHost({
+test("iteration uses registered direct submissions, not stale files or a carried entry after a failed round", async () => {
+  const { runner, runs, requests } = jobHost({
     rounds: 3,
     run({ name, submit, files, root }) {
       if (name === "a-R1") files.set(root, "local draft");
@@ -787,6 +814,9 @@ test("iteration uses registered direct submissions, not stale files or an old ch
   assert.match(result.rounds[1].tasks[0].error, /without modifying/);
   assert.match(result.rounds[2].tasks[0].error, /previous round/);
   assert.equal(result.rounds[2].tasks[1].parentStrategyId, "s-b-R2");
+  // R1 strategies are carried into R2 only, never two rounds ahead.
+  const seated = requests.filter((r) => r.method === "POST" && r.path.endsWith("/tournaments")).map((r) => r.body.strategyIds);
+  assert.deepEqual(seated, [["s-a-R1", "s-b-R1"], ["s-b-R2", "s-a-R1", "s-b-R1"], ["s-b-R3", "s-b-R2"]]);
 });
 
 test("fallback skips non-regular files and unreadable entries while preserving a usable submission", async () => {
@@ -1257,7 +1287,7 @@ test("E-01: a mislabeled same-code submission is never attached; the fallback re
     const label = JSON.stringify(override);
     assert.deepEqual([task.status, task.strategyId, task.error], ["submitted", "s-a-R2-2", null], label);
     assert.equal(requests.some((r) => r.path.endsWith("/s-a-R2/telemetry")), false, label);
-    assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-a-R2-2", "s-b-R2", "s-a-R1"], label);
+    assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-a-R2-2", "s-b-R2", "s-a-R1", "s-b-R1"], label);
   }
 });
 
@@ -1581,6 +1611,29 @@ test("a resumed round waits for its existing tournament and a failed tournament 
   assert.equal(result.rounds[0].tournamentId, "tour-new");
 });
 
+test("a resumed R2 round keeps its existing tournament, even one seated under the old champion rule", async () => {
+  const seated = { "tour-old1": ["s-a-R1", "s-b-R1"], "tour-old2": ["s-a-R2", "s-b-R2", "s-a-R1"] };
+  const { runner, requests } = jobHost({
+    rounds: 2,
+    setup({ experiment }) {
+      for (const [i, round] of experiment.rounds.entries()) {
+        Object.assign(round, { status: i ? "tournament" : "completed", tournamentId: `tour-old${i + 1}` });
+        for (const task of round.tasks) Object.assign(task, { status: "submitted", strategyId: `s-${task.strategyName}`, costUsd: 0 });
+      }
+    },
+    intercept({ path: url }) {
+      const id = url.match(/\/tournaments\/(tour-old\d)$/)?.[1];
+      if (id) return { tournament: { id, status: "completed", strategyIds: seated[id], standings: [] } };
+    }
+  });
+  const result = await runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.equal(result.rounds[1].tournamentId, "tour-old2");
+  assert.equal(requests.some((r) => r.method === "POST" && r.path.endsWith("/tournaments")), false);
+  const reads = requests.filter((r) => r.path.includes("/tournaments/tour-old"));
+  assert.ok(reads.some((r) => r.path.endsWith("/tour-old1")) && reads.every((r) => r.search === "?matches=0"));
+});
+
 test("P-02/P-03: the parent copy is read-only and the parent comparison is separate from mirror play", async () => {
   const modes = new Map();
   const checked = [];
@@ -1592,6 +1645,8 @@ test("P-02/P-03: the parent copy is read-only and the parent comparison is separ
         checked.push([files.get(prev), modes.get(prev)]);
         assert.match(options.prompt, /SEPARATE runs with identical seeds, swapSeats and maxTicks, one request at a time/);
         assert.match(options.prompt, /\(c\) a rival-model run: write a sparring partner that copies the strongest rival's habits/);
+        assert.match(options.prompt, /your parent is only one entry in the next tournament: it also seats every other previous-round strategy/);
+        assert.doesNotMatch(options.prompt, /plays rivals, not your parent/);
         assert.ok(options.prompt.includes(`(${Buffer.byteLength(files.get(prev))} bytes; the guide states the size limit)`));
         assert.match(options.prompt, /only a symmetry check/);
         assert.doesNotMatch(options.prompt, /or selfPlay: true/);

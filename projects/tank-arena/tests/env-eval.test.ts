@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import { MAX_EVAL_AUTO_RESUMES } from "../src/server/db.js";
+import { DEFAULT_ITERATE_PROMPT_VERSION } from "../src/builtins/prompts.js";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +35,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     await app.close();
   });
 
-  it("rejects invalid budgets and oversized matrices before reserving a champion seat", async () => {
+  it("rejects invalid budgets and matrices whose R2+ tournaments would exceed 48 entries", async () => {
     const create = (count: number, totalRounds: number, maxTotalCostUsd = 5) =>
       app.inject({
         method: "POST",
@@ -45,13 +46,16 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
         }
       });
     expect((await create(2, 1, 0)).statusCode).toBe(400);
-    expect((await create(11, 1)).statusCode).toBe(400);
-    expect((await create(10, 2)).statusCode).toBe(400);
-    for (const [count, rounds] of [[10, 1], [9, 2]]) {
+    expect((await create(49, 1)).statusCode).toBe(400);
+    const doubled = await create(25, 2);
+    expect(doubled.statusCode).toBe(400);
+    expect(doubled.json().error).toBe("At most 24 competitors are allowed. Rounds 2+ also seat every strategy from the previous round.");
+    for (const [count, rounds] of [[48, 1], [24, 3]]) {
       const reply = await create(count, rounds);
       expect(reply.statusCode).toBe(201);
       const { experiment } = reply.json();
       expect(experiment.competitors).toHaveLength(count);
+      expect(experiment.promptVersions.iterate).toBe(DEFAULT_ITERATE_PROMPT_VERSION);
       await app.inject({ method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
     }
   });
@@ -402,8 +406,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       workspaceRoot, runnerId: "local-fixture", serverUrl: "http://localhost", token: workerSecret,
       sleep: () => new Promise(resolve => setTimeout(resolve, 50)),
       fetch: async (url: string, init: { method: "GET" | "POST"; headers: Record<string, string>; body?: string }) => {
-        const endpoint = new URL(url).pathname;
-        const result = await arena.inject({ url: endpoint, method: init.method, headers: init.headers, payload: init.body });
+        const { pathname: endpoint, search } = new URL(url);
+        const result = await arena.inject({ url: endpoint + search, method: init.method, headers: init.headers, payload: init.body });
         if (init.method === "POST" && /\/(claim|tournaments)$/.test(endpoint) && !dropped.has(endpoint)) {
           dropped.add(endpoint);
           throw new TypeError("fetch failed", { cause: { code: "ECONNRESET" } });
@@ -468,9 +472,13 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(launches).toEqual(["round:1 A", "round:1 B", "round:2 A", "round:2 B"]);
       expect(dropped.size).toBe(2);
       expect(view.experiment).toMatchObject({ status: "completed", totalCostUsd: 1.6 });
-      expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 3]);
+      expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 6]);
       const [initial, child] = view.experiment.rounds;
       expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
+      // Each child faces its own parent: R2 seats both rounds' submissions, current round first.
+      const seated = view.tournaments.find((t: { id: string }) => t.id === child.tournamentId).strategyIds;
+      expect(seated).toEqual([...child.tasks, ...initial.tasks].map((t: { strategyId: string }) => t.strategyId));
+      expect(view.tournaments.some((t: object) => "matchIds" in t)).toBe(false);
       const versionOf = (id: string) => view.strategies.find((s: { id: string }) => s.id === id).promptVersion;
       expect(child.tasks.map((t: { strategyId: string }) => versionOf(t.strategyId))).toEqual([pinned.iterate, pinned.iterate]);
       expect(view.experiment.promptVersions).toEqual(pinned);

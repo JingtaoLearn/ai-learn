@@ -4,8 +4,10 @@ import type {
   EvalCompetitorRoundState,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalRoundSummary,
   EvalTarget,
   GameVariant,
+  RatingEntry,
   StrategyRecord,
   TournamentSummary
 } from "../../../src/shared/types";
@@ -18,6 +20,7 @@ import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type Eval
 import { formatDurationSec } from "../format";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
+import { PARENT_DELTA_HINT, ParentDelta, RoundBadge, signedDelta } from "./StandingBadges";
 import {
   clearRememberedConsoleToken,
   getRememberedConsoleToken,
@@ -221,6 +224,98 @@ export const TaskDuration: React.FC<{
   return live
     ? <span className="eval-duration-live" title={`Running: ${sec}s elapsed so far`}>{label}</span>
     : <span title={`${sec}s`}>{label}</span>;
+};
+
+/** Ranks the task's own strategy, never a carried entry from the same competitor. */
+export const TaskResult: React.FC<{
+  task: Pick<EvalCompetitorRoundState, "strategyId" | "error" | "summary">;
+  standings?: RatingEntry[];
+  fallback?: React.ReactNode;
+}> = ({ task, standings = [], fallback = null }) => {
+  const rank = task.strategyId ? standings.findIndex((s) => s.strategyId === task.strategyId) : -1;
+  const own = standings[rank];
+  if (!own && !task.error && !task.summary) return <>{fallback}</>;
+  return (
+    <div style={{ fontSize: 12 }}>
+      {own && (
+        <div className="mono" title="This task's strategy in the round tournament">
+          #{rank + 1}/{standings.length} · BT {own.rating}
+          {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
+        </div>
+      )}
+      {(task.error || task.summary) && (
+        <div style={{ color: task.error ? "var(--red)" : "var(--green)" }}>{task.error || task.summary}</div>
+      )}
+    </div>
+  );
+};
+
+/** From R2 a round's tournament also seats every strategy submitted in the previous round. */
+export const EvalRoundStandings: React.FC<{
+  round: number;
+  tour: TournamentSummary;
+  rounds: EvalRoundSummary[];
+  strategies: StrategyRecord[];
+}> = ({ round, tour, rounds, strategies }) => {
+  const submittedIn = new Map(rounds.flatMap((r) => r.tasks.flatMap((t) => (t.strategyId ? [[t.strategyId, r.round] as const] : []))));
+  const fromRound = (s: RatingEntry) => submittedIn.get(s.strategyId) ?? s.iterationRound;
+  return (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
+        Round {round} Tournament Standings ({tour.completedMatches}/{tour.totalMatches} · {tour.status})
+      </div>
+      {tour.standings.some((s) => fromRound(s) < round) && (
+        <small>Carried entries were submitted in round {round - 1}. Child − Parent compares a child with its parent in this tournament.</small>
+      )}
+      <div className="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Strategy</th>
+              <th>BT Rating</th>
+              <th title={PARENT_DELTA_HINT}>Child − Parent</th>
+              <th>W-D-L</th>
+              <th>Score</th>
+              <th>Cost</th>
+            </tr>
+          </thead>
+          <tbody>
+            {tour.standings.map((s, idx) => {
+              const rec = strategies.find((x) => x.id === s.strategyId);
+              return (
+                <tr key={s.strategyId}>
+                  <td className="mono">
+                    <strong>#{idx + 1}</strong>
+                  </td>
+                  <td className="name-wrap" style={{ minWidth: 150 }}>
+                    <strong>{s.name}</strong> <RoundBadge round={fromRound(s)} carried={fromRound(s) < round} />
+                  </td>
+                  <td className="mono">
+                    <strong>{s.rating}</strong>
+                  </td>
+                  <td className="mono">{s.ratingDelta === null ? "—" : <ParentDelta delta={s.ratingDelta} bare />}</td>
+                  <td className="mono">
+                    {s.wins}-{s.draws}-{s.losses}
+                  </td>
+                  <td className="mono">{s.winRate}%</td>
+                  <td className="mono">
+                    <CostDisplay
+                      costUsd={rec?.telemetry?.costUsd}
+                      costIncomplete={rec?.telemetry?.costIncomplete}
+                      unmeteredRequests={rec?.telemetry?.unmeteredRequests}
+                      totalRequests={rec?.telemetry?.totalRequests}
+                      decimals={3}
+                    />
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
 };
 
 // Ticks once per second only while enabled, so idle pages do not re-render.
@@ -792,13 +887,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                           />
                         </td>
                         <td style={{ fontSize: 12 }}>
-                          {t.error ? (
-                            <span style={{ color: "var(--red)" }}>{t.error}</span>
-                          ) : t.summary ? (
-                            <span style={{ color: "var(--green)" }}>{t.summary}</span>
-                          ) : (
-                            "—"
-                          )}
+                          <TaskResult task={t} standings={tour?.standings} fallback="—" />
                         </td>
                       </tr>
                     ))}
@@ -851,77 +940,13 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                         {t.cacheHitRate !== null && ` (${Math.round(t.cacheHitRate)}% cache)`}
                       </span>
                     </div>
-                    {(t.error || t.summary) && (
-                      <div style={{ fontSize: 12, color: t.error ? "var(--red)" : "var(--green)" }}>
-                        {t.error || t.summary}
-                      </div>
-                    )}
+                    <TaskResult task={t} standings={tour?.standings} />
                   </div>
                 ))}
               </div>
 
               {tour && tour.standings.length > 0 && (
-                <div style={{ marginTop: 14 }}>
-                  <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }}>
-                    Round {r.round} Tournament Standings ({tour.completedMatches}/{tour.totalMatches} · {tour.status})
-                  </div>
-                  <div className="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th>#</th>
-                          <th>Strategy</th>
-                          <th>BT Rating</th>
-                          <th>Δ Parent</th>
-                          <th>W-D-L</th>
-                          <th>Score</th>
-                          <th>Cost</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {tour.standings.map((s, idx) => {
-                          const rec = strategies.find((x) => x.id === s.strategyId);
-                          return (
-                            <tr key={s.strategyId}>
-                              <td className="mono">
-                                <strong>#{idx + 1}</strong>
-                              </td>
-                              <td className="name-wrap" style={{ minWidth: 150 }}>
-                                <strong>{s.name}</strong>{" "}
-                                <span className="badge badge-neutral mono">R{s.iterationRound}</span>
-                              </td>
-                              <td className="mono">
-                                <strong>{s.rating}</strong>
-                              </td>
-                              <td className="mono">
-                                {s.ratingDelta === null ? (
-                                  "—"
-                                ) : (
-                                  <span className={`badge ${s.ratingDelta >= 0 ? "badge-green" : "badge-red"}`}>
-                                    {s.ratingDelta >= 0 ? `+${s.ratingDelta}` : s.ratingDelta}
-                                  </span>
-                                )}
-                              </td>
-                              <td className="mono">
-                                {s.wins}-{s.draws}-{s.losses}
-                              </td>
-                              <td className="mono">{s.winRate}%</td>
-                              <td className="mono">
-                                <CostDisplay
-                                  costUsd={rec?.telemetry?.costUsd}
-                                  costIncomplete={rec?.telemetry?.costIncomplete}
-                                  unmeteredRequests={rec?.telemetry?.unmeteredRequests}
-                                  totalRequests={rec?.telemetry?.totalRequests}
-                                  decimals={3}
-                                />
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
+                <EvalRoundStandings round={r.round} tour={tour} rounds={experiment.rounds} strategies={strategies} />
               )}
             </div>
           );
@@ -1248,7 +1273,7 @@ export const EvalConsole: React.FC<{
               + Add Competitor
             </button>
           </div>
-          {totalRounds > 1 && <small>R2+ reserves one seat for the previous champion.</small>}
+          {totalRounds > 1 && <small>R2+ also seats every strategy from the previous round, so each child plays its own parent.</small>}
 
           <div className="eval-comp-list">
             {competitors.map((c, idx) => {

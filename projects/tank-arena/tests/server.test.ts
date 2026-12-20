@@ -336,6 +336,7 @@ describe("Tank Arena REST API", () => {
     // Poll until async tournament completes
     let completed = false;
     let matchesCount = 0;
+    let matchIds: string[] = [];
     for (let i = 0; i < 40; i++) {
       await new Promise((r) => setTimeout(r, 150));
       const detail = await app.inject({ method: "GET", url: `/api/tournaments/${tourId}` });
@@ -343,11 +344,21 @@ describe("Tank Arena REST API", () => {
       if (detail.json().tournament.status === "completed") {
         completed = true;
         matchesCount = detail.json().matches.length;
+        matchIds = detail.json().tournament.matchIds;
         break;
       }
     }
     expect(completed).toBe(true);
     expect(matchesCount).toBe(2);
+    expect(matchIds).toHaveLength(2);
+    // Summary polls and lists leave out per-game data, which grows with entries squared.
+    const summary = (await app.inject(`/api/tournaments/${tourId}?matches=0`)).json();
+    expect(Object.keys(summary)).toEqual(["tournament"]);
+    expect(summary.tournament).toMatchObject({ id: tourId, status: "completed", completedMatches: 2, totalMatches: 2 });
+    expect(summary.tournament).not.toHaveProperty("matchIds");
+    const listed = (await app.inject("/api/tournaments")).json().tournaments.find((t: { id: string }) => t.id === tourId);
+    expect(listed).toMatchObject({ id: tourId, completedMatches: 2, standings: summary.tournament.standings });
+    expect(listed).not.toHaveProperty("matchIds");
     const analysisPath = `/api/env/public/strategies/builtin-chaser-bot/analysis?tournamentId=${tourId}`;
     const scoped = (await app.inject(analysisPath)).json().iterateBootstrapPrompt;
     expect(scoped).toContain(analysisPath);

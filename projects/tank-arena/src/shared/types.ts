@@ -957,7 +957,8 @@ export interface TournamentSummary {
   errorMessage?: string | null;
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
-  matchIds: string[];
+  /** Absent from lists and summary polls: it grows with entries squared times seeds. */
+  matchIds?: string[];
   createdAt: string;
   updatedAt?: string;
 }

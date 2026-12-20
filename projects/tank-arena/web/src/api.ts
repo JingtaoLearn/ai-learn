@@ -326,6 +326,11 @@ export const api = {
       `${envPrefix(envId)}/tournaments/${encodeURIComponent(id)}`,
       { signal }
     ),
+  getTournamentSummary: (id: string, signal?: AbortSignal, envId?: string) =>
+    request<{ tournament: TournamentSummary }>(
+      `${envPrefix(envId)}/tournaments/${encodeURIComponent(id)}?matches=0`,
+      { signal }
+    ),
   getComputeStatus: (signal?: AbortSignal) =>
     request<ComputeStatusResponse>("/api/compute/status", { signal }),
   getLeaderboard: (
