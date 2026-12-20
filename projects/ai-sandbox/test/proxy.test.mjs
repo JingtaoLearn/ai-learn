@@ -442,6 +442,42 @@ describe('Host-side credential-injecting LiteLLM proxy', () => {
     assert.deepEqual(sent.allowed_openai_params, ['reasoning_effort']);
   });
 
+  it('sends Claude Code Gemini 4 effort on /v1/messages as a clamped reasoning_effort without thinking', async () => {
+    const send = async (body) => {
+      upstream.received.length = 0;
+      const res = await fetch(`${proxy.listenUrl}/v1/messages`, {
+        method: 'POST',
+        headers: { 'x-api-key': proxy.sessionToken, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ max_tokens: 16, messages: [{ role: 'user', content: 'hi' }], ...body }),
+      });
+      assert.equal(res.status, 200);
+      await res.text();
+      return JSON.parse(upstream.received[0].body);
+    };
+
+    const sent = await send({
+      model: 'gemini-4-neon',
+      thinking: { type: 'adaptive', display: 'omitted' },
+      output_config: { effort: 'max', format: { type: 'json_schema' } },
+    });
+    assert.equal(sent.reasoning_effort, 'xhigh');
+    assert.deepEqual(sent.allowed_openai_params, ['reasoning_effort']);
+    assert.equal(sent.thinking, undefined);
+    assert.deepEqual(sent.output_config, { format: { type: 'json_schema' } });
+
+    const low = await send({ model: 'gemini-4-neon', output_config: { effort: 'low' } });
+    assert.equal(low.reasoning_effort, 'low');
+    assert.equal(low.output_config, undefined);
+
+    // Other models and requests without an effort pass through unchanged.
+    const other = await send({ model: 'gpt-6.1-sol', thinking: { type: 'adaptive' }, output_config: { effort: 'max' } });
+    assert.deepEqual(other.output_config, { effort: 'max' });
+    assert.deepEqual(other.thinking, { type: 'adaptive' });
+    const plain = await send({ model: 'gemini-4-neon', thinking: { type: 'adaptive' } });
+    assert.deepEqual(plain.thinking, { type: 'adaptive' });
+    assert.equal(plain.reasoning_effort, undefined);
+  });
+
   it('records streaming SSE tokens and cost even when client disconnects right after response.completed', async () => {
     const beforeCount = proxy.getMetrics().requests.length;
     const beforeErrors = proxy.getMetrics().upstreamErrors;
