@@ -1,12 +1,13 @@
 import { configDefaults, defineConfig } from "vitest/config";
 
-// A decision's hard cap is a wall-clock vm timeout; beside the tournament-heavy files a saturated CPU trips it.
+// Off Linux a decision's hard cap is a wall-clock vm timeout; beside the tournament-heavy files a saturated CPU trips it.
 const WALL_CLOCK_FILES = [
   "tests/sandbox.test.ts",
   "tests/tactical.test.ts",
   "tests/contracts.test.ts",
   "tests/validation-limits.test.ts",
-  "tests/sandbox-hardening.test.ts"
+  "tests/sandbox-hardening.test.ts",
+  "tests/cpu-caps.test.ts"
 ];
 
 export default defineConfig({

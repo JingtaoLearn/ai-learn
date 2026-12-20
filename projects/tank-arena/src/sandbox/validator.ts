@@ -9,7 +9,13 @@ import type {
   ValidationStage
 } from "../shared/types.js";
 import { TankSimulation } from "../engine/index.js";
-import { CLASSIC_THINKING_CONFIG, getCpuNormalizationScale, INIT_TIMEOUT_MS } from "./genericDriver.js";
+import {
+  callTimeoutMs,
+  CLASSIC_THINKING_CONFIG,
+  getCpuNormalizationScale,
+  INIT_TIMEOUT_MS,
+  threadCpuCaps
+} from "./genericDriver.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import { hostThreadBudget } from "./threadBudget.js";
 import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
@@ -18,12 +24,6 @@ export const MAX_STRATEGY_BYTES = 64 * 1024;
 export const TICK_TIMEOUT_MS = 25;
 export const MAX_AVG_TICK_MS = 8;
 export const MAX_PEAK_TICK_MS = 25;
-
-// Windows thread CPU clocks advance in ~15.6 ms steps, coarser than a thinking unit, so only Linux uses them.
-const THREAD_CPU =
-  process.platform === "linux" &&
-  typeof (process as unknown as { threadCpuUsage?: unknown }).threadCpuUsage === "function";
-export const VALIDATION_TIMING_MEASURE: ValidationLatencyProfile["measure"] = THREAD_CPU ? "thread-cpu" : "wall-clock";
 
 /** Each validation run seats the candidate on a different side so seat-specific IDs and spawns are exercised. */
 export const VALIDATION_RUNS = [
@@ -34,8 +34,9 @@ export const VALIDATION_RUNS = [
 ] as const;
 export const VALIDATION_TICKS_PER_RUN = 30;
 
-// The in-worker vm limit (INIT_TIMEOUT_MS, as in matches) decides; this only catches a hung or slow-spawning worker.
+// The worker's own caps decide, as in matches; these only catch a hung or slow-spawning worker.
 const WORKER_SLACK_MS = 500;
+const TICK_SLACK_MS = 100;
 
 /** Wall-clock the smoke test's decisions may take in total, bounding the CPU one validation uses. */
 export const VALIDATION_DECISION_BUDGET_MS = 15_000;
@@ -143,7 +144,14 @@ export class StrategyWorkerClient {
   private nextId = 1;
   private disposed = false;
 
-  private constructor(worker: Worker, private readonly releaseSlot: () => void) {
+  private constructor(
+    worker: Worker,
+    private readonly releaseSlot: () => void,
+    /** What the worker's decision timings measure, as its hard caps do. */
+    readonly measure: ValidationLatencyProfile["measure"],
+    private readonly tickWallMs: number,
+    private readonly initWallMs: number
+  ) {
     this.worker = worker;
   }
 
@@ -170,6 +178,9 @@ export class StrategyWorkerClient {
       releaseThread();
       releaseSlot();
     };
+    const onCpu = threadCpuCaps();
+    const tickWallMs = callTimeoutMs(tickTimeoutMs);
+    const initWallMs = callTimeoutMs(INIT_TIMEOUT_MS);
     const created = await new Promise<{ client: StrategyWorkerClient | null; error?: string; hasInit?: boolean }>((resolve) => {
       const worker = new Worker(STRATEGY_WORKER_SOURCE, {
         eval: true,
@@ -178,8 +189,10 @@ export class StrategyWorkerClient {
           mode,
           tickTimeoutMs,
           initTimeoutMs: INIT_TIMEOUT_MS,
-          threadCpu: THREAD_CPU,
-          cpuScale: THREAD_CPU ? getCpuNormalizationScale() : 1
+          threadCpu: onCpu,
+          cpuScale: onCpu ? getCpuNormalizationScale() : 1,
+          tickWallMs,
+          initWallMs
         },
         resourceLimits: {
           maxOldGenerationSizeMb: 48,
@@ -190,12 +203,13 @@ export class StrategyWorkerClient {
       const timer = setTimeout(() => {
         worker.terminate().catch(() => {});
         resolve({ client: null, error: "Strategy worker did not start in time." });
-      }, WORKER_SLACK_MS + INIT_TIMEOUT_MS);
+      }, WORKER_SLACK_MS + initWallMs);
 
       worker.once("message", (msg: { type?: string; ok?: boolean; error?: string; hasInit?: boolean }) => {
         clearTimeout(timer);
         if (msg.type === "ready" && msg.ok) {
-          resolve({ client: new StrategyWorkerClient(worker, release), hasInit: msg.hasInit });
+          const measure = onCpu ? "thread-cpu" : "wall-clock";
+          resolve({ client: new StrategyWorkerClient(worker, release, measure, tickWallMs, initWallMs), hasInit: msg.hasInit });
         } else {
           worker.terminate().catch(() => {});
           resolve({ client: null, error: msg.error || "Failed to load strategy." });
@@ -216,10 +230,11 @@ export class StrategyWorkerClient {
     if (this.disposed) return { ok: false, error: "Worker already terminated." };
     const id = this.nextId++;
     return new Promise((resolve) => {
+      // Loading and init() may each run to their wall-clock limit.
       const timer = setTimeout(() => {
         this.dispose();
         resolve({ ok: false, error: "init(meta, memory) timed out." });
-      }, WORKER_SLACK_MS + INIT_TIMEOUT_MS);
+      }, WORKER_SLACK_MS + 2 * this.initWallMs);
 
       const onMsg = (msg: { type?: string; id?: number; ok?: boolean; error?: string }) => {
         if (msg.type === "reset_done" && msg.id === id) {
@@ -233,17 +248,18 @@ export class StrategyWorkerClient {
     });
   }
 
-  async decide(state: StrategyState, hardTimeoutMs = 60): Promise<{
+  async decide(state: StrategyState): Promise<{
     ok: boolean;
     action?: StrategyAction;
     elapsedMs: number;
-    /** Strategy timing in VALIDATION_TIMING_MEASURE units. */
+    /** Strategy timing in `measure` units. */
     cpuMs: number;
     error?: string;
     timedOut?: boolean;
   }> {
+    const guardMs = this.tickWallMs + TICK_SLACK_MS;
     if (this.disposed) {
-      return { ok: false, elapsedMs: hardTimeoutMs, cpuMs: hardTimeoutMs, error: "Worker terminated." };
+      return { ok: false, elapsedMs: guardMs, cpuMs: guardMs, error: "Worker terminated." };
     }
     const id = this.nextId++;
     const started = performance.now();
@@ -256,10 +272,10 @@ export class StrategyWorkerClient {
           ok: false,
           elapsedMs,
           cpuMs: elapsedMs,
-          error: `Strategy exceeded hard tick limit (${hardTimeoutMs}ms) and was terminated.`,
+          error: `Strategy exceeded hard tick limit (${guardMs}ms) and was terminated.`,
           timedOut: true
         });
-      }, hardTimeoutMs);
+      }, guardMs);
 
       const onMsg = (msg: {
         type?: string;
@@ -288,31 +304,29 @@ export class StrategyWorkerClient {
     });
   }
 
-  async tickRaw(
-    state: unknown,
-    hardTimeoutMs = 100
-  ): Promise<{
+  async tickRaw(state: unknown): Promise<{
     ok: boolean;
     raw?: unknown;
     elapsedMs: number;
-    /** Strategy timing in VALIDATION_TIMING_MEASURE units. */
+    /** Strategy timing in `measure` units. */
     cpuMs: number;
     timedOut?: boolean;
     error?: string;
   }> {
     if (this.disposed) return { ok: false, elapsedMs: 0, cpuMs: 0, error: "Worker disposed" };
+    const guardMs = this.tickWallMs + TICK_SLACK_MS;
     const id = this.nextId++;
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         this.dispose();
         resolve({
           ok: false,
-          elapsedMs: hardTimeoutMs,
-          cpuMs: hardTimeoutMs,
+          elapsedMs: guardMs,
+          cpuMs: guardMs,
           timedOut: true,
-          error: `Strategy hard-timed out (> ${hardTimeoutMs}ms).`
+          error: `Strategy hard-timed out (> ${guardMs}ms).`
         });
-      }, hardTimeoutMs);
+      }, guardMs);
 
       const onMsg = (msg: {
         id?: number;
@@ -495,7 +509,7 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
         throwIfValidationCancelled(signal);
         const state = sim.buildStateForTank(seat);
         state.telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: CLASSIC_THINKING_CONFIG.unitCpuMs };
-        const res = await client.decide(state, CLASSIC_THINKING_CONFIG.hardTimeoutMs + 100);
+        const res = await client.decide(state);
         lastCpuMs = res.cpuMs;
         ticksRun++;
         timings.push(res.cpuMs);
@@ -536,7 +550,7 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
   metrics.fireCount = fireCount;
   metrics.moveCount = moveCount;
   metrics.sampleActions = samples;
-  const latency = profileValidationLatency(runTimings, CLASSIC_THINKING_CONFIG, VALIDATION_TIMING_MEASURE);
+  const latency = profileValidationLatency(runTimings, CLASSIC_THINKING_CONFIG, client.measure);
   metrics.latency = latency;
 
   const smokePassed = smokeErrors.length === 0 && ticksRun >= 10;
@@ -556,7 +570,7 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
       "Tick Latency & Thinking Profile",
       smokePassed,
       metrics.avgTickMs,
-      Number(peakWallMs.toFixed(3)),
+      Number((client.measure === "thread-cpu" ? maxMs : peakWallMs).toFixed(3)),
       CLASSIC_THINKING_CONFIG.hardTimeoutMs,
       latency
     )

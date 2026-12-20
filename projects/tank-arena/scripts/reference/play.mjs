@@ -152,6 +152,7 @@ const summary = Object.fromEntries(Object.entries(totals).map(([key, t]) => [key
 }]));
 
 const clock = typeof process.threadCpuUsage === "function" ? "thread-cpu" : "wall-clock";
+const caps = arena.threadCpuCaps() ? "thread-cpu" : "wall-clock";
 const warnings = [];
 for (const [key, side] of Object.entries(sides)) {
   const t = totals[key];
@@ -170,6 +171,7 @@ for (const [key, side] of Object.entries(sides)) {
   }
 }
 if (clock === "wall-clock") warnings.push("This Node has no process.threadCpuUsage, so decision times are wall-clock; official workers measure thread CPU.");
+if (caps === "wall-clock") warnings.push("decisionHardCapMs and initTimeoutMs use the wall clock here, so a busy machine can fault decisions that official Linux workers, which judge them on thread CPU, would not.");
 if (process.platform === "win32") {
   warnings.push(`Windows measures thread CPU in steps of about 16 ms, so decision times here are coarse${latencyOn ? " and stalls are noise (use --think-latency off)" : ""}; official matches run on Linux.`);
 }
@@ -178,6 +180,7 @@ const report = {
   variant: arena.VARIANT,
   thinkLatency: latencyOn ? "on" : "off",
   clock,
+  caps,
   cpuScale: arena.getCpuNormalizationScale(),
   thinkingUnitMs: unitMs,
   maxTicks,

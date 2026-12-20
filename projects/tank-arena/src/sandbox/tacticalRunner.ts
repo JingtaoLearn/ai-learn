@@ -15,7 +15,6 @@ import {
   VALIDATION_DECISION_BUDGET_MS,
   VALIDATION_RUNS,
   VALIDATION_TICKS_PER_RUN,
-  VALIDATION_TIMING_MEASURE,
   type ValidationOptions
 } from "./validator.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
@@ -201,7 +200,7 @@ export async function validateTacticalStrategyCode(
         throwIfValidationCancelled(signal);
         const state = sim.buildStateForTeam(team);
         const telemetry = { lastCpuMs, lastThinkTicks: 1, totalStalledTicks: 0, unitCpuMs: TACTICAL_THINKING_CONFIG.unitCpuMs };
-        const tickRes = await client.tickRaw({ ...state, telemetry }, TACTICAL_THINKING_CONFIG.hardTimeoutMs + 100);
+        const tickRes = await client.tickRaw({ ...state, telemetry });
         lastCpuMs = tickRes.cpuMs;
         ticksRun++;
         timings.push(tickRes.cpuMs);
@@ -254,7 +253,7 @@ export async function validateTacticalStrategyCode(
   metrics.maxTickMs = Number(maxMs.toFixed(3));
   metrics.fireCount = fireCount;
   metrics.moveCount = moveCount;
-  const latency = profileValidationLatency(runTimings, TACTICAL_THINKING_CONFIG, VALIDATION_TIMING_MEASURE);
+  const latency = profileValidationLatency(runTimings, TACTICAL_THINKING_CONFIG, client.measure);
   metrics.latency = latency;
 
   const smokePassed = smokeErrors.length === 0 && ticksRun >= 10;
@@ -273,7 +272,7 @@ export async function validateTacticalStrategyCode(
       "Squad Latency & Thinking Profile",
       smokePassed,
       metrics.avgTickMs,
-      Number(peakWallMs.toFixed(3)),
+      Number((client.measure === "thread-cpu" ? maxMs : peakWallMs).toFixed(3)),
       TACTICAL_THINKING_CONFIG.hardTimeoutMs,
       latency
     )

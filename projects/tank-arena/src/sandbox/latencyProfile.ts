@@ -48,18 +48,19 @@ export function latencyStage(
   label: string,
   smokePassed: boolean,
   avgMs: number,
-  peakWallMs: number,
+  /** In the profile's measure, like the cap. */
+  peakMs: number,
   hardCapMs: number,
   p: ValidationLatencyProfile
 ): ValidationStage {
-  const passed = smokePassed && peakWallMs <= hardCapMs;
+  const passed = smokePassed && peakMs <= hardCapMs;
   if (!passed) {
     return {
       stage: "latency_budget",
       label,
       passed,
       message: smokePassed
-        ? `Exceeded hard infinite-loop cap: peak ${peakWallMs}ms (hard cap ${hardCapMs}ms).`
+        ? `Exceeded the hard cap: peak ${peakMs}ms (hard cap ${hardCapMs}ms).`
         : "Skipped because smoke simulation failed."
     };
   }

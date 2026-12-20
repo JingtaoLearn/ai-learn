@@ -60,10 +60,11 @@ export interface StrategyLimits {
   maxCodeBytes: number;
   /** Normalized CPU ms charged as one game tick. */
   thinkingUnitMs: number;
-  /** Wall-clock cap for one decision; exceeding it is a fault. */
+  /** Normalized CPU one decision may use; more is a fault. */
   decisionHardCapMs: number;
   maxThinkingTicks: number;
   maxConsecutiveFaults: number;
+  /** Normalized CPU loading the strategy, and its init(), may each use; more fails the boot. */
   initTimeoutMs: number;
   /** Normalized thinking CPU all decisions of one strategy may use in a full-length match; more disqualifies. */
   matchDecisionCpuBudgetMs: number;

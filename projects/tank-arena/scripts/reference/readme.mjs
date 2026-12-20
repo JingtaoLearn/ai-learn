@@ -65,7 +65,7 @@ node reference/play.mjs --a ./strategy.js --b ./prev-strategy.js --seeds 1-20 --
 
 Each game prints its winner, ticks and kills. The summary gives A's wins, draws and losses, its score (a draw counts half), kills, and each side's decision times with warnings for stalls, faults and disqualifications.
 
-Outcomes equal official ones for the same code, seed and seat only while every decision stays well under the thinking unit (\`thinkingUnitMs\` in \`limits.json\`): a slower decision stalls the tank for its measured CPU time, and that differs between machines. Official matches run on Linux workers. With \`--think-latency off\`, results are timing-independent, and they equal official ones for code whose decisions stay under the unit there. \`Math.random\` is unseeded in official matches too, so code that uses it differs from run to run.
+Outcomes equal official ones for the same code, seed and seat only while every decision stays well under the thinking unit (\`thinkingUnitMs\` in \`limits.json\`): a slower decision stalls the tank for its measured CPU time, and that differs between machines. Official matches run on Linux workers, which count \`decisionHardCapMs\` and \`initTimeoutMs\` in normalized thread CPU, as play.mjs does on Linux; elsewhere play.mjs applies them to wall-clock time. With \`--think-latency off\`, results are timing-independent, and they equal official ones for code whose decisions stay under the unit there. \`Math.random\` is unseeded in official matches too, so code that uses it differs from run to run.
 
 Each seat runs in its own \`node:vm\` realm, as on the server, so strategy code has no \`console\`, timers or \`require\` here either. The server also runs each match in a memory-capped worker; play.mjs does not.
 
