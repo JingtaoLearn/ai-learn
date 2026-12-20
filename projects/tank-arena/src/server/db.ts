@@ -236,6 +236,8 @@ export class ArenaDatabase {
   private lastSubmittedMs = 0;
   /** Called after a match is stored without highlights, so the backfill can pick it up. */
   onHighlightsMissing: (() => void) | null = null;
+  /** Called with the seats whose keys were just revoked, on every path that revokes one. */
+  onSeatsRevoked: ((seatIds: string[]) => void) | null = null;
 
   constructor(dbPath: string, options: { readOnly?: boolean } = {}) {
     if (options.readOnly) {
@@ -1849,8 +1851,10 @@ export class ArenaDatabase {
   }
 
   revokeEvalSeats(experimentId: string, seatId?: string): void {
-    this.db.prepare("UPDATE eval_seats SET revoked_at = ? WHERE experiment_id = ? AND revoked_at IS NULL AND (? IS NULL OR id = ?)")
-      .run(new Date().toISOString(), experimentId, seatId ?? null, seatId ?? null);
+    const revoked = this.db.prepare(`UPDATE eval_seats SET revoked_at = ? WHERE experiment_id = ? AND revoked_at IS NULL
+      AND (? IS NULL OR id = ?) RETURNING id`)
+      .all(new Date().toISOString(), experimentId, seatId ?? null, seatId ?? null) as Array<{ id: string }>;
+    if (revoked.length) this.onSeatsRevoked?.(revoked.map(row => String(row.id)));
   }
 
   private mapEvalSeat(r: Record<string, unknown>): EvalSeat {

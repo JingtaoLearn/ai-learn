@@ -363,6 +363,13 @@ export class SparringScheduler {
     this.finish(job, "cancelled");
   }
 
+  /** A session that ended, such as a revoked seat: every queued and running job is cancelled as by DELETE. */
+  cancelPrincipal(principal: string): void {
+    const lanes = this.lanes.get(principal);
+    // Newest first, so cancelling a job never starts the session's next one.
+    if (lanes) for (const job of [...lanes.sync, ...lanes.async].reverse()) this.cancel(job);
+  }
+
   /** Something outside may have freed a slot; one deferred pass serves a burst of these, outside the caller's bookkeeping. */
   kick(): void {
     if (this.kicked) return;

@@ -59,6 +59,7 @@ environment URL. Build the AI Sandbox base and harness images from this release 
 - A key stops working when its attempt ends (the Runner revokes it), when the experiment pauses, is cancelled,
   parks or ends, when recovery requeues it and when a new claim replaces the one that issued it. An unknown,
   revoked or expired key gets HTTP 401, and a submission whose key stops working during validation is not recorded.
+  Revoking a key also cancels the seat's queued and running [sparring jobs](#sparring-jobs), as `DELETE` does.
 - Each game socket serves at most 8 requests at once and holds at most 8 MiB per request body and 16 MiB in total.
   Responses stream through, so a large replay is never held whole.
 

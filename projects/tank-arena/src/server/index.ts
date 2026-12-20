@@ -60,7 +60,8 @@ import {
 import { ServerBusyError } from "./workQueue.js";
 import { computeRatings } from "./rating.js";
 import {
-  denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatSafePrompt, seatSeesTournament
+  denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatPrincipal, seatSafePrompt,
+  seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
 import { createFinalEvaluator, evalRole, finalEvaluationIssue } from "./finalEvaluation.js";
@@ -204,6 +205,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
   const sparring = new SparringScheduler(sparringRelay, options.sparring);
   coordinator.onSlotsFreed = () => sparring.kick();
+  // A revoked seat's agent is gone; its jobs would otherwise hold slots for up to their whole budget.
+  db.onSeatsRevoked = (seatIds) => seatIds.forEach((id) => sparring.cancelPrincipal(seatPrincipal(id)));
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
@@ -994,6 +997,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const parseSparring = (
       req: FastifyRequest, envId: string, kind: "sync" | "async"
     ): { input: SparringJobInput } | { status: number; error: string } => {
+      // A key revoked while the body was read has had its jobs cancelled already; start none for it.
+      if (req.seat && !seatKeyStillValid(req, db)) return { status: 401, error: "Invalid, expired or revoked seat key." };
       const body = (req.body || {}) as {
         gameVariant?: GameVariant;
         code?: string;
