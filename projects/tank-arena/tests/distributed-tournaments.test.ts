@@ -5,8 +5,11 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
-import type { ComputeLease, MatchReplay, MatchSummary, StrategyRecord, TournamentPlanItem, TournamentSummary } from "../src/shared/types.js";
+import type {
+  ComputeLease, ComputeWorkerInfo, MatchReplay, MatchSummary, StrategyRecord, TournamentPlanItem, TournamentSummary
+} from "../src/shared/types.js";
 import { runMatch } from "../src/sandbox/runner.js";
+import { hostThreadBudget } from "../src/sandbox/threadBudget.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
 import { computeRatings } from "../src/server/rating.js";
@@ -35,7 +38,8 @@ beforeAll(async () => {
 
 // A fresh database per test: a restart resumes every unfinished tournament it finds.
 beforeEach(() => {
-  vi.mocked(runMatch).mockReset().mockImplementation((strategies, seed) => realRunMatch(strategies, seed, 1));
+  vi.mocked(runMatch).mockReset()
+    .mockImplementation((strategies, seed, _maxTicks, signal, threadClass) => realRunMatch(strategies, seed, 1, signal, threadClass));
   const file = path.join(dir, `test-${copies++}.db`);
   copyFileSync(template, file);
   db = new ArenaDatabase(file);
@@ -50,8 +54,9 @@ afterEach(() => {
 
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
+// Remote-protocol tests keep the server's own slots out unless they opt in.
 function start(options: CoordinatorOptions = {}) {
-  const c = new TournamentCoordinator(db, { heavyThreshold: 0, watchdogIntervalMs: 0, ...options });
+  const c = new TournamentCoordinator(db, { heavyThreshold: 0, watchdogIntervalMs: 0, localAssist: false, ...options });
   coordinators.push(c);
   return c;
 }
@@ -367,11 +372,12 @@ describe("chunked tournament leases", () => {
     expect(errors).toHaveBeenCalledWith(expect.stringMatching(/Writing tournament .* failed; retrying: database is locked/));
   });
 
-  it("resumes Free-for-all and Tactical Fog tournaments oldest first", async () => {
+  it("resumes Free-for-all and Tactical Fog tournaments, breaking fair-share ties oldest first", async () => {
     const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
     const before = start();
     heartbeat(before, "w", { slots: 8 });
-    const ffa = before.enqueueTournament({ ...cup("ffa-older", 3), mode: "ffa" });
+    // Equal sizes leave only age to break the fair-share tie.
+    const ffa = before.enqueueTournament({ ...cup("ffa-older", 4, [101]), mode: "ffa" });
     clock.mockReturnValue(2_000);
     const tactical = before.enqueueTournament({
       ...cup("tactical-newer", 2),
@@ -379,7 +385,7 @@ describe("chunked tournament leases", () => {
       strategies: ["builtin-tac-frontier-recruits", "builtin-tac-iron-vanguard"].map((id) => db.getStrategy(id)!)
     });
     const chunks = [lease(before, "w", 8), lease(before, "w", 8)];
-    expect(chunks.map((l) => [l.tournamentId, l.items.length])).toEqual([[ffa.id, 6], [tactical.id, 4]]);
+    expect(chunks.map((l) => [l.tournamentId, l.items.length])).toEqual([[ffa.id, 4], [tactical.id, 4]]);
     for (const chunk of chunks) await report(before, chunk.tournamentId, "w", chunk, chunk.items[0]);
     before.close();
 
@@ -387,8 +393,8 @@ describe("chunked tournament leases", () => {
     const after = start();
     after.recoverInterruptedJobs();
     heartbeat(after, "w", { session: "w-2" });
-    expect((await drain(after, "w", "w-2")).map((l) => l.tournamentId)).toEqual([ffa.id, ffa.id, tactical.id]);
-    expect(db.getTournament(ffa.id)).toMatchObject({ status: "completed", completedMatches: 6 });
+    expect((await drain(after, "w", "w-2")).map((l) => l.tournamentId)).toEqual([ffa.id, tactical.id]);
+    expect(db.getTournament(ffa.id)).toMatchObject({ status: "completed", completedMatches: 4 });
     expect(db.getTournament(tactical.id)).toMatchObject({ status: "completed", completedMatches: 4 });
     expect(db.listMatchesByTournament(tactical.id).map((m) => m.gameVariant)).toEqual(Array(4).fill("tactical-fog"));
     clock.mockRestore();
@@ -486,6 +492,123 @@ describe("chunked tournament leases", () => {
   });
 });
 
+describe("fair share across tournaments", () => {
+  it("gives a small tournament queued behind a large one the next chunk", async () => {
+    const c = start();
+    heartbeat(c, "w", { slots: 2 });
+    const large = c.enqueueTournament(cup("large", 4, [101, 202, 303, 404, 505]));
+    const first = lease(c, "w", 2);
+    expect(first.tournamentId).toBe(large.id);
+    const small = c.enqueueTournament(cup("small", 2, [101]));
+
+    const next = lease(c, "w", 2, "w-1", [first.leaseId]);
+    expect([next.tournamentId, next.items.length]).toEqual([small.id, 2]);
+    for (const item of next.items) await report(c, small.id, "w", next, item);
+    expect(db.getTournament(small.id)?.status).toBe("completed");
+    expect(db.getTournament(large.id)).toMatchObject({ status: "running", completedMatches: 0 });
+  });
+
+  it("splits the workers' matches evenly between two large tournaments", async () => {
+    const c = start();
+    heartbeat(c, "a", { slots: 4 });
+    heartbeat(c, "b");
+    const seeds = [101, 202, 303, 404, 505];
+    const first = c.enqueueTournament(cup("first", 4, seeds));
+    const second = c.enqueueTournament(cup("second", 4, seeds));
+    const leased: Record<string, number> = { [first.id]: 0, [second.id]: 0 };
+    for (let round = 0; round < 3; round++) {
+      for (const [workerId, slots] of [["a", 4], ["b", 1]] as const) {
+        const chunk = lease(c, workerId, slots);
+        leased[chunk.tournamentId] += chunk.items.length;
+        for (const item of chunk.items) await report(c, chunk.tournamentId, workerId, chunk, item);
+      }
+    }
+    // Sixty matches leased in chunks of 16 and 4; oldest first would have given every one to the first tournament.
+    expect(leased[first.id] + leased[second.id]).toBe(60);
+    expect(Math.abs(leased[first.id] - leased[second.id])).toBeLessThanOrEqual(16);
+  });
+
+  it("hands a returned chunk out at the clock instead of after a newer tournament's backlog", () => {
+    const c = start();
+    for (const id of ["w1", "w2", "w3", "w4"]) heartbeat(c, id);
+    const older = c.enqueueTournament(cup("older", 3));
+    for (const id of ["w1", "w2", "w3"]) expect(lease(c, id).tournamentId).toBe(older.id);
+    const newer = c.enqueueTournament(cup("newer", 4, [101, 202, 303, 404, 505]));
+    expect([lease(c, "w4").tournamentId, lease(c, "w4").tournamentId]).toEqual([newer.id, newer.id]);
+
+    // A restarted worker's chunk comes back; the newer tournament has had its turns, so it waits.
+    heartbeat(c, "w1", { session: "w1-2" });
+    expect(lease(c, "w1", 1, "w1-2").tournamentId).toBe(older.id);
+  });
+
+  it("lends the server's idle slots while every remote slot is leased, recording each match once", async () => {
+    const c = start({ localAssist: true, localConcurrency: 1 });
+    heartbeat(c, "w");
+    const large = c.enqueueTournament(cup("large", 3));
+    const held = lease(c, "w");
+    const small = c.enqueueTournament(cup("small", 2, [101]));
+
+    // Fair share sends the small one to the server first; then the server helps the large one, one chunk at a time.
+    await vi.waitFor(() => expect(db.getTournament(small.id)?.status).toBe("completed"));
+    expect(db.getTournament(small.id)?.workerMatches).toEqual({ [LOCAL_WORKER_ID]: 2 });
+    await vi.waitFor(() => expect(db.getTournament(large.id)?.completedMatches).toBe(8));
+    for (const item of held.items) await report(c, large.id, "w", held, item);
+    expect(db.getTournament(large.id)).toMatchObject({ status: "completed", workerMatches: { w: 4, [LOCAL_WORKER_ID]: 8 } });
+    expect(db.listMatchesByTournament(large.id)).toHaveLength(12);
+    // The server's ten games ran as tournament threads; the other four are this test playing the worker.
+    expect(vi.mocked(runMatch).mock.calls.filter((call) => call[4] === "tournament")).toHaveLength(10);
+  });
+
+  it("stops a lent chunk at the next match when the server's own queue has work", async () => {
+    const c = start({ localAssist: true, localConcurrency: 1, heavyThreshold: 4 });
+    heartbeat(c, "w");
+    const seeds: number[] = [];
+    let light: TournamentSummary | null = null;
+    vi.mocked(runMatch).mockImplementation(async (strategies, seed) => {
+      seeds.push(seed);
+      // A light cup arrives while the server runs the first match of a chunk it lent.
+      if (seeds.length === 1) light = c.enqueueTournament(cup("light", 2, [909]));
+      return realRunMatch(strategies, seed, 1);
+    });
+    const large = c.enqueueTournament(cup("large", 3));
+    lease(c, "w");
+
+    await vi.waitFor(() => expect(light && db.getTournament(light.id)?.status).toBe("completed"));
+    expect(seeds.slice(0, 3)).toEqual([seeds[0], 909, 909]);
+    expect(seeds[0]).not.toBe(909);
+  });
+
+  it("keeps the server out while a remote slot is free or sparring holds the server's share", async () => {
+    const c = start({ localAssist: true });
+    heartbeat(c, "w");
+    heartbeat(c, "idle");
+    const t = c.enqueueTournament(cup("unsaturated", 3));
+    lease(c, "w");
+    c.checkStaleRemoteJobs();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(db.getTournament(t.id)?.activeWorkers).toEqual(["w"]);
+
+    c.localAssistSlots = () => 0;
+    lease(c, "idle");
+    c.checkStaleRemoteJobs();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(db.getTournament(t.id)?.activeWorkers?.sort()).toEqual(["idle", "w"]);
+  });
+
+  it("runs a cup that is heavy only by its CPU estimate on the server while every remote slot is busy", async () => {
+    const c = start({ heavyThreshold: 8, heavyCpuSecThreshold: 0.01, localConcurrency: 2 });
+    heartbeat(c, "w");
+    expect(c.enqueueTournament(cup("tiny-while-idle", 2, [101])).computeTarget).toBe("remote");
+    lease(c, "w");
+
+    const busy = c.enqueueTournament(cup("tiny-while-busy", 2, [101]));
+    expect(busy.computeTarget).toBe("local");
+    expect(busy.routingReason).toMatch(/-> local, about \d+s here \(every remote slot is busy/);
+    expect(c.enqueueTournament(cup("large-while-busy", 4)).computeTarget).toBe("remote");
+    await vi.waitFor(() => expect(db.getTournament(busy.id)?.status).toBe("completed"));
+  });
+});
+
 describe("chunk-leasing workers over HTTP", () => {
   // Worker routes have no open mode, so every worker and direct call carries the shared token.
   const token = "distributed-worker-token".padEnd(32, "-");
@@ -493,7 +616,9 @@ describe("chunk-leasing workers over HTTP", () => {
 
   async function withServer(options: CoordinatorOptions, run: (app: FastifyInstance, baseUrl: string) => Promise<void>) {
     vi.stubEnv("COMPUTE_WORKER_TOKEN", token);
-    const app = await createServer(":memory:", { heavyThreshold: 2, heavyCpuSecThreshold: 999, watchdogIntervalMs: 0, ...options });
+    const app = await createServer(":memory:", {
+      heavyThreshold: 2, heavyCpuSecThreshold: 999, watchdogIntervalMs: 0, localAssist: false, ...options
+    });
     try {
       await run(app, await app.listen({ port: 0, host: "127.0.0.1" }));
     } finally {
@@ -644,6 +769,49 @@ describe("chunk-leasing workers over HTTP", () => {
       expect(anonymous).not.toHaveProperty("tournamentIds");
       expect((await status(auth)).tournamentIds).toEqual([created.id]);
       expect((await status({ "x-eval-console-token": "c".repeat(64) })).tournamentIds).toEqual([created.id]);
+    });
+  });
+
+  it("finishes a small tournament queued during a large one before the large one", async () => {
+    await withServer(anyPlatform, async (app, baseUrl) => {
+      const worker = new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "w", concurrency: 1 });
+      await worker.sendHeartbeat();
+      const large = await createCup(app, "Large Cup", 4, 3);
+      let small: TournamentSummary | null = null;
+      const realFetch = globalThis.fetch;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (url, init) => {
+        const res = await realFetch(url, init);
+        // Queue the small cup once the worker is busy with the large one.
+        if (!small && String(url).includes("/api/compute/v2/jobs/")) small = await createCup(app, "Small Cup", 3, 1);
+        return res;
+      });
+      while (await worker.leaseAndRunOnce()) { /* until no chunk is left */ }
+
+      const done = async (id: string) => (await detail(app, id)).tournament;
+      const [largeDone, smallDone] = [await done(large.id), await done(small!.id)];
+      expect([largeDone.totalMatches, smallDone.totalMatches]).toEqual([36, 6]);
+      expect([largeDone.status, smallDone.status]).toEqual(["completed", "completed"]);
+      expect(Date.parse(smallDone.updatedAt!)).toBeLessThan(Date.parse(largeDone.updatedAt!));
+    });
+  });
+
+  it("reports the server's and each worker's thread budget in the compute status", async () => {
+    await withServer(anyPlatform, async (app, baseUrl) => {
+      await new RemoteComputeWorker({ serverUrl: baseUrl, token, workerId: "w", concurrency: 1 }).sendHeartbeat();
+      // Only counts reach the public status, whatever else a worker sends.
+      await app.inject({
+        method: "POST", url: "/api/compute/heartbeat", headers: auth,
+        payload: {
+          workerId: "odd", hostname: "odd", cores: 2, memoryMb: 2048, busy: false,
+          threadBudget: { size: 2, inUse: 1, running: { tournament: 1, note: "<b>" }, waiting: "none", owner: "x" }
+        }
+      });
+      const status = (await app.inject({ method: "GET", url: "/api/compute/status" })).json();
+      const idle = { tournament: 0, sparring: 0, validation: 0, match: 0 };
+      expect(status.local.threadBudget).toEqual({ size: hostThreadBudget().size, inUse: 0, running: idle, waiting: idle });
+      const budgets = Object.fromEntries(status.workers.map((w: ComputeWorkerInfo) => [w.workerId, w.threadBudget]));
+      expect(budgets.w).toEqual(status.local.threadBudget);
+      expect(budgets.odd).toEqual({ size: 2, inUse: 1, running: { ...idle, tournament: 1 }, waiting: idle });
     });
   });
 

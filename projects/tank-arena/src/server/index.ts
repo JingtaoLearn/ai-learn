@@ -42,6 +42,7 @@ import { MAX_STRATEGY_BYTES, validateStrategyCode } from "../sandbox/validator.j
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { hostThreadBudget } from "../sandbox/threadBudget.js";
 import {
   MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, normalizeSparringSeeds, SPARRING_TIME_BUDGET_MS, sparringMaxTicks,
   validateSparringCode
@@ -207,6 +208,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   coordinator.onSlotsFreed = () => sparring.kick();
   // A revoked seat's agent is gone; its jobs would otherwise hold slots for up to their whole budget.
   db.onSeatsRevoked = (seatIds) => seatIds.forEach((id) => sparring.cancelPrincipal(seatPrincipal(id)));
+  // Tournament help from the server stays out of the thread budget's share that sparring keeps for itself.
+  coordinator.localAssistSlots = () => Math.max(0, hostThreadBudget().size - sparring.localSlots);
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
@@ -2034,6 +2037,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       platform?: string;
       cpuScale?: number;
       slots?: number;
+      threadBudget?: unknown;
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
     // Pre-chunk workers always send an id; the default only keeps their old fallback valid.
@@ -2053,7 +2057,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       session: body.session,
       platform: body.platform,
       cpuScale: body.cpuScale,
-      slots: body.slots
+      slots: body.slots,
+      threadBudget: body.threadBudget
     });
     return { ok: true, worker };
   });

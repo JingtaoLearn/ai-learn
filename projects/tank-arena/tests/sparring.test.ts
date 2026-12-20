@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MatchReplay, StrategyRecord } from "../src/shared/types.js";
 
-const calls: Array<{ signal?: AbortSignal; release: () => void }> = [];
+const calls: Array<{ signal?: AbortSignal; threadClass?: string; release: () => void }> = [];
 // Calls beyond the worker slots wait in the queue, where the signal can still cancel them.
 let workerSlots = 2;
 
 vi.mock("../src/sandbox/runner.js", () => ({
-  runMatch: (_strategies: StrategyRecord[], _seed: number, _maxTicks: number, signal?: AbortSignal) =>
+  runMatch: (_strategies: StrategyRecord[], _seed: number, _maxTicks: number, signal?: AbortSignal, threadClass?: string) =>
     new Promise<{ replay: MatchReplay; durationMs: number }>((resolve, reject) => {
       const participant = { faults: 0, avgTickMs: 1, maxTickMs: 1 };
       const replay = { variant: "classic", participants: [participant, participant], outcome: "draw", winnerSeat: null, frames: [], totalTicks: 100 };
@@ -14,6 +14,7 @@ vi.mock("../src/sandbox/runner.js", () => ({
       if (calls.length >= workerSlots) signal?.addEventListener("abort", onAbort, { once: true });
       calls.push({
         signal,
+        threadClass,
         release: () => {
           signal?.removeEventListener("abort", onAbort);
           resolve({ replay: replay as unknown as MatchReplay, durationMs: 1 });
@@ -47,7 +48,7 @@ describe("sparring time budget", () => {
     const res = await run;
     expect(res.ok && res.report).toMatchObject({ totalGames: 2, requestedGames: 6, truncated: true, stopReason: "client_closed" });
     expect(res.ok && res.report.matches).toHaveLength(2);
-    expect(calls).toHaveLength(3);
+    expect(calls.map((c) => c.threadClass)).toEqual(["sparring", "sparring", "sparring"]);
   });
 
   it("starts no game after the deadline", async () => {

@@ -12,6 +12,7 @@ vi.mock("../src/sandbox/sparring.js", async (importOriginal) => ({
 }));
 
 const validator = await import("../src/sandbox/validator.js");
+const { hostThreadBudget } = await import("../src/sandbox/threadBudget.js");
 const { validateTacticalStrategyCode } = await import("../src/sandbox/tacticalRunner.js");
 const { createServer } = await import("../src/server/index.js");
 
@@ -30,17 +31,20 @@ describe("validation limits", () => {
     await app.close();
   });
 
-  it("runs at most two validations at once and queues the rest", async () => {
+  it("runs at most two validations at once, each on a host thread, and queues the rest", async () => {
     let peak = 0;
+    let peakThreads = 0;
     const runs = Array.from({ length: 5 }, () => validator.validateStrategyCode(busy(2)));
     let done = false;
     const all = Promise.all(runs).finally(() => (done = true));
     while (!done) {
       peak = Math.max(peak, validator.validationsRunning());
+      peakThreads = Math.max(peakThreads, hostThreadBudget().status().running.validation);
       await new Promise((r) => setTimeout(r, 2));
     }
     expect((await all).every((r) => r.valid)).toBe(true);
-    expect(peak).toBe(2);
+    expect([peak, peakThreads]).toEqual([2, 2]);
+    expect(hostThreadBudget().status().inUse).toBe(0);
   }, 60_000);
 
   it("fails a smoke test whose decisions exceed the total decision budget", async () => {

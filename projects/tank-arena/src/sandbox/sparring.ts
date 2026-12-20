@@ -143,7 +143,7 @@ export async function playSparringGame(
   signal?: AbortSignal
 ): Promise<{ diag: SparringMatchDiagnostic; durationMs: number; cpuMs?: number }> {
   const pair = candidateSeat === 0 ? [candidate, opp] : [opp, candidate];
-  const { replay, durationMs, cpuMs } = await runMatch(pair, seed, maxTicks, signal);
+  const { replay, durationMs, cpuMs } = await runMatch(pair, seed, maxTicks, signal, "sparring");
   return { diag: diagnose(replay, opp, seed, candidateSeat), durationMs, cpuMs };
 }
 

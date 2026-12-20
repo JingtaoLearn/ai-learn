@@ -1101,6 +1101,17 @@ export interface TournamentPlanItem {
   strategyIds: string[];
 }
 
+/** What a CPU-bound thread runs; each class gets a fair share of its host's thread budget. */
+export type ThreadClass = "tournament" | "sparring" | "validation" | "match";
+
+/** A host's CPU-bound threads (match workers and validations): at most `size` run at once. */
+export interface ThreadBudgetStatus {
+  size: number;
+  inUse: number;
+  running: Record<ThreadClass, number>;
+  waiting: Record<ThreadClass, number>;
+}
+
 export interface ComputeWorkerInfo {
   workerId: string;
   hostname: string;
@@ -1126,6 +1137,8 @@ export interface ComputeWorkerInfo {
   tournamentIds?: string[];
   /** Tournament matches it reported since the server started. */
   matchesRecorded?: number;
+  /** The worker's own thread budget as of its last heartbeat; absent from workers that predate it. */
+  threadBudget?: ThreadBudgetStatus | null;
 }
 
 /** A chunk of one tournament's plan, leased by a protocol-2 worker. */
@@ -1158,6 +1171,7 @@ export interface ComputeStatusResponse {
     cores: number;
     loadAvg1m: number;
     freeMemMb: number;
+    threadBudget?: ThreadBudgetStatus;
   };
   workers: ComputeWorkerInfo[];
   sparring?: SparringRelayStatus;
