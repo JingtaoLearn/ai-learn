@@ -4,6 +4,8 @@ export const MAX_TOURNAMENT_STRATEGIES = 10;
 export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
 export const DEFAULT_SANDBOX_CPUS = 1;
 export const MAX_EVAL_BUDGET_USD = 500;
+// A key names the competitor's workspace folder, so "." and ".." must never pass.
+export const EVAL_COMPETITOR_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 
 // The $500 limit is for fresh spend, not for covering an overrun already incurred.
 export function evalTopUp(threshold: number, spent: number, additional: number) {

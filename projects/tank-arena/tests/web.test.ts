@@ -6,7 +6,7 @@ import { App } from "../web/src/App";
 import { api, type ApiSpec } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
-import { CostDisplay, EvalBudget, EvalRunControls } from "../web/src/components/EvalTab";
+import { CostDisplay, EvalBudget, EvalRunControls, TaskDuration } from "../web/src/components/EvalTab";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
 import { SubmitTab } from "../web/src/components/SubmitTab";
@@ -496,4 +496,18 @@ it("filters and sorts replay lists by model, role, seed, and match characteristi
   const unpricedCost = renderToStaticMarkup(createElement(CostDisplay, { costUsd: 0, costIncomplete: true }));
   expect(unpricedCost).toContain("Unpriced");
   expect(unpricedCost).not.toContain("$0.0000+");
+});
+
+it("shows a running task's elapsed time as in progress and keeps a finished task's final duration", () => {
+  const nowMs = Date.parse("2026-01-01T00:00:45.000Z");
+  const render = (task: Parameters<typeof TaskDuration>[0]["task"]) =>
+    renderToStaticMarkup(createElement(TaskDuration, { task, nowMs }));
+  const running = render({ status: "coding", durationSec: null, runningSince: "2026-01-01T00:00:00.000Z" });
+  expect(running).toContain("45s");
+  expect(running).toContain("eval-duration-live");
+  const finished = render({ status: "submitted", durationSec: 42, runningSince: "2026-01-01T00:00:00.000Z" });
+  expect(finished).toContain("42s");
+  expect(finished).not.toContain("eval-duration-live");
+  expect(render({ status: "coding", durationSec: null })).toBe("—");
+  expect(render({ status: "queued", durationSec: null })).toBe("—");
 });
