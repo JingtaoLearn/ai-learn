@@ -163,7 +163,7 @@ npm start
 
 ## Docker Deployment
 
-Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. Back up the SQLite volume before upgrading. Startup retains historical IDs and prompt versions, and does not replace a custom active guide. Matches stored without replay highlights are backfilled in a background worker; the first start after that change builds an index for them (about 7 s on a 330 MB database). `LOCAL_SPARRING_SLOTS` sets how many sparring games the server plays at once (default: one less than its cores, 1-8); `MATCH_THREAD_BUDGET` caps the tournament games, sparring games and validations it runs at once, all together (default: its cores); `REPLAY_CACHE_MB` sizes the replay cache (default 64).
+Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. [Scheduled backups](deploy/backup/README.md) keep 7 daily and 4 weekly copies of the database on the server; before upgrading, [run one by hand](deploy/backup/README.md#run-once-by-hand). Startup retains historical IDs and prompt versions, and does not replace a custom active guide. Matches stored without replay highlights are backfilled in a background worker; the first start after that change builds an index for them (about 7 s on a 330 MB database). `LOCAL_SPARRING_SLOTS` sets how many sparring games the server plays at once (default: one less than its cores, 1-8); `MATCH_THREAD_BUDGET` caps the tournament games, sparring games and validations it runs at once, all together (default: its cores); `REPLAY_CACHE_MB` sizes the replay cache (default 64).
 
 ```bash
 docker compose up -d --build
