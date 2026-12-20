@@ -37,6 +37,7 @@ export function classifyModel(id) {
 export async function listModels(options = {}) {
   const { baseUrl, apiKey } = resolveLiteLLMConfig(options);
   const res = await fetch(`${baseUrl}/v1/models`, {
+    redirect: 'error',
     headers: {
       Authorization: `Bearer ${apiKey}`,
     },

@@ -5,6 +5,7 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalTarget,
   GameVariant,
   HeadToHeadCell,
   MatchReplay,
@@ -80,6 +81,33 @@ export interface EvalRunnerStatus {
     activeEvalId: string | null;
     lastSeenAt: string;
   } | null;
+}
+
+type RunnerView = Pick<EvalRunnerStatus, "online" | "runner">;
+
+export interface EvalConsoleStatus extends RunnerView {
+  runners?: { cloud: RunnerView; local?: RunnerView };
+  experiments: EvalExperimentRecord[];
+}
+
+export interface EvalExperimentRunnerStatus {
+  online: boolean;
+  busy: boolean;
+  providersReady: boolean;
+}
+
+export interface EvalLaunchInput {
+  executionTarget: EvalTarget;
+  name?: string;
+  gameVariant: GameVariant;
+  totalRounds: number;
+  seedCount: number;
+  swapSeats: boolean;
+  concurrency: number;
+  sandboxCpus?: number;
+  timeoutSec: number;
+  maxTotalCostUsd: number;
+  competitors: EvalCompetitorSpec[];
 }
 
 function currentEnv(explicit?: string): string {
@@ -326,26 +354,8 @@ export const api = {
   getEvalRunnerStatus: (signal?: AbortSignal) =>
     request<EvalRunnerStatus>("/api/eval/runner/status", { signal }),
   getConsoleStatus: (consoleToken: string, signal?: AbortSignal) =>
-    request<{
-      online: boolean;
-      runner: EvalRunnerStatus["runner"];
-      experiments: EvalExperimentRecord[];
-    }>(`/api/console/${encodeURIComponent(consoleToken)}/status`, { signal }),
-  createConsoleExperiment: (
-    consoleToken: string,
-    input: {
-      name?: string;
-      gameVariant: GameVariant;
-      totalRounds: number;
-      seedCount: number;
-      swapSeats: boolean;
-      concurrency: number;
-      sandboxCpus?: number;
-      timeoutSec: number;
-      maxTotalCostUsd: number;
-      competitors: EvalCompetitorSpec[];
-    }
-  ) =>
+    request<EvalConsoleStatus>(`/api/console/${encodeURIComponent(consoleToken)}/status`, { signal }),
+  createConsoleExperiment: (consoleToken: string, input: EvalLaunchInput) =>
     request<{
       experiment: EvalExperimentRecord;
       urls: { evalDashboard: string; arena: string; leaderboard: string };
@@ -382,32 +392,27 @@ export const api = {
           : "additionalUsd" in change ? { ...change, expectedBudgetUsd: experiment.maxTotalCostUsd } : change)
       }
     ),
-  createEvalExperiment: (
-    input: {
-      name?: string;
-      gameVariant: GameVariant;
-      totalRounds: number;
-      seedCount: number;
-      swapSeats: boolean;
-      concurrency: number;
-      sandboxCpus?: number;
-      timeoutSec: number;
-      maxTotalCostUsd: number;
-      competitors: EvalCompetitorSpec[];
-    },
+  createEvalExperiment: async (
+    input: Omit<EvalLaunchInput, "executionTarget">,
     passcode?: string
-  ) =>
-    request<{
+  ) => {
+    if ("executionTarget" in input && input.executionTarget !== "cloud") {
+      throw new Error("Local experiments require the private Console.");
+    }
+    return request<{
       experiment: EvalExperimentRecord;
       urls: { evalDashboard: string; arena: string; leaderboard: string };
     }>("/api/eval/experiments", {
       method: "POST",
       headers: passcode ? { "X-Eval-Passcode": passcode } : undefined,
       body: JSON.stringify(input)
-    }),
+    });
+  },
   getEvalExperimentByEnv: (envId: string, signal?: AbortSignal) =>
     request<{
       experiment: EvalExperimentRecord;
+      runnerStatus: EvalExperimentRunnerStatus;
+      canManage: boolean;
       tournaments: TournamentSummary[];
       strategies: StrategyRecord[];
     }>(`/api/env/${encodeURIComponent(envId)}/eval`, { signal }),

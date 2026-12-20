@@ -15,7 +15,11 @@ export COPILOT_PROVIDER_BASE_URL="${LLM_PROXY_URL%/}/v1"
 export COPILOT_PROVIDER_API_KEY="${LLM_SESSION_TOKEN}"
 export COPILOT_MODEL="${SANDBOX_MODEL}"
 
-if [[ "${SANDBOX_WIRE_API}" == "completions" ]]; then
+if [[ "${SANDBOX_WIRE_API}" == "messages" ]]; then
+  export COPILOT_PROVIDER_TYPE=anthropic
+  export COPILOT_PROVIDER_BASE_URL="${LLM_PROXY_URL%/}"
+  unset COPILOT_PROVIDER_WIRE_API
+elif [[ "${SANDBOX_WIRE_API}" == "completions" ]]; then
   export COPILOT_PROVIDER_WIRE_API="completions"
 elif [[ "${SANDBOX_WIRE_API}" == "responses" ]]; then
   export COPILOT_PROVIDER_WIRE_API="responses"

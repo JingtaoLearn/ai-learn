@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   PROJECT_ROOT,
+  MESSAGES_CLIS,
   SUPPORTED_CLIS,
   normalizeRunOptions,
   resolveImageName,
@@ -23,6 +24,7 @@ import {
 } from './docker.mjs';
 
 export {
+  MESSAGES_CLIS,
   SUPPORTED_CLIS,
   normalizeRunOptions,
   resolveImageName,
@@ -62,22 +64,24 @@ export async function runSandbox(rawOptions = {}) {
     let containerProxyUrl = '';
     let addHostGateway = false;
 
-    if (opts.network === 'llm-only') {
-      dockerNetwork = 'none';
+    const provider = opts.litellm
+      ? { litellmBaseUrl: opts.litellm.baseUrl, litellmApiKey: opts.litellm.apiKey }
+      : { messagesClient: rawOptions.messagesClient };
+    // Native Messages is always scoped to this container's socket, even with outbound game access.
+    if (opts.network === 'llm-only' || rawOptions.messagesClient) {
+      if (opts.network === 'llm-only') dockerNetwork = 'none';
       socketDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-sandbox-sock-'));
       fs.chmodSync(socketDir, 0o755);
       socketPath = path.join(socketDir, 'llm-proxy.sock');
 
       proxy = await startLlmProxy({
-        litellmBaseUrl: opts.litellm.baseUrl,
-        litellmApiKey: opts.litellm.apiKey,
+        ...provider,
         allowedModels: opts.allowedModels,
         allowAllModels: opts.allowAllModels,
         cli: opts.cli,
         tags: opts.tags,
         runId,
         onInferenceCost: rawOptions.onInferenceCost,
-        onProviderOffline: rawOptions.onProviderOffline,
         socketPath,
       });
       fs.chmodSync(socketPath, 0o666);
@@ -86,15 +90,13 @@ export async function runSandbox(rawOptions = {}) {
       const binding = resolveProxyBinding(dockerNetwork);
       addHostGateway = binding.addHostGateway;
       proxy = await startLlmProxy({
-        litellmBaseUrl: opts.litellm.baseUrl,
-        litellmApiKey: opts.litellm.apiKey,
+        ...provider,
         allowedModels: opts.allowedModels,
         allowAllModels: opts.allowAllModels,
         cli: opts.cli,
         tags: opts.tags,
         runId,
         onInferenceCost: rawOptions.onInferenceCost,
-        onProviderOffline: rawOptions.onProviderOffline,
         bindHost: binding.bindHost,
       });
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
@@ -105,7 +107,7 @@ export async function runSandbox(rawOptions = {}) {
       // Only the Pi adapter consumes these limits.
       if (fallback.length && opts.cli === 'pi') {
         console.warn(
-          `[ai-sandbox] ${id}: LiteLLM does not advertise ${fallback.join(', ')}; using contextWindow=${contextWindow}, maxTokens=${maxTokens}.`
+          `[ai-sandbox] ${id}: ${opts.litellm ? 'LiteLLM' : 'Messages client'} does not advertise ${fallback.join(', ')}; using contextWindow=${contextWindow}, maxTokens=${maxTokens}.`
         );
       }
     }
@@ -128,6 +130,7 @@ export async function runSandbox(rawOptions = {}) {
       passthroughArgs: opts.passthroughArgs,
       proxyUrl: containerProxyUrl,
       proxySocketHostPath: socketPath,
+      seatSocketPath: rawOptions.seatSocketPath,
       dockerNetwork,
       addHostGateway,
       memory: opts.memory,

@@ -48,6 +48,19 @@ describe('Sandbox config & Docker hardening', () => {
     assert.equal(inferWireApi('pi', 'mai-code-2-flash-chat'), 'completions');
   });
 
+  it('keeps an approved Messages client independent of LiteLLM and incompatible harnesses', () => {
+    const input = { model: 'claude-test', workspace: os.tmpdir(), messagesClient: async () => {} };
+    for (const cli of ['claude', 'pi', 'copilot']) {
+      const opts = normalizeRunOptions({ ...input, cli }, { LITELLM_API_KEY: 'unrelated' });
+      assert.equal(opts.wireApi, 'messages');
+      assert.equal(opts.litellm, null);
+    }
+    for (const cli of ['codex', 'grok', 'antigravity']) {
+      assert.throws(() => normalizeRunOptions({ ...input, cli }, {}), /native Messages/);
+    }
+    assert.throws(() => normalizeRunOptions({ ...input, cli: 'claude', allowedModels: ['*'] }, {}), /native Messages/);
+  });
+
   it('resolves separate per-CLI images consistently', () => {
     assert.equal(resolveImageName('claude', {}, {}), 'ai-sandbox-claude:latest');
     assert.equal(resolveImageName('codex', { imagePrefix: 'registry.jingtao.fun' }, {}), 'registry.jingtao.fun/ai-sandbox-codex:latest');

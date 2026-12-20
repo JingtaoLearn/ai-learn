@@ -1,7 +1,56 @@
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { after, before, describe, it } from 'node:test';
+import { Readable } from 'node:stream';
+import { after, before, describe, it, test } from 'node:test';
 import { startLlmProxy } from '../src/proxy.mjs';
+
+test('a native Messages run pins the model and interaction, streams tools and leaves unpriced usage unknown', async t => {
+  const calls = [];
+  const model = 'claude-demo';
+  const messagesClient = async request => {
+    calls.push(request);
+    const usage = { input_tokens: 12, output_tokens: 0 };
+    const events = [
+      { type: 'message_start', message: { model, usage } },
+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', name: 'Write' } },
+      { type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 3 } },
+      { type: 'message_stop' },
+    ];
+    return {
+      statusCode: 200, headers: { 'content-type': 'text/event-stream' },
+      body: Readable.from(events.map(e => Buffer.from(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`))),
+    };
+  };
+  const start = () => startLlmProxy({ messagesClient, allowedModels: [model], cli: 'claude' });
+  const first = await start();
+  const second = await start();
+  t.after(() => Promise.all([first.close(), second.close()]));
+  const post = (proxy, path, id = model) => fetch(proxy.listenUrl + path, {
+    method: 'POST', headers: {
+      'x-api-key': proxy.sessionToken, 'anthropic-beta': 'tools-test', 'x-interactionid': 'untrusted',
+      'x-sessionid': 'untrusted', 'x-litellm-tags': 'untrusted', cookie: 'untrusted',
+    },
+    body: JSON.stringify({ model: id, stream: true, messages: [{ role: 'user', content: 'go' }] }),
+  });
+  assert.equal((await post(first, '/v1/messages', 'another-model')).status, 403);
+  assert.equal((await post(first, '/v1/responses')).status, 403);
+  assert.equal((await post(first, '/v1/chat/completions')).status, 403);
+  for (const proxy of [first, first, second]) {
+    const response = await post(proxy, '/v1/messages?beta=true');
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /"name":"Write"/);
+  }
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].runId, first.getMetrics().runId);
+  assert.equal(calls[0].runId, calls[1].runId);
+  assert.notEqual(calls[0].runId, calls[2].runId);
+  assert.equal(calls[0].beta, 'tools-test');
+  assert.equal(calls[0].model, model);
+  assert.ok(!JSON.stringify(calls).includes('untrusted'));
+  assert.equal(first.getMetrics().usage.outputTokens, 6);
+  assert.equal(first.getMetrics().cost.source, 'unavailable');
+  assert.equal(first.getMetrics().cost.unmeteredRequests, 2);
+});
 
 const FAKE_UPSTREAM_KEY = 'sk-real-upstream-secret-never-leak-9999';
 

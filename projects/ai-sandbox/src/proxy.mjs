@@ -83,8 +83,6 @@ const STRIP_REQUEST_HEADERS = new Set([
 ]);
 
 const STRIP_RESPONSE_HEADERS = new Set([
-  'x-model-status',
-  'x-inference-uncertain',
   'connection',
   'keep-alive',
   'transfer-encoding',
@@ -408,6 +406,7 @@ function roundUsd(value) {
 export async function startLlmProxy({
   litellmBaseUrl,
   litellmApiKey,
+  messagesClient,
   allowedModels = new Set(),
   allowAllModels = false,
   cli = 'unknown',
@@ -420,21 +419,25 @@ export async function startLlmProxy({
   sseKeepaliveMs = 25_000,
   pricingMap = null,
   onInferenceCost,
-  onProviderOffline,
   maxInflightRequests = MAX_INFLIGHT_REQUESTS,
   maxBufferedBytes = MAX_BUFFERED_BYTES,
 }) {
   const sessionToken = `sbx_${crypto.randomBytes(32).toString('hex')}`;
-  const allowedSet = allowedModels instanceof Set ? allowedModels : new Set(allowedModels);
-  // The Gemini CLI sends only the slug. Keep the assigned provider on the upstream wire.
-  const qualified = new Map();
+  const sessionId = messagesClient ? crypto.randomUUID() : undefined;
+  const allowedSet = new Set(allowedModels);
+  if (messagesClient && (typeof messagesClient !== 'function' || allowAllModels || allowedSet.size !== 1 ||
+      allowedSet.has('*') || litellmBaseUrl || litellmApiKey)) {
+    throw new Error('A native Messages client requires exactly one model and no LiteLLM credentials.');
+  }
+  // Antigravity sends only the final slug. It is not a second, independently allowed LiteLLM model.
+  const geminiAliases = new Map();
   if (cli === 'antigravity') {
     for (const id of allowedSet) {
-      const slash = id.indexOf('/');
-      if (slash === -1) continue;
-      const slug = id.slice(slash + 1);
-      if (qualified.has(slug)) throw new Error('Ambiguous Gemini model slug.');
-      qualified.set(slug, id);
+      if (!id.includes('/')) continue;
+      const slug = id.slice(id.lastIndexOf('/') + 1);
+      if (geminiAliases.has(slug)) throw new Error('Ambiguous Gemini model slug.');
+      geminiAliases.set(slug, id);
+      allowedSet.delete(slug);
     }
   }
   const litellmTags = Array.from(new Set(['ai-sandbox', `cli:${cli}`, ...tags])).join(',');
@@ -446,7 +449,7 @@ export async function startLlmProxy({
   });
 
   // Load live LiteLLM model pricing once on proxy start (non-fatal if endpoint unavailable)
-  const livePricing =
+  const livePricing = messagesClient ? new Map() :
     pricingMap instanceof Map
       ? pricingMap
       : await fetchLiteLLMPricing(litellmBaseUrl, litellmApiKey);
@@ -484,23 +487,7 @@ export async function startLlmProxy({
     requests: [],
     // Status of the most recently completed inference; the trace above is capped.
     lastStatus: null,
-    providerOffline: false,
   };
-
-  const offlineModels = new Set();
-  // Trust only the configured upstream's control headers, never CLI text or model output.
-  function unavailable(model) {
-    if (offlineModels.has(model)) return;
-    offlineModels.add(model);
-    metrics.providerOffline = true;
-    onProviderOffline?.(model);
-  }
-
-  function refuseReplay(model, res) {
-    if (!offlineModels.has(model)) return false;
-    sendJson(res, 503, { error: { code: 'provider_offline', message: 'Model unavailable.' } });
-    return true;
-  }
 
   const MAX_BLOCKED_ENTRIES = 20;
   function recordBlocked(entry) {
@@ -537,7 +524,7 @@ export async function startLlmProxy({
       const headers = response?.headers ?? {};
       const rawCost = headers['x-litellm-response-cost'];
       const headerCost = String(rawCost ?? '').trim() ? Number(rawCost) : NaN;
-      const pricing = headers['x-model-status'] === 'guarded' || requestedModel.includes('/')
+      const pricing = requestedModel.includes('/')
         ? livePricing.get(requestedModel)
         : lookupModelPricing(livePricing, requestedModel, tapped?.responseModel);
       const calculated = tapped?.hasUsage && pricing ? calculateTokenCost(tapped.usage, pricing) : null;
@@ -552,7 +539,7 @@ export async function startLlmProxy({
           cacheWriteUsd: calculated?.cacheWriteUsd || 0,
           outputUsd: Number(headers['x-litellm-response-cost-output']) || calculated?.outputUsd || 0,
         };
-      } else if (response?.statusCode >= 400 && headers['x-inference-uncertain'] !== '1') {
+      } else if (response?.statusCode >= 400) {
         // Only an actual provider error is uncharged, not a local transport failure.
         costSource = 'no_charge';
         costBreakdown = { totalUsd: 0 };
@@ -585,11 +572,6 @@ export async function startLlmProxy({
       interrupt,
       observe(upstream, client) {
         response = upstream;
-        if (response.headers['x-model-status'] === 'provider_offline' && response.statusCode === 503) unavailable(requestedModel);
-        if (response.headers['x-model-status'] === 'guarded') {
-          // Closing a fully metered stream ourselves is not a provider outage.
-          response.once('aborted', () => { if (pendingBills.has(done.promise)) unavailable(requestedModel); });
-        }
         tap = createResponseTelemetryTap({
           pathname: usagePath,
           contentType: String(response.headers['content-type'] || ''),
@@ -726,6 +708,10 @@ export async function startLlmProxy({
   }
 
   async function handleModelsGet(req, res, parsedUrl) {
+    if (messagesClient) {
+      const [id] = allowedSet;
+      return sendJson(res, 200, { data: [{ id, type: 'model', display_name: id }], has_more: false });
+    }
     // The query can carry the session token (?key=) and nothing LiteLLM needs.
     const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, '/v1/models', '');
     const transport = upstreamUrl.protocol === 'https:' ? https : http;
@@ -809,7 +795,7 @@ export async function startLlmProxy({
       return;
     }
 
-    const requestedModel = qualified.get(geminiInfo.model) ?? geminiInfo.model;
+    const requestedModel = geminiAliases.get(geminiInfo.model) ?? geminiInfo.model;
     if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
       recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });
@@ -823,7 +809,6 @@ export async function startLlmProxy({
       return;
     }
 
-    if (refuseReplay(requestedModel, res)) return;
     // For countTokens, return a lightweight token estimate locally
     if (geminiInfo.action === 'countTokens') {
       metrics.allowedRequests += 1;
@@ -991,7 +976,7 @@ export async function startLlmProxy({
       return;
     }
 
-    if (qualified.has(requestedModel) || (!allowAllModels && !allowedSet.has(requestedModel))) {
+    if (!allowAllModels && !allowedSet.has(requestedModel)) {
       metrics.blockedModelRequests += 1;
       recordBlocked({ reason: 'model', method: req.method, path: parsedUrl.pathname, model: requestedModel });
       sendJson(res, 403, {
@@ -1017,7 +1002,6 @@ export async function startLlmProxy({
       return;
     }
 
-    if (refuseReplay(requestedModel, res)) return;
     let requestedEffort = extractRequestEffort(parsedBody);
     const isStreamRequest = Boolean(parsedBody?.stream);
 
@@ -1084,10 +1068,6 @@ export async function startLlmProxy({
       }
     }
 
-    const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, inferenceQuery(parsedUrl.search));
-    const transport = upstreamUrl.protocol === 'https:' ? https : http;
-    const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
-
     if (closing) return res.destroy();
     const meter = parsedUrl.pathname.endsWith('/messages/count_tokens')
       ? null
@@ -1095,14 +1075,8 @@ export async function startLlmProxy({
     metrics.allowedRequests += 1;
 
     return new Promise((resolve) => {
-      const upstreamReq = transport.request(
-        upstreamUrl,
-        { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal },
-        (upstreamRes) => {
+      const relay = (upstreamRes) => {
           meter?.observe(upstreamRes, res);
-          if (!meter && upstreamRes.statusCode === 503 && upstreamRes.headers['x-model-status'] === 'provider_offline') {
-            unavailable(requestedModel);
-          }
           upstreamRes.once('close', resolve);
           const status = upstreamRes.statusCode || 502;
 
@@ -1174,28 +1148,49 @@ export async function startLlmProxy({
               resolve();
             });
           }
-        }
-      );
+      };
 
-      upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new Error('Upstream LLM request timed out'));
-      });
-
-      upstreamReq.on('error', (err) => {
+      const failed = (err) => {
         metrics.upstreamErrors += 1;
         meter?.interrupt();
         if (!res.headersSent) {
           sendJson(res, 502, {
             error: {
               type: 'proxy_error',
-              message: redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
+              message: messagesClient ? 'Local Messages request interrupted.'
+                : redactSecret(`Upstream LLM request failed: ${err.message}`, litellmApiKey),
             },
           });
         } else if (!res.writableEnded) {
           res.end();
         }
         resolve();
+      };
+
+      if (messagesClient) {
+        // Only the host supplies attribution. No sandbox headers, URL or credentials reach the client.
+        const signal = AbortSignal.any([drainAbort.signal, AbortSignal.timeout(upstreamTimeoutMs)]);
+        Promise.resolve().then(() => messagesClient({
+          model: requestedModel, runId, sessionId, signal,
+          countTokens: parsedUrl.pathname.endsWith('/count_tokens'),
+          beta: req.headers['anthropic-beta'],
+          version: req.headers['anthropic-version'] || '2023-06-01',
+          body: { ...parsedBody, model: requestedModel },
+        })).then(({ body, statusCode, headers }) => {
+          relay(Object.assign(body, { statusCode, headers }));
+        }).catch(failed);
+        return;
+      }
+      const upstreamUrl = buildUpstreamUrl(litellmBaseUrl, parsedUrl.pathname, inferenceQuery(parsedUrl.search));
+      const transport = upstreamUrl.protocol === 'https:' ? https : http;
+      const headers = buildForwardHeaders(req.headers, parsedUrl.pathname, forwardBuf.length);
+      const upstreamReq = transport.request(
+        upstreamUrl, { method: 'POST', headers, timeout: upstreamTimeoutMs, signal: drainAbort.signal }, relay
+      );
+      upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('Upstream LLM request timed out'));
       });
+      upstreamReq.on('error', failed);
 
       upstreamReq.end(forwardBuf);
     });
@@ -1300,13 +1295,13 @@ export async function startLlmProxy({
       return;
     }
 
-    if (req.method === 'POST' && ALLOWED_POST_PATHS.has(pathname)) {
+    if (req.method === 'POST' && ALLOWED_POST_PATHS.has(pathname) && (!messagesClient || isAnthropicPath(pathname))) {
       await handleLimitedPost(req, res, pathname, (reserve) => handleInferencePost(req, res, parsedUrl, reserve));
       return;
     }
 
     const geminiInfo = req.method === 'POST' ? parseGeminiPostPath(pathname) : null;
-    if (geminiInfo) {
+    if (!messagesClient && geminiInfo) {
       await handleLimitedPost(req, res, pathname, (reserve) => handleGeminiBridgePost(req, res, parsedUrl, geminiInfo, reserve));
       return;
     }

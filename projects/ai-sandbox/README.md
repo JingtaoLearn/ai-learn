@@ -139,6 +139,12 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Grok Build CLI (`grok`)** speaks OpenAI `/v1/responses` (or `/v1/chat/completions` for `*-chat` models), with the model's context window and output limit from LiteLLM. It may send auxiliary calls at a lower effort or for other models; refused ones are listed in `summary.proxy.blocked`.
 - **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry). An upstream error, a broken-off stream or unparsable tool-call arguments end the stream with a Gemini `{"error": …}` chunk instead of a `STOP` completion.
 
+The [Local Eval Runner](../tank-arena/deploy/local-runner/#mixed-local-catalog) may instead
+pass a trusted host-only `messagesClient` to `runSandbox()` for one explicit model.
+Claude Code, Copilot and Pi then use native Anthropic Messages over a per-run Unix socket.
+This path does not consult LiteLLM, use its key or translate to OpenAI protocols. Pi uses
+adaptive thinking for these models. Token telemetry is captured independently of pricing.
+
 ## Runner session retention
 
 The host may opt into `historyDir` for Claude Code, Codex, Copilot and Pi.

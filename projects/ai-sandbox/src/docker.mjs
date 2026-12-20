@@ -100,6 +100,7 @@ export function buildDockerRunArgs({
   passthroughArgs = [],
   proxyUrl,
   proxySocketHostPath = '',
+  seatSocketPath = '',
   dockerNetwork = 'bridge',
   addHostGateway = false,
   memory = '2g',
@@ -146,6 +147,10 @@ export function buildDockerRunArgs({
 
   if (proxySocketHostPath) {
     args.push('-v', `${proxySocketHostPath}:/run/ai-sandbox/llm-proxy.sock`);
+  }
+  if (seatSocketPath) {
+    if (dockerNetwork !== 'none') throw new Error('The game socket requires an isolated sandbox.');
+    args.push('-v', `${seatSocketPath}:/run/ai-sandbox/seat.sock:ro`);
   }
 
   // Unified sandbox environment contract (NO real secrets)

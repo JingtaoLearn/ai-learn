@@ -8,15 +8,16 @@ unset LITELLM_API_KEY S_LITELLM_API_KEY LITELLM_MASTER_KEY
 if [[ -n "${LLM_PROXY_SOCK:-}" && -S "${LLM_PROXY_SOCK}" ]]; then
   node -e '
     const net = require("node:net");
-    const sockPath = process.env.LLM_PROXY_SOCK;
-    const srv = net.createServer((client) => {
+    const relay = (port, sockPath) => net.createServer((client) => {
       const upstream = net.createConnection(sockPath);
       client.pipe(upstream);
       upstream.pipe(client);
       client.on("error", () => upstream.destroy());
       upstream.on("error", () => client.destroy());
-    });
-    srv.listen(4141, "127.0.0.1");
+    }).listen(port, "127.0.0.1");
+    const seat = "/run/ai-sandbox/seat.sock";
+    if (require("node:fs").existsSync(seat)) relay(4142, seat);
+    relay(4141, process.env.LLM_PROXY_SOCK);
   ' &
   for _ in $(seq 1 40); do
     if curl -fsS http://127.0.0.1:4141/health >/dev/null 2>&1; then
