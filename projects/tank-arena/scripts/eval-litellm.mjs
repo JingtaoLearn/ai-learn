@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import * as sandbox from "../../ai-sandbox/src/index.mjs";
-import { withSeatApi } from "./eval-seat-api.mjs";
 
 function readKey(file) {
   if (!file || !path.isAbsolute(file) || !fs.lstatSync(file).isFile()) {
@@ -58,7 +57,7 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
       return result;
     },
     runDoctor: () => sandbox.runDoctor({ ...images, imagesOnly: true }),
-    async runSandbox({ arena, ...opts }) {
+    async runSandbox(opts) {
       let provider = options;
       let model = opts.model;
       // A paused experiment must never change providers if a catalog goes offline.
@@ -67,12 +66,8 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
         if (!messages || !nativeModels.has(model) || !sandbox.MESSAGES_CLIS.includes(opts.cli)) throw unavailable();
         provider = { messagesClient: messages.send, wireApi: "messages" };
       }
-      const task = { ...opts, ...images, ...provider, model, allowedModels: [model] };
-      if (!messages || !arena) return sandbox.runSandbox(task);
-      return withSeatApi(arena, seat => sandbox.runSandbox({
-        ...task, network: "llm-only", seatSocketPath: seat.socketPath,
-        prompt: seat.localize(opts.prompt)
-      }));
+      // The Runner supplies the isolated network, the seat socket and the localized prompt.
+      return sandbox.runSandbox({ ...opts, ...images, ...provider, model, allowedModels: [model] });
     }
   };
 }

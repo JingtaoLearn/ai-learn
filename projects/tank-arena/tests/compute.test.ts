@@ -294,8 +294,11 @@ describe("Tournament execution and recovery", () => {
 describe("Async Tournament Routing, Wave-First Plan & Remote Workers", () => {
   let app: FastifyInstance;
   let baseUrl = "";
+  const token = "test-worker-token";
 
   beforeAll(async () => {
+    // Worker routes exist only with a configured token.
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", token);
     // Use low heavyThreshold=2 and high heavyCpuSecThreshold=999 to cleanly test count routing
     app = await createServer(":memory:", {
       heavyThreshold: 2,
@@ -307,6 +310,7 @@ describe("Async Tournament Routing, Wave-First Plan & Remote Workers", () => {
       // The in-process worker reports this host's platform, which need not be Linux.
       allowUncalibratedWorkers: true
     });
+    vi.unstubAllEnvs();
     baseUrl = await app.listen({ port: 0, host: "127.0.0.1" });
   });
 
@@ -365,7 +369,8 @@ describe("Async Tournament Routing, Wave-First Plan & Remote Workers", () => {
     const worker = new RemoteComputeWorker({
       serverUrl: baseUrl,
       workerId: "feng-learn",
-      concurrency: 2
+      concurrency: 2,
+      token
     });
 
     // 1. Worker sends heartbeat -> server marks remoteOnline=true

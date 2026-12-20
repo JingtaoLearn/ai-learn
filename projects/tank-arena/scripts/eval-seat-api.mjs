@@ -7,16 +7,23 @@ import path from "node:path";
 
 const localOrigin = "http://127.0.0.1:4142";
 const prefix = "/api/env/local/";
-const read = /^(?:prompts\/[\w-]+|games\/(?:classic|tactical-fog)\/(?:spec|reference)|(?:matches|tournaments)\/[\w-]+|strategies\/[\w-]+\/analysis)$/;
+const read = /^(?:prompts\/[\w-]+|games\/(?:classic|tactical-fog)\/(?:spec|reference|llms(?:-iterate)?\.txt)|(?:matches|tournaments)\/[\w-]+|strategies\/[\w-]+(?:\/analysis)?)$/;
 const write = /^strategies(?:\/(?:validate|sparring))?$/;
 
-// A CLI may see the rules, its matches and its submission receipts, not the real environment URL.
-export async function withSeatApi({ origin, envId, fetch = globalThis.fetch }, run) {
-  if (!/^[a-f0-9]{64}$/.test(envId) || new URL(origin).origin !== origin || !origin.startsWith("https://")) {
+// Seat keys travel to this origin: HTTPS, or plain HTTP only on loopback.
+export function isArenaOrigin(origin) {
+  const url = new URL(origin);
+  const loopback = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  return url.origin === origin && (url.protocol === "https:" || loopback);
+}
+
+// A CLI may see the rules, its matches and its submission receipts, not the real environment URL or its seat key.
+export async function withSeatApi({ origin, envId, key, fetch = globalThis.fetch }, run) {
+  if (!/^[a-f0-9]{64}$/.test(envId) || !isArenaOrigin(origin) || !/^seat_[\w-]{43}$/.test(key)) {
     throw new Error("Invalid private arena assignment.");
   }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "tank-seat-"));
-  const localize = text => text.replaceAll(origin, localOrigin).replaceAll(envId, "local");
+  const localize = text => text.replaceAll(origin, localOrigin).replaceAll(envId, "local").replaceAll(key, "[seat key]");
   const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\tank-seat-${randomUUID()}` : path.join(directory, "game.sock");
   const server = http.createServer(async (req, res) => {
     try {
@@ -36,9 +43,11 @@ export async function withSeatApi({ origin, envId, fetch = globalThis.fetch }, r
       }
       const gone = new AbortController();
       res.once("close", () => gone.abort());
+      // Built from scratch: no client header, credential or cookie reaches the arena.
+      const headers = { authorization: `Bearer ${key}`, ...(req.method === "POST" && { "content-type": "application/json" }) };
       const upstream = await fetch(`${origin}/api/env/${envId}/${route}${search}`, {
-        method: req.method, redirect: "error",
-        ...(req.method === "POST" && { body: Buffer.concat(chunks), headers: { "content-type": "application/json" } }),
+        method: req.method, redirect: "error", headers,
+        ...(req.method === "POST" && { body: Buffer.concat(chunks) }),
         signal: AbortSignal.any([gone.signal, AbortSignal.timeout(60_000)])
       });
       const text = localize(await upstream.text());
@@ -46,7 +55,7 @@ export async function withSeatApi({ origin, envId, fetch = globalThis.fetch }, r
       res.end(text);
     } catch (err) {
       if (!res.destroyed) {
-        console.error("[tank-local] Game request failed:", err.name);
+        console.error("[tank-seat] Game request failed:", err.name);
         res.writeHead(502).end("Arena request failed.");
       }
     }

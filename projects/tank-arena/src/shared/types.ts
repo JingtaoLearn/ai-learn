@@ -564,8 +564,8 @@ export interface EvalCompetitorRoundState {
   durationSec: number | null;
   /** While coding: the live duration's origin, i.e. this run's start minus earlier attempts' durationSec. */
   runningSince?: string;
-  /** Same-name submissions present before the Local seat's first attempt, independent of clock skew. */
-  priorStrategyIds?: string[];
+  /** Seats issued to this task's attempts; only submissions under them count. */
+  seatIds?: string[];
   /** Known spend; with costIncomplete it is only a subtotal. */
   costUsd: number | null;
   /** Some of this task's spend was never reported, so costUsd is a lower bound. */
@@ -647,6 +647,35 @@ export interface EvalExperimentRecord {
   updatedAt: string;
 }
 
+/** What the server records for a seat's submissions, whatever the request says. */
+export interface EvalSeatStamp {
+  gameVariant: GameVariant;
+  name: string;
+  model: string;
+  agentHarness: string;
+  promptVersion: string;
+  parentStrategyId: string | null;
+  basedOnTournamentId: string | null;
+  iterationRound: number;
+  /** Earlier rounds' tournaments the seat may inspect. */
+  priorTournamentIds: string[];
+}
+
+/** One task attempt's submission identity; its key is stored only as a hash. */
+export interface EvalSeat {
+  id: string;
+  experimentId: string;
+  envId: string;
+  round: number;
+  competitorKey: string;
+  attempt: number;
+  claimGeneration: number;
+  stamp: EvalSeatStamp;
+  expiresAt: string;
+  revokedAt: string | null;
+  createdAt: string;
+}
+
 export type PromptKind = "initial" | "iterate";
 
 export interface PromptRecord {
@@ -683,6 +712,8 @@ export interface StrategyRecord {
   isBuiltin: boolean;
   validation: ValidationReport;
   telemetry?: StrategyTelemetry | null;
+  /** Auto Eval seat that registered it; null for submissions without a seat key. */
+  seatId?: string | null;
   createdAt: string;
 }
 

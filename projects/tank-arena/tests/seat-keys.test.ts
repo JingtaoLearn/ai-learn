@@ -1,0 +1,314 @@
+import { describe, expect, it, vi } from "vitest";
+import type { FastifyRequest } from "fastify";
+import { createServer } from "../src/server/index.js";
+import { requestPrincipal } from "../src/server/seats.js";
+import type { EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
+
+const consoleToken = "c".repeat(64);
+const workerSecret = "seat-test-worker";
+const worker = { authorization: `Bearer ${workerSecret}` };
+const portal = `/api/console/${consoleToken}`;
+const code = (turn: number) => `function decide() { return { drive: 1, turn: ${turn}, fire: true }; }`;
+
+type OnFinished = (fn: () => Promise<void> | void) => void;
+
+async function world(onTestFinished: OnFinished, { rounds = 1 } = {}) {
+  vi.stubEnv("EVAL_CONSOLE_TOKEN", consoleToken);
+  vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+  const arena = await createServer(":memory:").finally(() => vi.unstubAllEnvs());
+  onTestFinished(() => arena.close());
+  const created = await arena.inject({
+    method: "POST", url: `${portal}/experiments`,
+    payload: {
+      totalRounds: rounds, seedCount: 1, swapSeats: false, timeoutSec: 600,
+      competitors: ["A", "B"].map(model => ({ key: model.toLowerCase(), cli: "pi", model }))
+    }
+  });
+  expect(created.statusCode).toBe(201);
+  let exp: EvalExperimentRecord = (await arena.inject({
+    method: "POST", url: "/api/eval/runner/claim", headers: worker, payload: { runnerId: "owner" }
+  })).json().experiment;
+  const env = `/api/env/${exp.envId}`;
+  const runner = (url: string, payload: object) => arena.inject({ method: "POST", url, headers: worker, payload });
+  const claim = () => ({ runnerId: "owner", claimGeneration: exp.claimGeneration });
+  const issue = (round: number, competitorKey: string, attempt = 1) =>
+    runner(`/api/eval/runner/${exp.id}/seats`, { ...claim(), round, competitorKey, attempt });
+  const seat = async (round: number, competitorKey: string, attempt = 1) => {
+    const res = await issue(round, competitorKey, attempt);
+    expect(res.statusCode).toBe(200);
+    return res.json() as { seat: { id: string; expiresAt: string }; key: string };
+  };
+  const as = (key: string, method: "GET" | "POST" | "PATCH" | "DELETE", url: string, payload?: object) =>
+    arena.inject({ method, url, payload, headers: { authorization: `Bearer ${key}` } });
+  const report = async (update: (state: EvalExperimentRecord) => void) => {
+    update(exp);
+    const res = await runner(`/api/eval/runner/${exp.id}/state`, { experiment: exp });
+    expect(res.statusCode).toBe(200);
+    exp = res.json().experiment;
+  };
+  return { arena, env, runner, claim, issue, seat, as, report, exp: () => exp };
+}
+
+// Round 1 submits through both seats and its tournament completes; round 2 starts coding.
+async function secondRound(w: Awaited<ReturnType<typeof world>>) {
+  const ids: string[] = [];
+  for (const [i, key] of ["a", "b"].entries()) {
+    const { key: secret } = await w.seat(1, key);
+    const res = await w.as(secret, "POST", `${w.env}/strategies`, { gameVariant: "classic", code: code(i ? -0.3 : 0.3) });
+    expect(res.statusCode).toBe(201);
+    ids.push(res.json().strategy.id);
+  }
+  await w.report(exp => {
+    exp.rounds[0].status = "tournament";
+    exp.rounds[0].tasks.forEach((task, i) => Object.assign(task, { status: "submitted", strategyId: ids[i] }));
+  });
+  const tour = await w.runner(`/api/eval/runner/${w.exp().id}/tournaments`, {
+    ...w.claim(), strategyIds: ids, seedCount: 1, swapSeats: false, name: "Round 1"
+  });
+  expect(tour.statusCode).toBe(202);
+  const tournamentId: string = tour.json().tournament.id;
+  await vi.waitFor(async () => {
+    expect((await w.arena.inject(`${w.env}/tournaments/${tournamentId}`)).json().tournament.status).toBe("completed");
+  }, { timeout: 60_000, interval: 200 });
+  await w.report(exp => {
+    Object.assign(exp.rounds[0], { status: "completed", tournamentId });
+    exp.rounds[1].status = "coding";
+    exp.currentRound = 2;
+  });
+  const matchId: string = (await w.arena.inject(`${w.env}/tournaments/${tournamentId}`)).json().matches[0].id;
+  return { ids, tournamentId, matchId };
+}
+
+describe("Auto Eval seat keys", () => {
+  it("reaches only the guide, spec, validation, sparring and submission routes of its own environment", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const { key } = await w.seat(1, "a");
+    const pv = w.exp().promptVersions!.initial;
+    for (const url of [
+      `${w.env}/games/classic/spec`, `${w.env}/spec`, `${w.env}/games/classic/llms.txt`, `${w.env}/prompts/${pv}?format=text`,
+      `${w.env}/prompts/latest`, `${w.env}/games/classic/prompts`
+    ]) {
+      expect((await w.as(key, "GET", url)).statusCode, url).toBe(200);
+    }
+    expect((await w.as(key, "POST", `${w.env}/strategies/validate`, { gameVariant: "classic", code: code(0) })).json().report.valid).toBe(true);
+    const sparring = await w.as(key, "POST", `${w.env}/strategies/sparring`, {
+      gameVariant: "classic", code: code(0.2), baselineCode: code(-0.2), seeds: [101], swapSeats: false, maxTicks: 120
+    });
+    expect(sparring.statusCode).toBe(200);
+    const owner = await w.arena.inject({
+      method: "POST", url: `${w.env}/strategies`,
+      payload: { gameVariant: "classic", name: "Owner", model: "m", promptVersion: pv, code: code(0.5) }
+    });
+    const rival = owner.json().strategy.id;
+    const rivalSpar = await w.as(key, "POST", `${w.env}/strategies/sparring`, {
+      gameVariant: "classic", code: code(0.2), opponentIds: [rival], seeds: [101], maxTicks: 120
+    });
+    expect(rivalSpar.statusCode).toBe(403);
+    const denied: Array<["GET" | "POST" | "PATCH" | "DELETE", string]> = [
+      ["GET", `${w.env}/eval`], ["GET", w.env], ["GET", `${w.env}/games/classic/strategies`], ["GET", `${w.env}/strategies`],
+      ["GET", `${w.env}/strategies/${rival}`], ["GET", `${w.env}/strategies/${rival}/analysis`],
+      ["GET", `${w.env}/games/classic/leaderboard`], ["GET", `${w.env}/games/classic/matches`], ["GET", `${w.env}/matches`],
+      ["GET", `${w.env}/games/classic/tournaments`], ["POST", `${w.env}/prompts`], ["POST", `${w.env}/prompts/${pv}/activate`],
+      ["POST", `${w.env}/matches`], ["POST", `${w.env}/tournaments`], ["PATCH", `${w.env}/strategies/${rival}`],
+      ["DELETE", `${w.env}/strategies/${rival}`], ["POST", `${w.env}/eval/cancel`], ["GET", "/api/env/public/games/classic/spec"],
+      ["GET", "/api/spec"], ["POST", "/api/strategies"], ["POST", "/api/env"], ["GET", "/api/health"],
+      ["POST", "/api/eval/runner/claim"], ["GET", `${portal}/status`], ["POST", `/api/eval/runner/${w.exp().id}/seats`]
+    ];
+    for (const [method, url] of denied) {
+      expect((await w.as(key, method, url, method === "GET" ? undefined : {})).statusCode, `${method} ${url}`).toBe(403);
+    }
+    // The same routes stay open to the environment's owner.
+    expect((await w.arena.inject(`${w.env}/eval`)).statusCode).toBe(200);
+    expect((await w.arena.inject(`${w.env}/games/classic/strategies`)).statusCode).toBe(200);
+  });
+
+  it("stamps the caller's own seat on a submission and ignores the identity in the body", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const [a, b] = [await w.seat(1, "a"), await w.seat(1, "b")];
+    const [taskA, taskB] = w.exp().rounds[0].tasks;
+    const forged = {
+      gameVariant: "classic", name: taskB.strategyName, model: "B", agentHarness: "codex", author: "Rival",
+      promptVersion: "manual", parentStrategyId: "strat-other", telemetry: { costUsd: 0 }, code: code(0.1)
+    };
+    const first = await w.as(a.key, "POST", `${w.env}/strategies`, forged);
+    expect(first.statusCode).toBe(201);
+    const record = first.json().strategy;
+    expect(record).toMatchObject({
+      name: taskA.strategyName, model: "A", agentHarness: "pi", author: "AutoEval", seatId: a.seat.id,
+      promptVersion: w.exp().promptVersions!.initial, parentStrategyId: null, iterationRound: 1, telemetry: null
+    });
+    const second = await w.as(b.key, "POST", `${w.env}/strategies`, { ...forged, name: taskA.strategyName, model: "A" });
+    expect(second.json().strategy).toMatchObject({ name: taskB.strategyName, model: "B", seatId: b.seat.id });
+    // The same code from the owner under A's exact metadata is a separate, seatless record.
+    const owner = await w.arena.inject({
+      method: "POST", url: `${w.env}/strategies`,
+      payload: {
+        gameVariant: "classic", name: taskA.strategyName, model: "A", agentHarness: "pi", author: "Rival",
+        promptVersion: w.exp().promptVersions!.initial, code: forged.code
+      }
+    });
+    expect(owner.statusCode).toBe(201);
+    expect(owner.json().strategy).toMatchObject({ name: taskA.strategyName, seatId: null, author: "Rival" });
+    const list = (await w.arena.inject(`${w.env}/games/classic/strategies`)).json().strategies;
+    expect(list.filter((s: { name: string }) => s.name === taskA.strategyName).map((s: { seatId: string | null }) => s.seatId))
+      .toEqual([null, a.seat.id]);
+  });
+
+  it("scopes a later round to its own parent and earlier rounds' tournaments, matches and analysis", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished, { rounds: 2 });
+    const { ids: [parent, rival], tournamentId, matchId } = await secondRound(w);
+    const { key } = await w.seat(2, "a");
+    const own = await w.as(key, "GET", `${w.env}/strategies/${parent}`);
+    expect(own.statusCode).toBe(200);
+    expect(own.json().strategy.code).toBe(code(0.3));
+    expect((await w.as(key, "GET", `${w.env}/strategies/${parent}/analysis?tournamentId=${tournamentId}`)).statusCode).toBe(200);
+    expect((await w.as(key, "GET", `${w.env}/strategies/${parent}/analysis`)).statusCode).toBe(200);
+    expect((await w.as(key, "GET", `${w.env}/tournaments/${tournamentId}`)).statusCode).toBe(200);
+    expect((await w.as(key, "GET", `${w.env}/matches/${matchId}`)).statusCode).toBe(200);
+    const loose = await w.arena.inject({
+      method: "POST", url: `${w.env}/matches`, payload: { strategyIds: ["builtin-target-dummy", "builtin-chaser-bot"], maxTicks: 120 }
+    });
+    for (const url of [
+      `${w.env}/strategies/${rival}`, `${w.env}/strategies/${rival}/analysis?tournamentId=${tournamentId}`,
+      `${w.env}/strategies/${parent}/analysis?tournamentId=tour-other`, `${w.env}/tournaments/tour-other`,
+      `${w.env}/matches/${loose.json().summary.id}`
+    ]) {
+      expect((await w.as(key, "GET", url)).statusCode, url).toBe(403);
+    }
+    const child = await w.as(key, "POST", `${w.env}/strategies`, { gameVariant: "classic", code: code(0.4), iterationNotes: "fix" });
+    expect(child.json().strategy).toMatchObject({
+      parentStrategyId: parent, basedOnTournamentId: tournamentId, iterationRound: 2,
+      promptVersion: w.exp().promptVersions!.iterate
+    });
+  });
+
+  it("returns 401 for an unknown, rotated, revoked or expired key and when the experiment stops running", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const spec = `${w.env}/games/classic/spec`;
+    for (const key of [`seat_${"x".repeat(43)}`, "seat_short"]) expect((await w.as(key, "GET", spec)).statusCode).toBe(401);
+    const first = await w.seat(1, "a");
+    const rotated = await w.seat(1, "a");
+    expect(rotated.seat.id).toBe(first.seat.id);
+    expect((await w.as(first.key, "GET", spec)).statusCode).toBe(401);
+    expect((await w.as(rotated.key, "GET", spec)).statusCode).toBe(200);
+    expect((await w.runner(`/api/eval/runner/${w.exp().id}/seats/${rotated.seat.id}/revoke`, {})).statusCode).toBe(200);
+    expect((await w.as(rotated.key, "GET", spec)).statusCode).toBe(401);
+    const timed = await w.seat(1, "b");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.parse(timed.seat.expiresAt) + 1000);
+      expect((await w.as(timed.key, "GET", spec)).statusCode).toBe(401);
+      const fresh = await w.seat(1, "b", 2);
+      expect((await w.as(fresh.key, "GET", spec)).statusCode).toBe(200);
+    } finally {
+      vi.useRealTimers();
+    }
+    const live = await w.seat(1, "b", 3);
+    expect((await w.arena.inject({ method: "POST", url: `${portal}/env/${w.exp().envId}/pause` })).json().experiment.status)
+      .toBe("pausing");
+    expect((await w.as(live.key, "GET", spec)).statusCode).toBe(401);
+    // A paused experiment issues no seat; the Runner observes the pause instead.
+    expect((await w.issue(1, "b", 4)).json().experiment.status).toBe("pausing");
+  });
+
+  it("revokes every seat on cancellation and on a lost claim", async ({ onTestFinished }) => {
+    for (const end of ["cancel", "claim"] as const) {
+      const w = await world(onTestFinished);
+      const { key } = await w.seat(1, "a");
+      if (end === "cancel") {
+        await w.arena.inject({ method: "POST", url: `${portal}/env/${w.exp().envId}/cancel` });
+      } else {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        try {
+          vi.setSystemTime(Date.now() + 120_000);
+          expect((await w.runner("/api/eval/runner/recover", { runnerId: "other" })).json().recovered).toBe(1);
+        } finally {
+          vi.useRealTimers();
+        }
+        const reclaimed = await w.runner("/api/eval/runner/claim", { runnerId: "owner" });
+        expect(reclaimed.json().experiment.claimGeneration).toBe(1);
+        expect((await w.issue(1, "a")).statusCode).toBe(409);
+      }
+      expect((await w.as(key, "GET", `${w.env}/games/classic/spec`)).statusCode, end).toBe(401);
+    }
+  });
+
+  it("issues seats only to the claiming runner for unfinished tasks and registers its fallback under the seat", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const url = `/api/eval/runner/${w.exp().id}/seats`;
+    const body = { round: 1, competitorKey: "a", attempt: 1 };
+    expect((await w.arena.inject({ method: "POST", url, payload: { ...w.claim(), ...body } })).statusCode).toBe(401);
+    expect((await w.runner(url, { ...body, runnerId: "other", claimGeneration: 0 })).statusCode).toBe(409);
+    expect((await w.runner(url, { ...body, runnerId: "owner", claimGeneration: 7 })).statusCode).toBe(409);
+    for (const bad of [{ competitorKey: "zz" }, { round: 2 }, { attempt: 0 }]) {
+      expect((await w.runner(url, { ...w.claim(), ...body, ...bad })).statusCode, JSON.stringify(bad)).toBe(400);
+    }
+    const { seat, key } = await w.seat(1, "a");
+    await w.runner(`${url}/${seat.id}/revoke`, {});
+    const fallback = `${url}/${seat.id}/strategies`;
+    expect((await w.runner(fallback, { runnerId: "other", claimGeneration: 0, code: code(0) })).statusCode).toBe(409);
+    expect((await w.runner(`${url}/seat-missing/strategies`, { ...w.claim(), code: code(0) })).statusCode).toBe(404);
+    const registered = await w.runner(fallback, { ...w.claim(), name: "spoofed", description: "draft", code: code(0.6) });
+    expect(registered.statusCode).toBe(201);
+    expect(registered.json().strategy).toMatchObject({
+      name: w.exp().rounds[0].tasks[0].strategyName, seatId: seat.id, author: "AutoEval", description: "draft"
+    });
+    expect((await w.as(key, "POST", `${w.env}/strategies`, { code: code(0.7) })).statusCode).toBe(401);
+    await w.report(exp => { exp.rounds[0].tasks[0].status = "submitted"; });
+    expect((await w.runner(url, { ...w.claim(), ...body, attempt: 2 })).statusCode).toBe(400);
+  });
+
+  it("leaves owner and public submissions unchanged", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const pv = w.exp().promptVersions!.initial;
+    const owner = await w.arena.inject({
+      method: "POST", url: `${w.env}/strategies`,
+      payload: { gameVariant: "classic", name: "Hand-Made", model: "human", author: "Ops", agentHarness: "web", promptVersion: pv, code: code(0.2) }
+    });
+    expect(owner.json().strategy).toMatchObject({ name: "Hand-Made", model: "human", author: "Ops", seatId: null });
+    const publicSpec = (await w.arena.inject("/api/games/classic/spec")).json();
+    const pub = await w.arena.inject({
+      method: "POST", url: "/api/strategies",
+      payload: { gameVariant: "classic", name: "Public-Bot", model: "human", promptVersion: publicSpec.activePromptVersion, code: code(0.9) }
+    });
+    expect(pub.statusCode).toBe(201);
+    expect(pub.json().strategy).toMatchObject({ envId: "public", name: "Public-Bot", seatId: null });
+    expect((await w.arena.inject("/api/games/classic/strategies")).json().strategies.some((s: { id: string }) => s.id === pub.json().strategy.id))
+      .toBe(true);
+  });
+
+  it("names a request's principal by its seat, otherwise by its environment", () => {
+    const seat = { id: "seat-1" } as EvalSeat;
+    expect(requestPrincipal({ seat, params: { envId: "f".repeat(64) } } as unknown as FastifyRequest)).toBe("seat:seat-1");
+    expect(requestPrincipal({ seat: null, params: { envId: "AB".repeat(32) } } as unknown as FastifyRequest)).toBe(`env:${"ab".repeat(32)}`);
+    expect(requestPrincipal({ seat: null, params: {} } as unknown as FastifyRequest)).toBe("env:public");
+  });
+});
+
+describe("runner and worker routes without COMPUTE_WORKER_TOKEN", () => {
+  it("refuses every runner and worker route and queues nothing", async ({ onTestFinished }) => {
+    vi.stubEnv("COMPUTE_WORKER_TOKEN", "");
+    vi.stubEnv("EVAL_CONSOLE_TOKEN", "");
+    vi.stubEnv("EVAL_TRIGGER_PASSCODE", "");
+    const arena = await createServer(":memory:").finally(() => vi.unstubAllEnvs());
+    onTestFinished(() => arena.close());
+    const post = (url: string, headers = {}) => arena.inject({ method: "POST", url, headers, payload: { runnerId: "r", workerId: "w" } });
+    for (const headers of [{}, { authorization: "Bearer " }, worker]) {
+      for (const url of [
+        "/api/eval/runner/heartbeat", "/api/eval/runner/claim", "/api/eval/runner/recover", "/api/eval/runner/eval-x/state",
+        "/api/eval/runner/eval-x/tournaments", "/api/eval/runner/eval-x/seats", "/api/eval/runner/eval-x/seats/s/strategies"
+      ]) {
+        expect((await post(url, headers)).statusCode, url).toBe(409);
+      }
+      for (const url of ["/api/compute/heartbeat", "/api/compute/claim", "/api/compute/jobs/x/match", "/api/compute/jobs/x/complete"]) {
+        expect((await post(url, headers)).statusCode, url).toBe(401);
+      }
+      expect((await post("/api/compute/sparring/claim", headers)).statusCode).toBe(404);
+    }
+    const created = await arena.inject({
+      method: "POST", url: "/api/eval/experiments", payload: { competitors: ["A", "B"].map(model => ({ cli: "pi", model })) }
+    });
+    expect(created.statusCode).toBe(409);
+    expect(created.json().error).toMatch(/COMPUTE_WORKER_TOKEN/);
+  });
+});

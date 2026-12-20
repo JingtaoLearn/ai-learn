@@ -7,6 +7,7 @@ import type {
   EvalCompetitorSpec,
   EvalExperimentRecord,
   EvalRoundSummary,
+  EvalSeat,
   GameVariant,
   MatchParticipant,
   MatchHighlights,
@@ -191,7 +192,7 @@ export const MAX_EVAL_AUTO_RESUMES = 2;
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
   parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes,
-  description, code, code_hash, is_builtin, validation_json, telemetry_json, created_at
+  description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, created_at
 `;
 
 export class ArenaDatabase {
@@ -274,10 +275,27 @@ export class ArenaDatabase {
         is_builtin INTEGER NOT NULL DEFAULT 0,
         validation_json TEXT NOT NULL,
         telemetry_json TEXT,
+        seat_id TEXT,
         created_at TEXT NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_strategies_name ON strategies(name, version DESC);
+
+      CREATE TABLE IF NOT EXISTS eval_seats (
+        id TEXT PRIMARY KEY,
+        experiment_id TEXT NOT NULL,
+        env_id TEXT NOT NULL,
+        round INTEGER NOT NULL,
+        competitor_key TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        claim_generation INTEGER NOT NULL,
+        stamp_json TEXT NOT NULL,
+        key_hash TEXT NOT NULL UNIQUE,
+        expires_at TEXT NOT NULL,
+        revoked_at TEXT,
+        created_at TEXT NOT NULL,
+        UNIQUE (experiment_id, round, competitor_key, attempt)
+      );
 
       CREATE TABLE IF NOT EXISTS matches (
         id TEXT PRIMARY KEY,
@@ -412,6 +430,9 @@ export class ArenaDatabase {
     }
     if (!colNames.has("telemetry_json")) {
       this.db.exec("ALTER TABLE strategies ADD COLUMN telemetry_json TEXT;");
+    }
+    if (!colNames.has("seat_id")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN seat_id TEXT;");
     }
 
     // Safe forward migration for matches & tournaments env_id + game_variant
@@ -805,6 +826,8 @@ export class ArenaDatabase {
     code: string;
     validation: ValidationReport;
     telemetry?: StrategyTelemetry | null;
+    seatId?: string | null;
+    iterationRound?: number;
   }): { record: StrategyRecord; duplicate: boolean } {
     const cleanEnv = normalizeEnvId(input.envId);
     const gameVariant: GameVariant = input.gameVariant === "tactical-fog" ? "tactical-fog" : "classic";
@@ -815,24 +838,25 @@ export class ArenaDatabase {
     const cleanPromptVersion = input.promptVersion.trim();
     const cleanParentId = parent ? parent.id : null;
     const cleanTourId = input.basedOnTournamentId?.trim() || null;
-    // Same code under different provenance is a new record, so a mislabeled receipt never absorbs a corrected one.
+    const seatId = input.seatId ?? null;
+    // Same code under different provenance or seat is a new record, so a mislabeled receipt never absorbs a corrected one.
     const existingSame = this.db
       .prepare(
         `SELECT ${STRATEGY_SELECT}
          FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_hash = ?
            AND model = ? AND agent_harness = ? AND prompt_version = ?
-           AND parent_strategy_id IS ? AND based_on_tournament_id IS ? LIMIT 1`
+           AND parent_strategy_id IS ? AND based_on_tournament_id IS ? AND seat_id IS ? LIMIT 1`
       )
       .get(
         cleanEnv, gameVariant, cleanName, input.validation.codeHash,
-        cleanModel, cleanHarness, cleanPromptVersion, cleanParentId, cleanTourId
+        cleanModel, cleanHarness, cleanPromptVersion, cleanParentId, cleanTourId, seatId
       ) as Record<string, unknown> | undefined;
 
     if (existingSame) {
       return { record: this.mapStrategy(existingSame), duplicate: true };
     }
 
-    const iterationRound = parent ? parent.iterationRound + 1 : 1;
+    const iterationRound = input.iterationRound ?? (parent ? parent.iterationRound + 1 : 1);
 
     const existingVersions = this.db
       .prepare("SELECT version FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?)")
@@ -848,8 +872,8 @@ export class ArenaDatabase {
 
     this.db
       .prepare(
-        `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, telemetry_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+        `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -870,6 +894,7 @@ export class ArenaDatabase {
         input.validation.codeHash,
         JSON.stringify(input.validation),
         telemetryJson,
+        seatId,
         createdAt
       );
 
@@ -894,6 +919,7 @@ export class ArenaDatabase {
         isBuiltin: false,
         validation: input.validation,
         telemetry: input.telemetry ?? null,
+        seatId,
         createdAt
       },
       duplicate: false
@@ -1469,7 +1495,10 @@ export class ArenaDatabase {
             "UPDATE eval_experiments SET status = 'queued', claim_key = NULL, state_json = ?, updated_at = ? WHERE id = ? AND status = 'running'"
           )
           .run(JSON.stringify(exp), exp.updatedAt, exp.id);
-        if (result.changes) recovered++;
+        if (result.changes) {
+          this.revokeEvalSeats(exp.id);
+          recovered++;
+        }
         continue;
       }
       exp.status = "failed";
@@ -1589,6 +1618,63 @@ export class ArenaDatabase {
     this.db
       .prepare("UPDATE eval_experiments SET status = ?, state_json = ?, updated_at = ? WHERE id = ?")
       .run(exp.status, JSON.stringify(exp), exp.updatedAt, exp.id);
+    // Pausing, cancelling, parking or ending an experiment ends every agent's access with it.
+    if (exp.status !== "running") this.revokeEvalSeats(exp.id);
+  }
+
+  // ---- Eval seats ----
+
+  /** Issues or, for a retried request, rotates the attempt's key so no lost key stays usable. */
+  issueEvalSeat(input: Omit<EvalSeat, "id" | "revokedAt" | "createdAt"> & { keyHash: string }): EvalSeat {
+    const row = this.db.prepare(`
+      INSERT INTO eval_seats (id, experiment_id, env_id, round, competitor_key, attempt, claim_generation, stamp_json,
+        key_hash, expires_at, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (experiment_id, round, competitor_key, attempt) DO UPDATE SET
+        claim_generation = excluded.claim_generation, stamp_json = excluded.stamp_json, key_hash = excluded.key_hash,
+        expires_at = excluded.expires_at, revoked_at = NULL
+      RETURNING *
+    `).get(
+      `seat-${crypto.randomUUID()}`, input.experimentId, input.envId, input.round, input.competitorKey, input.attempt,
+      input.claimGeneration, JSON.stringify(input.stamp), input.keyHash, input.expiresAt, new Date().toISOString()
+    ) as Record<string, unknown>;
+    return this.mapEvalSeat(row);
+  }
+
+  /** A usable key: unrevoked, unexpired, and its experiment still running under the claim that issued it. */
+  getActiveEvalSeat(keyHash: string): EvalSeat | null {
+    const row = this.db.prepare(`
+      SELECT s.* FROM eval_seats s JOIN eval_experiments e ON e.id = s.experiment_id
+      WHERE s.key_hash = ? AND s.revoked_at IS NULL AND s.expires_at > ? AND e.status = 'running'
+        AND coalesce(json_extract(e.state_json, '$.claimGeneration'), 0) = s.claim_generation
+    `).get(keyHash, new Date().toISOString()) as Record<string, unknown> | undefined;
+    return row ? this.mapEvalSeat(row) : null;
+  }
+
+  getEvalSeat(id: string): EvalSeat | null {
+    const row = this.db.prepare("SELECT * FROM eval_seats WHERE id = ?").get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapEvalSeat(row) : null;
+  }
+
+  revokeEvalSeats(experimentId: string, seatId?: string): void {
+    this.db.prepare("UPDATE eval_seats SET revoked_at = ? WHERE experiment_id = ? AND revoked_at IS NULL AND (? IS NULL OR id = ?)")
+      .run(new Date().toISOString(), experimentId, seatId ?? null, seatId ?? null);
+  }
+
+  private mapEvalSeat(r: Record<string, unknown>): EvalSeat {
+    return {
+      id: String(r.id),
+      experimentId: String(r.experiment_id),
+      envId: String(r.env_id),
+      round: Number(r.round),
+      competitorKey: String(r.competitor_key),
+      attempt: Number(r.attempt),
+      claimGeneration: Number(r.claim_generation),
+      stamp: JSON.parse(String(r.stamp_json)),
+      expiresAt: String(r.expires_at),
+      revokedAt: r.revoked_at ? String(r.revoked_at) : null,
+      createdAt: String(r.created_at)
+    };
   }
 
   private normalizeTournament(t: TournamentSummary): TournamentSummary {
@@ -1646,6 +1732,7 @@ export class ArenaDatabase {
       isBuiltin: Boolean(r.is_builtin),
       validation: JSON.parse(String(r.validation_json)) as ValidationReport,
       telemetry: r.telemetry_json ? (JSON.parse(String(r.telemetry_json)) as StrategyTelemetry) : null,
+      seatId: r.seat_id ? String(r.seat_id) : null,
       createdAt: String(r.created_at)
     };
   }

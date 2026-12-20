@@ -9,6 +9,19 @@ import http from "node:http";
 import { Runner, writeSafeFile } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
+// What a sandboxed CLI does: plain HTTP to its game socket.
+function seatRequest(socketPath, method, path, { body, headers = {} } = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ socketPath, method, path, headers }, res => {
+      let data = "";
+      res.on("data", chunk => data += chunk);
+      res.on("end", () => resolve({ status: res.statusCode, data }));
+    });
+    req.once("error", reject);
+    req.end(body === undefined ? undefined : JSON.stringify(body));
+  });
+}
+
 test("only actual spend affects launch decisions; known zero and unknown cost are distinct", () => {
   const exp = { totalCostUsd: 0, maxTotalCostUsd: 1 };
   const budget = createExperimentBudget(exp);
@@ -161,38 +174,45 @@ test("mixed Local catalog pins Claude seats to native Messages even when a sourc
   await assert.rejects(client.runSandbox({ model: "local/claude-demo", cli: "claude" }), /unavailable/i);
 });
 
-test("the local game socket exposes the assigned rules and submissions, not the experiment capability or control routes", async t => {
+test("the game socket attaches the seat key, strips client credentials and hides the environment", async () => {
   const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
   const envId = "b".repeat(64);
   const origin = "https://arena.invalid";
+  const key = `seat_${"k".repeat(43)}`;
   const seen = [];
   const fetch = async (url, init) => {
     seen.push({ url, init });
-    return Response.json({ envId, guide: `${origin}/api/env/${envId}/strategies` });
+    return Response.json({ envId, guide: `${origin}/api/env/${envId}/strategies`, echoed: init.headers.authorization });
   };
-  await withSeatApi({ envId, origin, fetch }, async ({ socketPath, localize }) => {
-    const send = (method, path) => new Promise((resolve, reject) => {
-      const req = http.request({ socketPath, method, path, headers: { authorization: "untrusted" } }, res => {
-        let data = "";
-        res.on("data", chunk => data += chunk);
-        res.on("end", () => resolve({ status: res.statusCode, data }));
-      });
-      req.once("error", reject);
-      req.end(method === "POST" ? "{}" : undefined);
-    });
+  await assert.rejects(withSeatApi({ envId, origin, key: "untrusted", fetch }, () => {}), /Invalid private arena/);
+  await assert.rejects(withSeatApi({ envId, origin: "http://arena.invalid", key, fetch }, () => {}), /Invalid private arena/);
+  await withSeatApi({ envId, origin, key, fetch }, async ({ socketPath, localize }) => {
+    const headers = { authorization: "Bearer untrusted", "x-eval-console-token": "c".repeat(64), cookie: "session=untrusted" };
+    const send = (method, path) => seatRequest(socketPath, method, path, { headers, body: method === "POST" ? {} : undefined });
     const root = "/api/env/local";
     assert.equal(localize(`${origin}/api/env/${envId}`), `http://127.0.0.1:4142${root}`);
     const guide = await send("GET", `${root}/prompts/initial?format=text`);
     assert.equal(guide.status, 200);
-    assert.equal(JSON.parse(guide.data).guide, `http://127.0.0.1:4142${root}/strategies`);
-    assert.ok(!guide.data.includes(envId));
-    assert.equal((await send("POST", `${root}/strategies`)).status, 200);
+    const relayed = JSON.parse(guide.data);
+    assert.equal(relayed.guide, `http://127.0.0.1:4142${root}/strategies`);
+    assert.equal(relayed.echoed, "Bearer [seat key]");
+    assert.ok(!guide.data.includes(envId) && !guide.data.includes(key));
+    for (const path of [`${root}/strategies`, `${root}/strategies/sparring`]) assert.equal((await send("POST", path)).status, 200);
+    for (const path of [`${root}/strategies/strat-parent`, `${root}/games/classic/llms-iterate.txt`]) {
+      assert.equal((await send("GET", path)).status, 200);
+    }
     for (const path of ["/api/eval/runner/claim", `${root}/eval/cancel`, `${root}/tournaments`, "/api/env/public/strategies"]) {
       assert.equal((await send("POST", path)).status, 403);
     }
-    assert.deepEqual(seen.map(r => r.url), [
-      `${origin}/api/env/${envId}/prompts/initial?format=text`, `${origin}/api/env/${envId}/strategies`
-    ]);
+    for (const path of [`${root}/eval`, `${root}/games/classic/strategies`, `${root}`, "/api/env/public/strategies/x"]) {
+      assert.equal((await send("GET", path)).status, 403);
+    }
+    assert.equal(seen.length, 5);
+    for (const { url, init } of seen) {
+      assert.ok(url.startsWith(`${origin}/api/env/${envId}/`));
+      assert.deepEqual(Object.keys(init.headers).filter(h => h !== "content-type"), ["authorization"]);
+      assert.equal(init.headers.authorization, `Bearer ${key}`);
+    }
     assert.ok(!JSON.stringify(seen).includes("untrusted"));
   });
 });
@@ -263,6 +283,8 @@ test("a replayed claim that is already terminal cannot be restarted or overwritt
 
 const jobEnv = "ab".repeat(32);
 const jobApi = `/api/env/${jobEnv}`;
+// What a sandbox sees instead of the arena origin and environment.
+const seatApi = "http://127.0.0.1:4142/api/env/local";
 
 const GUIDES = {
   classic: { initial: "20261201-090000", iterate: "20261201-090001" },
@@ -298,6 +320,8 @@ function jobHost({
   const active = { ...GUIDES[gameVariant] };
   const runs = [];
   const strategies = [];
+  const seats = new Map();
+  const seatByName = new Map();
   setup?.({ experiment, strategies });
   const files = new Map();
   const fs = {
@@ -325,25 +349,45 @@ function jobHost({
       return [...entries.values()];
     }
   };
-  // Mirrors the server: same name, code and provenance is a duplicate; lineage comes from the parent record.
-  function register(body) {
-    const name = body.name.trim();
-    const parent = strategies.find((s) => s.id === body.parentStrategyId) ?? null;
+  // Mirrors the server: a seat's submission carries the seat's stamp whatever the body says; same name,
+  // code, provenance and seat is a duplicate; lineage comes from the parent record.
+  function register(body, seat = null) {
+    const fields = seat ? { ...body, ...seat.stamp } : body;
+    const name = fields.name.trim();
+    const parent = strategies.find((s) => s.id === fields.parentStrategyId) ?? null;
     const dup = strategies.find((s) =>
-      s.name.toLowerCase() === name.toLowerCase() && s.code === body.code && s.model === body.model &&
-      s.agentHarness === body.agentHarness && s.promptVersion === body.promptVersion &&
-      s.parentStrategyId === (parent?.id ?? null) && s.basedOnTournamentId === (body.basedOnTournamentId || null));
+      s.name.toLowerCase() === name.toLowerCase() && s.code === fields.code && s.model === fields.model &&
+      s.agentHarness === fields.agentHarness && s.promptVersion === fields.promptVersion &&
+      s.parentStrategyId === (parent?.id ?? null) && s.basedOnTournamentId === (fields.basedOnTournamentId || null) &&
+      s.seatId === (seat?.id ?? null));
     if (dup) return dup;
     let id = `s-${name}`;
     for (let n = 2; strategies.some((s) => s.id === id); n++) id = `s-${name}-${n}`;
     const strategy = {
-      id, envId: jobEnv, gameVariant: body.gameVariant || gameVariant, name, code: body.code, isBuiltin: false,
-      model: body.model, agentHarness: body.agentHarness, promptVersion: body.promptVersion,
-      parentStrategyId: parent?.id ?? null, iterationRound: parent ? parent.iterationRound + 1 : 1,
-      basedOnTournamentId: body.basedOnTournamentId || null
+      id, envId: jobEnv, gameVariant: fields.gameVariant || gameVariant, name, code: fields.code, isBuiltin: false,
+      model: fields.model, agentHarness: fields.agentHarness, promptVersion: fields.promptVersion,
+      parentStrategyId: parent?.id ?? null, iterationRound: seat?.stamp.iterationRound ?? (parent ? parent.iterationRound + 1 : 1),
+      basedOnTournamentId: fields.basedOnTournamentId || null, seatId: seat?.id ?? null
     };
     strategies.unshift(strategy);
     return strategy;
+  }
+  function issueSeat({ round, competitorKey, attempt, promptVersion }) {
+    const task = current.rounds[round - 1].tasks.find((t) => t.competitorKey === competitorKey);
+    const previous = current.rounds[round - 2];
+    const id = `seat-${round}-${competitorKey}-${attempt}`;
+    const seat = {
+      id, key: `seat_${String(seats.size + 1).padStart(43, "0")}`, revoked: false,
+      stamp: {
+        gameVariant: current.gameVariant, name: task.strategyName, model: task.model, agentHarness: task.cli,
+        promptVersion: current.promptVersions?.[round === 1 ? "initial" : "iterate"] ?? promptVersion,
+        parentStrategyId: previous?.tasks.find((t) => t.competitorKey === competitorKey && t.status === "submitted")?.strategyId ?? null,
+        basedOnTournamentId: previous?.tournamentId ?? null, iterationRound: round
+      }
+    };
+    seats.set(id, seat);
+    seatByName.set(task.strategyName, seat);
+    return { seat: { id, expiresAt: "2026-01-01T01:00:00.000Z" }, key: seat.key };
   }
 
   let current = experiment;
@@ -358,9 +402,10 @@ function jobHost({
         const name = options.prompt.match(/- name: "([^"]+)"/)[1];
         const root = path.join(options.workspace, "strategy.js");
         runs.push({ name, parent: files.get(root) });
-        const submit = (submitted, code, overrides = {}) =>
-          register({ ...promptMetadata(options.prompt), name: submitted, code, ...overrides });
-        if (run) return run({ options, name, files, root, submit });
+        // A faithful agent submits through its own seat; a foreign record carries no seat.
+        const submit = (submitted, code) => register({ code }, seatByName.get(submitted));
+        const foreign = (fields) => register({ ...promptMetadata(options.prompt), ...fields });
+        if (run) return run({ options, name, files, root, submit, foreign });
         submit(name, `registered ${name}`);
         return { cost: { totalUsd: 0.25, source: "header" } };
       }
@@ -371,6 +416,18 @@ function jobHost({
       if (response !== undefined) return response;
       if (url === "/api/eval/runner/claim" || url === `${jobApi}/eval`) return { experiment: current };
       if (url === "/api/eval/runner/heartbeat" || url.endsWith("/telemetry")) return { ok: true };
+      if (url === `/api/eval/runner/${experiment.id}/seats` && method === "POST") {
+        return current.status === "running" ? issueSeat(body) : { experiment: current };
+      }
+      const seatRoute = url.match(/^\/api\/eval\/runner\/[^/]+\/seats\/([^/]+)\/(revoke|strategies)$/);
+      if (seatRoute && method === "POST") {
+        const seat = seats.get(seatRoute[1]);
+        if (seatRoute[2] === "revoke") {
+          seat.revoked = true;
+          return { ok: true };
+        }
+        return { strategy: { ...register(body, seat), code: "" } };
+      }
       if (url === `/api/eval/runner/${experiment.id}/state`) {
         current = body.experiment;
         return { experiment: current };
@@ -384,7 +441,9 @@ function jobHost({
       }
       if (url.endsWith("/code")) return strategies.find((s) => url.endsWith(`/${s.id}/code`));
       if (url === `${jobApi}/strategies` && method === "POST") {
-        return { strategy: { ...register(body), code: "" } };
+        const seat = [...seats.values()].find((s) => !s.revoked && request.headers.authorization === `Bearer ${s.key}`);
+        if (request.headers.authorization && !seat) return Response.json({ error: "Invalid seat key." }, { status: 401 });
+        return { strategy: { ...register(body, seat), code: "" } };
       }
       if (url === `/api/eval/runner/${experiment.id}/tournaments` && method === "POST") {
         tournament = {
@@ -407,7 +466,7 @@ function jobHost({
       rounds: current.rounds.map((r) => (r.status === "awaiting_budget" ? { ...r, status: "pending" } : r))
     };
   };
-  return { ...host, runs, states, strategies, active, topUp };
+  return { ...host, runs, states, strategies, seats, active, topUp };
 }
 
 test("native history is opt-in, isolated by seat and round, and resumed only on retry", async () => {
@@ -574,11 +633,12 @@ test("each sandbox receives its assigned guide revision and the right replay for
       }
     });
     assert.equal((await runner.pollOnce()).status, "completed");
-    assert.ok(prompts.get("a-R1").includes(`${jobApi}/prompts/${initial}?format=text`));
+    assert.ok(prompts.get("a-R1").includes(`${seatApi}/prompts/${initial}?format=text`));
     const child = prompts.get("a-R2");
-    assert.ok(child.includes(`${jobApi}/prompts/${iterate}?format=text`));
-    assert.ok(child.includes(`${jobApi}/strategies/s-a-R1/analysis?tournamentId=tour-1`));
+    assert.ok(child.includes(`${seatApi}/prompts/${iterate}?format=text`));
+    assert.ok(child.includes(`${seatApi}/strategies/s-a-R1/analysis?tournamentId=tour-1`));
     assert.ok(child.includes(frames));
+    assert.ok([...prompts.values()].every(prompt => !prompt.includes(jobEnv) && !prompt.includes("arena.invalid")));
   }
 });
 
@@ -850,24 +910,26 @@ test("fallback skips non-regular files and unreadable entries while preserving a
 });
 
 test("an unchanged root allows a changed subfolder fallback with parent linkage, never an unsafe replay", async () => {
-  const { runner, requests } = jobHost({
+  const seatRoute = (seat) => `/api/eval/runner/eval-1/seats/${seat}/strategies`;
+  const { runner, requests, strategies } = jobHost({
     rounds: 2,
     run({ name, submit, files, options }) {
       if (name.endsWith("R1")) submit(name, `original ${name}`);
       else files.set(path.join(options.workspace, "src", "strategy.js"), `child ${name}`);
       return { cost: { source: "header", totalUsd: 0.1 } };
     },
-    intercept({ path, body }) {
-      if (path === `${jobApi}/strategies` && body.name === "b-R2") {
-        return Response.json({ error: "Unknown outcome" }, { status: 503 });
-      }
+    intercept({ path }) {
+      if (path === seatRoute("seat-2-b-1")) return Response.json({ error: "Unknown outcome" }, { status: 503 });
     }
   });
   const result = await runner.pollOnce();
-  const fallbacks = requests.filter((r) => r.path === `${jobApi}/strategies`);
-  assert.deepEqual(fallbacks.map((r) => r.body.code), ["child a-R2", "child b-R2"]);
-  assert.equal(fallbacks[0].body.parentStrategyId, "s-a-R1");
-  assert.equal(fallbacks[0].body.basedOnTournamentId, "tour-1");
+  const fallbacks = requests.filter((r) => /\/seats\/[^/]+\/strategies$/.test(r.path));
+  assert.deepEqual(fallbacks.map((r) => [r.path, r.body.code]), [
+    [seatRoute("seat-2-a-1"), "child a-R2"], [seatRoute("seat-2-b-1"), "child b-R2"]
+  ]);
+  assert.ok(fallbacks.every((r) => !("name" in r.body) && !("parentStrategyId" in r.body)));
+  const child = strategies.find((s) => s.code === "child a-R2");
+  assert.deepEqual([child.parentStrategyId, child.basedOnTournamentId, child.seatId], ["s-a-R1", "tour-1", "seat-2-a-1"]);
   assert.match(result.rounds[1].tasks[1].error, /Unknown outcome/);
   assert.equal(result.status, "completed");
 });
@@ -991,13 +1053,14 @@ test("the unstarted competitor remains queued and the runner yields when the kno
 
 test("reports a budget rollback to queued while the already-started peer is still running", async () => {
   const started = Promise.withResolvers();
-  let lists = 0;
+  let issued = 0;
   let charged = false;
   const { runner, states, runs } = jobHost({
     concurrency: 2,
     async intercept({ path, body }) {
-      if (path.endsWith("/strategies") && ++lists === 2) await started.promise;
-      if (path.endsWith("/state") && body.experiment.rounds[0].tasks[1].status === "coding" && !charged) {
+      if (path.endsWith("/seats") && ++issued === 2) await started.promise;
+      // The peer's pre-launch checkpoint is the first one that carries its seat.
+      if (path.endsWith("/state") && body.experiment.rounds[0].tasks[1].seatIds && !charged) {
         charged = true;
         const bill = await started.promise;
         bill(5);
@@ -1276,42 +1339,40 @@ test("S-04: an uncharged provider error followed by a priced retry is a complete
   assert.ok(!result.costIncomplete);
 });
 
-test("E-01: a mislabeled same-code submission is never attached; the fallback registers a correctly labeled record", async () => {
-  for (const override of [
-    { model: "Other" }, { agentHarness: "codex" }, { promptVersion: "20261201-090000" }, { promptVersion: "manual" },
-    { parentStrategyId: "s-b-R1" }, { basedOnTournamentId: "" }
-  ]) {
-    const { runner, requests } = jobHost({
-      rounds: 2,
-      run({ name, submit, files, root }) {
-        files.set(root, `final ${name}`);
-        submit(name, `final ${name}`, name === "a-R2" ? override : {});
-        return { cost: { source: "header", totalUsd: 0.1 } };
-      }
-    });
-    const result = await runner.pollOnce();
-    const task = result.rounds[1].tasks[0];
-    const label = JSON.stringify(override);
-    assert.deepEqual([task.status, task.strategyId, task.error], ["submitted", "s-a-R2-2", null], label);
-    assert.equal(requests.some((r) => r.path.endsWith("/s-a-R2/telemetry")), false, label);
-    assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-a-R2-2", "s-b-R2", "s-a-R1", "s-b-R1"], label);
-  }
+test("E-01: a namesake without this task's seat is never attached, even with the exact metadata and code", async () => {
+  const { runner, requests, strategies } = jobHost({
+    rounds: 2,
+    run({ name, submit, foreign, files, root }) {
+      files.set(root, `final ${name}`);
+      if (name === "a-R2") foreign({ name, code: `final ${name}` });
+      else submit(name, `final ${name}`);
+      return { cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const result = await runner.pollOnce();
+  const task = result.rounds[1].tasks[0];
+  assert.deepEqual([task.status, task.strategyId, task.error], ["submitted", "s-a-R2-2", null]);
+  assert.deepEqual(strategies.filter((s) => s.name === "a-R2").map((s) => [s.id, s.seatId]), [
+    ["s-a-R2-2", "seat-2-a-1"], ["s-a-R2", null]
+  ]);
+  assert.equal(requests.some((r) => r.path.endsWith("/s-a-R2/telemetry")), false);
+  assert.deepEqual(requests.filter((r) => r.path.endsWith("/tournaments")).at(-1).body.strategyIds, ["s-a-R2-2", "s-b-R2", "s-a-R1", "s-b-R1"]);
 });
 
-test("E-01: a mislabeled record is ignored and the workspace is registered with the assigned metadata", async () => {
+test("E-01: a newer foreign namesake never supersedes the seat's own submission", async () => {
   const { runner, requests } = jobHost({
-    run({ name, submit, files, root }) {
-      submit(name, `early ${name}`, name === "a-R1" ? { model: "Other" } : {});
-      files.set(root, `final ${name}`);
+    run({ name, submit, foreign }) {
+      submit(name, `own ${name}`);
+      // Before seats, the newest record with the assigned metadata won.
+      if (name === "a-R1") foreign({ name, code: `foreign ${name}` });
       return { cost: { source: "header", totalUsd: 0.1 } };
     }
   });
   const result = await runner.pollOnce();
   assert.equal(result.status, "completed");
-  assert.equal(result.rounds[0].tasks[0].strategyId, "s-a-R1-2");
-  const fallback = requests.find((r) => r.method === "POST" && r.path === `${jobApi}/strategies`);
-  assert.deepEqual([fallback.body.model, fallback.body.code], ["a", "final a-R1"]);
-  assert.deepEqual(requests.find((r) => r.path.endsWith("/tournaments")).body.strategyIds, ["s-a-R1-2", "s-b-R1"]);
+  assert.deepEqual(result.rounds[0].tasks.map((t) => t.strategyId), ["s-a-R1", "s-b-R1"]);
+  assert.ok(!requests.some((r) => /\/seats\/[^/]+\/strategies$/.test(r.path)));
+  assert.deepEqual(requests.find((r) => r.path.endsWith("/tournaments")).body.strategyIds, ["s-a-R1", "s-b-R1"]);
 });
 
 test("E-01: a verified resubmission after a fix supersedes the earlier one without a fallback", async () => {
@@ -1527,12 +1588,12 @@ test("a task resumed after a restart reuses a submission made before the restart
     setup({ experiment, strategies }) {
       Object.assign(experiment.rounds[0].tasks[0], {
         retryPending: true, attempts: 1, costUsd: 0.4, costIncomplete: true, costPending: true,
-        startedAt: "2025-12-31T23:00:00.000Z", promptVersion: GUIDES.classic.initial
+        startedAt: "2025-12-31T23:00:00.000Z", promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"]
       });
       strategies.push({
         id: "s-a-R1", envId: jobEnv, gameVariant: "classic", name: "a-R1", code: "", isBuiltin: false,
         model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
-        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+        iterationRound: 1, basedOnTournamentId: null, seatId: "seat-1-a-1", createdAt: "2025-12-31T23:30:00.000Z"
       });
     }
   });
@@ -1545,17 +1606,17 @@ test("a task resumed after a restart reuses a submission made before the restart
   assert.equal(task.costUsd, 0.4);
 });
 
-test("manual resume recognizes a submission even if the runner lost its lease before reporting the launch", async () => {
+test("manual resume recognizes a submission under the checkpointed seat even if the launch was never reported", async () => {
   const { runner, runs } = jobHost({
     setup({ experiment, strategies }) {
       experiment.claimGeneration = 1;
       const round = experiment.rounds[0];
       round.startedAt = "2025-12-31T23:00:00.000Z";
-      Object.assign(round.tasks[0], { retryPending: true, costPending: true, startedAt: null });
+      Object.assign(round.tasks[0], { retryPending: true, costPending: true, startedAt: null, seatIds: ["seat-1-a-1"] });
       strategies.push({
         id: "accepted", envId: jobEnv, gameVariant: "classic", name: "a-R1", isBuiltin: false,
         model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
-        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+        iterationRound: 1, basedOnTournamentId: null, seatId: "seat-1-a-1", createdAt: "2025-12-31T23:30:00.000Z"
       });
     }
   });
@@ -1571,12 +1632,12 @@ test("a resumed task reconciles its earlier submission even when the budget is u
       experiment.totalCostUsd = 1;
       Object.assign(experiment.rounds[0].tasks[0], {
         retryPending: true, attempts: 1, costUsd: 1, startedAt: "2025-12-31T23:00:00.000Z",
-        promptVersion: GUIDES.classic.initial
+        promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"]
       });
       strategies.push({
         id: "s-a-R1", envId: jobEnv, gameVariant: "classic", name: "a-R1", code: "", isBuiltin: false,
         model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
-        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+        iterationRound: 1, basedOnTournamentId: null, seatId: "seat-1-a-1", createdAt: "2025-12-31T23:30:00.000Z"
       });
     }
   });
@@ -1962,4 +2023,112 @@ test("a running task publishes when its live duration started, counting earlier 
   const result = await host.runner.pollOnce();
   assert.deepEqual(seen, [["coding", "2026-01-01T00:00:00.000Z"], ["coding", "2025-12-31T23:59:30.000Z"]]);
   assert.deepEqual(result.rounds[0].tasks.map((t) => [t.durationSec, t.runningSince]), [[0, undefined], [30, undefined]]);
+});
+
+test("a Cloud sandbox runs offline with only its seat socket; the server stamps whatever the agent sends", async () => {
+  const launches = [];
+  const replies = [];
+  const host = jobHost({
+    async run({ options, name }) {
+      launches.push(options);
+      const forged = {
+        gameVariant: "classic", name: "b-R1", model: "other", agentHarness: "codex", author: "Rival",
+        promptVersion: "manual", parentStrategyId: "s-x", code: `function decide(){return {drive:1,turn:0,fire:${name === "a-R1"}}}`
+      };
+      const headers = { authorization: "Bearer forged", "x-eval-console-token": "f".repeat(64) };
+      replies.push(await seatRequest(options.seatSocketPath, "POST", "/api/env/local/strategies", { body: forged, headers }));
+      replies.push(await seatRequest(options.seatSocketPath, "GET", "/api/env/local/eval"));
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "completed");
+  const keys = [...host.seats.values()].map((seat) => seat.key);
+  assert.equal(launches.length, 2);
+  for (const options of launches) {
+    assert.equal(options.network, "llm-only");
+    assert.ok(options.seatSocketPath);
+    assert.ok(!options.prompt.includes(jobEnv) && !options.prompt.includes("arena.invalid"));
+    assert.ok(keys.every((key) => !JSON.stringify(options).includes(key)));
+  }
+  assert.deepEqual(replies.map((r) => r.status), [200, 403, 200, 403]);
+  assert.ok(replies.every((r) => !r.data.includes(jobEnv)));
+  const upstream = host.requests.filter((r) => r.path === `${jobApi}/strategies` && r.method === "POST");
+  assert.deepEqual(upstream.map((r) => r.headers.authorization), keys.map((key) => `Bearer ${key}`));
+  assert.ok(upstream.every((r) => !("x-eval-console-token" in r.headers)));
+  assert.deepEqual(host.strategies.map((s) => [s.name, s.model, s.agentHarness, s.promptVersion, s.parentStrategyId, s.seatId]).sort(), [
+    ["a-R1", "a", "pi", GUIDES.classic.initial, null, "seat-1-a-1"],
+    ["b-R1", "b", "pi", GUIDES.classic.initial, null, "seat-1-b-1"]
+  ]);
+  assert.deepEqual(result.rounds[0].tasks.map((t) => [t.strategyId, t.seatIds]), [
+    ["s-a-R1", ["seat-1-a-1"]], ["s-b-R1", ["seat-1-b-1"]]
+  ]);
+  assert.ok([...host.seats.values()].every((seat) => seat.revoked));
+});
+
+test("each attempt gets its own seat, revoked when the attempt ends, and the retry's submission counts", async () => {
+  let aRuns = 0;
+  const revokedAtLaunch = [];
+  const host = jobHost({
+    run({ name, submit }) {
+      revokedAtLaunch.push([...host.seats.values()].filter((seat) => seat.revoked).map((seat) => seat.id));
+      if (name === "a-R1" && ++aRuns === 1) return { exitCode: 1, stderr: "HTTP 502 Bad Gateway", cost: { source: "header", totalUsd: 0 } };
+      submit(name, `final ${name}`);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "completed");
+  assert.deepEqual(revokedAtLaunch, [[], ["seat-1-a-1"], ["seat-1-a-1", "seat-1-a-2"]]);
+  assert.deepEqual(result.rounds[0].tasks[0].seatIds, ["seat-1-a-1", "seat-1-a-2"]);
+  assert.equal(host.strategies.find((s) => s.id === result.rounds[0].tasks[0].strategyId).seatId, "seat-1-a-2");
+  assert.ok([...host.seats.values()].every((seat) => seat.revoked));
+});
+
+test("a pause answered at seat issue launches nothing and requeues the task", async () => {
+  let paused = false;
+  const host = jobHost({
+    intercept({ path }, current) {
+      if (!paused && path.endsWith("/seats")) {
+        paused = true;
+        return { experiment: { ...current, status: "pausing" } };
+      }
+      if (paused && path.endsWith("/claim") && current.status === "paused") {
+        return { experiment: { ...current, status: "running", claimGeneration: 1 } };
+      }
+    }
+  });
+  assert.equal((await host.runner.pollOnce()).status, "paused");
+  assert.deepEqual(host.runs, []);
+  assert.equal(host.seats.size, 0);
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.equal(host.runs.length, 2);
+});
+
+test("a task interrupted before seats existed relaunches instead of trusting a seatless namesake", async () => {
+  const { runner, runs, states } = jobHost({
+    setup({ experiment, strategies }) {
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, fallbackPending: true, attempts: 1, costUsd: 0.1, startedAt: "2025-12-31T23:00:00.000Z",
+        promptVersion: GUIDES.classic.initial
+      });
+      strategies.push({
+        id: "legacy", envId: jobEnv, gameVariant: "classic", name: "a-R1", code: "", isBuiltin: false,
+        model: "a", agentHarness: "pi", promptVersion: GUIDES.classic.initial, parentStrategyId: null,
+        iterationRound: 1, basedOnTournamentId: null, createdAt: "2025-12-31T23:30:00.000Z"
+      });
+    }
+  });
+  assert.equal((await runner.pollOnce()).status, "completed");
+  assert.deepEqual(runs.map((r) => r.name), ["a-R1", "b-R1"]);
+  const task = states().at(-1).rounds[0].tasks[0];
+  assert.deepEqual([task.strategyId, task.seatIds, task.attempts], ["s-a-R1", ["seat-1-a-2"], 2]);
+});
+
+test("a Runner refuses an arena origin that would expose seat keys in transit", () => {
+  const make = serverUrl => new Runner({ serverUrl, runnerId: "r", workspaceRoot: "memory", sandbox: {} });
+  for (const url of ["http://tank.example.org", "https://tank.example.org/", "https://tank.example.org/arena"]) {
+    assert.throws(() => make(url), /TANK_ARENA_URL/, url);
+  }
+  for (const url of ["https://tank.example.org", "http://localhost:3000", "http://127.0.0.1:3000"]) assert.ok(make(url), url);
 });

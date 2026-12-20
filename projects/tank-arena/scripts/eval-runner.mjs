@@ -5,6 +5,7 @@ import path from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createExperimentBudget } from "./eval-budget.mjs";
+import { isArenaOrigin, withSeatApi } from "./eval-seat-api.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "../../..");
@@ -597,21 +598,6 @@ async function executeExperiment(exp, runner) {
       // Host-only, like the bills: the agent could plant a symlink at any path inside its workspace.
       const logOutPath = path.join(workspaceRoot, ".agent-logs", exp.id, `round-${round}`, `${task.competitorKey}.log`);
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
-
-      const beforeList = await apiJson(listPath);
-      if (terminal) return;
-      // The server and workstation may disagree on time. Journal the namesake IDs before launching
-      // a Local seat so a lost acknowledgment never makes its accepted submission look too old.
-      if (runner.target === "local" && !retrying) {
-        task.priorStrategyIds = beforeList.strategies
-          .filter(s => !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()).map(s => s.id);
-      }
-      const since = retrying ? Date.parse(task.startedAt ?? roundObj.startedAt) : NaN;
-      const beforeIds = new Set(
-        task.priorStrategyIds ?? beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
-      );
-      // A confirmed receipt is stronger than a timestamp comparison across two machines.
-      if (retrying && task.strategyId) beforeIds.delete(task.strategyId);
       const expected = {
         envId: exp.envId,
         gameVariant: exp.gameVariant,
@@ -623,19 +609,39 @@ async function executeExperiment(exp, runner) {
         iterationRound: round,
         basedOnTournamentId: prevTournament?.id ?? null
       };
+      // Only this task's seats can submit for it: a namesake from anyone else never counts.
       const reconcile = async () => {
         const { strategies } = await apiJson(listPath);
-        const named = strategies.filter((s) =>
-          !beforeIds.has(s.id) && !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()
-        );
+        const own = strategies.filter((s) => s.seatId && task.seatIds?.includes(s.seatId));
         // The list is newest first: a verified resubmission after a fix supersedes the earlier one.
-        const verified = named.filter((s) => !receiptMismatch(s, expected));
+        const verified = own.filter((s) => !receiptMismatch(s, expected));
         if (verified.length) return { receipt: verified[0] };
-        // Ignore a mislabeled record; the workspace fallback can still register correct metadata.
-        const rejected = named.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
+        const rejected = own.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
         if (rejected.length) logger.error(`[eval-runner] Ignoring mismatched submissions: ${rejected.join("; ")}`);
         return { rejected };
       };
+      const openSeat = async (attempt) => {
+        const res = await apiJson(`/api/eval/runner/${exp.id}/seats`, {
+          method: "POST",
+          replayable: true,
+          body: JSON.stringify({
+            runnerId: runner.runnerId, claimGeneration: exp.claimGeneration, round,
+            competitorKey: task.competitorKey, attempt, promptVersion
+          })
+        });
+        if (!res.seat) {
+          observe(res.experiment);
+          return null;
+        }
+        task.seatIds = [...new Set([...(task.seatIds ?? []), res.seat.id])];
+        return res;
+      };
+      // The server already revoked the seats of an experiment that stopped running.
+      const closeSeat = (seat) => seat && exp.status === "running" && apiJson(
+        `/api/eval/runner/${exp.id}/seats/${seat.seat.id}/revoke`, { method: "POST", replayable: true, body: "{}" }
+      ).catch(err => logger.error(`[eval-runner] Could not revoke seat ${seat.seat.id}:`, err.message));
+      // A draft from before seats existed relaunches in its workspace instead of registering without one.
+      if (!task.seatIds?.length) delete task.fallbackPending;
       let found = retrying ? await reconcile() : {};
       if (terminal || (!found.receipt && (halted() || unavailable.size ||
           (!task.fallbackPending && budget.exhausted())))) return;
@@ -693,12 +699,17 @@ async function executeExperiment(exp, runner) {
         t0 ??= now();
         // Lets the UI tick a live duration; earlier attempts count, as in durationSec.
         task.runningSince = timestamp(t0 - priorSec * 1000);
+        // Checkpointed with the launch, so a restart still recognizes this attempt's submissions.
+        const seat = await openSeat(attempt);
         await pushState();
         if (terminal) {
           task.costUsd ??= 0;
           return;
         }
-        if (halted() || unavailable.size || budget.exhausted()) return requeue();
+        if (!seat || halted() || unavailable.size || budget.exhausted()) {
+          await closeSeat(seat);
+          return requeue();
+        }
         task.attempts = attempt;
         if (task.retryPending) task.summary = "";
         delete task.retryPending;
@@ -710,7 +721,9 @@ async function executeExperiment(exp, runner) {
         try {
           if (!signals.has(task.model)) signals.set(task.model, new AbortController());
           const cpus = exp.sandboxCpus ?? 2;
-          runResult = await sandboxMod.runSandbox({
+          // No network: the model is reached through the proxy socket and the arena through the seat's socket.
+          const arena = { origin: serverUrl, envId: exp.envId, key: seat.key, fetch: runner.fetch };
+          runResult = await withSeatApi(arena, api => sandboxMod.runSandbox({
             cpus,
             onCpuControl(update) {
               cpuControls.add(update);
@@ -731,8 +744,8 @@ async function executeExperiment(exp, runner) {
             allowedModels: [task.model],
             reasoningEffort: task.reasoningEffort,
             allowAll: true,
-            network: "open",
-            ...(runner.target === "local" && { arena: { origin: serverUrl, envId: exp.envId } }),
+            network: "llm-only",
+            seatSocketPath: api.socketPath,
             workspace: workDir,
             historyDir,
             resumeHistory: Boolean(historyDir && (retrying || attempt > 1)),
@@ -741,10 +754,10 @@ async function executeExperiment(exp, runner) {
             timeoutSec: exp.timeoutSec,
             captureOutput: true,
             quiet: true,
-            prompt: attempt === 1 ? promptText : retryPrompt,
+            prompt: api.localize(attempt === 1 ? promptText : retryPrompt),
             // Final gate after async proxy setup, immediately before the container starts.
             shouldLaunch: () => !terminal && !halted() && !unavailable.size && !budget.exhausted()
-          });
+          }));
         } catch (err) {
           if (err?.code === "SANDBOX_IMAGE_MISSING" || err?.code === "LOCAL_MODEL_UNAVAILABLE") {
             if (err.code === "SANDBOX_IMAGE_MISSING") runner.clis = runner.clis.filter(cli => cli !== task.cli);
@@ -761,6 +774,8 @@ async function executeExperiment(exp, runner) {
           }
           thrown = err instanceof Error ? err.message : String(err);
           logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
+        } finally {
+          await closeSeat(seat);
         }
         if (runResult && (runResult.stdout || runResult.stderr)) {
           const entry = `=== attempt=${attempt} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
@@ -807,24 +822,17 @@ async function executeExperiment(exp, runner) {
         try {
           const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
           if (localCode) {
-            // Registration is not keyed. Never retry an ambiguous create.
-            const sub = await apiJson(`${envApi}/strategies`, {
+            // Registration is not keyed. Never retry an ambiguous create. The server stamps the seat's metadata.
+            const sub = await apiJson(`/api/eval/runner/${exp.id}/seats/${task.seatIds.at(-1)}/strategies`, {
               method: "POST",
               body: JSON.stringify({
-                gameVariant: exp.gameVariant,
-                name: task.strategyName,
-                model: task.model,
-                author: "AutoEval",
-                agentHarness: task.cli,
-                promptVersion,
-                parentStrategyId: task.parentStrategyId || undefined,
-                basedOnTournamentId: prevTournament?.id || undefined,
+                runnerId: runner.runnerId,
+                claimGeneration: exp.claimGeneration,
                 iterationNotes: round > 1 ? `Round ${round} automated iteration` : "",
                 description: `AutoEval R${round} (${task.cli} / ${task.model})`,
                 code: localCode
               })
             });
-            // A duplicate of the same code can resolve to the mislabeled record.
             const mismatch = sub.strategy ? receiptMismatch(sub.strategy, expected) : "no receipt";
             if (mismatch) task.error = `Fallback receipt ${sub.strategy?.id ?? ""} rejected: ${mismatch}.`;
             else receipt = sub.strategy;
@@ -1054,6 +1062,7 @@ export class Runner {
     this.sandbox = sandbox;
     this.target = target;
     if (!["local", "cloud"].includes(target)) throw new Error("Invalid Runner target.");
+    if (!isArenaOrigin(serverUrl)) throw new Error("TANK_ARENA_URL must be an HTTPS origin, or HTTP on loopback.");
     if (target === "local") {
       const server = new URL(serverUrl);
       if (!token || !runnerId || server.protocol !== "https:" || server.origin !== serverUrl) {
@@ -1074,6 +1083,7 @@ export class Runner {
     this.now = now;
     this.logger = logger;
     this.sleep = sleep;
+    this.fetch = fetch;
     this.apiJson = requestJson.bind(null, {
       fetch, serverUrl, token, sleep, target, claim: () => `${this.activeEvalId}:${this.claimGeneration}`
     });
