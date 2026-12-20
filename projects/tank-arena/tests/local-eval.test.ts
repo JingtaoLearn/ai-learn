@@ -65,11 +65,11 @@ it("routes whole experiments to independent catalogs and never lets Cloud drain 
   expect((await arena.inject({ url: `/api/env/${desk.envId}/eval`, headers })).json().canManage).toBe(true);
   expect((await post(`/api/env/${desk.envId}/eval/cancel`, {}, cloud)).statusCode).toBe(403);
   const vm = (await create("cloud", "cloud-model")).json().experiment;
+  expect((await claim(local, "desk", vm.id)).json().experiment).toBeNull();
   expect((await claim(cloud, "vm")).json().experiment.id).toBe(vm.id);
   expect((await claim(cloud, "vm")).json().experiment).toBeNull();
   expect((await claim(local, "desk")).statusCode).toBe(400);
   expect((await claim(local, "wrong", desk.id)).statusCode).toBe(403);
-  expect((await claim(local, "desk", vm.id)).json().experiment).toBeNull();
   const active = (await claim(local, "desk", desk.id, "claim")).json().experiment;
   expect(active).toMatchObject({ id: desk.id, status: "running", runnerId: "desk" });
   expect((await claim(local, "desk", desk.id, "claim")).json().experiment.id).toBe(desk.id);
@@ -136,7 +136,7 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
       SUPPORTED_CLIS: ["pi"], listModels: async () => [{ id: "desk-model", clis: ["pi"] }],
       runDoctor: async () => ({ images: { pi: { present: true } } }),
       async runSandbox({ workspace, tags, signal }) {
-        launches.push(tags[2]);
+        launches.push(tags.find((tag: string) => tag.startsWith("round:")));
         if (interrupt) {
           interrupt(signal);
           return { exitCode: 143, cost: { source: "header", totalUsd: 0.2 } };
@@ -152,6 +152,50 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   await runner.start();
   return { arena, post, create, runner, launches, faults };
 }
+
+it("reconciles a direct submission before the receipt was journaled, independent of workstation time", async ({ onTestFinished }) => {
+  const { arena, post, runner, launches } = await runnerFixture(onTestFinished);
+  const exp = (await post(`${portal}/experiments`, {
+    executionTarget: "local", totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 1,
+    competitors: [1, 2].map(() => ({ model: "desk-model", cli: "pi" }))
+  })).json().experiment;
+  const first = exp.rounds[0].tasks[0];
+  const run = runner.sandbox.runSandbox;
+  let interrupted = false;
+  runner.sandbox.runSandbox = async opts => {
+    const result = await run(opts);
+    if (!interrupted) {
+      interrupted = true;
+      const sub = await post(`/api/env/${exp.envId}/strategies`, {
+        name: first.strategyName, gameVariant: exp.gameVariant, model: first.model, agentHarness: first.cli,
+        promptVersion: exp.promptVersions.initial, code: "function decide(){return {drive:1,turn:0,fire:false}}"
+      });
+      expect(sub.statusCode).toBe(201);
+      await post(`${portal}/env/${exp.envId}/pause`, {});
+      return { ...result, exitCode: 143 };
+    }
+    return result;
+  };
+  const poll = runner.apiJson;
+  let interruptedRead = false;
+  runner.apiJson = async (url, options) => {
+    if (interrupted && !interruptedRead && url.endsWith("/strategies") && !options) {
+      interruptedRead = true;
+      return { strategies: [] };
+    }
+    return poll(url, options);
+  };
+  expect((await runner.pollOnce(exp.id)).status).toBe("paused");
+  const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
+  expect(view.experiment.rounds[0].tasks[0].strategyId).toBeNull();
+  await runner.refreshCapabilities();
+  await runner.sendHeartbeat();
+  const resume = await post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: view.experiment.updatedAt });
+  expect(resume.statusCode).toBe(200);
+  const result = await runner.pollOnce(exp.id);
+  expect(launches).toHaveLength(2);
+  expect(result).toMatchObject({ status: "completed", totalCostUsd: 0.2 });
+});
 
 it("parks on lost Local receipts and parent reads; fresh approvals reconcile without extra launches or tournaments",
   async ({ onTestFinished }) => {
@@ -179,7 +223,9 @@ it("parks on lost Local receipts and parent reads; fresh approvals reconcile wit
     expect(launches).toHaveLength(4);
     const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json();
     expect(view.tournaments).toHaveLength(2);
-    expect(view.strategies.filter(s => !s.isBuiltin)).toHaveLength(4);
+    const submitted = view.strategies.filter(s => !s.isBuiltin);
+    expect(submitted).toHaveLength(4);
+    expect(submitted.every(s => s.telemetry?.costUsd === 0.1)).toBe(true);
   });
 
 it("a manual Local stop interrupts active work and checkpoints its spend without dispatching the next seat", async ({ onTestFinished }) => {
@@ -220,6 +266,34 @@ it("only runs the locally approved ID, including parent retrieval, telemetry and
   for (const token of [cloud, local]) {
     const headers = { authorization: `Bearer ${token}`, "x-eval-claim": `${selected.id}:${result.claimGeneration}` };
     expect((await arena.inject({ url, headers })).statusCode).toBe(403);
+    const late = await arena.inject({
+      method: "POST", url: url.replace(/code$/, "telemetry"), headers, payload: { telemetry: { costUsd: 50 } }
+    });
+    expect(late.statusCode).toBe(403);
+  }
+});
+
+it("a repeated catalog from a fast workstation cannot become fresh after a pause", async ({ onTestFinished }) => {
+  const { arena, create, post } = await fixture();
+  onTestFinished(() => arena.close());
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const ahead = Date.now() + 30_000;
+    const beat = (catalogAt: number) => post("/api/eval/runner/heartbeat", {
+      runnerId: "desk", catalogAt, models: ["m"], clis: ["pi"], modelClis: { m: ["pi"] }
+    }, local);
+    await beat(ahead);
+    const exp = (await create("local", "m")).json().experiment;
+    vi.setSystemTime(Date.now() + 1_000);
+    const paused = (await post(`${portal}/env/${exp.envId}/pause`, {})).json().experiment;
+    const resume = () => post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: paused.updatedAt });
+    vi.setSystemTime(Date.now() + 5_000);
+    await beat(ahead);
+    expect((await resume()).statusCode).toBe(409);
+    await beat(ahead + 6_000);
+    expect((await resume()).statusCode).toBe(200);
+  } finally {
+    vi.useRealTimers();
   }
 });
 

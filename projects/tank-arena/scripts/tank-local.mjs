@@ -32,10 +32,12 @@ async function approve(id) {
 
 async function localSandbox(config, catalog) {
   if (catalog) {
-    const { LITELLM_BASE_URL, LITELLM_API_KEY_FILE, AI_SANDBOX_IMAGE_PREFIX, AI_SANDBOX_IMAGE_TAG } = process.env;
+    // Named profiles must never inherit credentials, executable paths or endpoints from another session.
+    const source = process.env.EVAL_LOCAL_PROFILE ? config : process.env;
+    const { LITELLM_BASE_URL, LITELLM_API_KEY_FILE, AI_SANDBOX_IMAGE_PREFIX, AI_SANDBOX_IMAGE_TAG } = source;
     let messages;
     if (catalog === "--mixed-catalog") {
-      const file = process.env.EVAL_LOCAL_MESSAGES_CLIENT;
+      const file = source.EVAL_LOCAL_MESSAGES_CLIENT;
       if (!file || !path.isAbsolute(file) || !fs.lstatSync(file).isFile()) {
         throw new Error("Mixed mode requires the absolute path of a trusted host Messages client.");
       }

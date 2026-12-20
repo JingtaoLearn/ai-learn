@@ -463,26 +463,34 @@ async function executeExperiment(exp, runner) {
     const queued = roundObj.tasks.filter(task => task.status === "queued");
     const unavailable = new Set();
     const signals = new Map();
-    const pauseProvider = (model) => {
+    const pauseProvider = (model, interrupt = true) => {
       if (terminal || unavailable.has(model)) return;
       unavailable.add(model);
       exp.unavailableModels = [...unavailable];
       delete runner.modelClis[model];
-      signals.get(model)?.abort();
+      if (interrupt) signals.get(model)?.abort();
       // Record the pause even if the runner restarts while other processes are draining.
       void pushState().catch(err => { failure ??= err; terminal = true; });
     };
     runner.observeModels = (models) => {
       for (const task of queued) {
-        if ((task.status === "queued" || task.status === "coding") && !models[task.model]?.includes?.(task.cli)) {
+        if ((task.status === "queued" || task.status === "coding") && !models[task.model]?.includes?.(task.cli) &&
+            !sandboxMod.probeFailed?.(task.model)) {
           pauseProvider(task.model);
         }
+      }
+    };
+    runner.observeImages = clis => {
+      for (const task of queued) {
+        if ((task.status === "queued" || task.status === "coding") && !clis.includes(task.cli)) pauseProvider(task.model);
       }
     };
     if (queued.length && !halted()) {
       await runner.refreshCapabilities();
       for (const task of queued) {
-        if (!runner.catalogAt || !runner.clis.includes(task.cli)) pauseProvider(task.model);
+        if (!runner.catalogAt || !runner.clis.includes(task.cli) || !runner.modelClis[task.model]?.includes(task.cli)) {
+          pauseProvider(task.model);
+        }
       }
     }
     await runPool(queued, exp.concurrency, async (task) => {
@@ -492,6 +500,7 @@ async function executeExperiment(exp, runner) {
         if (!runner.catalogAt) return pauseProvider(task.model);
         if (terminal || halted() || unavailable.size) return;
       }
+      if (sandboxMod.probeFailed?.(task.model)) return pauseProvider(task.model, false);
       if (!COMPETITOR_KEY_RE.test(task.competitorKey)) {
         task.status = "failed";
         task.error = `Invalid competitor key ${JSON.stringify(task.competitorKey)}: not a plain folder name.`;
@@ -556,10 +565,15 @@ async function executeExperiment(exp, runner) {
 
       const beforeList = await apiJson(listPath);
       if (terminal) return;
-      // A lost lease can leave a durable round start but no task timestamp. Still verify full provenance below.
+      // The server and workstation may disagree on time. Journal the namesake IDs before launching
+      // a Local seat so a lost acknowledgment never makes its accepted submission look too old.
+      if (runner.target === "local" && !retrying) {
+        task.priorStrategyIds = beforeList.strategies
+          .filter(s => !s.isBuiltin && s.name.toLowerCase() === task.strategyName.toLowerCase()).map(s => s.id);
+      }
       const since = retrying ? Date.parse(task.startedAt ?? roundObj.startedAt) : NaN;
       const beforeIds = new Set(
-        beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
+        task.priorStrategyIds ?? beforeList.strategies.filter((s) => !(Date.parse(s.createdAt) >= since)).map((s) => s.id)
       );
       // A confirmed receipt is stronger than a timestamp comparison across two machines.
       if (retrying && task.strategyId) beforeIds.delete(task.strategyId);
@@ -840,6 +854,7 @@ async function executeExperiment(exp, runner) {
     });
 
     runner.observeModels = null;
+    runner.observeImages = null;
     await writes.catch(err => { failure ??= err; });
     if (failure && exp.status === "running") {
       if (failure instanceof LocalDisconnect) throw failure;
@@ -1068,6 +1083,7 @@ export class Runner {
     try {
       const doc = await this.sandbox.runDoctor({ imagesOnly: true });
       this.clis = this.sandbox.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
+      if (doc.docker?.ok !== false) this.observeImages?.(this.clis);
     } catch (err) {
       this.clis = [];
       this.logger.error("[eval-runner] runDoctor failed:", err.message);
@@ -1094,6 +1110,7 @@ export class Runner {
           models: Object.keys(this.modelClis),
           modelClis: this.modelClis,
           catalogAt: this.catalogAt,
+          catalogAgeMs: this.catalogAt == null ? undefined : Math.max(0, Date.now() - this.catalogAt),
           clis: this.clis,
           busy: Boolean(this.activeEvalId),
           activeEvalId: this.activeEvalId,
@@ -1185,6 +1202,7 @@ export class Runner {
     } finally {
       this.observeActive = null;
       this.observeModels = null;
+      this.observeImages = null;
       this.activeEvalId = null;
       this.claimGeneration = undefined;
       await this.sendHeartbeat();

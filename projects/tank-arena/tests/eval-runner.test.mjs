@@ -168,7 +168,7 @@ test("the local game socket exposes the assigned rules and submissions, not the 
     seen.push({ url, init });
     return Response.json({ envId, guide: `${origin}/api/env/${envId}/strategies` });
   };
-  await withSeatApi({ envId, origin, fetch }, async ({ socketPath, serverUrl, envId: alias }) => {
+  await withSeatApi({ envId, origin, fetch }, async ({ socketPath, localize }) => {
     const send = (method, path) => new Promise((resolve, reject) => {
       const req = http.request({ socketPath, method, path, headers: { authorization: "untrusted" } }, res => {
         let data = "";
@@ -178,10 +178,11 @@ test("the local game socket exposes the assigned rules and submissions, not the 
       req.once("error", reject);
       req.end(method === "POST" ? "{}" : undefined);
     });
-    const root = `/api/env/${alias}`;
+    const root = "/api/env/local";
+    assert.equal(localize(`${origin}/api/env/${envId}`), `http://127.0.0.1:4142${root}`);
     const guide = await send("GET", `${root}/prompts/initial?format=text`);
     assert.equal(guide.status, 200);
-    assert.equal(JSON.parse(guide.data).guide, `${serverUrl}${root}/strategies`);
+    assert.equal(JSON.parse(guide.data).guide, `http://127.0.0.1:4142${root}/strategies`);
     assert.ok(!guide.data.includes(envId));
     assert.equal((await send("POST", `${root}/strategies`)).status, 200);
     for (const path of ["/api/eval/runner/claim", `${root}/eval/cancel`, `${root}/tournaments`, "/api/env/public/strategies"]) {
@@ -450,6 +451,39 @@ test("a missing model at admission pauses the matrix without spending or droppin
   assert.equal(paused.totalCostUsd, 0);
   assert.equal((await host.runner.pollOnce()).status, "awaiting_provider");
   assert.deepEqual(host.runs, []);
+});
+
+test("an inconclusive mixed catalog probe preserves active seats, but removing the image stops them", async t => {
+  const { createLiteLLMSandbox } = await import("../scripts/eval-litellm.mjs");
+  let offline = false;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (offline) throw new Error("unreachable");
+    return Response.json({ data: [{ id: "a" }, { id: "b" }] });
+  });
+  const client = createLiteLLMSandbox({
+    LITELLM_BASE_URL: "https://model-catalog.invalid", LITELLM_API_KEY: "fixture-model", EVAL_LOCAL_MODELS: "a,b"
+  }, { messages: { listModels: async () => ["claude-demo"] } });
+  const observed = [];
+  const host = jobHost({
+    concurrency: 2,
+    async run({ options, name, submit }) {
+      if (name === "a-R1") {
+        offline = true;
+        await host.runner.refreshCapabilities();
+        observed.push(options.signal.aborted);
+        offline = false;
+        host.runner.sandbox.runDoctor = async () => ({ images: {} });
+        await host.runner.refreshCapabilities();
+        observed.push(options.signal.aborted);
+      }
+      if (!options.signal.aborted) submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  host.runner.sandbox = { ...client, runSandbox: host.runner.sandbox.runSandbox, runDoctor: host.runner.sandbox.runDoctor };
+  const parked = await host.runner.pollOnce();
+  assert.deepEqual(observed, [false, true]);
+  assert.equal(parked.status, "awaiting_provider");
 });
 
 test("admission needs an installed harness but a discovery timeout does not kill healthy live work", async () => {

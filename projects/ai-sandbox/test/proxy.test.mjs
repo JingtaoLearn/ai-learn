@@ -7,6 +7,7 @@ import { startLlmProxy } from '../src/proxy.mjs';
 test('a native Messages run pins the model and interaction, streams tools and leaves unpriced usage unknown', async t => {
   const calls = [];
   const model = 'claude-demo';
+  const release = Promise.withResolvers();
   const messagesClient = async request => {
     calls.push(request);
     const usage = { input_tokens: 12, output_tokens: 0 };
@@ -18,7 +19,12 @@ test('a native Messages run pins the model and interaction, streams tools and le
     ];
     return {
       statusCode: 200, headers: { 'content-type': 'text/event-stream' },
-      body: Readable.from(events.map(e => Buffer.from(`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`))),
+      body: Readable.from((async function* () {
+        for (const event of events) {
+          if (event.type === 'message_delta') await release.promise;
+          yield Buffer.from(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+        }
+      })()),
     };
   };
   const start = () => startLlmProxy({ messagesClient, allowedModels: [model], cli: 'claude' });
@@ -26,7 +32,7 @@ test('a native Messages run pins the model and interaction, streams tools and le
   const second = await start();
   t.after(() => Promise.all([first.close(), second.close()]));
   const post = (proxy, path, id = model) => fetch(proxy.listenUrl + path, {
-    method: 'POST', headers: {
+    method: 'POST', signal: AbortSignal.timeout(5000), headers: {
       'x-api-key': proxy.sessionToken, 'anthropic-beta': 'tools-test', 'x-interactionid': 'untrusted',
       'x-sessionid': 'untrusted', 'x-litellm-tags': 'untrusted', cookie: 'untrusted',
     },
@@ -38,7 +44,23 @@ test('a native Messages run pins the model and interaction, streams tools and le
   for (const proxy of [first, first, second]) {
     const response = await post(proxy, '/v1/messages?beta=true');
     assert.equal(response.status, 200);
-    assert.match(await response.text(), /"name":"Write"/);
+    let text = '';
+    let sawTool = false;
+    try {
+      for await (const chunk of response.body) {
+        text += Buffer.from(chunk).toString('utf8');
+        for (const event of text.split('\n\n').slice(0, -1)) {
+          const data = event.split('\n').find(line => line.startsWith('data:'));
+          if (data && JSON.parse(data.slice(5)).content_block?.name === 'Write') {
+            sawTool = true;
+            release.resolve();
+          }
+        }
+      }
+    } finally {
+      release.resolve();
+    }
+    assert.ok(sawTool);
   }
   assert.equal(calls.length, 3);
   assert.equal(calls[0].runId, first.getMetrics().runId);

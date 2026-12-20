@@ -32,18 +32,23 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
   const images = { imagePrefix: config.AI_SANDBOX_IMAGE_PREFIX || "", imageTag: config.AI_SANDBOX_IMAGE_TAG || "latest" };
   const options = { litellmBaseUrl: base, litellmApiKey: key };
   let nativeModels = new Set();
+  let liteProbeFailed = false;
+  let nativeProbeFailed = false;
   const unavailable = () => Object.assign(new Error("Local Messages model or harness unavailable."), {
     code: "LOCAL_MODEL_UNAVAILABLE"
   });
   return {
     SUPPORTED_CLIS: sandbox.SUPPORTED_CLIS,
+    probeFailed: id => id.startsWith(localPrefix) ? nativeProbeFailed : liteProbeFailed,
     async listModels() {
       const [primary, native] = await Promise.allSettled([
         sandbox.listModels(options), messages ? messages.listModels() : []
       ]);
-      if (primary.status === "rejected" && !messages) throw primary.reason;
-      if (primary.status === "rejected") console.error("[tank-local] LiteLLM catalog unavailable.");
-      if (native.status === "rejected") console.error("[tank-local] Local Messages catalog unavailable.");
+      liteProbeFailed = primary.status === "rejected";
+      nativeProbeFailed = native.status === "rejected";
+      if (liteProbeFailed && !messages) throw primary.reason;
+      if (liteProbeFailed) console.error("[tank-local] LiteLLM catalog unavailable.");
+      if (nativeProbeFailed) console.error("[tank-local] Local Messages catalog unavailable.");
       const list = primary.status === "fulfilled" ? primary.value : [];
       nativeModels = new Set((native.status === "fulfilled" ? native.value : [])
         .filter(id => typeof id === "string" && /^claude-[a-z0-9.-]{1,51}$/.test(id)));
@@ -66,7 +71,7 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
       if (!messages || !arena) return sandbox.runSandbox(task);
       return withSeatApi(arena, seat => sandbox.runSandbox({
         ...task, network: "llm-only", seatSocketPath: seat.socketPath,
-        prompt: opts.prompt.replaceAll(arena.origin, seat.serverUrl).replaceAll(arena.envId, seat.envId)
+        prompt: seat.localize(opts.prompt)
       }));
     }
   };

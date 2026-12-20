@@ -16,6 +16,7 @@ export async function withSeatApi({ origin, envId, fetch = globalThis.fetch }, r
     throw new Error("Invalid private arena assignment.");
   }
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "tank-seat-"));
+  const localize = text => text.replaceAll(origin, localOrigin).replaceAll(envId, "local");
   const socketPath = process.platform === "win32" ? `\\\\.\\pipe\\tank-seat-${randomUUID()}` : path.join(directory, "game.sock");
   const server = http.createServer(async (req, res) => {
     try {
@@ -40,7 +41,7 @@ export async function withSeatApi({ origin, envId, fetch = globalThis.fetch }, r
         ...(req.method === "POST" && { body: Buffer.concat(chunks), headers: { "content-type": "application/json" } }),
         signal: AbortSignal.any([gone.signal, AbortSignal.timeout(60_000)])
       });
-      const text = (await upstream.text()).replaceAll(origin, localOrigin).replaceAll(envId, "local");
+      const text = localize(await upstream.text());
       res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") || "application/json" });
       res.end(text);
     } catch (err) {
@@ -54,7 +55,7 @@ export async function withSeatApi({ origin, envId, fetch = globalThis.fetch }, r
     server.listen(socketPath);
     await once(server, "listening");
     if (process.platform !== "win32") fs.chmodSync(socketPath, 0o600);
-    return await run({ socketPath, serverUrl: localOrigin, envId: "local" });
+    return await run({ socketPath, localize });
   } finally {
     server.close();
     server.closeAllConnections();

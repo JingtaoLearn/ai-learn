@@ -210,6 +210,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const assigned = (exp: EvalExperimentRecord, target: EvalTarget) =>
     (exp.executionTarget ?? "cloud") === target && (target === "cloud" || exp.targetRunnerId === localId);
   const runners: Partial<Record<EvalTarget, EvalRunnerHeartbeat>> = {};
+  let lastLocalCatalog: { sample: number; observedAt: number } | undefined;
   function liveRunnerFor(target: EvalTarget) {
     const state = runners[target];
     return state && Date.now() - state.lastSeenMs <= RUNNER_TTL_MS ? state : null;
@@ -1357,17 +1358,29 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       activeEvalId?: string | null;
       claimGeneration?: number;
       catalogAt?: number;
+      catalogAgeMs?: number;
     };
   }>("/api/eval/runner/heartbeat", async (req, reply) => {
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
     const target = authorizeRunner(req, reply, runnerId);
     if (!target) return;
+    const sample = req.body?.catalogAt;
+    let catalogAt = sample !== undefined && Number.isSafeInteger(sample) ? Math.min(sample, Date.now()) : undefined;
+    if (target === "local" && sample !== undefined && catalogAt !== undefined) {
+      // A heartbeat is not a new probe. Date comparisons must use the server's clock.
+      const age = req.body.catalogAgeMs;
+      if (lastLocalCatalog?.sample !== sample) {
+        const observedAt = age !== undefined && Number.isSafeInteger(age) && age >= 0 ? Date.now() - age : catalogAt;
+        lastLocalCatalog = { sample, observedAt };
+      }
+      catalogAt = lastLocalCatalog.observedAt;
+    }
     const state: EvalRunnerHeartbeat = {
       runnerId,
       hostname: target === "local" ? "Local" : (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
       modelClis: req.body?.modelClis,
-      catalogAt: Number.isSafeInteger(req.body?.catalogAt) ? Math.min(req.body.catalogAt ?? 0, Date.now()) : undefined,
+      catalogAt,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,

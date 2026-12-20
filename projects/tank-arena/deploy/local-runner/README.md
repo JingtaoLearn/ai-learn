@@ -64,7 +64,9 @@ The second command is for first use only. Edit the private file locally:
 To keep separate credentials and workspaces on one workstation, start the foreground client
 with `EVAL_LOCAL_PROFILE=production` to select `~/.config/tank-local/production.env` and
 `~/.local/share/tank-local/workspaces-production`. An unset profile uses the default
-`runner.env` and `workspaces`. Stop one profile before starting another: only one can own
+`runner.env` and `workspaces`. For a named profile put the model URL, key file path,
+image prefix/tag and trusted client module path in the selected profile file; catalog mode
+does not inherit those settings from the shell. Stop one profile before starting another: only one can own
 the local approval socket. Approval for another server cannot claim a different queued job.
 
 ## Run an experiment
