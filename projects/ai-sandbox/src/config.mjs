@@ -189,6 +189,12 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     throw new Error(`Invalid --timeout "${rawTimeoutSec}"`);
   }
 
+  const oomScoreAdj = raw.oomScoreAdj ?? 500;
+  if (!Number.isInteger(oomScoreAdj) || oomScoreAdj < 1 || oomScoreAdj > 1000) {
+    throw new Error(`Invalid oomScoreAdj "${raw.oomScoreAdj}": use 1-1000 so the host outlives a sandbox.`);
+  }
+  const memory = String(raw.memory || '2g');
+
   const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
   const historyDir = raw.historyDir ? path.resolve(raw.historyDir) : '';
   if (historyDir) {
@@ -224,7 +230,9 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],
     passthroughArgs: Array.isArray(raw.passthroughArgs) ? raw.passthroughArgs.map(String) : [],
     tags,
-    memory: String(raw.memory || '2g'),
+    memory,
+    memorySwap: String(raw.memorySwap || memory),
+    oomScoreAdj,
     cpus: String(raw.cpus || '2'),
     pidsLimit: String(raw.pidsLimit || '512'),
     tmpfsSize: String(raw.tmpfsSize || '1g'),

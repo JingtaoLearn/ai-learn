@@ -30,7 +30,7 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
 - **Permission toggle (`--allow-all`)**:
   - `--allow-all` enables full autonomous execution inside the container (ideal for AI Arena strategy loops).
   - Omitting `--allow-all` keeps each CLI in workspace-restricted / confirmation mode; `--read-only` additionally mounts `/workspace` read-only (`:ro`).
-- **Container hardening**: non-root UID/GID matching host user, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU/memory/PID limits, ephemeral RAM-backed `/home/sandbox` and `/tmp` tmpfs mounts, and optional `--network llm-only` (`--network none` + Unix domain socket relay).
+- **Container hardening**: non-root UID/GID matching host user, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU/memory/PID limits, ephemeral RAM-backed `/home/sandbox` and `/tmp` tmpfs mounts, and optional `--network llm-only` (`--network none` + Unix domain socket relay). The memory limit has no swap (`--memory-swap` equals `--memory`), and `--oom-score-adj 500` makes the kernel kill a sandbox before the host processes that manage it.
 - **Programmatic Node.js ESM API**: zero runtime dependencies (`node >= 22`), importable directly by Tank Arena or other orchestrators.
 
 ## Architecture

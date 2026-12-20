@@ -113,6 +113,20 @@ describe('Sandbox config & Docker hardening', () => {
     assert.ok(!joined.includes('S_LITELLM_API_KEY'));
   });
 
+  it('caps memory without swap and makes a sandbox the first OOM victim', () => {
+    const env = { S_LITELLM_API_URL: 'https://litellm.example.com', S_LITELLM_API_KEY: 'sk-test-placeholder' };
+    const base = { cli: 'pi', model: 'gpt-6-luna', workspace: os.tmpdir() };
+    const flag = (args, name) => args[args.indexOf(name) + 1];
+    const opts = normalizeRunOptions({ ...base, memory: '4g' }, env);
+    const args = buildDockerRunArgs({ ...opts, proxyUrl: 'http://127.0.0.1:4141' });
+    assert.deepEqual([flag(args, '--memory'), flag(args, '--memory-swap'), flag(args, '--oom-score-adj')], ['4g', '4g', '500']);
+    const plain = buildDockerRunArgs({ image: 'i', workspace: '/tmp/w', model: 'm', proxyUrl: 'http://127.0.0.1:4141' });
+    assert.deepEqual([flag(plain, '--memory'), flag(plain, '--memory-swap')], ['2g', '2g']);
+    for (const oomScoreAdj of [0, -500, 1001, 1.5]) {
+      assert.throws(() => normalizeRunOptions({ ...base, oomScoreAdj }, env), /oomScoreAdj/);
+    }
+  });
+
   it('classifies grok-4.7 and grok-4.7-chat as grok-compatible', () => {
     assert.ok(classifyModel('grok-4.7').clis.includes('grok'));
     assert.ok(classifyModel('grok-4.7-chat').clis.includes('grok'));
