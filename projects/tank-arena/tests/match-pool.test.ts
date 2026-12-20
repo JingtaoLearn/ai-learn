@@ -1,6 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { compactReplayForStorage } from "../src/engine/hydrateReplay.js";
 import type { MatchWorkerPool as Pool } from "../src/sandbox/matchPool.js";
@@ -95,12 +98,59 @@ describe("compiled match worker pool", () => {
     const url = new URL(`../${outDir}/server/replayRender.js`, import.meta.url);
     const { createFullReplayRenderer } = await import(/* @vite-ignore */ url.href);
     const render = createFullReplayRenderer();
+    const stored = JSON.stringify(compactReplayForStorage(replay));
     for (const acceptsGzip of [false, true]) {
-      const request = { summary, replay: compactReplayForStorage(replay), acceptsGzip };
-      const viaWorker = await render(request);
-      const inline = renderFullReplay(request);
+      const viaWorker = await render(summary, () => stored, acceptsGzip, "test");
+      const inline = renderFullReplay({ summary, replay: JSON.parse(stored), acceptsGzip });
       expect(viaWorker.gzip).toBe(inline.gzip);
       expect(Buffer.from(viaWorker.body).equals(Buffer.from(inline.body))).toBe(true);
     }
   }, 60_000);
+
+  it("serves analysis and replays of a database file from workers, refusing work beyond their queues", async () => {
+    const url = new URL(`../${outDir}/server/index.js`, import.meta.url);
+    const { createServer } = await import(/* @vite-ignore */ url.href);
+    const dir = mkdtempSync(path.join(os.tmpdir(), "tank-offthread-"));
+    const app = await createServer(path.join(dir, "arena.db"), { watchdogIntervalMs: 0 }, {
+      replays: { concurrency: 1, maxQueued: 0 }, analysis: { concurrency: 1, maxQueued: 0 }
+    });
+    try {
+      const ids: string[] = [];
+      // A few at a time, so timing-sensitive suites running alongside keep their cores.
+      for (let i = 0; i < 48; i += 4) {
+        ids.push(...await Promise.all([0, 1, 2, 3].map((k) => app.inject({
+          method: "POST", url: "/api/matches",
+          payload: { strategyIds: ["builtin-phantom-dodger", "builtin-target-dummy"], seed: 100 + i + k, maxTicks: 2400 }
+        }).then((res: { json: () => { summary: { id: string } } }) => res.json().summary.id))));
+      }
+
+      // Analysis hydrates every replay; in a worker that must not stall this thread for long.
+      const delay = monitorEventLoopDelay({ resolution: 10 });
+      delay.enable();
+      const started = performance.now();
+      const analysis = await app.inject("/api/strategies/builtin-target-dummy/analysis");
+      const analysisMs = performance.now() - started;
+      delay.disable();
+      expect(analysis.statusCode).toBe(200);
+      expect(analysis.json().analysis.scope.matchesAnalyzed).toBe(48);
+      expect(delay.max / 1e6).toBeLessThan(analysisMs / 2);
+
+      // A second strategy waits for the one worker and is refused; a repeat of the first shares its run.
+      const analyses = await Promise.all(["builtin-target-dummy", "builtin-phantom-dodger", "builtin-target-dummy"]
+        .map((id) => app.inject(`/api/strategies/${id}/analysis`)));
+      expect(analyses.map((res: { statusCode: number }) => res.statusCode)).toEqual([200, 503, 200]);
+      expect(analyses[1].headers["retry-after"]).toMatch(/^\d+$/);
+      expect(analyses[1].json()).toMatchObject({ error: expect.stringMatching(/busy analyzing/), retryAfterSec: expect.any(Number) });
+
+      const renders = await Promise.all(ids.slice(0, 3).map((id) => app.inject({ url: `/api/matches/${id}` })));
+      const refused = renders.filter((res: { statusCode: number }) => res.statusCode === 503);
+      expect(refused.length).toBeGreaterThan(0);
+      expect(refused[0].headers["retry-after"]).toMatch(/^\d+$/);
+      const served = renders.find((res: { statusCode: number }) => res.statusCode === 200);
+      expect(served.json().replay.frames.length).toBeGreaterThan(1);
+    } finally {
+      await app.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

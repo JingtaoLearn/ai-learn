@@ -33,21 +33,29 @@ import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
 import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
-import { validateStrategyCode, ValidationCancelledError } from "../sandbox/validator.js";
+import { MAX_STRATEGY_BYTES, validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
-import { SPARRING_TIME_BUDGET_MS, sparringValidationSignal } from "../sandbox/sparring.js";
+import {
+  MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, normalizeSparringSeeds, SPARRING_TIME_BUDGET_MS, sparringMaxTicks,
+  validateSparringCode
+} from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
-import { createAnalysisReader } from "./analysis.js";
+import { createAnalysisReader, type AnalysisReaderOptions } from "./analysis.js";
 import { startHighlightBackfill } from "./highlightBackfill.js";
-import { createFullReplayRenderer, renderJson, type RenderedJson } from "./replayRender.js";
+import { createFullReplayRenderer, renderJsonText, type RenderedJson, type ReplayRendererOptions } from "./replayRender.js";
 import { sanitizeHighlights } from "../engine/matchHighlights.js";
 import { LOCAL_WORKER_ID, TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
 import { SparringRelay } from "./sparringRelay.js";
+import {
+  MAX_JOB_GAMES, MAX_JOB_OPPONENTS, MAX_JOB_SEEDS, MAX_JOB_WAIT_MS, SparringScheduler,
+  type SparringJobInput, type SparringSchedulerOptions
+} from "./sparringJobs.js";
+import { ServerBusyError } from "./workQueue.js";
 import { computeRatings } from "./rating.js";
 import {
-  denySeat, registerSeatAuth, registerSeatRoutes, seatKeyStillValid, seatSafePrompt, seatSeesTournament
+  denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatSafePrompt, seatSeesTournament
 } from "./seats.js";
 
 function parseVariant(raw?: string): GameVariant {
@@ -64,29 +72,41 @@ function acceptsGzip(req: FastifyRequest): boolean {
 }
 
 function sendRenderedJson(reply: FastifyReply, rendered: RenderedJson) {
+  const { body } = rendered;
+  // A worker's bytes arrive as a plain Uint8Array, which Fastify would serialize rather than send.
+  const payload = typeof body === "string" ? body : Buffer.from(body.buffer, body.byteOffset, body.byteLength);
   if (rendered.gzip) {
-    const { body } = rendered;
     return reply
       .header("Content-Type", "application/json; charset=utf-8")
       .header("Content-Encoding", "gzip")
       .header("Vary", "Accept-Encoding")
-      .send(Buffer.from(body.buffer, body.byteOffset, body.byteLength));
+      .send(payload);
   }
-  return reply.type("application/json; charset=utf-8").send(rendered.body);
+  return reply.type("application/json; charset=utf-8").send(payload);
 }
 
-/** Resolves a validation the request cancelled (deadline or departed client) to null. */
-async function unlessCancelled<T>(validation: Promise<T>): Promise<T | null> {
-  try {
-    return await validation;
-  } catch (err) {
-    if (err instanceof ValidationCancelledError) return null;
-    throw err;
-  }
+async function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
+  return sendRenderedJson(reply, await renderJsonText(JSON.stringify(payload), acceptsGzip(req)));
 }
 
-function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payload: unknown) {
-  return sendRenderedJson(reply, renderJson(payload, acceptsGzip(req)));
+function sendBusy(reply: FastifyReply, err: ServerBusyError) {
+  return reply.code(err.statusCode).header("Retry-After", String(err.retryAfterSec)).send({ error: err.message, retryAfterSec: err.retryAfterSec });
+}
+
+/** Aborts when the client disconnects before its response is written. */
+function clientGone(reply: FastifyReply): AbortSignal {
+  const gone = new AbortController();
+  reply.raw.once("close", () => {
+    if (!reply.raw.writableFinished) gone.abort();
+  });
+  return gone.signal;
+}
+
+/** Fairness key for sparring, replays and analyses: the request's seat, otherwise one client address in one environment. */
+function sparringPrincipal(req: FastifyRequest): string {
+  if (req.seat) return requestPrincipal(req);
+  const envId = (req.params as { envId?: unknown } | undefined)?.envId;
+  return `anon:${typeof envId === "string" ? envId.toLowerCase() : ENV_ID_PUBLIC}:${req.ip}`;
 }
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -138,17 +158,25 @@ interface EvalRunnerHeartbeat {
   lastSeenMs: number;
 }
 
-export async function createServer(dbPath = DB_PATH, coordinatorOpts?: CoordinatorOptions) {
+export interface ServerOptions {
+  sparring?: SparringSchedulerOptions;
+  replays?: ReplayRendererOptions;
+  analysis?: AnalysisReaderOptions;
+}
+
+export async function createServer(dbPath = DB_PATH, coordinatorOpts?: CoordinatorOptions, options: ServerOptions = {}) {
   const db = new ArenaDatabase(dbPath);
   await db.seedBuiltins();
-  const analyze = createAnalysisReader(db, dbPath);
-  const renderFullReplay = createFullReplayRenderer();
+  const analyze = createAnalysisReader(db, dbPath, options.analysis);
+  const renderFullReplay = createFullReplayRenderer(options.replays);
   const highlightBackfill = startHighlightBackfill(db, dbPath);
   db.onHighlightsMissing = highlightBackfill.kick;
   highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
+  const sparring = new SparringScheduler(sparringRelay, options.sparring);
+  coordinator.onSlotsFreed = () => sparring.kick();
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
@@ -268,7 +296,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     logger: process.env.NODE_ENV === "test" ? false : {
       serializers: { req: (req: FastifyRequest) => ({ method: req.method, route: req.routeOptions?.url }) }
     },
-    bodyLimit: 8 * 1024 * 1024
+    bodyLimit: 8 * 1024 * 1024,
+    // One nginx-proxy hop: req.ip is the address it saw, never an X-Forwarded-For entry a client wrote.
+    trustProxy: (_address: string, hop: number) => hop === 0
   });
   registerSeatAuth(app, db);
 
@@ -837,11 +867,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (tournamentId && (!tournamentRecord || !tournamentRecord.strategyIds.includes(strategy.id))) {
         return reply.code(404).send({ error: "No matching tournament for this strategy." });
       }
-      const analysis = await analyze(strategy, baseUrl, envId, tournamentId);
+      let analysis;
+      try {
+        analysis = await analyze(strategy, baseUrl, envId, tournamentId, sparringPrincipal(req), clientGone(reply));
+      } catch (err) {
+        if (err instanceof ServerBusyError) return sendBusy(reply, err);
+        throw err;
+      }
       if (seat) {
         // The parent's children are this round's submissions, and later tournaments are not the seat's to see.
-        analysis.lineage = analysis.lineage.filter(entry => entry.iterationRound < seat.round);
-        analysis.tournaments = analysis.tournaments.filter(entry => seatSeesTournament(seat, entry.id));
+        // Identical requests share one result, so the seat gets a filtered copy.
+        analysis = {
+          ...analysis,
+          lineage: analysis.lineage.filter(entry => entry.iterationRound < seat.round),
+          tournaments: analysis.tournaments.filter(entry => seatSeesTournament(seat, entry.id))
+        };
       }
       return {
         analysis,
@@ -883,157 +923,169 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.code(200).send({ report });
     });
 
-    app.post(`${prefix}/strategies/sparring`, async (req, reply) => {
-      const deadlineMs = Date.now() + SPARRING_TIME_BUDGET_MS;
-      const clientGone = new AbortController();
-      reply.raw.once("close", () => {
-        if (!reply.raw.writableFinished) clientGone.abort();
-      });
-      const validation = { signal: sparringValidationSignal(clientGone.signal, deadlineMs) };
-      const validationCancelled = () => reply.code(503).send({
-        error: `The server is busy: validation did not finish within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry later.`
-      });
-      const envId = getEnv(req, reply);
-      if (!envId) return;
+    /** Validation of inline sources and of the candidate happens in the job; everything else is checked here. */
+    const parseSparring = (
+      req: FastifyRequest, envId: string, kind: "sync" | "async"
+    ): { input: SparringJobInput } | { status: number; error: string } => {
       const body = (req.body || {}) as {
         gameVariant?: GameVariant;
         code?: string;
-        opponentIds?: string[];
+        opponentIds?: unknown;
         baselineCode?: string;
         selfPlay?: boolean;
-        seeds?: number[];
+        seeds?: unknown;
         swapSeats?: boolean;
-        maxTicks?: number;
+        maxTicks?: unknown;
       };
       const code = typeof body.code === "string" ? body.code : "";
       const variant = parseVariant(body.gameVariant);
       const blind = db.isBlindEnvironment(envId);
       const baselineCode = typeof body.baselineCode === "string" && body.baselineCode.trim() ? body.baselineCode : "";
       const selfPlay = Boolean(body.selfPlay);
-      const defaultOpps = getGameVariantMeta(variant).defaultSparringOpponents;
-      const hasExplicitIds = Array.isArray(body.opponentIds) && body.opponentIds.length > 0;
-      const requestedIds = hasExplicitIds
-        ? body.opponentIds!.slice(0, 4)
+      // A queued job keeps its sources, so it never holds more than a strategy may be.
+      if (kind === "async" && [code, baselineCode].some((source) => Buffer.byteLength(source, "utf8") > MAX_STRATEGY_BYTES)) {
+        return { status: 413, error: `code and baselineCode may be at most ${MAX_STRATEGY_BYTES} bytes.` };
+      }
+      const ids: unknown[] = Array.isArray(body.opponentIds) ? body.opponentIds : [];
+      if (ids.some((id) => typeof id !== "string")) return { status: 400, error: "opponentIds must be strategy IDs (strings)." };
+      if (body.maxTicks !== undefined && body.maxTicks !== null &&
+          !(typeof body.maxTicks === "number" && body.maxTicks >= 120 && body.maxTicks <= 2400)) {
+        return { status: 400, error: "maxTicks must be a number from 120 to 2400." };
+      }
+      const rawSeeds = Array.isArray(body.seeds) ? (body.seeds as number[]) : undefined;
+      if (kind === "async") {
+        if (ids.length > MAX_JOB_OPPONENTS) return { status: 400, error: `A job plays at most ${MAX_JOB_OPPONENTS} opponents by ID.` };
+        if (body.seeds !== undefined && (!rawSeeds || rawSeeds.length > MAX_JOB_SEEDS ||
+            rawSeeds.some((seed) => typeof seed !== "number" || !Number.isFinite(seed)))) {
+          return { status: 400, error: `seeds must be an array of at most ${MAX_JOB_SEEDS} numbers.` };
+        }
+      }
+      const requestedIds = ids.length > 0
+        ? (kind === "sync" ? ids.slice(0, MAX_SPARRING_OPPONENTS) : ids) as string[]
         : baselineCode || selfPlay
           ? []
-          : defaultOpps;
+          : getGameVariantMeta(variant).defaultSparringOpponents;
 
       const opponents: StrategyRecord[] = [];
       for (const id of requestedIds) {
         const s = db.getStrategy(id, envId);
-        if (!s) return reply.code(404).send({ error: `Opponent strategy not found in this environment: ${id}` });
+        if (!s) return { status: 404, error: `Opponent strategy not found in this environment: ${id}` };
         if (s.gameVariant !== variant) {
-          return reply.code(400).send({
-            error: `Opponent strategy '${s.name}' belongs to variant '${s.gameVariant}', not '${variant}'.`
-          });
+          return { status: 400, error: `Opponent strategy '${s.name}' belongs to variant '${s.gameVariant}', not '${variant}'.` };
         }
         if (blind && !s.isBuiltin) {
-          return reply.code(403).send({
+          return {
+            status: 403,
             error:
               "In blindMode, sparring only allows built-in benchmarks (isBuiltin), inline baselineCode (your own previous version), or selfPlay. Sparring against rival competitors is prohibited."
-          });
+          };
         }
         opponents.push(s);
       }
-
-      if (baselineCode) {
-        const baseVal = await unlessCancelled(
-          variant === "tactical-fog"
-            ? validateTacticalStrategyCode(baselineCode, validation)
-            : validateStrategyCode(baselineCode, validation)
-        );
-        if (!baseVal) return validationCancelled();
-        if (!baseVal.valid) {
-          return reply.code(422).send({
-            error: "baselineCode failed validation before sparring.",
-            report: baseVal
-          });
-        }
-        opponents.push({
-          id: "sparring-baseline",
-          envId,
-          gameVariant: variant,
-          name: "Baseline (Previous Self)",
-          model: "baseline",
-          author: "local",
-          agentHarness: "sparring",
-          promptVersion: "baseline",
-          version: "baseline",
-          parentStrategyId: null,
-          iterationRound: 1,
-          basedOnTournamentId: null,
-          iterationNotes: "",
-          description: "Inline previous-self baseline for fair self-play regression testing",
-          code: baselineCode,
-          codeHash: baseVal.codeHash,
-          isBuiltin: false,
-          validation: baseVal,
-          createdAt: new Date().toISOString()
-        });
+      const opponentCount = opponents.length + (baselineCode ? 1 : 0) + (selfPlay ? 1 : 0);
+      if (opponentCount === 0) {
+        return { status: 400, error: "Select at least one sparring opponent (built-in, baselineCode, or selfPlay)." };
       }
-
-      if (selfPlay) {
-        const selfVal = await unlessCancelled(
-          variant === "tactical-fog"
-            ? validateTacticalStrategyCode(code, validation)
-            : validateStrategyCode(code, validation)
-        );
-        if (!selfVal) return validationCancelled();
-        if (!selfVal.valid) {
-          return reply.code(422).send({
-            error: "Strategy failed validation before sparring.",
-            report: selfVal
-          });
-        }
-        opponents.push({
-          id: "sparring-self",
+      const seeds = normalizeSparringSeeds(rawSeeds, kind === "sync" ? MAX_SPARRING_SEEDS : MAX_JOB_SEEDS);
+      const swapSeats = body.swapSeats !== false;
+      if (kind === "async" && seeds.length * (swapSeats ? 2 : 1) * opponentCount > MAX_JOB_GAMES) {
+        return { status: 400, error: `A job plays at most ${MAX_JOB_GAMES} games (seeds x seats x opponents).` };
+      }
+      return {
+        input: {
           envId,
-          gameVariant: variant,
-          name: "Self (Mirror) — symmetry check",
-          model: "self",
-          author: "local",
-          agentHarness: "sparring",
-          promptVersion: "self",
-          version: "self",
-          parentStrategyId: null,
-          iterationRound: 1,
-          basedOnTournamentId: null,
-          iterationNotes: "",
-          description: "Mirror copy of the candidate: a symmetry check, not a comparison with a previous version",
+          principal: sparringPrincipal(req),
           code,
-          codeHash: selfVal.codeHash,
-          isBuiltin: false,
-          validation: selfVal,
-          createdAt: new Date().toISOString()
-        });
-      }
+          variant,
+          opponents,
+          baselineCode,
+          selfPlay,
+          seeds,
+          swapSeats,
+          maxTicks: sparringMaxTicks(variant, body.maxTicks)
+        }
+      };
+    };
 
-      if (opponents.length === 0) {
-        return reply.code(400).send({ error: "Select at least one sparring opponent (built-in, baselineCode, or selfPlay)." });
+    // The blocking form keeps its 35 s budget and has a lane of its own, served ahead of jobs.
+    app.post(`${prefix}/strategies/sparring`, async (req, reply) => {
+      const deadlineMs = Date.now() + SPARRING_TIME_BUDGET_MS;
+      const gone = clientGone(reply);
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const parsed = parseSparring(req, envId, "sync");
+      if ("error" in parsed) return reply.code(parsed.status).send({ error: parsed.error });
+      const { input } = parsed;
+      // Oversized sources fail validation's static stage at once, so answer that without queueing them.
+      for (const [source, error] of [
+        [input.baselineCode, "baselineCode failed validation before sparring."],
+        [input.code, "Strategy failed validation before sparring."]
+      ] as const) {
+        if (Buffer.byteLength(source, "utf8") > MAX_STRATEGY_BYTES) {
+          return reply.code(422).send({ error, report: await validateSparringCode(source, input.variant) });
+        }
       }
+      const busy = (error: string, retryAfterSec = 10) =>
+        reply.code(503).header("Retry-After", String(retryAfterSec)).send({ error, retryAfterSec });
+      const submitted = sparring.submit(input, { kind: "sync", deadlineMs, signal: gone });
+      if (!submitted.ok) return busy("The server is busy: too many sparring requests are waiting. Retry later.", submitted.retryAfterSec);
+      const { job } = submitted;
+      await job.done;
 
-      const res = await sparringRelay.run(code, opponents, {
-        variant,
-        seeds: Array.isArray(body.seeds) ? body.seeds : undefined,
-        swapSeats: body.swapSeats,
-        maxTicks: body.maxTicks,
-        signal: clientGone.signal,
-        deadlineMs
-      });
-
-      if (!res.ok) {
-        return reply.code(422).send({
-          error: "Strategy failed validation before sparring.",
-          report: res.validation
-        });
+      const failure = job.failure;
+      if (failure?.kind === "baseline") {
+        return reply.code(422).send({ error: "baselineCode failed validation before sparring.", report: failure.validation });
       }
-      if (res.report.totalGames === 0) {
-        return reply.code(503).send({
-          error: `The server is busy: no sparring game finished within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry with fewer seeds or opponents.`
-        });
+      if (failure?.kind === "candidate") {
+        return reply.code(422).send({ error: "Strategy failed validation before sparring.", report: failure.validation });
       }
+      if (failure?.kind === "error") throw new Error(failure.message);
+      if (failure?.kind === "validation_cancelled") {
+        return busy(`The server is busy: validation did not finish within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry later.`);
+      }
+      if (!job.report || job.report.totalGames === 0) {
+        return busy(
+          `The server is busy: no sparring game finished within ${SPARRING_TIME_BUDGET_MS / 1000} s. Retry with fewer seeds or opponents.`
+        );
+      }
+      return reply.code(200).send({ report: job.report });
+    });
 
-      return reply.code(200).send({ report: res.report });
+    app.post(`${prefix}/strategies/sparring/jobs`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const parsed = parseSparring(req, envId, "async");
+      if ("error" in parsed) return reply.code(parsed.status).send({ error: parsed.error });
+      const submitted = sparring.submit(parsed.input, { kind: "async" });
+      if (!submitted.ok) {
+        return reply
+          .code(submitted.status)
+          .header("Retry-After", String(submitted.retryAfterSec))
+          .send({ error: submitted.error, retryAfterSec: submitted.retryAfterSec });
+      }
+      return reply.code(202).send({ job: sparring.view(submitted.job) });
+    });
+
+    const findJob = (req: FastifyRequest, reply: FastifyReply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return null;
+      const job = sparring.get((req.params as { id: string }).id, envId, sparringPrincipal(req));
+      if (!job) void reply.code(404).send({ error: "Sparring job not found." });
+      return job;
+    };
+    app.get(`${prefix}/strategies/sparring/jobs/:id`, async (req, reply) => {
+      const job = findJob(req, reply);
+      if (!job) return reply;
+      const waitMs = Math.min(MAX_JOB_WAIT_MS, Math.max(0, Math.floor(Number((req.query as { waitMs?: string }).waitMs) || 0)));
+      await sparring.waitFor(job, waitMs, clientGone(reply));
+      return { job: sparring.view(job) };
+    });
+
+    app.delete(`${prefix}/strategies/sparring/jobs/:id`, async (req, reply) => {
+      const job = findJob(req, reply);
+      if (!job) return reply;
+      sparring.cancel(job);
+      return { job: sparring.view(job) };
     });
 
     app.post(`${prefix}/strategies`, async (req, reply) => {
@@ -1155,12 +1207,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const q = req.query as { compact?: string };
       // For legacy /api/matches/:id (fixedEnvId === 'public'), allow loading public matches only;
       // private env matches MUST be fetched via /api/env/:envId/matches/:id!
-      const found = db.getMatch(id, envId);
-      if (!found) return reply.code(404).send({ error: "Match not found." });
-      if (req.seat && !seatSeesTournament(req.seat, found.summary.tournamentId)) return denySeat(reply);
-      const wantCompact = q.compact === "1" || q.compact === "true";
-      if (wantCompact) return sendJsonCompressed(req, reply, { summary: found.summary, replay: found.replay });
-      return sendRenderedJson(reply, await renderFullReplay({ summary: found.summary, replay: found.replay, acceptsGzip: acceptsGzip(req) }));
+      const summary = db.getMatchSummary(id, envId);
+      if (!summary) return reply.code(404).send({ error: "Match not found." });
+      if (req.seat && !seatSeesTournament(req.seat, summary.tournamentId)) return denySeat(reply);
+      if (q.compact === "1" || q.compact === "true") {
+        const replayJson = db.getMatchReplayJson(id);
+        if (replayJson === null) return reply.code(404).send({ error: "Match not found." });
+        // The stored text is already the compact replay's JSON; splice it in rather than parse it here.
+        return sendRenderedJson(reply, await renderJsonText(`{"summary":${JSON.stringify(summary)},"replay":${replayJson}}`, acceptsGzip(req)));
+      }
+      try {
+        return sendRenderedJson(reply, await renderFullReplay(summary, () => db.getMatchReplayJson(id), acceptsGzip(req), sparringPrincipal(req), clientGone(reply)));
+      } catch (err) {
+        if (err instanceof ServerBusyError) return sendBusy(reply, err);
+        throw err;
+      }
     });
 
     // Tournaments
@@ -1747,7 +1808,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   // Tournament ids span private environments, so per-worker details need worker or console credentials.
   app.get("/api/compute/status", async (req) => {
     const details = verifyWorkerAuth(req) || verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""));
-    return { ...coordinator.getComputeStatus(details), sparring: sparringRelay.status() };
+    return { ...coordinator.getComputeStatus(details), sparring: sparring.status() };
   });
 
   // Every tournament worker route checks credentials and the id alike; the server's own id is reserved.
@@ -1976,12 +2037,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   app.post<{
     Params: { id: string };
-    Body: { workerId?: string; outcome?: unknown; error?: string };
+    Body: { workerId?: string; outcome?: unknown; error?: string; elapsedMs?: unknown };
   }>("/api/compute/sparring/:id/result", async (req, reply) => {
     const workerId = sparringWorkerId(req, reply);
     if (!workerId) return reply;
     const error = typeof req.body?.error === "string" ? req.body.error : undefined;
-    if (!sparringRelay.complete(req.params.id, workerId, req.body?.outcome, error)) {
+    if (!sparringRelay.complete(req.params.id, workerId, req.body?.outcome, error, req.body?.elapsedMs)) {
       return reply.code(404).send({ error: "Sparring job not active." });
     }
     return { ok: true };
@@ -2002,7 +2063,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   }
 
   // Release parked claims before close waits for in-flight requests.
-  app.addHook("preClose", async () => sparringRelay.close());
+  app.addHook("preClose", async () => {
+    sparring.close();
+    sparringRelay.close();
+  });
 
   app.addHook("onClose", async () => {
     clearInterval(evalRecovery);

@@ -330,6 +330,27 @@ describe("Auto Eval seat keys", () => {
       .toBe(true);
   });
 
+  it("keeps each seat's sparring jobs and job limit to that seat", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const { key: a } = await w.seat(1, "a");
+    const { key: b } = await w.seat(1, "b");
+    const jobs = `${w.env}/strategies/sparring/jobs`;
+    const body = { gameVariant: "classic", code: code(0.2), seeds: [101], swapSeats: false, maxTicks: 120 };
+    const created = await w.as(a, "POST", jobs, body);
+    expect(created.statusCode).toBe(202);
+    const mine = `${jobs}/${created.json().job.id}`;
+    expect((await w.as(a, "GET", mine)).statusCode).toBe(200);
+    // Seats reach the server from the Runner's one address, yet neither another seat nor the owner sees the job.
+    expect((await w.as(b, "GET", mine)).statusCode).toBe(404);
+    expect((await w.as(b, "DELETE", mine)).statusCode).toBe(404);
+    expect((await w.arena.inject(mine)).statusCode).toBe(404);
+    for (let i = 0; i < 2; i++) expect((await w.as(a, "POST", jobs, body)).statusCode).toBe(202);
+    const refused = await w.as(a, "POST", jobs, body);
+    expect([refused.statusCode, refused.headers["retry-after"]]).toEqual([429, expect.any(String)]);
+    expect((await w.as(b, "POST", jobs, body)).statusCode).toBe(202);
+    expect((await w.as(a, "DELETE", mine)).statusCode).toBe(200);
+  });
+
   it("names a request's principal by its seat, otherwise by its environment", () => {
     const seat = { id: "seat-1" } as EvalSeat;
     expect(requestPrincipal({ seat, params: { envId: "f".repeat(64) } } as unknown as FastifyRequest)).toBe("seat:seat-1");

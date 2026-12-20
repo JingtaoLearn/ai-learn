@@ -9,6 +9,7 @@ import { getGameVariantMeta } from "../shared/variants.js";
 import { hydrateMatchReplay } from "../engine/hydrateReplay.js";
 import type { ArenaDatabase } from "./db.js";
 import { isRatedMatch, pairwiseResults } from "./rating.js";
+import { WorkQueue } from "./workQueue.js";
 
 export interface AnalysisRequest {
   dbPath: string;
@@ -21,26 +22,43 @@ export interface AnalysisRequest {
 /** Newest eligible matches whose replays are hydrated for death causes, survival and samples. */
 export const ANALYSIS_REPLAY_LIMIT = 200;
 
-// Hydrating up to ANALYSIS_REPLAY_LIMIT long replays is CPU-intensive. Serialize requests off the HTTP
-// thread, keeping only one read-only SQLite reader and one hydrated game live.
-export function createAnalysisReader(db: ArenaDatabase, dbPath: string) {
+export interface AnalysisReaderOptions {
+  concurrency?: number;
+  maxQueued?: number;
+  /** Analyses one session may have queued or running. */
+  perPrincipal?: number;
+}
+
+// Hydrating up to ANALYSIS_REPLAY_LIMIT long replays is CPU-intensive, so a database file is read by workers with
+// their own read-only connection and the request thread never parses a replay; only an in-memory test database is not.
+export function createAnalysisReader(
+  db: ArenaDatabase,
+  dbPath: string,
+  { concurrency = 2, maxQueued = 8, perPrincipal = 2 }: AnalysisReaderOptions = {}
+) {
   const workerUrl = new URL("./analysisWorker.js", import.meta.url);
-  let idle = Promise.resolve();
-  return async (strategy: StrategyRecord, baseUrl: string, envId: string, tournamentId?: string) => {
-    if (dbPath === ":memory:" || !existsSync(workerUrl)) {
-      return buildStrategyAnalysis(db, strategy, baseUrl, envId, tournamentId);
-    }
-    const workerData: AnalysisRequest = { dbPath, strategyId: strategy.id, baseUrl, envId, tournamentId };
-    const job = idle.then(() => new Promise<StrategyAnalysisReport>((resolve, reject) => {
-      const worker = new Worker(workerUrl, { workerData });
-      worker.once("message", resolve);
-      worker.once("error", reject);
-      worker.once("exit", (code) => reject(new Error(`Analysis worker exited without a result (${code}).`)));
-    }));
-    // Surface this failure to its caller without poisoning subsequent requests.
-    idle = job.then(() => undefined, () => undefined);
-    return job;
-  };
+  const inProcess = dbPath === ":memory:" || !existsSync(workerUrl);
+  const queue = new WorkQueue<StrategyAnalysisReport>({
+    concurrency,
+    maxQueued,
+    maxWaitMs: 40_000,
+    estimateMs: 5_000,
+    perOwner: perPrincipal,
+    busyText: "analyzing strategies",
+    workText: "strategy analyses"
+  });
+  /** Throws ServerBusyError when the queue or the session's share is full; a client that leaves gives up its queued analysis. */
+  return (strategy: StrategyRecord, baseUrl: string, envId: string, tournamentId: string | undefined, owner: string, signal?: AbortSignal) =>
+    queue.run(JSON.stringify([envId, strategy.id, tournamentId ?? null, baseUrl]), async () => {
+      if (inProcess) return buildStrategyAnalysis(db, strategy, baseUrl, envId, tournamentId);
+      const workerData: AnalysisRequest = { dbPath, strategyId: strategy.id, baseUrl, envId, tournamentId };
+      return new Promise<StrategyAnalysisReport>((resolve, reject) => {
+        const worker = new Worker(workerUrl, { workerData });
+        worker.once("message", resolve);
+        worker.once("error", reject);
+        worker.once("exit", (code) => reject(new Error(`Analysis worker exited without a result (${code}).`)));
+      });
+    }, owner, signal);
 }
 
 /**

@@ -34,7 +34,7 @@ AI strategy competition platform built with TypeScript, React, Vite, Fastify, an
 - Explicit zero charges, uncharged provider errors (`no_charge`) and no-inference runs cost $0. A missing cost header can be recovered from complete token usage and pricing. If neither is available, the Portal reports an incomplete known subtotal, and the task's cost shows its known part with a "+". Only known charges count toward the pause threshold.
 - When retrying a claim or tournament creation after a lost response, reuse the original `Idempotency-Key` header. Use a new key for the next logical request.
 - A strategy cannot occupy two seats. The global leaderboard scores all eligible games, not just the most recent 2,000. Retired strategy records and historical mirror games remain viewable in replays, not as leaderboard entrants.
-- [Remote compute workers](deploy/feng-worker/README.md) share tournaments that exceed the match-count or CPU-cost threshold. Each worker leases chunks of the plan for its free slots, and every match records the worker that ran it. The server runs a remote tournament's matches itself only while no worker can take them. The chosen route and reason are recorded when the tournament is scheduled. A server restart resumes queued and running tournaments from their recorded matches instead of failing them. Workers also run sparring requests whenever a slot is idle; `GET /api/compute/status` lists each worker's chunks and counts remote, local and fallback sparring runs.
+- [Remote compute workers](deploy/feng-worker/README.md) share tournaments that exceed the match-count or CPU-cost threshold. Each worker leases chunks of the plan for its free slots, and every match records the worker that ran it. The server runs a remote tournament's matches itself only while no worker can take them. The chosen route and reason are recorded when the tournament is scheduled. A server restart resumes queued and running tournaments from their recorded matches instead of failing them. Workers also play sparring games whenever a slot is idle; `GET /api/compute/status` lists each worker's chunks, reports the sparring queue and counts sparring games played remotely, locally and handed back.
 
 ### Agent access (seat keys)
 
@@ -57,7 +57,7 @@ environment URL. Build the AI Sandbox base and harness images from this release 
 | A seat key may | Only for |
 |---|---|
 | Read guides, prompts, the game spec and the engine reference | its experiment's environment; prompts omit their usage counts |
-| Validate and spar | built-ins, inline `baselineCode` or `selfPlay` |
+| Validate and spar, blocking or as a [job](#sparring-jobs) | built-ins, inline `baselineCode` or `selfPlay`; only its own jobs |
 | Submit with `POST .../strategies` | the server sets name, model, harness, author `AutoEval`, guide, parent, iteration round and previous tournament from the seat, and records the seat |
 | Read a strategy and its analysis | its own parent, with code; the analysis covers an earlier round's tournament (by default the one it iterates on), and its lineage and tournaments only earlier rounds |
 | Read tournaments, matches and replays | earlier rounds' tournaments of its experiment, with or without `?matches=0`; a parent seated in the current round's tournament opens nothing of it |
@@ -83,6 +83,7 @@ full access, and the public environment is unchanged.
   - `GET /api/prompts` / `POST /api/prompts` / `POST /api/prompts/:version/activate` — Immutable prompt version registry
   - `POST /api/strategies/validate` — 4-stage contract, security, 120-tick smoke simulation, and latency check (no DB write)
   - `POST /api/strategies/sparring` — Ephemeral sparring benchmark against built-in bots with kill/self-kill/ricochet diagnostics (no DB write)
+  - `POST /api/strategies/sparring/jobs`, `GET` and `DELETE /api/strategies/sparring/jobs/:id` — The same benchmark as a queued job with much larger limits (see [Sparring jobs](#sparring-jobs))
   - `POST /api/strategies` — Validates and registers immutable `YYYYMMDD-HHMMSS` strategy versions with required `name`, `model`, and `promptVersion`
   - `PATCH /api/strategies/:id` — Adjust strategy `name`, `model`, `author`, `agentHarness`, or `description` without altering immutable code
 
@@ -106,6 +107,20 @@ function decide(state, memory) {
 ```
 
 For Tactical Fog use `decideSquad(state, memory)` and return actions keyed by ally ID. Consult `/api/env/<envId>/games/<variant>/spec` for the current contract. Default sparring uses the same tick limit as a regular match; explicitly set `maxTicks` for a short benchmark. A sparring request starts no game after 35 s and stops when the client disconnects; the report then has `truncated`, `requestedGames` and `stopReason`, and a request that finished no game returns 503. The same deadline and disconnect cancel the request's validations with a 503.
+
+### Sparring jobs
+
+`POST /api/env/<envId>/strategies/sparring/jobs` takes the body of `POST .../strategies/sparring` and returns 202 with `job.id` and `job.queuePosition`. Poll `GET .../strategies/sparring/jobs/<id>?waitMs=25000`: it answers when the job finishes or after `waitMs` (at most 25 s). `DELETE` cancels; games already running finish and are discarded.
+
+- `job.status` is `queued`, `running`, `succeeded`, `failed` or `cancelled`. `job.progress` counts `gamesDone` of `gamesTotal`, and `job.report` is the sparring report, partial while running. A source that fails validation fails the job with `error` and its `validation` report.
+- Limits: at most 20 seeds, 16 opponents by ID and 400 games (seeds × seats × opponents, counting `baselineCode` and `selfPlay`); beyond them the request gets 400. `code` or `baselineCode` over 64 KB gets 413.
+- Budget: a job starts no game once its games have used 10 min of match time (CPU time on this server, elapsed time on a remote worker). Time spent queued or waiting for a free slot is not counted, so a busy server delays a job without shrinking its sample. Games in flight count toward it at the job's average, and a remote batch gets only a share of what is left. The report then has `stopReason: "time_budget"`.
+- Sessions: a session is an Auto Eval seat, otherwise one client address in one environment. Sessions take turns, one batch (both seats of one seed against one opponent) at a time, and a session's own jobs start in order. No job or session holds more than half of the game slots. A session with 3 jobs queued or running gets 429, as does an environment with 24; a server with 48 jobs gets 503. Both carry `Retry-After`.
+- Finished jobs stay readable for 30 min; each session keeps its 16 newest (512 in all). A job is visible only to its session in its environment.
+
+The blocking `POST .../strategies/sparring` keeps its body, response and 35 s budget, and runs in a lane of its own that is validated and played ahead of jobs: 4 requests per session and 16 in all, beyond which it answers its usual 503, now with `Retry-After` and `retryAfterSec`. On both routes, `opponentIds` must be strings and `maxTicks` a number from 120 to 2400, otherwise the request gets 400.
+
+Full replays (`GET .../matches/<id>`) are rendered by at most two workers and cached (64 MB of gzipped bodies). Strategy analyses run in at most two workers. When their queues are full, or the estimated wait is too long, they answer 503 with `Retry-After`. A session may have 4 renders and 2 analyses queued or running; beyond that it gets 429 with `Retry-After`, while a request identical to one already queued still shares it.
 
 Untrusted strategy limits, also published in the spec's `limits`:
 
@@ -138,7 +153,7 @@ npm start
 
 ## Docker Deployment
 
-Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. Back up the SQLite volume before upgrading. Startup retains historical IDs and prompt versions, and does not replace a custom active guide. Matches stored without replay highlights are backfilled in a background worker; the first start after that change builds an index for them (about 7 s on a 330 MB database).
+Copy [the example settings](.env.example) to `.env` and supply local values. Set the runner's host environment separately. Back up the SQLite volume before upgrading. Startup retains historical IDs and prompt versions, and does not replace a custom active guide. Matches stored without replay highlights are backfilled in a background worker; the first start after that change builds an index for them (about 7 s on a 330 MB database). `LOCAL_SPARRING_SLOTS` sets how many sparring games the server plays at once (default: one less than its cores, 1-8); `REPLAY_CACHE_MB` sizes the replay cache (default 64).
 
 ```bash
 docker compose up -d --build
