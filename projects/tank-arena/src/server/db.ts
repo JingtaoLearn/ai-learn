@@ -1035,7 +1035,7 @@ export class ArenaDatabase {
     `).get(rec.envId, id);
     if (pending) return { deleted: false, reason: "This strategy is entered in an active tournament." };
     const experiment = this.getEvalExperimentByEnv(rec.envId);
-    if (experiment && ["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status) &&
+    if (experiment && ["queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider", "evaluating"].includes(experiment.status) &&
         experiment.rounds.some(round => round.tasks.some(task => task.strategyId === id))) {
       return { deleted: false, reason: "This strategy is needed by an active experiment." };
     }
@@ -1189,6 +1189,15 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
+  /** A tournament's duels as seat 0, seat 1, seed and result, without the rest of each summary. */
+  listTournamentDuels(tournamentId: string): Array<{ a: string; b: string; seed: number; winner: string | null }> {
+    return (this.db.prepare(
+      `SELECT json_extract(participants_json, '$[0].strategyId') AS a, json_extract(participants_json, '$[1].strategyId') AS b,
+              seed, CASE WHEN outcome = 'win' THEN winner_strategy_id END AS winner
+       FROM matches WHERE tournament_id = ? AND json_array_length(participants_json) = 2`
+    ).all(tournamentId) as Array<{ a: string; b: string; seed: number; winner: string | null }>);
+  }
+
   /** Summaries only (no replay JSON), newest first, so analysis can total every match cheaply. */
   listMatchSummariesForStrategy(
     strategyId: string,
@@ -1219,6 +1228,12 @@ export class ArenaDatabase {
       )
       .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapMatchSummary(r));
+  }
+
+  countMatches(variant: GameVariant, envId: string): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS n FROM matches WHERE env_id = ? AND game_variant = ?")
+      .get(normalizeEnvId(envId), variant) as { n: number };
+    return Number(row.n);
   }
 
   *listAllMatchesForRatings(variant: GameVariant, envId: string): Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">> {
@@ -1322,6 +1337,12 @@ export class ArenaDatabase {
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
+  listTournamentSeeds(envId: string): number[] {
+    const rows = this.db.prepare("SELECT seeds_json FROM tournaments WHERE env_id = ?")
+      .all(normalizeEnvId(envId)) as Array<{ seeds_json: string }>;
+    return rows.flatMap((r) => JSON.parse(r.seeds_json) as number[]);
+  }
+
   getTournament(id: string, envId?: string): TournamentSummary | null {
     const row = this.db
       .prepare("SELECT env_id, summary_json FROM tournaments WHERE id = ?")
@@ -1348,6 +1369,7 @@ export class ArenaDatabase {
     sandboxMemoryGb: number;
     timeoutSec: number;
     maxTotalCostUsd: number;
+    finalSeedCount: number;
     competitors: EvalCompetitorSpec[];
   }): EvalExperimentRecord {
     const env = this.createEnvironment({ label: input.name, blindMode: true });
@@ -1428,6 +1450,7 @@ export class ArenaDatabase {
       cpuStatus: "applied",
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
+      finalSeedCount: input.finalSeedCount,
       competitors: input.competitors,
       promptVersions: {
         initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
@@ -1463,6 +1486,7 @@ export class ArenaDatabase {
           sandboxMemoryGb: record.sandboxMemoryGb,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
+          finalSeedCount: record.finalSeedCount,
           competitors: record.competitors
         }),
         JSON.stringify(record),
@@ -1484,6 +1508,13 @@ export class ArenaDatabase {
     const rows = this.db
       .prepare("SELECT state_json FROM eval_experiments ORDER BY created_at DESC LIMIT ?")
       .all(limit) as Array<{ state_json: string }>;
+    return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
+  }
+
+  listEvalExperimentsByStatus(status: EvalExperimentRecord["status"]): EvalExperimentRecord[] {
+    const rows = this.db
+      .prepare("SELECT state_json FROM eval_experiments WHERE status = ? ORDER BY created_at")
+      .all(status) as Array<{ state_json: string }>;
     return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
   }
 

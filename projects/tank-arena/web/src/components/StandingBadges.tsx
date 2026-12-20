@@ -11,6 +11,23 @@ export function signedDelta(delta: number): string {
   return delta >= 0 ? `+${delta}` : String(delta);
 }
 
+/** "#n" by position in the shown list, or "=n" for entries tied on the server's rank. */
+export function rankLabels(entries: ReadonlyArray<{ rank?: number }>): string[] {
+  const same = (i: number, j: number) => entries[i]?.rank !== undefined && entries[i].rank === entries[j]?.rank;
+  return entries.map((_, i) => {
+    let first = i;
+    while (first > 0 && same(first - 1, i)) first--;
+    return `${same(i - 1, i) || same(i, i + 1) ? "=" : "#"}${first + 1}`;
+  });
+}
+
+/** Mean score from 0 to 1; standings stored before it carry only the percentage. */
+export function meanScore(entry: Pick<RatingEntry, "score" | "winRate">): string {
+  return (entry.score ?? entry.winRate / 100).toFixed(3);
+}
+
+export const FEEDBACK_HINT = "Feedback for the agents during the run. Only the final evaluation is official.";
+
 /** Auto Eval, which runs only in private environments, seats the previous round's strategies again from R2. */
 export function isCarried(tour: Pick<TournamentSummary, "envId" | "standings">, entry: RatingEntry): boolean {
   if (tour.envId === ENV_ID_PUBLIC || entry.isBuiltin) return false;

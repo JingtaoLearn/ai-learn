@@ -110,6 +110,7 @@ export interface EvalLaunchInput {
   sandboxMemoryGb?: number;
   timeoutSec: number;
   maxTotalCostUsd: number;
+  finalSeedCount?: number;
   competitors: EvalCompetitorSpec[];
 }
 
@@ -424,6 +425,11 @@ export const api = {
       tournaments: TournamentSummary[];
       strategies: StrategyRecord[];
     }>(`/api/env/${encodeURIComponent(envId)}/eval`, { signal }),
+  startFinalEvaluation: (envId: string) =>
+    request<{ ok: boolean; experiment: EvalExperimentRecord }>(
+      `/api/env/${encodeURIComponent(envId)}/eval/final-evaluation`,
+      { method: "POST" }
+    ),
   cancelEvalExperiment: (envId: string, passcode?: string) =>
     request<{ ok: boolean; experiment: EvalExperimentRecord }>(
       `/api/env/${encodeURIComponent(envId)}/eval/cancel`,

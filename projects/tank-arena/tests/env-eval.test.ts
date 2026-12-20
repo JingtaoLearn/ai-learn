@@ -346,7 +346,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.start();
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
-        payload: { totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 2,
+        payload: { totalRounds: 1, seedCount: 1, swapSeats: false, concurrency: 2, finalSeedCount: 2,
           competitors: ["A", "B", "C"].map(model => ({ cli: "pi", model })) }
       })).json();
       const path = `${portal}/env/${experiment.envId}`;
@@ -399,13 +399,14 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       expect(response.statusCode).toBe(200);
       await next.pollOnce();
       const finished = await view();
-      expect(finished.experiment).toMatchObject({ id: experiment.id, concurrency: 1, status: "completed", totalCostUsd: 0.8 });
+      // The Runner's last report hands the experiment to the server's final evaluation.
+      expect(finished.experiment).toMatchObject({ id: experiment.id, concurrency: 1, status: "evaluating", totalCostUsd: 0.8 });
       expect(launches.sort()).toEqual(["A", "B", "B", "C", "C"]);
       expect(allocations.map(([, cpu]) => cpu)).toEqual([1, 1, 1, 0.5, 0.5]);
       const [a, b, c] = finished.experiment.rounds[0].tasks;
       expect(a.strategyId).toBe(paused.rounds[0].tasks[0].strategyId);
       for (const task of [b, c]) expect(task).toMatchObject({ attempts: 2, inputTokens: 20, costUsd: 0.3 });
-      expect(finished.tournaments).toHaveLength(1);
+      expect(finished.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(1);
     } finally {
       drained.resolve();
       await arena.close();
@@ -452,7 +453,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
         payload: {
-          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1,
+          totalRounds: 2, seedCount: 1, swapSeats: false, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 2,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }]
         }
       })).json();
@@ -488,8 +489,8 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       const view = (await arena.inject(`/api/env/${experiment.envId}/eval`)).json();
       expect(launches).toEqual(["round:1 A", "round:1 B", "round:2 A", "round:2 B"]);
       expect(dropped.size).toBe(2);
-      expect(view.experiment).toMatchObject({ status: "completed", totalCostUsd: 1.6 });
-      expect(view.tournaments.map(t => t.completedMatches).sort()).toEqual([1, 6]);
+      expect(view.experiment).toMatchObject({ status: "evaluating", totalCostUsd: 1.6 });
+      expect(view.tournaments.filter(t => t.evalRole === "feedback").map(t => t.completedMatches).sort()).toEqual([1, 6]);
       const [initial, child] = view.experiment.rounds;
       expect(child.tasks[0].parentStrategyId).toBe(initial.tasks[0].strategyId);
       // Each child faces its own parent: R2 seats both rounds' submissions, current round first.
@@ -577,7 +578,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.start();
       const { experiment } = (await arena.inject({
         method: "POST", url: `${portal}/experiments`,
-        payload: { totalRounds: 1, seedCount: 1, concurrency: 1, maxTotalCostUsd: 1,
+        payload: { totalRounds: 1, seedCount: 1, concurrency: 1, maxTotalCostUsd: 1, finalSeedCount: 2,
           competitors: [{ cli: "pi", model: "A" }, { cli: "pi", model: "B" }] }
       })).json();
       await runner.pollOnce();
@@ -601,9 +602,9 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
       await runner.pollOnce();
       const finished = await view();
       expect(launches).toEqual(["A", "B"]);
-      expect(finished.experiment).toMatchObject({ status: "completed", totalCostUsd: 0.4 });
+      expect(finished.experiment).toMatchObject({ status: "evaluating", totalCostUsd: 0.4 });
       expect(finished.experiment.rounds[0].tasks[0].strategyId).toBe(paused.rounds[0].tasks[0].strategyId);
-      expect(finished.tournaments).toHaveLength(1);
+      expect(finished.tournaments.filter(t => t.evalRole === "feedback")).toHaveLength(1);
     } finally {
       await arena.close();
       rmSync(workspaceRoot, { recursive: true, force: true });

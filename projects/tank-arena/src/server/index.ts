@@ -14,7 +14,8 @@ import type {
   MatchReplay,
   PromptKind,
   StrategyRecord,
-  StrategyTelemetry
+  StrategyTelemetry,
+  TournamentSummary
 } from "../shared/types.js";
 import {
   ENV_ID_PUBLIC,
@@ -25,8 +26,9 @@ import {
   parseGameVariant
 } from "../shared/variants.js";
 import {
-  DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalProvidersReady, evalTopUp, isEvalModelCompatible, maxEvalCompetitors,
-  MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
+  DEFAULT_FINAL_SEED_COUNT, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE, evalProvidersReady, evalTopUp,
+  isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FINAL_SEED_COUNT, MIN_FINAL_SEED_COUNT,
+  SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
 import { DEFAULT_EVAL_CLAIM_GRACE_MS, DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS } from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
@@ -59,6 +61,7 @@ import {
   denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatSafePrompt, seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
+import { createFinalEvaluator, evalRole } from "./finalEvaluation.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -164,6 +167,7 @@ export interface ServerOptions {
   sparring?: SparringSchedulerOptions;
   replays?: ReplayRendererOptions;
   analysis?: AnalysisReaderOptions;
+  finalEvaluation?: Parameters<typeof createFinalEvaluator>[2];
 }
 
 export async function createServer(dbPath = DB_PATH, coordinatorOpts?: CoordinatorOptions, options: ServerOptions = {}) {
@@ -176,6 +180,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
+  // After recovery, so a final evaluation cut short by the restart is rerun.
+  const finalEval = createFinalEvaluator(db, coordinator, options.finalEvaluation);
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
   const sparring = new SparringScheduler(sparringRelay, options.sparring);
   coordinator.onSlotsFreed = () => sparring.kick();
@@ -378,6 +384,31 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const experiment = db.getEvalExperimentByEnv(envId);
     return { environment: env, experiment };
   });
+
+  const withEvalRoles = (envId: string, tournaments: TournamentSummary[]): TournamentSummary[] => {
+    const exp = db.getEvalExperimentByEnv(envId);
+    return tournaments.map((t) => {
+      const role = evalRole(t, exp);
+      return role ? { ...t, evalRole: role } : t;
+    });
+  };
+
+  // Matches are only ever added, so their count and the rated fields of every strategy identify a result.
+  const ratingCache = new Map<string, { version: string; result: ReturnType<typeof computeRatings> }>();
+  const leaderboardRatings = (envId: string, variant: GameVariant, strategies: StrategyRecord[]) => {
+    const key = `${envId}:${variant}`;
+    const version = crypto.createHash("sha256").update(JSON.stringify([
+      db.countMatches(variant, envId),
+      strategies.map((s) => [s.id, s.name, s.version, s.model, s.promptVersion, s.iterationRound, s.parentStrategyId, s.isBuiltin])
+    ])).digest("hex");
+    const hit = ratingCache.get(key);
+    if (hit?.version === version) return hit.result;
+    const result = computeRatings(strategies, db.listAllMatchesForRatings(variant, envId));
+    ratingCache.delete(key);
+    ratingCache.set(key, { version, result });
+    if (ratingCache.size > 32) ratingCache.delete(ratingCache.keys().next().value!);
+    return result;
+  };
 
   // Shared by the env route and the claim-scoped runner route; `authorized` gates blind rival execution.
   const createTournament = async (
@@ -1245,7 +1276,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const variant = (req.params as { variant: string }).variant;
       if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
-      return { tournaments: db.listTournaments(25, variant, envId) };
+      return { tournaments: withEvalRoles(envId, db.listTournaments(25, variant, envId)) };
     });
 
     app.get(`${prefix}/tournaments`, async (req, reply) => {
@@ -1253,7 +1284,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const q = req.query as { variant?: string };
       const variant = q.variant ? parseVariant(q.variant) : undefined;
-      return { tournaments: db.listTournaments(25, variant, envId) };
+      return { tournaments: withEvalRoles(envId, db.listTournaments(25, variant, envId)) };
     });
 
     app.get(`${prefix}/tournaments/:id`, async (req, reply) => {
@@ -1261,8 +1292,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const id = (req.params as { id: string }).id;
       if (req.seat && !seatSeesTournament(req.seat, id)) return denySeat(reply);
-      const t = db.getTournament(id, envId);
-      if (!t) return reply.code(404).send({ error: "Tournament not found." });
+      const found = db.getTournament(id, envId);
+      if (!found) return reply.code(404).send({ error: "Tournament not found." });
+      const [t] = withEvalRoles(envId, [found]);
       // Pollers skip match data that grows with entries squared.
       if ((req.query as { matches?: string }).matches === "0") return { tournament: { ...t, matchIds: undefined } };
       const matches = db.listMatchesByTournament(t.id, envId);
@@ -1275,8 +1307,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const q = req.query as { promptVersion?: string; round?: string };
       const allStrategies = db.listStrategies({ envId, gameVariant: variant });
-      const allMatches = db.listAllMatchesForRatings(variant, envId);
-      const { standings: fullStandings, matrix, totalMatches } = computeRatings(allStrategies, allMatches);
+      const { standings: fullStandings, matrix, totalMatches } = leaderboardRatings(envId, variant, allStrategies);
       const filterPv = q.promptVersion?.trim() || "";
       const filterRound = q.round?.trim() || "all";
 
@@ -1371,7 +1402,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return {
       ...cloud,
       runners: { cloud, ...(localToken && { local: runnerView("local") }) },
-      experiments: db.listEvalExperiments(30)
+      // The list shows status only; each experiment page loads its own results.
+      experiments: db.listEvalExperiments(30).map(({ finalEvaluation, ...exp }) =>
+        finalEvaluation ? { ...exp, finalEvaluation: { ...finalEvaluation, results: undefined } } : exp)
     };
   });
 
@@ -1386,6 +1419,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       concurrency?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
+      finalSeedCount?: number;
       competitors?: EvalCompetitorSpec[];
     };
   }>("/api/console/:token/experiments", async (req, reply) => {
@@ -1615,6 +1649,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       incoming.cpuRevision = existing.cpuRevision;
       incoming.sandboxCpus = existing.sandboxCpus;
       incoming.sandboxMemoryGb = existing.sandboxMemoryGb;
+      // Only the server sizes and records the official evaluation.
+      incoming.finalSeedCount = existing.finalSeedCount;
+      incoming.finalEvaluation = existing.finalEvaluation;
+      // The Runner is done after the last round; the server runs the official evaluation without it.
+      if (incoming.status === "completed") return { ok: true, experiment: finalEval.start(incoming, "auto") };
       db.saveEvalExperiment(incoming);
       return { ok: true, experiment: incoming };
     }
@@ -1719,6 +1758,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       sandboxMemoryGb?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
+      finalSeedCount?: number;
       competitors?: EvalCompetitorSpec[];
     };
     // Refuse before queueing: the Runner could not create the tournament after paid work.
@@ -1744,6 +1784,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const maxTotalCostUsd = body.maxTotalCostUsd === undefined ? 20 : body.maxTotalCostUsd;
     if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > MAX_EVAL_BUDGET_USD) {
       return reply.code(400).send({ error: `Cost cap must be between $1 and $${MAX_EVAL_BUDGET_USD}.` });
+    }
+    const finalSeedCount = body.finalSeedCount ?? DEFAULT_FINAL_SEED_COUNT;
+    if (!Number.isInteger(finalSeedCount) || finalSeedCount < MIN_FINAL_SEED_COUNT || finalSeedCount > MAX_FINAL_SEED_COUNT) {
+      return reply.code(400).send({
+        error: `Final evaluation seeds must be a whole number from ${MIN_FINAL_SEED_COUNT} to ${MAX_FINAL_SEED_COUNT}.`
+      });
     }
 
     const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity", "grok"]);
@@ -1813,6 +1859,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       sandboxMemoryGb,
       timeoutSec,
       maxTotalCostUsd,
+      finalSeedCount,
       competitors
     });
 
@@ -1840,9 +1887,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.get<{ Params: { envId: string } }>("/api/env/:envId/eval", async (req, reply) => {
     const envId = resolveEnvOr404(req.params.envId, reply);
     if (!envId) return;
-    const experiment = db.getEvalExperimentByEnv(envId);
-    if (!experiment) return reply.code(404).send({ error: "No automated experiment in this environment." });
-    const tournaments = db.listTournaments(20, experiment.gameVariant, envId);
+    const found = db.getEvalExperimentByEnv(envId);
+    if (!found) return reply.code(404).send({ error: "No automated experiment in this environment." });
+    const experiment = finalEval.advance(found);
+    const tournaments = withEvalRoles(envId, db.listTournaments(20, experiment.gameVariant, envId));
     const strategies = db
       .listStrategies({ envId, gameVariant: experiment.gameVariant })
       .map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
@@ -1855,6 +1903,22 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     };
     const canManage = verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""));
     return { experiment, tournaments, strategies, runnerStatus, canManage };
+  });
+
+  // The environment's 64-hex capability authorizes it: it spends server CPU only, and at most one result is ever official.
+  app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/final-evaluation", async (req, reply) => {
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No automated experiment in this environment." });
+    if (experiment.status !== "completed" || (experiment.finalEvaluation && experiment.finalEvaluation.status !== "failed")) {
+      return reply.code(409).send({
+        error: experiment.finalEvaluation?.status === "completed"
+          ? "This experiment already has its official final evaluation."
+          : "Only a completed experiment without a final evaluation can start one."
+      });
+    }
+    return reply.code(202).send({ ok: true, experiment: finalEval.start(experiment, "manual") });
   });
 
   app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/cancel", async (req, reply) => {
@@ -2140,6 +2204,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   app.addHook("onClose", async () => {
     clearInterval(evalRecovery);
     clearInterval(liveness);
+    finalEval.close();
     db.onHighlightsMissing = null;
     await highlightBackfill.stop();
     coordinator.close();
