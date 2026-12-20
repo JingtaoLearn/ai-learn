@@ -103,7 +103,10 @@ const FINAL_SEED_OPTIONS = [4, 8, 16, 32];
 
 type EvalAction = "cancel" | "pause" | { sandboxCpus: number } | { concurrency: number; additionalUsd?: number };
 
-const PARALLEL_OPTIONS = [1, 2, 3, 4];
+// Up to one sandbox per competitor: the memory gate and the CPU limit protect the host.
+function parallelOptions(max: number) {
+  return Array.from({ length: Math.max(1, max) }, (_, i) => i + 1);
+}
 
 function localResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarget">, providersReady?: boolean) {
   return experiment.executionTarget === "local" && !providersReady
@@ -111,14 +114,14 @@ function localResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarge
     : null;
 }
 
-function ResumeConcurrency({ value, onChange, pending }: {
-  value: number; onChange: (value: number) => void; pending: boolean;
+function ResumeConcurrency({ value, max, onChange, pending }: {
+  value: number; max: number; onChange: (value: number) => void; pending: boolean;
 }) {
   return (
     <>
       <label htmlFor="resume-concurrency">Parallel sandboxes on resume</label>
       <select id="resume-concurrency" value={value} disabled={pending} onChange={e => onChange(Number(e.target.value))}>
-        {PARALLEL_OPTIONS.map(n => <option key={n} value={n}>{n}</option>)}
+        {parallelOptions(Math.max(max, value)).map(n => <option key={n} value={n}>{n}</option>)}
       </select>
     </>
   );
@@ -126,7 +129,8 @@ function ResumeConcurrency({ value, onChange, pending }: {
 
 export const EvalRunControls: React.FC<{
   experiment: Pick<EvalExperimentRecord,
-    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" | "unavailableModels">;
+    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" | "unavailableModels"> &
+    Partial<Pick<EvalExperimentRecord, "competitors">>;
   providersReady?: boolean;
   onAction?: (action: EvalAction) => void;
   pending: boolean;
@@ -175,7 +179,8 @@ export const EvalRunControls: React.FC<{
         <div className="row">
           {canPause && <button className="btn btn-sm" disabled={pending} onClick={() => onAction("pause")}>Pause experiment</button>}
           {paused && <>
-            <ResumeConcurrency value={concurrency} onChange={setConcurrency} pending={pending} />
+            <ResumeConcurrency value={concurrency} max={experiment.competitors?.length ?? 0} onChange={setConcurrency}
+              pending={pending} />
             <button className="btn btn-primary btn-sm" disabled={pending || !!resumeIssue || (outage && !providersReady)}
               onClick={() => onAction({ concurrency })}>Resume experiment</button>
           </>}
@@ -343,7 +348,8 @@ function useNowWhile(enabled: boolean): number | undefined {
 }
 
 export const EvalBudget: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> & { concurrency?: number };
+  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> &
+    Partial<Pick<EvalExperimentRecord, "concurrency" | "competitors">>;
   providersReady?: boolean;
   amount: string;
   onAmountChange: (amount: string) => void;
@@ -385,7 +391,8 @@ export const EvalBudget: React.FC<{
               disabled={pending}
               onChange={(e) => onAmountChange(e.target.value)}
             />
-            <ResumeConcurrency value={concurrency} onChange={setConcurrency} pending={pending} />
+            <ResumeConcurrency value={concurrency} max={experiment.competitors?.length ?? 0} onChange={setConcurrency}
+              pending={pending} />
             <button
               className="btn btn-primary btn-sm"
               disabled={pending || !!issue || !!resumeIssue}
@@ -426,6 +433,8 @@ export const EvalExperimentControls: React.FC<{
         <small>
           {!runnerStatus ? "Runner status unavailable" : !runnerStatus.online ? "Offline · Waiting for runner heartbeat"
             : `Online · ${runnerStatus.busy ? "Busy" : "Idle"} · ${providersReady ? "Providers ready" : "Waiting for providers"}`}
+          {experiment.status === "running" && Number.isInteger(experiment.liveSandboxes)
+            ? ` · Live sandboxes: ${experiment.liveSandboxes} of ${experiment.concurrency}` : null}
         </small>
       </div>
       {awaitingApproval && (
@@ -1068,7 +1077,7 @@ export const EvalConsole: React.FC<{
   const [totalRounds, setTotalRounds] = useState(3);
   const [seedCount, setSeedCount] = useState(5);
   const [finalSeedCount, setFinalSeedCount] = useState(DEFAULT_FINAL_SEED_COUNT);
-  const [concurrency, setConcurrency] = useState(2);
+  const [concurrencyChoice, setConcurrency] = useState<number | null>(null);
   const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
   const [sandboxMemoryGb, setSandboxMemoryGb] = useState(DEFAULT_SANDBOX_MEMORY_GB);
   const [timeoutSec, setTimeoutSec] = useState(0);
@@ -1090,7 +1099,6 @@ export const EvalConsole: React.FC<{
     : !runner ? `Cloud Runner is offline. Wait for it to reconnect${runners?.local?.online ? " or choose Local" : ""}.`
     : isLocal && !runner.modelClis ? "Local Runner has not reported its catalog. Wait for a fresh catalog before launching."
     : null);
-  const memoryFit = sandboxMemoryFit(sandboxMemoryGb, concurrency, runner?.memory);
   const modelsFor = (cli: EvalCli) => !runnerIssue && runner?.clis.includes(cli)
     ? runner.models.filter((m) => m && m === m.trim() && m.length <= 64 && isEvalModelCompatible(cli, m, runner.modelClis))
     : [];
@@ -1098,6 +1106,10 @@ export const EvalConsole: React.FC<{
   const defaults = isLocal ? localDefaults(activeClis, modelsFor) : [];
   const competitors = isLocal ? (localMatrix.length ? localMatrix : defaults) : cloudMatrix;
   const setCompetitors = isLocal ? setLocalMatrix : setCloudMatrix;
+  // Every competitor starts at once unless the operator picks fewer.
+  const maxParallel = Math.max(1, competitors.length);
+  const concurrency = Math.min(concurrencyChoice ?? maxParallel, maxParallel);
+  const memoryFit = sandboxMemoryFit(sandboxMemoryGb, concurrency, runner?.memory);
   const expName = names[executionTarget];
   const setExpName = (name: string) => setNames({ ...names, [executionTarget]: name });
 
@@ -1297,9 +1309,9 @@ export const EvalConsole: React.FC<{
           <div className="field" style={{ marginBottom: 0 }}>
             <label htmlFor="eval-parallel">Parallel Sandboxes</label>
             <select id="eval-parallel" value={concurrency} onChange={(e) => setConcurrency(Number(e.target.value))}>
-              {PARALLEL_OPTIONS.map((n) => (
+              {parallelOptions(maxParallel).map((n) => (
                 <option key={n} value={n}>
-                  {n} parallel
+                  {n} parallel{n === maxParallel ? " (all at once)" : ""}
                 </option>
               ))}
             </select>

@@ -657,6 +657,8 @@ export interface EvalExperimentRecord {
   sandboxCpus?: number;
   /** Memory limit per sandbox, without swap. Older records used the sandbox's 2 GB default. */
   sandboxMemoryGb?: number;
+  /** Sandboxes the Runner had launching or running at its last report; compare with concurrency. */
+  liveSandboxes?: number;
   cpuRevision?: number;
   cpuStatus?: "pending" | "applied" | "failed";
   timeoutSec: number;

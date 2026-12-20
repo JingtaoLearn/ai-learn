@@ -341,6 +341,26 @@ it("says before launch when the sandboxes' memory cannot fit the target Runner's
   expect(withMemory({ totalGb: 5, availableGb: 4, reserveGb: 2 })).toMatch(/alert-err[^>]*>A 4 GB sandbox plus the Runner&#x27;s 2 GB reserve never fits/);
 });
 
+it("starts every competitor at once by default and offers up to one sandbox per competitor", () => {
+  const parallel = (markup: string, id: string) => [...(new RegExp(`<select id="${id}"[^>]*>(.*?)</select>`).exec(markup)?.[1] ?? "")
+    .matchAll(/<option value="(\d+)"( selected="")?/g)].map(([, n, selected]) => `${n}${selected ? "*" : ""}`);
+  // The Local console's catalog yields two competitors.
+  const launch = consoleView(desk, "local");
+  expect(parallel(launch, "eval-parallel")).toEqual(["1", "2*"]);
+  expect(launch).toContain("2 parallel (all at once)");
+  const competitors = [..."ABCDEFGH"].map(key => ({ key, cli: "pi" as const, model: key }));
+  const controls = renderToStaticMarkup(createElement(EvalRunControls, {
+    experiment: { status: "paused", concurrency: 2, competitors }, onAction: () => {}, pending: false
+  }));
+  expect(parallel(controls, "resume-concurrency")).toEqual(["1", "2*", "3", "4", "5", "6", "7", "8"]);
+  const progress = (status: EvalExperimentRecord["status"]) => renderToStaticMarkup(createElement(EvalExperimentControls, {
+    experiment: { ...localExperiment, status, concurrency: 8, liveSandboxes: 3 },
+    runnerStatus: ready, pending: false, amount: "", onAmountChange: () => {}
+  }));
+  expect(progress("running")).toContain("Live sandboxes: 3 of 8");
+  expect(progress("paused")).not.toContain("Live sandboxes");
+});
+
 it("blocks an unavailable or catalog-less Local selection instead of falling back to a busy Cloud Runner", () => {
   const cloud = { online: true, runner: {
     ...desk.runners.local.runner, runnerId: "vm", hostname: "vm", busy: true, activeEvalId: "eval-cloud",

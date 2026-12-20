@@ -587,6 +587,8 @@ async function executeExperiment(exp, runner) {
   runner.observeActive = observe;
 
   const postState = async () => {
+    // Shows the effective parallelism next to concurrency, e.g. while the memory gate holds launches.
+    exp.liveSandboxes = runner.live.size;
     try {
       const res = await apiJson(`/api/eval/runner/${exp.id}/state`, {
         method: "POST",

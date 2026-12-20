@@ -2701,6 +2701,9 @@ test("a sandbox launches beside a running one that leaves room for it, but not b
   const measured = await launchBeside(3.5 * 2 ** 30);
   assert.equal(measured.overlapped, true);
   assert.ok(measured.probes >= 1);
+  // Its state shows the effective parallelism next to the experiment's concurrency.
+  assert.ok(measured.host.states().some((s) => s.liveSandboxes === 2 && s.concurrency === 2));
+  assert.equal(measured.host.states().at(-1).liveSandboxes, 0);
   const unknown = await launchBeside(null);
   assert.equal(unknown.overlapped, false);
   assert.ok(unknown.host.states().some((s) => s.rounds[0].tasks[1].summary ===
