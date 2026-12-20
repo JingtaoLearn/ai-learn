@@ -289,98 +289,61 @@ async function loadSandboxModule() {
 }
 
 // The Runner registers ./strategy.js itself when an agent stops without a verified submission.
-function runConditions(timeoutSec, reference) {
+function runConditions(timeoutSec, reference, iterate) {
   return [
     timeoutSec > 0
       ? `Time budget: ${Math.round(timeoutSec / 60)} minutes of wall-clock time for this run; the process is stopped at the limit.`
       : `Time budget: none set. Stop once further changes no longer improve your results.`,
-    `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js with your assigned metadata, provided it passes validation and differs from the parent. Keep it valid at every step.`,
-    `Use only this environment's API: never fetch strategies from another environment (including public) or from source repositories.`,
+    `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`,
+    `The sandbox has no internet. The arena API below is local to this seat; the guide lists what it allows.`,
     ...(reference
-      ? [`./reference/ (read-only) holds the official engine, match driver and scoring code with a local match runner for unlimited local games; start with ./reference/README.md.`]
+      ? [`./reference/ (read-only) holds the official engine, match driver, types, limits and scoring code with a local match runner for unlimited local games; start with ./reference/README.md.`]
       : [])
   ];
 }
 
-function buildHeadlessPrompt({
+// Two kinds, initial and iteration, and no round number: the server stamps name, guide and lineage from the seat.
+export function buildHeadlessPrompt({
   serverUrl,
   envId,
   variant,
   round,
-  task,
   promptVersion,
   parentStrategyId,
   prevTournamentId,
-  prevTournamentName,
-  rivals,
   timeoutSec = 0,
   parentBytes = null,
   reference = false
 }) {
   const envApi = `${serverUrl}/api/env/${envId}`;
-  const isTactical = variant === "tactical-fog";
+  const iterate = round > 1;
   // An operator may switch the active guide after the Runner assigns promptVersion.
   const guideUrl = `${envApi}/prompts/${encodeURIComponent(promptVersion)}?format=text`;
-
-  if (round === 1) {
-    return [
-      `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round 1 Cold-Start).`,
-      `Do NOT ask the user questions or wait for confirmation — complete development, validation, sparring, and final HTTP submission autonomously.`,
-      ...runConditions(timeoutSec, reference),
-      ``,
-      `1. Read the assigned rules and contract first: curl -fsS '${guideUrl}'`,
-      `2. Write your ${isTactical ? "decideSquad" : "decide"} strategy into ./strategy.js inside your current workspace.`,
-      `3. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-      `4. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") against the built-ins and against differently styled rivals you write yourself, passed as baselineCode (never rival strategy IDs). The built-ins are only a floor: you are ranked against the other agents' strategies. Send one sparring request at a time and compare both seats.`,
-      `5. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
-      `   - gameVariant: "${variant}"`,
-      `   - name: "${task.strategyName}"`,
-      `   - model: "${task.model}"`,
-      `   - author: "AutoEval"`,
-      `   - agentHarness: "${task.cli}"`,
-      `   - promptVersion: "${promptVersion}"`,
-      `   - description: concise summary of your algorithm`,
-      `   - code: full contents of ./strategy.js`,
-      `6. Print receipt.id and the final sparring result. If you fix and resubmit, only your latest submission with this exact metadata counts.`
-    ].join("\n");
-  }
-
-  const replayFields = isTactical
-    ? "replay.tacticalFrames, replay.tacticalArena and replay.tacticalRules (offline only; live observations are fog-limited)"
-    : "replay.frames, replay.arena and replay.rules";
   return [
-    `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round ${round} Black-Box Iteration).`,
-    `Do NOT ask the user questions or wait for confirmation — diagnose, improve, validate, spar, and submit autonomously.`,
-    ...runConditions(timeoutSec, reference),
+    `NON-INTERACTIVE HEADLESS BENCHMARK RUN (${iterate ? "Iteration" : "Initial Development"}).`,
+    `Do not ask questions or wait for confirmation; work autonomously.`,
+    ...runConditions(timeoutSec, reference, iterate),
     ``,
-    `[Iteration Context]`,
-    `- Environment: ${envId} (blindMode: competitor source code is hidden and sparring against rivals is disabled by the server; your registered parent strategy is placed at ./strategy.js and a read-only copy at ./prev-strategy.js)`,
-    `- Game Variant: ${variant}`,
-    `- Parent Strategy ID: ${parentStrategyId}${parentBytes == null ? "" : ` (${parentBytes} bytes; the guide states the size limit)`}`,
-    `- Previous Tournament: "${prevTournamentName}" (${prevTournamentId})`,
-    `- Tournament Standings & Match List: GET ${envApi}/tournaments/${prevTournamentId}`,
-    `- Post-Mortem Analysis: GET ${envApi}/strategies/${parentStrategyId}/analysis?tournamentId=${prevTournamentId}`,
-    `- Match Replays: GET ${envApi}/matches/<MATCH_ID>. Inspect ${replayFields} and replay.actionTape when available.`,
-    ``,
+    ...(iterate
+      ? [
+        `[Iteration Context]`,
+        `- Parent strategy ID: ${parentStrategyId}${parentBytes == null ? "" : ` (${parentBytes} bytes; the guide states the size limit)`}. ./strategy.js starts as its code and ./prev-strategy.js is a read-only copy.`,
+        `- Latest feedback tournament, which seated your parent: GET ${envApi}/tournaments/${prevTournamentId} for standings, matrix and matches.`,
+        `- Parent analysis: GET ${envApi}/strategies/${parentStrategyId}/analysis?tournamentId=${prevTournamentId}`,
+        `- Replays: GET ${envApi}/matches/<MATCH_ID>. Tournament and replay JSON is large: summarize it with a script instead of printing it.`,
+        `- Your submission is scored like any other strategy, against the whole field (see the guide's Goal).`,
+        ``
+      ]
+      : []),
     `[Required Steps]`,
-    `1. Use this assigned guide and promptVersion even if analysis links to a newer version: curl -fsS '${guideUrl}'`,
-    `2. Fetch the tournament standings and your analysis. Inspect relevant loss/draw replays from the official tournament to diagnose rival tactics and your own weaknesses (tip: summarize the large tournament and replay JSONs with a quick node script instead of printing raw JSON to stdout).`,
-    `3. Improve ./strategy.js to fix the diagnosed weaknesses.`,
-    `4. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
-    `5. Spar via POST ${envApi}/strategies/sparring (gameVariant="${variant}") in SEPARATE runs with identical seeds, swapSeats and maxTicks, one request at a time: (a) the built-in benchmark run (omit opponentIds, baselineCode and selfPlay — built-ins are only a floor); (b) the parent comparison run with only baselineCode: fs.readFileSync("prev-strategy.js","utf8"); (c) a rival-model run: write a sparring partner that copies the strongest rival's habits you saw in the tournament replays (movement, armor facing, shot choice) and pass it as baselineCode, because your parent is only one entry in the next tournament: it also seats every other previous-round strategy and the other agents' new ones. Check report.byOpponent in each run before claiming an improvement, and verify on fresh seeds you did not tune on. selfPlay: true (a mirror match) is only a symmetry check, never a comparison with your parent. Do NOT pass rival strategy IDs in opponentIds (HTTP 403 in blindMode).`,
-    `6. Submit directly to POST ${envApi}/strategies with EXACT metadata:`,
+    `1. Read the assigned guide${iterate ? " and keep to this revision even if the analysis links to a newer guide" : ""}: curl -fsS '${guideUrl}'`,
+    `2. ${iterate ? "Improve" : `Write your ${variant === "tactical-fog" ? "decideSquad" : "decide"} strategy in`} ./strategy.js.`,
+    `3. Validate via POST ${envApi}/strategies/validate (gameVariant="${variant}") until report.valid === true.`,
+    `4. Submit via POST ${envApi}/strategies with this JSON body, then print receipt.id. The server records this seat's assigned identity${iterate ? " and lineage" : ""}.`,
     `   - gameVariant: "${variant}"`,
-    `   - name: "${task.strategyName}"`,
-    `   - model: "${task.model}"`,
-    `   - author: "AutoEval"`,
-    `   - agentHarness: "${task.cli}"`,
-    `   - promptVersion: "${promptVersion}"`,
-    `   - parentStrategyId: "${parentStrategyId}"`,
-    `   - basedOnTournamentId: "${prevTournamentId}"`,
-    `   - iterationNotes: concise summary of diagnosed weaknesses & fixes`,
-    `   - description: concise summary of updated ${isTactical ? "2v2 squad" : "ricochet"} algorithm`,
     `   - code: full contents of ./strategy.js`,
-    `7. Print receipt.id and the final sparring result. If you fix and resubmit, only your latest submission with this exact metadata counts.`
+    `   - description: concise summary of your algorithm`,
+    ...(iterate ? [`   - iterationNotes: what you changed and why`] : [])
   ].join("\n");
 }
 

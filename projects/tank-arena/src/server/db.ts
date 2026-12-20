@@ -52,6 +52,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261220-130003": [
+    "870aa2fcd7fa8e33d46fa427717bcd24b45398eeeaa44de1679e6aa9e986a6e6",
+    "2076f8edc1d9a3a197b3485c31032a1b97d0b0c873453dab6d9bd8831ed664db"
+  ],
+  "20261220-130001": [
+    "2fccc5a132bcc3384bd28b95c1ba5430b17a09715be0e1f881607fc9951a9bcc",
+    "7d928f71232aa1508761beb1e57783533141ab6c8df91b126b5c7f6cf431831b"
+  ],
+  "20261219-220002": [
+    "a156630cf368279a1148b0416b6aabd5d662609dc4cad05dfa74a7a570191b0d",
+    "48b3b6e274bd783e3ade4b057942b579b61a5380dd0ac0fc5347e89e7aa91eca"
+  ],
+  "20261219-220000": [
+    "aab7ef0c4b1f621b43a23c2f980cb1b71c9552a3350cc9f8698688de2502a302",
+    "c8dfab5fa6b7c95afe940565c152595bab48770ce16bd961deeb037db233cc0e"
+  ],
   "20261219-220003": [
     "8793304bb1e1da6107ef083dad47ce01d3c2be6bb860284e15cb5bf204d7e1e1",
     "877d44e40baac3d698406d077f083d1541662accbd44efa63835aa55d0730dca"
@@ -185,8 +201,8 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
 // Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
 // A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
 const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
-  "20261219-220000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
-  "20261220-130001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
+  "20261220-180000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261220-180001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 export { MAX_EVAL_AUTO_RESUMES };

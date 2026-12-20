@@ -81,6 +81,21 @@ const RELEASES = {
     ["tactical-fog", "iterate", "20261219-220003",
       "8793304bb1e1da6107ef083dad47ce01d3c2be6bb860284e15cb5bf204d7e1e1",
       "877d44e40baac3d698406d077f083d1541662accbd44efa63835aa55d0730dca"]
+  ],
+  // The last guides that restated the rules in prose.
+  "20261220-13000x": [
+    ["classic", "initial", "20261219-220000",
+      "aab7ef0c4b1f621b43a23c2f980cb1b71c9552a3350cc9f8698688de2502a302",
+      "c8dfab5fa6b7c95afe940565c152595bab48770ce16bd961deeb037db233cc0e"],
+    ["classic", "iterate", "20261220-130001",
+      "2fccc5a132bcc3384bd28b95c1ba5430b17a09715be0e1f881607fc9951a9bcc",
+      "7d928f71232aa1508761beb1e57783533141ab6c8df91b126b5c7f6cf431831b"],
+    ["tactical-fog", "initial", "20261219-220002",
+      "a156630cf368279a1148b0416b6aabd5d662609dc4cad05dfa74a7a570191b0d",
+      "48b3b6e274bd783e3ade4b057942b579b61a5380dd0ac0fc5347e89e7aa91eca"],
+    ["tactical-fog", "iterate", "20261220-130003",
+      "870aa2fcd7fa8e33d46fa427717bcd24b45398eeeaa44de1679e6aa9e986a6e6",
+      "2076f8edc1d9a3a197b3485c31032a1b97d0b0c873453dab6d9bd8831ed664db"]
   ]
 } as const;
 

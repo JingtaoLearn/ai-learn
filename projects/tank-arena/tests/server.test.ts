@@ -116,16 +116,16 @@ describe("Tank Arena REST API", () => {
     }
   });
 
-  it("gives first-time and returning players the same rules as their game spec", async () => {
+  it("points first-time and returning players to the same rules: the game's spec and reference code", async () => {
     const { environment } = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json();
     for (const envId of ["public", environment.id]) {
       for (const variant of ["classic", "tactical-fog"]) {
         const game = `/api/env/${envId}/games/${variant}`;
-        const spec = (await app.inject(`${game}/spec`)).json();
         for (const file of ["llms.txt", "llms-iterate.txt"]) {
           const guide = (await app.inject(`${game}/${file}`)).body;
-          const rules = guide.match(/```json\s+([\s\S]*?)```/)?.[1];
-          expect(JSON.parse(rules ?? "null"), `${variant}/${file}`).toEqual(spec.rules);
+          expect(guide, `${variant}/${file}`).toContain(`${game}/spec`);
+          expect(guide, `${variant}/${file}`).toContain(`${game}/reference`);
+          expect(guide, `${variant}/${file}`).not.toContain("```json");
         }
       }
     }

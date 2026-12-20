@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { strategyLimits } from "../src/builtins/prompts.js";
+import { buildDefaultPromptContent, strategyLimits } from "../src/builtins/prompts.js";
 import { BUILTIN_STRATEGIES } from "../src/builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../src/builtins/tacticalStrategies.js";
 import { setCpuNormalizationScaleForTest } from "../src/sandbox/genericDriver.js";
@@ -20,6 +20,26 @@ const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const VARIANTS: GameVariant[] = ["classic", "tactical-fog"];
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
 const sha256 = (text: string) => crypto.createHash("sha256").update(text).digest("hex");
+
+// The files the agent guides cite, with the symbols they name in each.
+const CITED: Record<GameVariant, Record<string, string[]>> = {
+  classic: {
+    "src/shared/types.ts": ["StrategyState", "StrategyAction", "MatchReplay"],
+    "src/engine/physics.ts": ["TankSimulation", "staticState", "dynamicState"],
+    "src/sandbox/inProcessRunner.ts": [],
+    "src/sandbox/genericDriver.ts": ["runGenericMatch", "ActorTickTelemetry"],
+    "src/server/rating.ts": [],
+    "src/server/scoring.ts": ["scoreFinalEvaluation"]
+  },
+  "tactical-fog": {
+    "src/shared/types.ts": ["TacticalStrategyState", "TacticalSquadAction", "MatchReplay"],
+    "src/engine/tacticalFog.ts": ["TacticalFogSimulation", "buildStateForTeam"],
+    "src/sandbox/tacticalMatch.ts": ["parseSquadAction"],
+    "src/sandbox/genericDriver.ts": ["runGenericMatch", "ActorTickTelemetry"],
+    "src/server/rating.ts": [],
+    "src/server/scoring.ts": ["scoreFinalEvaluation"]
+  }
+};
 
 interface Manifest {
   variant: GameVariant;
@@ -91,6 +111,25 @@ describe("engine reference bundle", () => {
       expect(errors, variant).toEqual([]);
     }
   }, 60_000);
+
+  it.each(VARIANTS)("%s guides cite only files and symbols the bundle ships", (variant) => {
+    const byPath = new Map(manifest(variant).files.map((f) => [f.path, f.content]));
+    const guides = (["initial", "iterate"] as const).flatMap((kind) => [false, true].map((headless) => buildDefaultPromptContent(variant, kind, headless)));
+    for (const rel of ["README.md", "limits.json", "engine.mjs", "play.mjs"]) expect(byPath.has(rel), rel).toBe(true);
+    for (const text of guides) {
+      for (const [, rel] of text.matchAll(/`(?:\.\/reference\/)?(src\/[\w/]+\.ts)`/g)) expect(Object.keys(CITED[variant])).toContain(rel);
+    }
+    // The final evaluation adds scoring.ts to the bundle; the guides cite it ahead of that change.
+    const ahead = fs.existsSync(path.join(ROOT, "src/server/scoring.ts")) ? "" : "src/server/scoring.ts";
+    for (const [rel, symbols] of Object.entries(CITED[variant])) {
+      if (rel === ahead) continue;
+      expect(byPath.has(rel), rel).toBe(true);
+      for (const symbol of symbols) {
+        expect(guides.some((text) => text.includes(symbol)), symbol).toBe(true);
+        expect(byPath.get(rel), `${rel}: ${symbol}`).toMatch(new RegExp(`\\b${symbol}\\b`));
+      }
+    }
+  });
 });
 
 describe("engine reference route", () => {

@@ -167,6 +167,24 @@ describe("Auto Eval seat keys", () => {
       .toEqual([null, a.seat.id]);
   });
 
+  it("accepts the guides' identity-free body and stamps the seat's identity, guide and lineage", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished, { rounds: 2 });
+    const { ids, tournamentId } = await secondRound(w);
+    const { key, seat } = await w.seat(2, "a");
+    const res = await w.as(key, "POST", `${w.env}/strategies`, {
+      gameVariant: "classic", code: code(0.4), description: "Turns harder", iterationNotes: "Sharper turns"
+    });
+    expect(res.statusCode, res.body).toBe(201);
+    const stamped = {
+      name: w.exp().rounds[1].tasks[0].strategyName, model: "A", agentHarness: "pi",
+      promptVersion: w.exp().promptVersions!.iterate, parentStrategyId: ids[0], basedOnTournamentId: tournamentId, iterationRound: 2
+    };
+    expect(res.json().strategy).toMatchObject({
+      ...stamped, author: "AutoEval", seatId: seat.id, description: "Turns harder", iterationNotes: "Sharper turns"
+    });
+    expect(res.json().receipt).toMatchObject({ id: res.json().strategy.id, ...stamped });
+  });
+
   it("scopes a later round to its own parent and earlier rounds' tournaments, matches and analysis", async ({ onTestFinished }) => {
     const w = await world(onTestFinished, { rounds: 2 });
     const { ids: [parent, rival], tournamentId, matchId } = await secondRound(w);
