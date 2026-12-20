@@ -126,10 +126,7 @@ describe("engine reference bundle", () => {
     for (const text of guides) {
       for (const [, rel] of text.matchAll(/`(?:\.\/reference\/)?(src\/[\w/]+\.ts)`/g)) expect(Object.keys(CITED[variant])).toContain(rel);
     }
-    // The final evaluation adds scoring.ts to the bundle; the guides cite it ahead of that change.
-    const ahead = fs.existsSync(path.join(ROOT, "src/server/scoring.ts")) ? "" : "src/server/scoring.ts";
     for (const [rel, symbols] of Object.entries(CITED[variant])) {
-      if (rel === ahead) continue;
       expect(byPath.has(rel), rel).toBe(true);
       for (const symbol of symbols) {
         expect(guides.some((text) => text.includes(symbol)), symbol).toBe(true);
