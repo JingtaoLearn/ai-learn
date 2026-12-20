@@ -82,6 +82,17 @@ export function extractRequestEffort(parsedBody) {
 }
 
 /**
+ * Reasoning tokens as a usage object reports them, or undefined when it carries no such count.
+ * LiteLLM's Anthropic-format usage has none: its output_tokens include the reasoning.
+ */
+export function reportedReasoningTokens(raw) {
+  const value = raw?.output_tokens_details?.reasoning_tokens
+    ?? raw?.completion_tokens_details?.reasoning_tokens
+    ?? raw?.reasoning_tokens;
+  return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+/**
  * Normalize an OpenAI Responses or Chat Completions usage object.
  * OpenAI reports `input_tokens`/`prompt_tokens` INCLUSIVE of cached & cache_write tokens.
  */
@@ -98,7 +109,6 @@ export function normalizeOpenAIUsage(raw) {
   const outputTokens = toInt(raw.output_tokens ?? raw.completion_tokens);
 
   const inDetails = raw.input_tokens_details || raw.prompt_tokens_details || {};
-  const outDetails = raw.output_tokens_details || raw.completion_tokens_details || {};
 
   const cacheReadTokens = toInt(
     inDetails.cached_tokens ?? raw.cache_read_input_tokens ?? raw.cached_tokens
@@ -106,7 +116,7 @@ export function normalizeOpenAIUsage(raw) {
   const cacheWriteTokens = toInt(
     inDetails.cache_write_tokens ?? raw.cache_creation_input_tokens
   );
-  const reasoningTokens = toInt(outDetails.reasoning_tokens ?? raw.reasoning_tokens);
+  const reasoningTokens = toInt(reportedReasoningTokens(raw));
 
   const uncachedInputTokens = Math.max(0, inputTokens - cacheReadTokens - cacheWriteTokens);
   const totalTokens = toInt(raw.total_tokens) || inputTokens + outputTokens;
@@ -132,7 +142,7 @@ export function normalizeAnthropicUsage(raw) {
   const cacheReadTokens = toInt(raw.cache_read_input_tokens);
   const cacheWriteTokens = toInt(raw.cache_creation_input_tokens);
   const outputTokens = toInt(raw.output_tokens);
-  const reasoningTokens = toInt(raw.reasoning_tokens ?? raw.output_tokens_details?.reasoning_tokens);
+  const reasoningTokens = toInt(reportedReasoningTokens(raw));
 
   const inputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
   const totalTokens = inputTokens + outputTokens;
@@ -211,6 +221,8 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
     output_tokens: 0,
   };
   let sawAnthropicUsage = false;
+  let openAiReasoning = false;
+  let anthropicReasoning = false;
   let hasInput = false;
   let hasOutput = false;
   let hasFinalUsage = false;
@@ -221,6 +233,7 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
     const parsed = normalizeOpenAIUsage(raw);
     if (!parsed) return;
     openAiUsage = parsed;
+    openAiReasoning = reportedReasoningTokens(raw) !== undefined;
     hasInput = isCount(raw.input_tokens ?? raw.prompt_tokens);
     hasOutput = isCount(raw.output_tokens ?? raw.completion_tokens);
   }
@@ -268,8 +281,11 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
 
     // 3. Anthropic Messages API events: message_start, message_delta, or non-stream message
     if (isAnthropic) {
-      const reasoning = ev.usage?.reasoning_tokens ?? ev.usage?.output_tokens_details?.reasoning_tokens;
-      if (isCount(reasoning)) anthropicAccum.reasoning_tokens = reasoning;
+      const reasoning = reportedReasoningTokens(ev.usage) ?? reportedReasoningTokens(ev.message?.usage);
+      if (reasoning !== undefined) {
+        anthropicAccum.reasoning_tokens = Math.max(anthropicAccum.reasoning_tokens ?? 0, reasoning);
+        anthropicReasoning = true;
+      }
       if (ev.type === 'message_start' && ev.message) {
         if (typeof ev.message.model === 'string' && ev.message.model) {
           responseModel = ev.message.model;
@@ -397,6 +413,9 @@ export function createResponseTelemetryTap({ pathname = '', contentType = '', re
         usage: usage || createEmptyUsage(),
         // Normalization fills missing fields with zero for display, not for billing.
         hasUsage: Boolean(usage) && (!requireCompleteUsage || (hasInput && hasOutput && usage.totalTokens > 0)),
+        // Whether usage.reasoningTokens is a count from the provider, not a zero filled in for a missing one.
+        // Gemini omits a zero thoughtsTokenCount.
+        reasoningReported: Boolean(usage) && (isGemini || (isAnthropic ? anthropicReasoning : openAiReasoning)),
       };
     },
   };
@@ -414,11 +433,12 @@ export function formatRunTelemetry(summary) {
     : (summary.reasoningEffort || 'default');
   const sec = (summary.durationMs / 1000).toFixed(1);
   const costStr = c.source === 'unavailable' ? 'n/a' : `$${c.totalUsd.toFixed(6)}`;
+  const reasoning = u.reasoningTokens === null ? 'not reported' : u.reasoningTokens.toLocaleString('en-US');
 
   return [
     `[ai-sandbox] Run Summary (${summary.cli} | exit=${summary.exitCode} | ${sec}s)`,
     `  Models:  ${models} | Effort: ${efforts} | Requests: ${summary.proxy?.allowedRequests ?? 0}`,
-    `  Tokens:  in=${u.inputTokens.toLocaleString('en-US')} (uncached=${u.uncachedInputTokens.toLocaleString('en-US')}, cache_read=${u.cacheReadTokens.toLocaleString('en-US')}, cache_write=${u.cacheWriteTokens.toLocaleString('en-US')}, cache_hit=${u.cacheHitRate ?? 0}%) | out=${u.outputTokens.toLocaleString('en-US')} (reasoning=${u.reasoningTokens.toLocaleString('en-US')}) | total=${u.totalTokens.toLocaleString('en-US')}`,
+    `  Tokens:  in=${u.inputTokens.toLocaleString('en-US')} (uncached=${u.uncachedInputTokens.toLocaleString('en-US')}, cache_read=${u.cacheReadTokens.toLocaleString('en-US')}, cache_write=${u.cacheWriteTokens.toLocaleString('en-US')}, cache_hit=${u.cacheHitRate ?? 0}%) | out=${u.outputTokens.toLocaleString('en-US')} (reasoning=${reasoning}) | total=${u.totalTokens.toLocaleString('en-US')}`,
     `  Cost:    ${costStr} (source=${c.source}) | Blocked: auth=${summary.proxy?.blockedAuthRequests ?? 0}, path=${summary.proxy?.blockedPathRequests ?? 0}, model=${summary.proxy?.blockedModelRequests ?? 0}`,
   ].join('\n');
 }

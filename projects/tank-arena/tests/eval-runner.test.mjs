@@ -2098,6 +2098,56 @@ test("the agent log is written outside the agent-writable workspace tree", async
   }
 });
 
+test("each attempt's session transcript goes next to its log, outside the workspace, and the log names it", async () => {
+  const outs = [];
+  let files;
+  let aRuns = 0;
+  const host = jobHost({
+    run({ name, options, submit, files: store }) {
+      files = store;
+      outs.push(options.transcriptOut);
+      // The sandbox writes and redacts the file; the Runner only chooses where it goes.
+      if (name === "a-R1" && ++aRuns === 1) {
+        return { exitCode: 1, stderr: "HTTP 502", transcript: { path: options.transcriptOut, files: 1, bytes: 512, truncated: true } };
+      }
+      submit(name, name);
+      return {
+        exitCode: 0, cost: { source: "header", totalUsd: 0 },
+        transcript: name === "a-R1"
+          ? { path: options.transcriptOut, files: 2, bytes: 2048, truncated: false }
+          : { path: null, files: 0, bytes: 0, truncated: false }
+      };
+    }
+  });
+  await host.runner.pollOnce();
+  const logDir = path.join("memory", ".agent-logs", "eval-1", "round-1");
+  assert.deepEqual(outs.sort(), ["a.attempt-1.jsonl", "a.attempt-2.jsonl", "b.attempt-1.jsonl"]
+    .map((file) => path.join(logDir, file)));
+  for (const out of outs) assert.ok(path.relative(path.join("memory", "eval-1"), out).startsWith(".."), out);
+  assert.match(files.get(path.join(logDir, "a.log")),
+    /--- transcript: a\.attempt-1\.jsonl \(512 bytes, truncated\) ---\n=== attempt 1 ended[\s\S]*--- transcript: a\.attempt-2\.jsonl \(2048 bytes\) ---\n=== attempt 2 ended/);
+  assert.match(files.get(path.join(logDir, "b.log")), /--- transcript: none, the CLI wrote no session file ---\n=== attempt 1 ended/);
+});
+
+test("a provider that gives no reasoning count leaves it unknown unless another attempt counted some", async () => {
+  const runsOf = {};
+  const host = jobHost({
+    run({ name, submit }) {
+      const n = runsOf[name] = (runsOf[name] ?? 0) + 1;
+      const usage = (reasoningTokens) => ({ inputTokens: 100, outputTokens: 40, cacheReadTokens: 0, reasoningTokens });
+      // The first attempt of each task hits a transient gateway error after some work.
+      if (n === 1) return { exitCode: 1, stderr: "HTTP 502", usage: usage(null), cost: { source: "header", totalUsd: 0 } };
+      submit(name, name);
+      return { exitCode: 0, usage: usage(name === "a-R1" ? null : 30), cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  const [a, b] = result.rounds[0].tasks;
+  assert.deepEqual([a.reasoningTokens, a.inputTokens, b.reasoningTokens, b.inputTokens], [null, 200, 30, 200]);
+  const telemetry = (id) => host.requests.find((r) => r.path.endsWith(`/${id}/telemetry`)).body.telemetry.reasoningTokens;
+  assert.deepEqual([telemetry("s-a-R1"), telemetry("s-b-R1")], [null, 30]);
+});
+
 test("a running task publishes when its live duration started, counting earlier attempts", async () => {
   const seen = [];
   const host = jobHost({

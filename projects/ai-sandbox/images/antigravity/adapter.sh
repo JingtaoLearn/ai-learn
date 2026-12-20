@@ -31,6 +31,11 @@ const merged = {
 fs.writeFileSync(settingsPath, JSON.stringify(merged, null, 2));
 '
 
+# Kept for the host's transcript copy only; Antigravity conversations are never resumed.
+if [[ -n "${SANDBOX_HISTORY:-}" ]]; then
+  ln -s /session-history "${AGY_DIR}/brain"
+fi
+
 # Strip optional provider prefix (e.g. github-copilot/gemini-4-neon -> gemini-4-neon) for agy slug matching
 AGY_MODEL="${SANDBOX_MODEL##*/}"
 ARGS=(--model "${AGY_MODEL}")
@@ -40,6 +45,18 @@ if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
   if [[ "${AGY_EFFORT}" == "minimal" ]]; then
     AGY_EFFORT="low"
   fi
+  # agy exits on an effort its catalog lacks for the model (gemini-4-neon has no "max"):
+  # use the highest level it lists that does not exceed the request.
+  AGY_EFFORT="$({ agy models 2>/dev/null || true; } | AGY_MODEL="${AGY_MODEL}" AGY_EFFORT="${AGY_EFFORT}" node -e '
+const levels = ["low", "medium", "high", "xhigh", "max"];
+const { AGY_MODEL: model, AGY_EFFORT: wanted } = process.env;
+const offered = require("node:fs").readFileSync(0, "utf8").split("\n")
+  .map((line) => line.split("\t")[0].trim())
+  .filter((id) => id.startsWith(`${model}-`))
+  .map((id) => id.slice(model.length + 1));
+const fit = levels.slice(0, levels.indexOf(wanted) + 1).filter((level) => offered.includes(level)).pop();
+process.stdout.write(fit || wanted);
+')"
   ARGS+=(--effort "${AGY_EFFORT}")
 fi
 

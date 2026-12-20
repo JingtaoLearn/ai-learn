@@ -18,6 +18,7 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
 - **Full Streaming & Non-Streaming Telemetry**:
   - Automatically queries LiteLLM `/model/info` on proxy startup and taps SSE/JSON responses across `/v1/responses`, `/v1/chat/completions` (auto-injecting `stream_options.include_usage: true`), and `/v1/messages`.
   - Records exact `modelsUsed`, `effortsObserved` (requested & response-confirmed), `inputTokens`, `uncachedInputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `cacheHitRate`, `outputTokens`, `reasoningTokens`, per-request trace, and exact USD cost (`cost.totalUsd`) in `summary.json`, `runSandbox()` return value, and the post-run stderr banner.
+  - `reasoningTokens` is `null` (and `reasoningUnreportedRequests` counts the responses) when a response's usage has no reasoning count. LiteLLM's Anthropic format, which Claude Code receives, has none: the reasoning is part of `outputTokens`.
   - Without a LiteLLM cost header, cost is priced from `/model/info`, including long-context tiers (`input_cost_per_token_above_200k_tokens` and the matching output/cache rates) once the full prompt exceeds the threshold.
   - A request that ended without billable usage carries `terminalEvent` (the last stream event) in the trace, and refused requests are listed in `proxy.blocked` with their reason, path and requested model (never a credential).
 - **Zero-key-in-container secret security**:
@@ -140,6 +141,31 @@ console.log(result.exitCode, result.durationMs, result.proxy);
 - **Grok Build CLI (`grok`)** speaks OpenAI `/v1/responses` (or `/v1/chat/completions` for `*-chat` models), with the model's context window and output limit from LiteLLM. It may send auxiliary calls at a lower effort or for other models; refused ones are listed in `summary.proxy.blocked`.
 - **Antigravity CLI (`agy`)** speaks Google's native `/v1beta/models/<model>:streamGenerateContent` API; the host proxy transparently bridges it to LiteLLM's `/v1/chat/completions` (fixing Antigravity's `role:"model"` `functionResponse` turns and restoring full streaming token/cache/USD telemetry). An upstream error, a broken-off stream or unparsable tool-call arguments end the stream with a Gemini `{"error": …}` chunk instead of a `STOP` completion.
 
+### Model limits and reasoning effort per harness
+
+The launcher reads each model's context window (`max_input_tokens`) and output limit (`max_output_tokens`)
+from LiteLLM `/model/info` and passes them as `SANDBOX_MODEL_LIMITS`. A harness gets only advertised values;
+without one it keeps its own default, except Pi and Grok, which use 1,000,000 / 65,536 and log it.
+
+| Harness | Context window | Output limit | `--reasoning-effort max` |
+|---|---|---|---|
+| Claude Code | `CLAUDE_CODE_MAX_CONTEXT_TOKENS`, which also stops the "doesn't recognize the model" warning | `CLAUDE_CODE_MAX_OUTPUT_TOKENS` (otherwise 32,000 for a gateway ID) | `--effort max`, sent as `output_config.effort`; `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT=1` |
+| Codex | `model_context_window`; `model_auto_compact_token_limit` at 90%, Codex's own ceiling. Codex 0.179 caps the window at 872,000 | not sent | `model_reasoning_effort` |
+| Copilot | `COPILOT_PROVIDER_MAX_PROMPT_TOKENS`; a model in Copilot's own catalog keeps a lower catalog limit (922,000 for gpt-6.1-terra) | `COPILOT_PROVIDER_MAX_OUTPUT_TOKENS` | `--reasoning-effort` |
+| Pi | `contextWindow` in `models.json` | `maxTokens` | `--thinking` |
+| Grok | `context_window` in `config.toml` | `max_completion_tokens` | `--reasoning-effort`; Grok ignores an effort for `*-chat` models |
+| Antigravity | its built-in Gemini catalog; no setting | built-in catalog | the highest level `agy models` lists for the model (xhigh for gemini-4-neon) |
+
+Claude Code still prints `[claude-code:unrecognized_model]` for a gateway ID. Silencing it would map the
+ID to a Claude model with `modelOverrides` and give it that model's behaviour.
+
+LiteLLM passes the effort upstream in every dialect for models its upstream serves through the Responses API,
+such as `gpt-6.3-astra`: Anthropic `output_config.effort`, Responses `reasoning.effort`, Chat `reasoning_effort`
+(the proxy adds `allowed_openai_params`) and the Gemini bridge. For a chat-only route such as `gemini-4-neon`,
+LiteLLM's Messages and Responses adapters drop the effort, even with `reasoning_effort` and
+`allowed_openai_params` in the body; only Chat Completions (Copilot, and Antigravity through the bridge)
+reaches that model with it.
+
 The [Local Eval Runner](../tank-arena/deploy/local-runner/#mixed-local-catalog) may instead
 pass a trusted host-only `messagesClient` to `runSandbox()` for one explicit model.
 Claude Code, Copilot and Pi then use native Anthropic Messages over a per-run Unix socket.
@@ -148,18 +174,41 @@ adaptive thinking for these models. Token telemetry is captured independently of
 
 ## Runner session retention
 
-The host may opt into `historyDir` for Claude Code, Codex, Copilot and Pi.
-The Runner isolates history by experiment, round, competitor, harness and model.
+The host may opt into `historyDir` for any harness. The Runner uses it for Claude Code, Codex,
+Copilot and Pi and isolates history by experiment, round, competitor, harness and model.
 Only that directory is mounted; the generated configuration and home stay ephemeral.
-On a retry `resumeHistory` requests native continuation when a nonempty JSONL
-transcript exists. Otherwise the CLI starts with the retained workspace. Other
-harnesses always use workspace recovery. Rebuild the base and CLI images together.
+On a retry `resumeHistory` requests native continuation for those four when a nonempty JSONL
+transcript exists. Otherwise the CLI starts with the retained workspace. Grok and Antigravity
+keep their sessions there only for the transcript and always use workspace recovery.
+Rebuild the base and CLI images together.
 
 Treat transcripts as private: they can contain prompts, tool output, and private
 experiment links. Use a restricted directory on persistent storage, never a
 shared user home. Remove retained histories after the experiments are finished.
 Continuation does not restore an in-flight inference, guarantee support in older
 CLI versions, or undo any tool actions that already ran.
+
+### Session transcripts
+
+With `transcriptOut`, `runSandbox()` copies the CLI's own session record to that host file after the run,
+including a timed-out or interrupted one. Without `historyDir` it mounts a private directory for this run
+only and removes it afterwards; with a retained history it copies only the files this run changed.
+
+| Harness | Files copied from the session directory |
+|---|---|
+| Claude Code | `<project>/<session>.jsonl`, subagent sessions included |
+| Codex | `YYYY/MM/DD/rollout-*.jsonl` |
+| Copilot | `<session>/events.jsonl` |
+| Pi | `<session>.jsonl` |
+| Grok | `<cwd>/<session>/chat_history.jsonl` |
+| Antigravity | `<conversation>/.system_generated/logs/transcript_full.jsonl` |
+
+Each copied file follows a `{"transcriptFile": "<path>", "bytes": N}` line. Above `transcriptMaxBytes`
+(default 20 MB) the start and the end are kept in whole lines and a
+`{"transcriptTruncated": true, "omittedBytes": N}` line stands for the middle. The session token, the
+gateway key and known credential formats (`sbx_…`, `sk-…`, seat keys, GitHub, Google and AWS keys, PEM private
+keys) become `[REDACTED]`. Links in the session directory are never followed. The result's `transcript`
+gives the path, file count, size and truncation; a transcript that cannot be saved never fails the run.
 
 ## Testing
 
