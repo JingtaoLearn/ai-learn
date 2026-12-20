@@ -36,12 +36,13 @@ import { validateStrategyCode } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
-import { runSparring, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
+import { SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
 import { ArenaDatabase } from "./db.js";
 import { createAnalysisReader } from "./analysis.js";
 import { startHighlightBackfill } from "./highlightBackfill.js";
 import { sanitizeHighlights } from "../engine/matchHighlights.js";
 import { TournamentCoordinator, type CoordinatorOptions } from "./compute.js";
+import { SparringRelay } from "./sparringRelay.js";
 import { computeRatings } from "./rating.js";
 
 function parseVariant(raw?: string): GameVariant {
@@ -112,6 +113,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   highlightBackfill.kick();
   const coordinator = new TournamentCoordinator(db, coordinatorOpts);
   coordinator.recoverInterruptedJobs();
+  const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
 
   const workerToken = (process.env.COMPUTE_WORKER_TOKEN || "").trim();
   const evalTriggerPasscode = (process.env.EVAL_TRIGGER_PASSCODE || "").trim();
@@ -740,7 +742,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         return reply.code(400).send({ error: "Select at least one sparring opponent (built-in, baselineCode, or selfPlay)." });
       }
 
-      const res = await runSparring(code, opponents, {
+      const res = await sparringRelay.run(code, opponents, {
         variant,
         seeds: Array.isArray(body.seeds) ? body.seeds : undefined,
         swapSeats: body.swapSeats,
@@ -1552,7 +1554,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // ---- Elastic Remote Compute Worker API (feng-learn) ----
 
-  app.get("/api/compute/status", async () => coordinator.getComputeStatus());
+  app.get("/api/compute/status", async () => ({ ...coordinator.getComputeStatus(), sparring: sparringRelay.status() }));
 
   app.post<{
     Body: {
@@ -1629,6 +1631,55 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { ok: true, tournament };
   });
 
+  // Sparring offload: a worker long-polls for a request, pings while it runs, then posts the outcome.
+  const sparringWorkerId = (req: FastifyRequest<{ Body: { workerId?: string } }>, reply: FastifyReply): string | null => {
+    // Jobs carry unsubmitted code, so an open server never hands them out.
+    if (!workerToken) {
+      void reply.code(404).send({ error: "Sparring offload requires COMPUTE_WORKER_TOKEN." });
+      return null;
+    }
+    if (!verifyWorkerAuth(req)) {
+      void reply.code(401).send({ error: "Unauthorized worker token." });
+      return null;
+    }
+    if (evalRunnerConfigIssue) {
+      void reply.code(409).send({ error: evalRunnerConfigIssue });
+      return null;
+    }
+    const workerId = typeof req.body?.workerId === "string" ? req.body.workerId.trim() : "";
+    if (!workerId) void reply.code(400).send({ error: "workerId is required." });
+    return workerId || null;
+  };
+
+  app.post<{ Body: { workerId?: string } }>("/api/compute/sparring/claim", async (req, reply) => {
+    const workerId = sparringWorkerId(req, reply);
+    if (!workerId) return reply;
+    const gone = new AbortController();
+    reply.raw.once("close", () => gone.abort());
+    return { job: await sparringRelay.claim(workerId, gone.signal) };
+  });
+
+  app.post<{ Params: { id: string }; Body: { workerId?: string } }>("/api/compute/sparring/:id/ping", async (req, reply) => {
+    const workerId = sparringWorkerId(req, reply);
+    if (!workerId) return reply;
+    const res = sparringRelay.ping(req.params.id, workerId);
+    if (!res) return reply.code(404).send({ error: "Sparring job not active." });
+    return res;
+  });
+
+  app.post<{
+    Params: { id: string };
+    Body: { workerId?: string; outcome?: unknown; error?: string };
+  }>("/api/compute/sparring/:id/result", async (req, reply) => {
+    const workerId = sparringWorkerId(req, reply);
+    if (!workerId) return reply;
+    const error = typeof req.body?.error === "string" ? req.body.error : undefined;
+    if (!sparringRelay.complete(req.params.id, workerId, req.body?.outcome, error)) {
+      return reply.code(404).send({ error: "Sparring job not active." });
+    }
+    return { ok: true };
+  });
+
   // Serve built Vite SPA in production
   if (fs.existsSync(PUBLIC_DIR)) {
     await app.register(fastifyStatic, {
@@ -1642,6 +1693,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.sendFile("index.html");
     });
   }
+
+  // Release parked claims before close waits for in-flight requests.
+  app.addHook("preClose", async () => sparringRelay.close());
 
   app.addHook("onClose", async () => {
     clearInterval(evalRecovery);

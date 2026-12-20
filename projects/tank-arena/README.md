@@ -31,7 +31,7 @@ AI strategy competition platform built with TypeScript, React, Vite, Fastify, an
 - Explicit zero charges, uncharged provider errors (`no_charge`) and no-inference runs cost $0. A missing cost header can be recovered from complete token usage and pricing. If neither is available, the Portal reports an incomplete known subtotal, and the task's cost shows its known part with a "+". Only known charges count toward the pause threshold.
 - When retrying a claim or tournament creation after a lost response, reuse the original `Idempotency-Key` header. Use a new key for the next logical request.
 - A strategy cannot occupy two seats. The global leaderboard scores all eligible games, not just the most recent 2,000. Retired strategy records and historical mirror games remain viewable in replays, not as leaderboard entrants.
-- The [remote worker](deploy/feng-worker/README.md) can take a tournament based on match count or CPU cost. The chosen route and reason are recorded when the tournament is scheduled.
+- The [remote worker](deploy/feng-worker/README.md) can take a tournament based on match count or CPU cost. The chosen route and reason are recorded when the tournament is scheduled. It also runs sparring requests whenever it has an idle sparring slot; `GET /api/compute/status` counts remote, local and fallback sparring runs.
 
 ## Features
 
