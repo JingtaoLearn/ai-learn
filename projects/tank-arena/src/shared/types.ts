@@ -652,7 +652,14 @@ export interface EvalExperimentRecord {
   status: EvalRunStatus;
   totalRounds: number;
   currentRound: number;
-  seedCount: number;
+  /** Feedback seeds per pair; only experiments created before feedbackGamesPerStrategy have it. */
+  seedCount?: number;
+  /** Games each strategy plays in a feedback tournament; the server sizes each tournament's seeds from it. */
+  feedbackGamesPerStrategy?: number;
+  /** Games each strategy plays in the final evaluation, planned for every competitor in every round. */
+  finalGamesPerStrategy?: number;
+  /** Fresh seeds each pair plays in the final evaluation (both seats), fixed at creation from finalGamesPerStrategy. */
+  finalSeedsPerPair?: number;
   swapSeats: boolean;
   concurrency: number;
   /** Older records used the sandbox's two-CPU default. */
@@ -679,7 +686,7 @@ export interface EvalExperimentRecord {
   claimGeneration?: number;
   /** An outage is latched until an operator resumes the original matrix. */
   unavailableModels?: string[];
-  /** Seeds per pair (both seats) in the final evaluation; absent on experiments created before it. */
+  /** Seeds per pair (both seats) in the final evaluation of experiments created before finalSeedsPerPair. */
   finalSeedCount?: number;
   /** The only official score. Round tournaments are feedback for the agents. */
   finalEvaluation?: EvalFinalEvaluation;
@@ -792,20 +799,36 @@ export interface EvalFinalResults {
   harnesses: EvalFinalHarness[];
 }
 
+/**
+ * Part of the final evaluation: the pairs new once a round's submissions are final, each on fresh seeds of its own.
+ * The last round's stage holds every pair no earlier stage covers.
+ */
+export interface EvalFinalStage {
+  round: number;
+  tournamentId: string;
+  pairs: number;
+  status: "running" | "completed" | "failed" | "cancelled";
+  /** Tournament runs of these pairs and seeds so far; only a failed run is rerun, a restart resumes one. */
+  attempts: number;
+}
+
 export interface EvalFinalEvaluation {
   /** A failed or cancelled evaluation can be started again. */
   status: "running" | "completed" | "failed" | "cancelled";
   trigger: "auto" | "manual";
-  /** Cryptographically random, drawn after the last submission and unused by any feedback tournament. */
-  seeds: number[];
+  /** The single tournament's seeds, shared by every pair; only evaluations from before stages have them. */
+  seeds?: number[];
+  /** Strategies the evaluation covers so far; all submissions once the last round ends. */
   strategyIds: string[];
-  tournamentId: string;
-  /** Tournament runs on these seeds so far; only a failed run is rerun, a restart resumes one. */
-  attempts: number;
+  /** The single tournament of an evaluation from before stages. */
+  tournamentId?: string;
+  attempts?: number;
+  /** In creation order; seeds are crypto-random, drawn after both strategies of a pair were submitted, and new to the environment. */
+  stages?: EvalFinalStage[];
   startedAt: string;
   finishedAt: string | null;
   errorMessage: string | null;
-  /** Computed once from the completed tournament. */
+  /** Computed once, from every stage's completed tournament. */
   results?: EvalFinalResults;
 }
 

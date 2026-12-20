@@ -84,10 +84,44 @@ export function evalRoundMatches(players: number, seeds: number, swapSeats: bool
   return tournamentGames(round > 1 ? players * 2 : players, seeds, swapSeats, "1v1");
 }
 
+export const DEFAULT_FEEDBACK_GAMES_PER_STRATEGY = 60;
+export const MIN_FEEDBACK_GAMES_PER_STRATEGY = 10;
+export const MAX_FEEDBACK_GAMES_PER_STRATEGY = 200;
+export const FEEDBACK_GAMES_OPTIONS = [20, 40, 60, 100, 160];
+export const DEFAULT_FINAL_GAMES_PER_STRATEGY = 240;
+export const MIN_FINAL_GAMES_PER_STRATEGY = 10;
+export const MAX_FINAL_GAMES_PER_STRATEGY = 2000;
+export const FINAL_GAMES_OPTIONS = [120, 240, 480, 960];
+/** The most seeds a feedback tournament can need: two entries at the largest target. */
+export const MAX_FEEDBACK_SEED_COUNT = Math.ceil(MAX_FEEDBACK_GAMES_PER_STRATEGY / 2);
+
+/** Shared seeds of a feedback tournament of `entries` strategies, each seed in both seats. */
+export function feedbackSeedCount(gamesPerStrategy: number, entries: number): number {
+  return Math.max(1, Math.ceil(gamesPerStrategy / (2 * Math.max(1, entries - 1))));
+}
+
+/** Fresh seeds per pair in the final evaluation; at least 2, so each pair's game noise can be estimated. */
+export function finalSeedsPerPair(gamesPerStrategy: number, strategies: number): number {
+  return Math.max(2, Math.ceil(gamesPerStrategy / (2 * Math.max(1, strategies - 1))));
+}
+
+/** Entries of round `round`'s feedback tournament: R2+ also seats the previous round. */
+export function feedbackEntries(players: number, round: number): number {
+  return round > 1 ? players * 2 : players;
+}
+
+/** Planned games of a round's feedback tournament; the last round has none. */
+export function evalFeedbackGames(
+  exp: { players: number; totalRounds: number; swapSeats: boolean; feedbackGamesPerStrategy?: number; seedCount?: number },
+  round: number
+): number {
+  if (exp.feedbackGamesPerStrategy === undefined) return evalRoundMatches(exp.players, exp.seedCount ?? 1, exp.swapSeats, round);
+  if (round >= exp.totalRounds) return 0;
+  const entries = feedbackEntries(exp.players, round);
+  return tournamentGames(entries, feedbackSeedCount(exp.feedbackGamesPerStrategy, entries), exp.swapSeats, "1v1");
+}
+
 export const DEFAULT_FINAL_SEED_COUNT = 8;
-// Two seeds leave the bootstrap only three distinct resamples.
-export const MIN_FINAL_SEED_COUNT = 4;
-export const MAX_FINAL_SEED_COUNT = 32;
 export const MAX_FINAL_EVAL_GAMES = 100_000;
 
 /** The final evaluation seats every strategy of every round, on each seed in both seats. */
@@ -95,10 +129,21 @@ export function evalFinalMatches(players: number, rounds: number, seeds: number)
   return tournamentGames(players * rounds, seeds, true, "1v1");
 }
 
+/**
+ * Games of the final evaluation's stages: rounds before the last pair their submissions with each other and with
+ * every earlier round's, and play while later rounds code; the last round's stage plays the rest after it ends.
+ */
+export function evalFinalStageGames(players: number, rounds: number, seedsPerPair: number): { during: number; after: number } {
+  const pairs = (round: number) => players * (players - 1) / 2 + players * players * (round - 1);
+  let during = 0;
+  for (let r = 1; r < rounds; r++) during += pairs(r);
+  return { during: during * seedsPerPair * 2, after: pairs(rounds) * seedsPerPair * 2 };
+}
+
 export function finalEvalSizeIssue(games: number): string | null {
   return games > MAX_FINAL_EVAL_GAMES
     ? `The final evaluation would play ${games.toLocaleString("en-US")} games; the limit is ` +
-      `${MAX_FINAL_EVAL_GAMES.toLocaleString("en-US")}. Choose fewer final seeds, rounds or competitors.`
+      `${MAX_FINAL_EVAL_GAMES.toLocaleString("en-US")}. Choose fewer final games per strategy, rounds or competitors.`
     : null;
 }
 

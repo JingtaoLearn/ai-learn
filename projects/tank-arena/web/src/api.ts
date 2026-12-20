@@ -106,14 +106,14 @@ export interface EvalLaunchInput {
   name?: string;
   gameVariant: GameVariant;
   totalRounds: number;
-  seedCount: number;
+  feedbackGamesPerStrategy: number;
+  finalGamesPerStrategy: number;
   swapSeats: boolean;
   concurrency: number;
   sandboxCpus?: number;
   sandboxMemoryGb?: number;
   timeoutSec: number;
   maxTotalCostUsd: number;
-  finalSeedCount?: number;
   competitors: EvalCompetitorSpec[];
 }
 

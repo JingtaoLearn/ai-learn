@@ -210,8 +210,10 @@ it("opens the bookmarked console directly and estimates R2+ with every previous-
   const console = page(`/console/${"b".repeat(64)}`);
   expect(console).toContain("Auto Eval Private Console");
   expect(console).toContain("5/24 competitors");
-  expect(console).toContain("R1: 100 matches");
-  expect(console).toContain("R2+: 450 matches");
+  // 60 feedback games per strategy: 8 seeds for R1's 5 entries, 4 for R2's 10; the last round has none.
+  expect(console).toContain("Feedback R1: 160 games (8 seeds per pair) · R2: 360 games (4 seeds) · R3: none");
+  // 240 final games over 14 opponents: 9 seeds per pair, 810 games during R2 and R3, 1080 after.
+  expect(console).toContain("Final: 9 fresh seeds per pair, 1890 games (810 during later rounds, 1080 after the last) · Total: 2410 games");
   expect(console).toContain("R2+ also seats every strategy from the previous round, so each child plays its own parent.");
   expect(console).toMatch(/<button[^>]*disabled[^>]*>Waiting for Host Eval Runner/);
   expect(console).not.toMatch(/\p{Script=Han}/u);
@@ -440,8 +442,8 @@ it("posts the selected target to the private Console and never sends Local work 
     return Response.json({ experiment: localExperiment });
   });
   const input = {
-    executionTarget: "local" as const, gameVariant: "classic" as const, totalRounds: 2, seedCount: 5,
-    swapSeats: true, concurrency: 2, sandboxCpus: 1, timeoutSec: 0, maxTotalCostUsd: 10,
+    executionTarget: "local" as const, gameVariant: "classic" as const, totalRounds: 2, feedbackGamesPerStrategy: 60,
+    finalGamesPerStrategy: 240, swapSeats: true, concurrency: 2, sandboxCpus: 1, timeoutSec: 0, maxTotalCostUsd: 10,
     competitors: localExperiment.competitors
   };
   await api.createConsoleExperiment(token, input);
@@ -455,7 +457,8 @@ it("explains the AI start threshold before launch and keeps seed choices short",
   const portal = page(`/console/${"b".repeat(64)}`);
   expect(portal).toContain("Start threshold (USD)");
   expect(portal).toMatch(/running AI tasks finish and can exceed the threshold/i);
-  expect(portal).toContain("5 Seeds</option>");
+  expect(portal).toMatch(/<option[^>]*value="60"[^>]*selected[^>]*>60 games/);
+  expect(portal).toMatch(/<option[^>]*value="240"[^>]*selected[^>]*>240 games/);
   expect(portal).not.toContain("Cost Cap");
 });
 

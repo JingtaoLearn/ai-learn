@@ -1290,6 +1290,14 @@ async function executeExperiment(exp, runner) {
       return;
     }
 
+    // Feedback informs the next round's agents, so the last round has none and the final evaluation starts at once.
+    if (round === exp.totalRounds) {
+      roundObj.status = "completed";
+      roundObj.finishedAt = timestamp();
+      await pushState();
+      continue;
+    }
+
     roundObj.status = "tournament";
     roundObj.tournamentName = `${exp.name} — Round ${round}`;
     // Persist the receipt key before enqueueing, including across a lost response and restart.

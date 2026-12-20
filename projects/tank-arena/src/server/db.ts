@@ -1385,6 +1385,15 @@ export class ArenaDatabase {
     return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
   }
 
+  /** These tournaments of one environment, without matchIds. */
+  listTournamentsById(ids: string[], envId: string): TournamentSummary[] {
+    if (!ids.length) return [];
+    const rows = this.db.prepare(`SELECT json_remove(summary_json, '$.matchIds') AS summary_json FROM tournaments
+      WHERE env_id = ? AND id IN (${ids.map(() => "?").join(", ")}) ORDER BY created_at DESC`)
+      .all(normalizeEnvId(envId), ...ids) as Array<{ summary_json: string }>;
+    return rows.map((r) => this.normalizeTournament(JSON.parse(r.summary_json) as TournamentSummary));
+  }
+
   listAllInterruptedTournaments(): TournamentSummary[] {
     const rows = this.db
       .prepare(
@@ -1427,14 +1436,15 @@ export class ArenaDatabase {
     targetRunnerId?: string;
     gameVariant: GameVariant;
     totalRounds: number;
-    seedCount: number;
+    feedbackGamesPerStrategy: number;
+    finalGamesPerStrategy: number;
+    finalSeedsPerPair: number;
     swapSeats: boolean;
     concurrency: number;
     sandboxCpus: number;
     sandboxMemoryGb: number;
     timeoutSec: number;
     maxTotalCostUsd: number;
-    finalSeedCount: number;
     competitors: EvalCompetitorSpec[];
   }): EvalExperimentRecord {
     const env = this.createEnvironment({ label: input.name, blindMode: true });
@@ -1506,7 +1516,9 @@ export class ArenaDatabase {
       status: "queued",
       totalRounds: input.totalRounds,
       currentRound: 1,
-      seedCount: input.seedCount,
+      feedbackGamesPerStrategy: input.feedbackGamesPerStrategy,
+      finalGamesPerStrategy: input.finalGamesPerStrategy,
+      finalSeedsPerPair: input.finalSeedsPerPair,
       swapSeats: input.swapSeats,
       concurrency: input.concurrency,
       sandboxCpus: input.sandboxCpus,
@@ -1515,7 +1527,6 @@ export class ArenaDatabase {
       cpuStatus: "applied",
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
-      finalSeedCount: input.finalSeedCount,
       competitors: input.competitors,
       promptVersions: {
         initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
@@ -1544,14 +1555,15 @@ export class ArenaDatabase {
           executionTarget: record.executionTarget,
           targetRunnerId: record.targetRunnerId,
           totalRounds: record.totalRounds,
-          seedCount: record.seedCount,
+          feedbackGamesPerStrategy: record.feedbackGamesPerStrategy,
+          finalGamesPerStrategy: record.finalGamesPerStrategy,
+          finalSeedsPerPair: record.finalSeedsPerPair,
           swapSeats: record.swapSeats,
           concurrency: record.concurrency,
           sandboxCpus: record.sandboxCpus,
           sandboxMemoryGb: record.sandboxMemoryGb,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
-          finalSeedCount: record.finalSeedCount,
           competitors: record.competitors
         }),
         JSON.stringify(record),
@@ -1576,10 +1588,17 @@ export class ArenaDatabase {
     return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
   }
 
-  listEvalExperimentsByStatus(status: EvalExperimentRecord["status"]): EvalExperimentRecord[] {
+  listEvalExperimentsByStatus(...statuses: Array<EvalExperimentRecord["status"]>): EvalExperimentRecord[] {
     const rows = this.db
-      .prepare("SELECT state_json FROM eval_experiments WHERE status = ? ORDER BY created_at")
-      .all(status) as Array<{ state_json: string }>;
+      .prepare(`SELECT state_json FROM eval_experiments WHERE status IN (${statuses.map(() => "?").join(", ")}) ORDER BY created_at`)
+      .all(...statuses) as Array<{ state_json: string }>;
+    return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
+  }
+
+  /** Ended experiments whose final evaluation still counts as running, so its tournaments can be stopped. */
+  listEndedEvalExperimentsWithRunningFinal(): EvalExperimentRecord[] {
+    const rows = this.db.prepare(`SELECT state_json FROM eval_experiments WHERE status IN ('failed', 'cancelled')
+      AND json_extract(state_json, '$.finalEvaluation.status') = 'running' ORDER BY created_at`).all() as Array<{ state_json: string }>;
     return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
   }
 
@@ -1673,9 +1692,7 @@ export class ArenaDatabase {
       cpuRevision: existing.cpuRevision,
       sandboxCpus: existing.sandboxCpus,
       sandboxMemoryGb: existing.sandboxMemoryGb,
-      // Only the server sizes and records the official evaluation.
-      finalSeedCount: existing.finalSeedCount,
-      finalEvaluation: existing.finalEvaluation,
+      ...serverOwnedEvalFields(existing),
       cpuStatus: "applied",
       errorMessage: null,
       // An accepted tournament stays attached: compute may finish it while the claim is away.
@@ -2014,6 +2031,18 @@ export class ArenaDatabase {
       createdAt: String(r.created_at)
     };
   }
+}
+
+/** Settings and records only the server sizes or writes, whatever a Runner reports. */
+export function serverOwnedEvalFields(exp: EvalExperimentRecord): Partial<EvalExperimentRecord> {
+  return {
+    seedCount: exp.seedCount,
+    feedbackGamesPerStrategy: exp.feedbackGamesPerStrategy,
+    finalGamesPerStrategy: exp.finalGamesPerStrategy,
+    finalSeedsPerPair: exp.finalSeedsPerPair,
+    finalSeedCount: exp.finalSeedCount,
+    finalEvaluation: exp.finalEvaluation
+  };
 }
 
 function formatHarnessTag(cli: string): string {
