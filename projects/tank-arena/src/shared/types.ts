@@ -1103,6 +1103,13 @@ export interface TournamentPlanItem {
   strategyIds: string[];
 }
 
+/** One pair of an explicit pair list and the seeds it plays (each in both seats). */
+export interface TournamentPair {
+  a: string;
+  b: string;
+  seeds: number[];
+}
+
 /** What a CPU-bound thread runs; each class gets a fair share of its host's thread budget. */
 export type ThreadClass = "tournament" | "sparring" | "validation" | "match";
 
@@ -1153,6 +1160,8 @@ export interface ComputeWorkerInfo {
   tournamentIds?: string[];
   /** Tournament matches it reported since the server started. */
   matchesRecorded?: number;
+  /** False for a worker started with `WORKER_BACKGROUND=0`, which never gets background chunks. */
+  acceptsBackground?: boolean;
   /** The worker's own thread budget as of its last heartbeat; absent from workers that predate it. */
   threadBudget?: ThreadBudgetStatus | null;
 }
@@ -1217,8 +1226,13 @@ export interface TournamentSummary {
   name: string;
   mode: "1v1" | "ffa";
   strategyIds: string[];
+  /** Shared by every pair; empty for a tournament with an explicit pair list. */
   seeds: number[];
   swapSeats: boolean;
+  /** Set when the tournament plays only an explicit list of pairs, each on its own seeds. */
+  pairCount?: number;
+  /** Background work: leased only to remote workers that have nothing else to run, never run by the server. */
+  background?: boolean;
   status: "queued" | "running" | "completed" | "failed";
   totalMatches: number;
   completedMatches: number;

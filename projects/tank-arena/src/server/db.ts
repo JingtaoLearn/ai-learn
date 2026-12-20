@@ -19,6 +19,7 @@ import type {
   PromptRecord,
   StrategyRecord,
   StrategyTelemetry,
+  TournamentPair,
   TournamentSummary,
   ValidationReport
 } from "../shared/types.js";
@@ -530,6 +531,10 @@ export class ArenaDatabase {
     }
     if (!tCols.has("game_variant")) {
       this.db.exec("ALTER TABLE tournaments ADD COLUMN game_variant TEXT NOT NULL DEFAULT 'classic';");
+    }
+    // Written once: an explicit pair list as [i, j, ...seeds] rows indexing strategy_ids_json.
+    if (!tCols.has("pairs_json")) {
+      this.db.exec("ALTER TABLE tournaments ADD COLUMN pairs_json TEXT;");
     }
 
     this.db.exec(`
@@ -1319,13 +1324,19 @@ export class ArenaDatabase {
     };
   }
 
-  saveTournament(summary: TournamentSummary): void {
+  /** A pair list is stored once beside the summary, and its seeds join seeds_json so every later draw avoids them. */
+  saveTournament(summary: TournamentSummary, pairs: TournamentPair[] | null = null): void {
     const cleanEnv = normalizeEnvId(summary.envId);
     const normalized: TournamentSummary = { ...summary, envId: cleanEnv };
+    const at = new Map(normalized.strategyIds.map((id, i) => [id, i]));
+    const rows = pairs?.map(({ a, b, seeds }) => {
+      if (!at.has(a) || !at.has(b)) throw new Error(`Pair ${a} - ${b} is not among the tournament's strategies.`);
+      return [at.get(a)!, at.get(b)!, ...seeds];
+    });
     this.db
       .prepare(
-        `INSERT INTO tournaments (id, env_id, game_variant, name, mode, strategy_ids_json, seeds_json, swap_seats, status, summary_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO tournaments (id, env_id, game_variant, name, mode, strategy_ids_json, seeds_json, swap_seats, status, summary_json, created_at, pairs_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         normalized.id,
@@ -1334,12 +1345,22 @@ export class ArenaDatabase {
         normalized.name,
         normalized.mode,
         JSON.stringify(normalized.strategyIds),
-        JSON.stringify(normalized.seeds),
+        JSON.stringify(pairs ? pairs.flatMap((pair) => pair.seeds) : normalized.seeds),
         normalized.swapSeats ? 1 : 0,
         normalized.status,
         JSON.stringify(normalized),
-        normalized.createdAt
+        normalized.createdAt,
+        rows ? JSON.stringify(rows) : null
       );
+  }
+
+  /** The explicit pair list a tournament was created with, or null for a full round-robin. */
+  getTournamentPairs(id: string): TournamentPair[] | null {
+    const row = this.db.prepare("SELECT strategy_ids_json, pairs_json FROM tournaments WHERE id = ?")
+      .get(id) as { strategy_ids_json: string; pairs_json: string | null } | undefined;
+    if (!row?.pairs_json) return null;
+    const ids = JSON.parse(row.strategy_ids_json) as string[];
+    return (JSON.parse(row.pairs_json) as number[][]).map(([i, j, ...seeds]) => ({ a: ids[i], b: ids[j], seeds }));
   }
 
   updateTournament(summary: TournamentSummary): void {

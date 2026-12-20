@@ -403,6 +403,16 @@ export class SparringScheduler {
     };
   }
 
+  /** A batch a remote worker could take as soon as one is idle. */
+  hasRemoteBacklog(): boolean {
+    const cap = this.inFlightCap();
+    return this.ring.some((principal) => {
+      if ((this.inFlightByPrincipal.get(principal) ?? 0) >= cap) return false;
+      return [...this.lanes.get(principal)!.sync, this.nextAsync(principal)].some((job) =>
+        job?.batches?.some((batch) => !batch.localOnly) && job.inFlight < cap && !this.projectedOver(job));
+    });
+  }
+
   status(): SparringRelayStatus {
     let queuedJobs = 0;
     let runningJobs = 0;

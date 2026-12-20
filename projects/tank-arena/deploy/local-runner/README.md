@@ -108,6 +108,11 @@ The Console shows the Runner's memory check before launch.
 To update the installed runtime, stop the unit and rerun the installer. It pins the current Node
 executable; reinstall after changing Node versions.
 
+If the workstation also runs a [tournament compute worker](../feng-worker/README.md), as `wsl-devbox`
+does, put `WORKER_BACKGROUND=0` in that worker's `~/tank-arena-worker/.env` and restart it. Final-evaluation
+stages that run while an experiment's later rounds code then stay on other workers, away from the sandboxes'
+CPU; this worker still takes them once the experiment's last round ends.
+
 ## Optional real inference
 
 Only if authorized for a **paid** run, stop the unit and set `EVAL_LOCAL_MODE=litellm`,

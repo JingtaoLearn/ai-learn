@@ -27,6 +27,8 @@ export interface RemoteWorkerConfig {
   concurrency?: number;
   /** Sparring batches served at once, each one game at a time (default: the core count); 0 leaves sparring on the server. */
   sparringSlots?: number;
+  /** False keeps background tournament chunks off this host, for example beside AI sandboxes (default true). */
+  background?: boolean;
   pollIntervalMs?: number;
   heartbeatIntervalMs?: number;
 }
@@ -87,6 +89,7 @@ export class RemoteComputeWorker {
   private readonly token?: string;
   private readonly overrideConcurrency?: number;
   private readonly sparringSlots: number;
+  private readonly background: boolean;
   private activeJobId: string | null = null;
   private running = true;
   private halt = new AbortController();
@@ -104,6 +107,7 @@ export class RemoteComputeWorker {
     this.token = config.token;
     this.overrideConcurrency = config.concurrency;
     this.sparringSlots = Math.max(0, Math.floor(config.sparringSlots ?? Math.max(2, os.cpus().length)));
+    this.background = config.background ?? true;
   }
 
   async sendHeartbeat(): Promise<void> {
@@ -133,7 +137,8 @@ export class RemoteComputeWorker {
       session: this.session,
       platform: process.platform,
       cpuScale: hostCalibration()?.scale ?? null,
-      slots: this.slots || this.chooseSlots()
+      slots: this.slots || this.chooseSlots(),
+      background: this.background
     };
   }
 
@@ -509,7 +514,7 @@ export class RemoteComputeWorker {
     const cal = hostCalibration();
     const scale = cal ? `${cal.scale} (${cal.source}${cal.spreadPct !== undefined ? `, spread ${cal.spreadPct}%` : ""})` : "none";
     console.log(
-      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, threadBudget=${hostThreadBudget().size}, sparringSlots=${this.sparringSlots}, cpuScale=${scale}, mode=dynamic-warm-pool)`
+      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, threadBudget=${hostThreadBudget().size}, sparringSlots=${this.sparringSlots}, cpuScale=${scale}, background=${this.background ? "accepted" : "refused"}, mode=dynamic-warm-pool)`
     );
     const lanes = Array.from({ length: this.sparringSlots }, () => this.sparringLane(pollIntervalMs));
 
@@ -551,7 +556,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     workerId: process.env.WORKER_ID || os.hostname(),
     token: process.env.COMPUTE_WORKER_TOKEN || undefined,
     concurrency: process.env.WORKER_CONCURRENCY ? Number(process.env.WORKER_CONCURRENCY) : undefined,
-    sparringSlots: process.env.WORKER_SPARRING_SLOTS ? Number(process.env.WORKER_SPARRING_SLOTS) : undefined
+    sparringSlots: process.env.WORKER_SPARRING_SLOTS ? Number(process.env.WORKER_SPARRING_SLOTS) : undefined,
+    background: process.env.WORKER_BACKGROUND !== "0"
   });
 
   process.on("SIGINT", () => worker.stop());

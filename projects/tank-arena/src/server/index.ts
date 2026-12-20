@@ -207,6 +207,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const sparringRelay = new SparringRelay({ workerBusy: (id) => coordinator.isRunningRemoteJob(id) });
   const sparring = new SparringScheduler(sparringRelay, options.sparring);
   coordinator.onSlotsFreed = () => sparring.kick();
+  // Background chunks wait while sparring has a batch a remote worker could take.
+  coordinator.foregroundDemand = () => sparring.hasRemoteBacklog();
   // A revoked seat's agent is gone; its jobs would otherwise hold slots for up to their whole budget.
   db.onSeatsRevoked = (seatIds) => seatIds.forEach((id) => sparring.cancelPrincipal(seatPrincipal(id)));
   // Tournament help from the server stays out of the thread budget's share that sparring keeps for itself.
@@ -2040,6 +2042,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       cpuCalibration?: unknown;
       slots?: number;
       threadBudget?: unknown;
+      background?: unknown;
     };
   }>("/api/compute/heartbeat", async (req, reply) => {
     // Pre-chunk workers always send an id; the default only keeps their old fallback valid.
@@ -2061,7 +2064,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       cpuScale: body.cpuScale,
       cpuCalibration: body.cpuCalibration,
       slots: body.slots,
-      threadBudget: body.threadBudget
+      threadBudget: body.threadBudget,
+      background: body.background
     });
     return { ok: true, worker };
   });
@@ -2074,19 +2078,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       slots?: unknown;
       platform?: unknown;
       cpuScale?: unknown;
+      background?: unknown;
       cachedTournamentIds?: unknown;
       heldLeaseIds?: unknown;
     };
   }>("/api/compute/v2/lease", async (req, reply) => {
     const workerId = tournamentWorker(req, reply);
     if (!workerId) return reply;
-    const { session, slots, platform, cpuScale } = req.body;
+    const { session, slots, platform, cpuScale, background } = req.body;
     const res = coordinator.leaseChunk({
       workerId,
       session,
       slots,
       platform,
       cpuScale,
+      background,
       cachedTournamentIds: strings(req.body.cachedTournamentIds)?.slice(0, 16),
       heldLeaseIds: strings(req.body.heldLeaseIds)
     });
