@@ -1654,7 +1654,8 @@ export class ArenaDatabase {
         if (task.status === "coding") {
           // A live Runner reports the real end with its final bill; a silent one leaves this estimate.
           closeOpenAttempt(task, lastSeen);
-          if (task.costUsd == null) {
+          // An open bill is unsettled even when earlier attempts already have a cost.
+          if (task.costUsd == null || task.pendingBill) {
             task.costPending = true;
             exp.costIncomplete = true;
           }

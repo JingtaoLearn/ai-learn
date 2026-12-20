@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { createServer } from "../src/server/index.js";
 import { createRecoveryGate } from "../src/server/recoveryGate.js";
 import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
@@ -33,18 +33,21 @@ async function arena(dbPath = ":memory:") {
 
 type Arena = Awaited<ReturnType<typeof arena>>;
 
-async function claimCoding(a: Arena, runnerId = "vm", token = workerSecret, experimentId?: string) {
+// Attempt 2 follows a settled first attempt that cost 0.2.
+async function claimCoding(a: Arena, runnerId = "vm", token = workerSecret, experimentId?: string, attempt = 1) {
   const exp: EvalExperimentRecord = (await a.post("/api/eval/runner/claim", { runnerId, experimentId }, token)).json().experiment;
   const task = exp.rounds[0].tasks[0];
   exp.rounds[0].status = task.status = "coding";
+  const now = new Date().toISOString();
+  const earlier = attempt > 1
+    ? [{ attempt: 1, startedAt: now, endedAt: now, activeSec: 0, costUsd: 0.2, exitCode: 143, reason: "interrupted" as const }]
+    : [];
   Object.assign(task, {
-    attempts: 1, startedAt: new Date().toISOString(),
-    pendingBill: { id: "6ba7b810-9dad-11d1-80b4-00c04fd430c8", attempt: 1, observedUsd: 0.1, priorIncomplete: false },
-    attemptLog: [{
-      attempt: 1, startedAt: new Date().toISOString(), endedAt: null, activeSec: null, costUsd: null, exitCode: null, reason: null
-    }]
+    attempts: attempt, startedAt: now, ...(attempt > 1 ? { costUsd: 0.2 } : {}),
+    pendingBill: { id: "6ba7b810-9dad-11d1-80b4-00c04fd430c8", attempt, observedUsd: 0.1, priorIncomplete: false },
+    attemptLog: [...earlier, { attempt, startedAt: now, endedAt: null, activeSec: null, costUsd: null, exitCode: null, reason: null }]
   });
-  exp.totalCostUsd = 0.1;
+  exp.totalCostUsd = attempt > 1 ? 0.3 : 0.1;
   expect((await a.post(`/api/eval/runner/${exp.id}/state`, { experiment: exp }, token)).statusCode).toBe(200);
   return exp;
 }
@@ -173,33 +176,36 @@ it("a clean stop releases a Cloud claim to the queue without an automatic resume
   expect((await a.post("/api/eval/runner/claim", { runnerId: "desk", experimentId: desk.id }, localSecret)).json().experiment).toBeNull();
 });
 
-it("a cancel with a silent Runner ends its attempt, and the Runner later settles that bill exactly once", async ({ onTestFinished }) => {
+it.each([1, 2])("a cancel with a silent Runner ends attempt %i, and the Runner later settles that bill exactly once", async (attempt) => {
   const a = await arena();
   onTestFinished(() => a.app.close());
   const { experiment } = await a.create();
-  const exp = await claimCoding(a);
+  const exp = await claimCoding(a, "vm", workerSecret, undefined, attempt);
+  const prior = attempt > 1 ? 0.2 : 0;
   const billId = exp.rounds[0].tasks[0].pendingBill!.id;
   await a.post(`${portal}/env/${experiment.envId}/cancel`, {});
   const cancelled = await a.view(experiment.envId);
+  expect(cancelled).toMatchObject({ costIncomplete: true });
   expect(cancelled.rounds[0].tasks[0]).toMatchObject({ status: "cancelled", costPending: true });
-  expect(cancelled.rounds[0].tasks[0].attemptLog![0]).toMatchObject({ reason: "interrupted", activeSec: 0 });
-  expect(cancelled.rounds[0].tasks[0].attemptLog![0].endedAt).not.toBeNull();
+  expect(cancelled.rounds[0].tasks[0].attemptLog![attempt - 1]).toMatchObject({ reason: "interrupted", activeSec: 0 });
+  expect(cancelled.rounds[0].tasks[0].attemptLog![attempt - 1].endedAt).not.toBeNull();
 
   expect((await a.app.inject({ url: "/api/eval/runner/bills", headers: { authorization: `Bearer ${localSecret}` } })).json().bills).toEqual([]);
   const { bills } = (await a.app.inject({ url: "/api/eval/runner/bills", headers: { authorization: `Bearer ${workerSecret}` } })).json();
   expect(bills).toEqual([{ experimentId: exp.id, round: 1, competitorKey: exp.rounds[0].tasks[0].competitorKey,
-    id: billId, attempt: 1, observedUsd: 0.1, priorIncomplete: false }]);
+    id: billId, attempt, observedUsd: 0.1, priorIncomplete: false }]);
   const settle = () => a.post(`/api/eval/runner/${exp.id}/bills/${billId}`, {
     round: 1, competitorKey: bills[0].competitorKey, usd: 0.3, incomplete: false, totalRequests: 3
   });
   expect((await settle()).json()).toEqual({ ok: true, settled: true });
   expect((await settle()).json()).toEqual({ ok: true, settled: false });
   const settled = await a.view(experiment.envId);
-  expect(settled).toMatchObject({ status: "cancelled", totalCostUsd: 0.3, costIncomplete: false });
-  expect(settled.rounds[0].tasks[0]).toMatchObject({ costUsd: 0.3, totalRequests: 3 });
+  // The 0.1 reported live was already in the total; the bill adds the other 0.2.
+  expect(settled).toMatchObject({ status: "cancelled", totalCostUsd: prior + 0.3, costIncomplete: false });
+  expect(settled.rounds[0].tasks[0]).toMatchObject({ costUsd: prior + 0.3, totalRequests: 3 });
   expect(settled.rounds[0].tasks[0].costPending).toBeUndefined();
   expect(settled.rounds[0].tasks[0].pendingBill).toBeUndefined();
-  expect(settled.rounds[0].tasks[0].attemptLog![0].costUsd).toBe(0.3);
+  expect(settled.rounds[0].tasks[0].attemptLog!.map(r => r.costUsd)).toEqual(attempt > 1 ? [0.2, 0.3] : [0.3]);
   expect((await a.app.inject({ url: "/api/eval/runner/bills", headers: { authorization: `Bearer ${workerSecret}` } })).json().bills).toEqual([]);
 });
 

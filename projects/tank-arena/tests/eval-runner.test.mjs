@@ -2315,12 +2315,49 @@ test("a five-minute arena outage keeps every live sandbox running and continues 
   assert.deepEqual(seen, [false, false]);
   assert.equal(done.status, "completed");
   assert.deepEqual(done.rounds[0].tasks.map((t) => [t.status, t.attempts]), [["submitted", 1], ["submitted", 1]]);
+  // b's seat revoke waited out the outage after its CLI had ended; a ran through it.
+  const [a, b] = done.rounds[0].tasks.map((t) => t.attemptLog[0].activeSec);
+  assert.equal(b, 0);
+  assert.ok(a >= 300, `a ran ${a}s`);
   assert.equal(done.totalCostUsd, 0.5);
   assert.ok(host.waits.reduce((a, b) => a + b, 0) >= 5 * 60_000);
   assert.ok(host.waits.includes(15_000));
   assert.match(host.errors.join("\n"), /Arena unreachable; live sandboxes keep running/);
   assert.ok(host.states().every((s) => s.status === "running" || s.status === "completed"));
   assert.equal(host.requests.filter((r) => r.path.endsWith("/claim")).length, 1);
+});
+
+test("a CPU change whose checkpoint meets an outage still lets the Runner hear the arena come back", { timeout: 10_000 }, async () => {
+  let outageFrom = null;
+  let changed = false;
+  const applied = [];
+  const host = jobHost({
+    intercept({ path: url, body }, current) {
+      if (outageFrom !== null) {
+        if (host.clock.now - outageFrom < 3 * 60_000) unreachable();
+        outageFrom = null;
+      }
+      // The operator's CPU change arrives with a heartbeat just before the arena goes away.
+      if (!changed && url.endsWith("/heartbeat") && body.activeEvalId && host.runs.length) {
+        changed = true;
+        outageFrom = host.clock.now;
+        return { activeExperiment: { ...current, cpuRevision: 1, sandboxCpus: 1 } };
+      }
+    },
+    async run({ name, options, submit }) {
+      if (name === "a-R1") {
+        options.onCpuControl(async (cpus) => { applied.push(cpus); });
+        // This heartbeat waits for the CPU checkpoint, whose retries wait for the arena to answer a probe.
+        assert.equal(await host.runner.sendHeartbeat(), true);
+      }
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.deepEqual(applied, [1]);
+  assert.equal(done.status, "completed");
+  assert.ok(host.states().some((s) => s.cpuRevision === 1 && s.cpuStatus === "applied"));
 });
 
 test("a heartbeat answered with a parked claim stops live sandboxes and leaves the server state alone", async () => {
@@ -2442,6 +2479,34 @@ test("a receipt from a sandbox stopped after a lost claim keeps its attempt inte
   assert.equal(a.durationSec, 420);
 });
 
+test("a resumed task whose launch is declined for a missing image stays a resume while it retries", async () => {
+  let declines = 1;
+  const host = jobHost({
+    setup({ experiment }) {
+      experiment.totalCostUsd = 0.1;
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z", durationSec: 60, costUsd: 0.1,
+        promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
+        attemptLog: [{
+          attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:01:00.000Z", activeSec: 60,
+          costUsd: 0.1, exitCode: 143, reason: "interrupted"
+        }]
+      });
+    },
+    run({ name, submit }) {
+      if (name === "a-R1" && declines-- > 0) throw Object.assign(new Error("no image"), { code: "SANDBOX_IMAGE_MISSING" });
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  // A restart during the retry wait must still reconcile and keep the kept draft.
+  const held = host.states().find((s) => /could not launch/.test(s.rounds[0].tasks[0].summary)).rounds[0].tasks[0];
+  assert.deepEqual([held.status, held.retryPending, held.attempts, held.attemptLog.length], ["queued", true, 1, 1]);
+  assert.equal(done.rounds[0].tasks[0].status, "submitted");
+  assert.deepEqual(done.rounds[0].tasks[0].attemptLog.map((r) => [r.attempt, r.reason]), [[1, "interrupted"], [2, "completed"]]);
+});
+
 test("the bill journal exists before the launch checkpoint, so a kill before any charge still settles", async () => {
   let lost = false;
   const host = jobHost({
@@ -2524,6 +2589,15 @@ test("catalog and doctor probes must fail three times over two minutes before th
   runner.sandbox.runDoctor = async () => ({ images: { pi: { present: true } } });
   await runner.refreshCapabilities();
   assert.deepEqual([runner.modelClis, runner.clis], [{ m: ["pi"] }, ["pi"]]);
+  // A failure from long before, e.g. before a pause, starts no outage with two new ones.
+  runner.sandbox.listModels = async () => { throw new Error("catalog timeout"); };
+  await runner.refreshModels();
+  clock.now += 15 * 60_000;
+  for (let i = 0; i < 2; i++) {
+    clock.now += 60_000;
+    await runner.refreshModels();
+  }
+  assert.deepEqual(runner.modelClis, { m: ["pi"] });
 });
 
 test("a launch waits with a visible reason until host memory fits every sandbox at its limit plus the reserve", async () => {
@@ -2603,18 +2677,23 @@ test("a second Runner process on the same workspace root is refused until the fi
   const root = fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-lock-"));
   t.after(() => fsReal.rmSync(root, { recursive: true, force: true }));
   const lockFile = path.join(root, ".runner.lock");
-  const release = lockWorkspace(fsReal, root, { pid: 101, alive: () => true });
-  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "101\n");
-  assert.throws(() => lockWorkspace(fsReal, root, { pid: 202, alive: () => true }), /Another Runner \(pid 101\) is using/);
+  const boot = "boot-1";
+  const release = lockWorkspace(fsReal, root, { pid: 101, alive: () => true, boot });
+  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "101 boot-1\n");
+  assert.throws(() => lockWorkspace(fsReal, root, { pid: 202, alive: () => true, boot }), /Another Runner \(pid 101\) is using/);
   // A lock left by a process that died is taken over.
-  const second = lockWorkspace(fsReal, root, { pid: 202, alive: (pid) => pid !== 101 });
-  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "202\n");
+  const second = lockWorkspace(fsReal, root, { pid: 202, alive: (pid) => pid !== 101, boot });
+  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "202 boot-1\n");
   release();
   assert.ok(fsReal.existsSync(lockFile), "a stale holder never removes its successor's lock");
+  // After a reboot, the recorded PID may belong to an unrelated live process.
+  const rebooted = lockWorkspace(fsReal, root, { pid: 303, alive: () => true, boot: "boot-2" });
+  assert.equal(fsReal.readFileSync(lockFile, "utf8"), "303 boot-2\n");
   second();
+  rebooted();
   assert.ok(!fsReal.existsSync(lockFile));
   fsReal.writeFileSync(lockFile, "");
-  assert.throws(() => lockWorkspace(fsReal, root, { pid: 303, alive: () => false }), /Another Runner is using/);
+  assert.throws(() => lockWorkspace(fsReal, root, { pid: 404, alive: () => false, boot }), /Another Runner is using/);
 });
 
 test("bills of experiments that ended while the Runner was away are settled from its journal once", async () => {
