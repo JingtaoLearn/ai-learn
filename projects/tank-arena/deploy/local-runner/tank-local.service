@@ -1,0 +1,15 @@
+[Unit]
+Description=Tank Arena Local Eval Runner (manual approval)
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tank-local serve
+Environment=DOCKER_HOST=unix:///var/run/docker.sock
+UnsetEnvironment=DOCKER_CONTEXT COMPUTE_WORKER_TOKEN EVAL_CONSOLE_TOKEN
+RuntimeDirectory=tank-local
+RuntimeDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+KillMode=mixed
+TimeoutStopSec=100
+Restart=no

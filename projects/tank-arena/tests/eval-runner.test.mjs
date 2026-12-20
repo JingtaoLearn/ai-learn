@@ -4,6 +4,7 @@ import path from "node:path";
 import { test } from "node:test";
 import fsReal from "node:fs";
 import os from "node:os";
+import http from "node:http";
 import { Runner, writeSafeFile } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
@@ -80,6 +81,118 @@ test("startup advertises coding compatibility separately from verified local ima
   assert.deepEqual(heartbeat.clis, []);
   assert.match(errors.join("\n"), /Doctor offline/);
   assert.deepEqual(requests.find((r) => r.path === "/api/eval/runner/recover").body, { runnerId: "local-runner" });
+});
+
+test("Local catalog mode reads a host key, advertises eligible models and observes revocations without claiming", async t => {
+  const { createLiteLLMSandbox } = await import("../scripts/eval-litellm.mjs");
+  const root = fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-catalog-"));
+  t.after(() => fsReal.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, "model.key");
+  fsReal.writeFileSync(file, "fixture-inference\r\n", { mode: 0o600 });
+  const config = {
+    EVAL_LOCAL_RUNNER_TOKEN: "fixture-runner", LITELLM_BASE_URL: "https://model-catalog.invalid",
+    LITELLM_API_KEY_FILE: file, AI_SANDBOX_IMAGE_TAG: "offline"
+  };
+  let ids = ["alpha", "beta-chat", "gemini-test", "voice-tts", "embed", "*", "a,b", "x".repeat(65)];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    assert.equal(url, "https://model-catalog.invalid/v1/models");
+    assert.equal(init.headers.Authorization, "Bearer fixture-inference");
+    assert.equal(init.redirect, "error");
+    return Response.json({ data: ids.map(id => ({ id })) });
+  });
+  const client = createLiteLLMSandbox(config, { catalog: true });
+  const beats = [];
+  const runner = new Runner({
+    target: "local", token: config.EVAL_LOCAL_RUNNER_TOKEN, runnerId: "desk",
+    serverUrl: "https://arena.invalid", workspaceRoot: root,
+    sandbox: {
+      ...client,
+      runDoctor: async () => ({ images: Object.fromEntries(client.SUPPORTED_CLIS.map(cli => [cli, { present: true }])) })
+    },
+    async fetch(url, { body, headers }) {
+      assert.equal(url, "https://arena.invalid/api/eval/runner/heartbeat");
+      assert.equal(headers.Authorization, "Bearer fixture-runner");
+      assert.ok(!body.includes("fixture-inference"));
+      beats.push(JSON.parse(body));
+      return Response.json({ ok: true });
+    }
+  });
+  await runner.start();
+  assert.deepEqual(beats[0].models, ["alpha", "beta-chat", "gemini-test"]);
+  assert.ok(beats[0].modelClis["gemini-test"].includes("antigravity"));
+  assert.ok(!beats[0].modelClis["beta-chat"].includes("codex"));
+  ids = ["new-model"];
+  await runner.refreshModels();
+  await runner.sendHeartbeat();
+  assert.deepEqual(beats[1].models, ["new-model"]);
+  assert.equal(await runner.pollOnce(), null);
+});
+
+test("mixed Local catalog pins Claude seats to native Messages even when a source disappears", async t => {
+  const { createLiteLLMSandbox } = await import("../scripts/eval-litellm.mjs");
+  let live = true;
+  let primary = true;
+  const messages = {
+    async listModels() {
+      if (!live) throw new Error("offline");
+      return ["claude-demo", "not-a-claude", "claude-demo"];
+    },
+    async send() { throw new Error("No inference in a catalog check"); }
+  };
+  t.mock.method(globalThis, "fetch", async () => {
+    if (!primary) throw new Error("offline");
+    return Response.json({ data: [{ id: "base" }, { id: "local/claude-demo" }] });
+  });
+  const client = createLiteLLMSandbox({
+    LITELLM_BASE_URL: "https://model-catalog.invalid", LITELLM_API_KEY: "fixture-model",
+    EVAL_LOCAL_MODELS: "base,local/claude-demo"
+  }, { messages });
+  const all = await client.listModels();
+  assert.deepEqual(all.map(m => m.id), ["base", "local/claude-demo"]);
+  assert.deepEqual(all[1].clis.sort(), ["claude", "copilot", "pi"]);
+  await assert.rejects(client.runSandbox({ model: "local/claude-demo", cli: "codex" }), /unavailable/i);
+  primary = false;
+  assert.deepEqual((await client.listModels()).map(m => m.id), ["local/claude-demo"]);
+  primary = true;
+  live = false;
+  assert.deepEqual((await client.listModels()).map(m => m.id), ["base"]);
+  await assert.rejects(client.runSandbox({ model: "local/claude-demo", cli: "claude" }), /unavailable/i);
+});
+
+test("the local game socket exposes the assigned rules and submissions, not the experiment capability or control routes", async t => {
+  const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
+  const envId = "b".repeat(64);
+  const origin = "https://arena.invalid";
+  const seen = [];
+  const fetch = async (url, init) => {
+    seen.push({ url, init });
+    return Response.json({ envId, guide: `${origin}/api/env/${envId}/strategies` });
+  };
+  await withSeatApi({ envId, origin, fetch }, async ({ socketPath, localize }) => {
+    const send = (method, path) => new Promise((resolve, reject) => {
+      const req = http.request({ socketPath, method, path, headers: { authorization: "untrusted" } }, res => {
+        let data = "";
+        res.on("data", chunk => data += chunk);
+        res.on("end", () => resolve({ status: res.statusCode, data }));
+      });
+      req.once("error", reject);
+      req.end(method === "POST" ? "{}" : undefined);
+    });
+    const root = "/api/env/local";
+    assert.equal(localize(`${origin}/api/env/${envId}`), `http://127.0.0.1:4142${root}`);
+    const guide = await send("GET", `${root}/prompts/initial?format=text`);
+    assert.equal(guide.status, 200);
+    assert.equal(JSON.parse(guide.data).guide, `http://127.0.0.1:4142${root}/strategies`);
+    assert.ok(!guide.data.includes(envId));
+    assert.equal((await send("POST", `${root}/strategies`)).status, 200);
+    for (const path of ["/api/eval/runner/claim", `${root}/eval/cancel`, `${root}/tournaments`, "/api/env/public/strategies"]) {
+      assert.equal((await send("POST", path)).status, 403);
+    }
+    assert.deepEqual(seen.map(r => r.url), [
+      `${origin}/api/env/${envId}/prompts/initial?format=text`, `${origin}/api/env/${envId}/strategies`
+    ]);
+    assert.ok(!JSON.stringify(seen).includes("untrusted"));
+  });
 });
 
 test("heartbeats never overlap and the idle notification follows a slow busy heartbeat", async () => {
@@ -340,6 +453,39 @@ test("a missing model at admission pauses the matrix without spending or droppin
   assert.deepEqual(host.runs, []);
 });
 
+test("an inconclusive mixed catalog probe preserves active seats, but removing the image stops them", async t => {
+  const { createLiteLLMSandbox } = await import("../scripts/eval-litellm.mjs");
+  let offline = false;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (offline) throw new Error("unreachable");
+    return Response.json({ data: [{ id: "a" }, { id: "b" }] });
+  });
+  const client = createLiteLLMSandbox({
+    LITELLM_BASE_URL: "https://model-catalog.invalid", LITELLM_API_KEY: "fixture-model", EVAL_LOCAL_MODELS: "a,b"
+  }, { messages: { listModels: async () => ["claude-demo"] } });
+  const observed = [];
+  const host = jobHost({
+    concurrency: 2,
+    async run({ options, name, submit }) {
+      if (name === "a-R1") {
+        offline = true;
+        await host.runner.refreshCapabilities();
+        observed.push(options.signal.aborted);
+        offline = false;
+        host.runner.sandbox.runDoctor = async () => ({ images: {} });
+        await host.runner.refreshCapabilities();
+        observed.push(options.signal.aborted);
+      }
+      if (!options.signal.aborted) submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 } };
+    }
+  });
+  host.runner.sandbox = { ...client, runSandbox: host.runner.sandbox.runSandbox, runDoctor: host.runner.sandbox.runDoctor };
+  const parked = await host.runner.pollOnce();
+  assert.deepEqual(observed, [false, true]);
+  assert.equal(parked.status, "awaiting_provider");
+});
+
 test("admission needs an installed harness but a discovery timeout does not kill healthy live work", async () => {
   const missing = jobHost();
   missing.runner.sandbox.runDoctor = async () => ({ images: {} });
@@ -386,10 +532,11 @@ test("a lost provider stops new launches, settles a peer, and never submits an i
       }
       await started.promise;
       files.set(root, "draft");
-      options.onProviderOffline();
+      host.runner.sandbox.listModels = async () => ["a", "c"].map(id => ({ id, clis: ["pi"] }));
+      await host.runner.refreshModels();
       interrupted.resolve();
       assert.equal(options.signal.aborted, true);
-      return { exitCode: 1, proxy: { providerOffline: true, lastStatus: 503 }, cost: { source: "unavailable" } };
+      return { exitCode: 1, proxy: { lastStatus: 503 }, cost: { source: "unavailable" } };
     }
   });
   const paused = await host.runner.pollOnce();

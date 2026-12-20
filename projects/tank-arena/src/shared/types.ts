@@ -521,6 +521,7 @@ export interface StrategyTelemetry {
 }
 
 export type EvalCli = "claude" | "codex" | "copilot" | "pi" | "antigravity" | "grok";
+export type EvalTarget = "cloud" | "local";
 
 export interface EvalCompetitorSpec {
   key: string;
@@ -563,6 +564,8 @@ export interface EvalCompetitorRoundState {
   durationSec: number | null;
   /** While coding: the live duration's origin, i.e. this run's start minus earlier attempts' durationSec. */
   runningSince?: string;
+  /** Same-name submissions present before the Local seat's first attempt, independent of clock skew. */
+  priorStrategyIds?: string[];
   /** Known spend; with costIncomplete it is only a subtotal. */
   costUsd: number | null;
   /** Some of this task's spend was never reported, so costUsd is a lower bound. */
@@ -605,6 +608,9 @@ export interface EvalRoundSummary {
 
 export interface EvalExperimentRecord {
   id: string;
+  /** Records created before routing belong to Cloud. A Local assignment survives every claim. */
+  executionTarget?: EvalTarget;
+  targetRunnerId?: string;
   envId: string;
   gameVariant: GameVariant;
   name: string;

@@ -4,6 +4,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
 export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi', 'antigravity', 'grok']);
+export const MESSAGES_CLIS = Object.freeze(['claude', 'copilot', 'pi']);
 export const SUPPORTED_NETWORKS = Object.freeze(['open', 'llm-only']);
 export const SUPPORTED_WIRE_APIS = Object.freeze(['auto', 'responses', 'completions', 'messages', 'gemini']);
 
@@ -86,7 +87,7 @@ export function resolveAllowedModels(model, allowedModels, cli = '') {
   if (cli === 'antigravity') {
     // Antigravity CLI strips provider prefix (e.g. github-copilot/gemini-4-neon -> gemini-4-neon) on wire paths
     for (const item of Array.from(set)) {
-      const slash = item.indexOf('/');
+      const slash = item.lastIndexOf('/');
       if (slash !== -1 && slash < item.length - 1) {
         set.add(item.slice(slash + 1));
       }
@@ -165,9 +166,15 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     throw new Error(`Workspace path is not a directory: ${workspace}`);
   }
 
-  const wireApi = inferWireApi(cli, model, raw.wireApi || 'auto');
+  const native = raw.messagesClient !== undefined;
+  const wireApi = inferWireApi(cli, model, raw.wireApi || (native ? 'messages' : 'auto'));
   const modelPolicy = resolveAllowedModels(model, raw.allowedModels, cli);
-  const litellm = resolveLiteLLMConfig(raw, env);
+  if (native && (typeof raw.messagesClient !== 'function' || !MESSAGES_CLIS.includes(cli) ||
+      wireApi !== 'messages' || raw.litellmBaseUrl || raw.litellmApiKey ||
+      modelPolicy.allowAllModels || modelPolicy.allowedModels.size !== 1)) {
+    throw new Error('A native Messages run requires one model, a compatible CLI and no LiteLLM credentials.');
+  }
+  const litellm = native ? null : resolveLiteLLMConfig(raw, env);
   const image = resolveImageName(cli, raw, env);
 
   const tags = Array.isArray(raw.tags)

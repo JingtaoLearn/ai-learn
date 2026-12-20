@@ -21,6 +21,7 @@ const modelSet = new Set([primary, ...rawAllowed.filter((m) => m !== "*")]);
 const wireOverride = process.env.SANDBOX_WIRE_API || "auto";
 
 const inferApi = (id) => {
+  if (wireOverride === "messages") return "anthropic-messages";
   if (wireOverride === "completions") return "openai-completions";
   if (wireOverride === "responses") return "openai-responses";
   if (id.endsWith("-chat")) return "openai-completions";
@@ -46,6 +47,7 @@ for (const id of modelSet) {
     id,
     name: id,
     reasoning: isReasoning,
+    ...(api === "anthropic-messages" ? { compat: { forceAdaptiveThinking: true } } : {}),
     ...(isReasoning ? { thinkingLevelMap: { xhigh: "xhigh", max: "max" } } : {}),
     input: ["text"],
     contextWindow,
@@ -58,7 +60,7 @@ const providers = {};
 for (const [api, models] of byApi.entries()) {
   const providerName = api === primaryApi ? "litellm" : `litellm-${api}`;
   providers[providerName] = {
-    baseUrl,
+    baseUrl: api === "anthropic-messages" ? process.env.LLM_PROXY_URL.replace(/\/+$/, "") : baseUrl,
     api,
     apiKey: "$LLM_SESSION_TOKEN",
     authHeader: true,

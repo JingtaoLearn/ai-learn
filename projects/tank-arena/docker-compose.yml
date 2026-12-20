@@ -3,6 +3,9 @@ services:
     build: .
     container_name: tank-arena-app
     restart: always
+    env_file:
+      - path: ${EVAL_LOCAL_RUNNER_ENV_FILE:-${HOME}/.config/tank-arena/local.env}
+        required: false
     environment:
       - VIRTUAL_HOST=tank.${S_DOMAIN}
       - VIRTUAL_PORT=3000

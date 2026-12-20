@@ -1,12 +1,12 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
-import type { MatchReplay, StrategyRecord, TournamentSummary } from "../src/shared/types";
+import type { EvalExperimentRecord, MatchReplay, StrategyRecord, TournamentSummary } from "../src/shared/types";
 import { App } from "../web/src/App";
-import { api, type ApiSpec } from "../web/src/api";
+import { api, type ApiSpec, type EvalConsoleStatus } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
-import { CostDisplay, EvalBudget, EvalRunControls, TaskDuration } from "../web/src/components/EvalTab";
+import { CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRunControls, TaskDuration } from "../web/src/components/EvalTab";
 import { formatDurationSec } from "../web/src/format";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
@@ -195,6 +195,142 @@ it("opens the bookmarked console directly and estimates the extra champion in ro
   expect(console).toContain("R2+: 150 matches");
   expect(console).toMatch(/<button[^>]*disabled[^>]*>Waiting for Host Eval Runner/);
   expect(console).not.toMatch(/\p{Script=Han}/u);
+});
+
+function selectedValues(html: string) {
+  return [...html.matchAll(/<option\b(?=[^>]*\bselected\b)[^>]*\bvalue="([^"]*)"/g)].map(m => m[1]);
+}
+
+function buttonDisabled(html: string, label: RegExp) {
+  const button = [...html.matchAll(/<button\b([^>]*)>(.*?)<\/button>/gs)].find(m => label.test(m[2].replace(/<[^>]*>/g, "")));
+  if (!button) throw new Error(`Missing button: ${label}`);
+  return /\bdisabled\b/.test(button[1]);
+}
+
+it("offers Execution Runner only in the private Console and starts on Cloud", () => {
+  const portal = page(`/console/${"b".repeat(64)}`);
+  expect(selectedValues(portal)).toContain("cloud");
+  expect(portal).toContain('value="local"');
+  expect(selectedValues(page("/env/public/eval"))).not.toContain("cloud");
+});
+
+const offline = { online: false, runner: null };
+const desk = {
+  ...offline,
+  runners: {
+    cloud: offline,
+    local: {
+      online: true,
+      runner: {
+        runnerId: "desk", hostname: "wsl", busy: false, activeEvalId: null, lastSeenAt: "2026-12-19T12:00:00Z",
+        clis: ["claude", "pi", "codex"], models: ["fixture-claude", "fixture-pi-chat"],
+        modelClis: { "fixture-claude": ["claude"], "fixture-pi-chat": ["pi"] }
+      }
+    }
+  },
+  experiments: []
+} satisfies EvalConsoleStatus;
+
+function consoleView(status: EvalConsoleStatus, executionTarget: "cloud" | "local") {
+  return renderToStaticMarkup(createElement(EvalConsole, {
+    status, executionTarget, onTargetChange: () => {}, onLaunch: async () => {}
+  }));
+}
+
+it("offers a launchable Local matrix from its own catalog even with Cloud offline", () => {
+  const portal = consoleView(desk, "local");
+  expect(portal).toMatch(/Cloud[^<]*Offline/);
+  expect(portal).toMatch(/Local[^<]*Online[^<]*Idle/);
+  expect(selectedValues(portal)).toEqual(expect.arrayContaining(["local", "fixture-claude", "fixture-pi-chat"]));
+  expect(portal.match(/<option\b[^>]*\bvalue="fixture-/g)).toHaveLength(2);
+  expect(portal).not.toMatch(/value="codex"|gemini-4-neon|gpt-6\.3-astra/);
+  expect(buttonDisabled(portal, /Launch/)).toBe(false);
+});
+
+it("blocks an unavailable or catalog-less Local selection instead of falling back to a busy Cloud Runner", () => {
+  const cloud = { online: true, runner: {
+    ...desk.runners.local.runner, runnerId: "vm", hostname: "vm", busy: true, activeEvalId: "eval-cloud",
+    clis: ["pi"], models: ["cloud-only"], modelClis: { "cloud-only": ["pi" as const] }
+  } };
+  const missingCatalog = { online: true, runner: { ...desk.runners.local.runner, modelClis: undefined } };
+  const view = (local?: typeof offline | typeof missingCatalog) =>
+    consoleView({ ...cloud, runners: { cloud, local }, experiments: [] }, "local");
+  for (const portal of [view(), view(offline), view(missingCatalog)]) {
+    expect(portal).toMatch(/Cloud[^<]*Online[^<]*Busy/);
+    expect(portal).not.toContain("cloud-only");
+    expect(buttonDisabled(portal, /Waiting|Launch/)).toBe(true);
+  }
+  expect(view()).toMatch(/<option\b(?=[^>]*value="local")(?=[^>]*disabled)/);
+  expect(selectedValues(view(offline))).toContain("local");
+  expect(selectedValues(view(missingCatalog))).toContain("local");
+  expect(buttonDisabled(consoleView(desk, "cloud"), /Waiting|Launch/)).toBe(true);
+});
+
+const localExperiment: EvalExperimentRecord = {
+  id: "eval-4060560e-30bb-4228-b855-80f70bb5895a", envId, executionTarget: "local", targetRunnerId: "desk",
+  gameVariant: "classic", name: "Desk trial", status: "queued", currentRound: 1, totalRounds: 2,
+  seedCount: 5, swapSeats: true, concurrency: 2, timeoutSec: 0, totalCostUsd: 10, maxTotalCostUsd: 10,
+  competitors: [{ key: "one", cli: "claude", model: "fixture-claude" }, { key: "two", cli: "pi", model: "fixture-pi-chat" }],
+  rounds: [], runnerId: null, errorMessage: null, createdAt: "2026-12-19T12:00:00Z", updatedAt: "2026-12-19T12:00:00Z"
+};
+const ready = { online: true, busy: false, providersReady: true };
+
+function progress(experiment: EvalExperimentRecord, runnerStatus = ready, operator = true) {
+  return renderToStaticMarkup(createElement(EvalExperimentControls, {
+    experiment, runnerStatus, pending: false, onAction: operator ? () => {} : undefined,
+    amount: "3", onAmountChange: () => {}
+  }));
+}
+
+it("shows pinned targets and the WSL approval command only to operators of queued Local work", () => {
+  const legacy = { ...localExperiment, id: "eval-old", name: "Older trial", executionTarget: undefined, targetRunnerId: undefined };
+  const list = consoleView({ ...desk, experiments: [localExperiment, legacy] }, "cloud");
+  expect(list).toMatch(/Desk trial.*Execution Runner: Local/);
+  expect(list).toMatch(/Older trial.*Execution Runner: Cloud/);
+  const queued = progress(localExperiment);
+  expect(queued).toMatch(/Local[^<]*desk/);
+  expect(queued).toMatch(/Online.*Idle.*Providers ready/);
+  expect(queued).toMatch(/Waiting for local approval.*WSL/i);
+  expect(queued).toContain(`~/.local/bin/tank-local approve ${localExperiment.id}`);
+  expect(queued).not.toContain(envId);
+  expect(progress({ ...localExperiment, status: "running" })).not.toContain("tank-local approve");
+  expect(progress(legacy)).toContain("Execution Runner: Cloud");
+  expect(progress(legacy)).not.toContain("tank-local approve");
+  expect(progress(localExperiment, ready, false)).not.toMatch(/<button|<select|tank-local approve/);
+});
+
+it("requires the original Local Runner with fresh providers for every resume, including a valid top-up", () => {
+  for (const status of ["paused", "awaiting_provider", "awaiting_budget"] as const) {
+    const experiment = { ...localExperiment, status };
+    for (const unavailable of [{ ...ready, online: false }, { ...ready, providersReady: false }]) {
+      const controls = progress(experiment, unavailable);
+      expect(buttonDisabled(controls, /resume/i)).toBe(true);
+      expect(buttonDisabled(controls, /Cancel/)).toBe(false);
+      expect(controls).toMatch(/<button\b[^>]*>[^<]*CPU limit/i);
+    }
+    expect(buttonDisabled(progress(experiment), /resume/i)).toBe(false);
+    expect(progress(experiment, ready, false)).not.toMatch(/<button|<input|<select/);
+    expect(progress(experiment)).not.toContain("tank-local approve");
+  }
+});
+
+it("posts the selected target to the private Console and never sends Local work through the passcode trigger", async () => {
+  const token = "b".repeat(64);
+  const requests: Array<[string, string | undefined, unknown]> = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    requests.push([url, init.method, JSON.parse(String(init.body))]);
+    return Response.json({ experiment: localExperiment });
+  });
+  const input = {
+    executionTarget: "local" as const, gameVariant: "classic" as const, totalRounds: 2, seedCount: 5,
+    swapSeats: true, concurrency: 2, sandboxCpus: 1, timeoutSec: 0, maxTotalCostUsd: 10,
+    competitors: localExperiment.competitors
+  };
+  await api.createConsoleExperiment(token, input);
+  await expect(api.createEvalExperiment(input, "passcode")).rejects.toThrow(/private Console/i);
+  expect(requests).toEqual([[`/api/console/${token}/experiments`, "POST", expect.objectContaining({
+    executionTarget: "local", concurrency: 2, sandboxCpus: 1, maxTotalCostUsd: 10
+  })]]);
 });
 
 it("explains the AI start threshold before launch and keeps seed choices short", () => {
