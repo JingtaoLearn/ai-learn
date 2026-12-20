@@ -31,6 +31,8 @@ export function readme(variant) {
   const rows = [
     ...g.rows,
     ["How a match runs your code: `init` meta, `memory`, state JSON, action parsing, thinking latency, faults, CPU budget", `\`src/sandbox/genericDriver.ts\` (\`runGenericMatch\`), \`${g.run}\``],
+    ["Normalizing measured CPU time to a reference CPU (`cpuScale`)", "`src/sandbox/cpuCalibration.ts`"],
+    ["The seed of each seat's `Math.random`", "`src/engine/prng.ts` (`strategyRandomSeed`)"],
     ["Limits (the spec's `limits`)", "`limits.json`"],
     ["Official score: the final evaluation's mean score (win 1, draw ½, loss 0) against every other strategy of every round, with seed-bootstrap intervals", "`src/server/scoring.ts` (`scoreFinalEvaluation`)"],
     ["Bradley-Terry ratings: a companion scale; round tournaments are feedback", "`src/server/rating.ts` (`computeRatings`)"],
@@ -65,7 +67,7 @@ node reference/play.mjs --a ./strategy.js --b ./prev-strategy.js --seeds 1-20 --
 
 Each game prints its winner, ticks and kills. The summary gives A's wins, draws and losses, its score (a draw counts half), kills, and each side's decision times with warnings for stalls, faults and disqualifications.
 
-Outcomes equal official ones for the same code, seed and seat only while every decision stays well under the thinking unit (\`thinkingUnitMs\` in \`limits.json\`): a slower decision stalls the tank for its measured CPU time, and that differs between machines. Official matches run on Linux workers, which count \`decisionHardCapMs\` and \`initTimeoutMs\` in normalized thread CPU, as play.mjs does on Linux; elsewhere play.mjs applies them to wall-clock time. With \`--think-latency off\`, results are timing-independent, and they equal official ones for code whose decisions stay under the unit there. \`Math.random\` is unseeded in official matches too, so code that uses it differs from run to run.
+Outcomes equal official ones for the same code, seed and seat only while every decision stays well under the thinking unit (\`thinkingUnitMs\` in \`limits.json\`): a slower decision stalls the tank for its measured CPU time, and that differs between machines. Official matches run on Linux workers, which count \`decisionHardCapMs\` and \`initTimeoutMs\` in normalized thread CPU, as play.mjs does on Linux; elsewhere play.mjs applies them to wall-clock time. With \`--think-latency off\`, results are timing-independent, and they equal official ones for code whose decisions stay under the unit there. \`Math.random\` is seeded from the match seed and the seat, here as in official matches, so it repeats for the same seed and seat.
 
 Each seat runs in its own \`node:vm\` realm, as on the server, so strategy code has no \`console\`, timers or \`require\` here either. The server also runs each match in a memory-capped worker; play.mjs does not.
 

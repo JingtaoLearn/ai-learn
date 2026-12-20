@@ -111,6 +111,21 @@ const RELEASES = {
     ["tactical-fog", "iterate", "20261220-180003",
       "6ce955a5bd5f7aa5d56597e0dbc44db6005c38e4462e6d3f2b79e58c5b4ce200",
       "50be92f722594dbc46a49697bfcdc4749154f2f2fdfe81270e66c12eb76c1d86"]
+  ],
+  // The last guides that called Math.random unseeded.
+  "20261220-23000x": [
+    ["classic", "initial", "20261220-230000",
+      "2bbc8e5f1ee4a92b8ac60c2623eb2345a97a9ac56383002460201e86d7d63044",
+      "ee0eb57e91f57382f5601372a2e880689adae3cd52466f899c7ca2065345b1ea"],
+    ["classic", "iterate", "20261220-230001",
+      "55b56fe6f6b8d5ca215c4ce59d89691ecf613572b79d77217a4dfdee2216f78a",
+      "ac6b713d8c53128f18dd62488f223d178075679e22dca4bf3877a3438e04875e"],
+    ["tactical-fog", "initial", "20261220-230002",
+      "cb2de12621ff4e5eaf05037fb6e64867e1ee1d88dc93eb8b1b7b5a78dcd46adb",
+      "d79d794650a52ef636a60c368ad17e0c716127b3928c55f8a2229758ae41f912"],
+    ["tactical-fog", "iterate", "20261220-230003",
+      "5d21c207cff8229c3eccc956cdf5448125440878636a8649980277659bb2cac3",
+      "4e702660b8a8ea9d2fee51d1baf741f0770b930d0482b4f5ff8552a57a33671c"]
   ]
 } as const;
 

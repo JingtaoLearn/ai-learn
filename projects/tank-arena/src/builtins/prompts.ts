@@ -36,25 +36,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261220-230000";
+export const DEFAULT_PROMPT_VERSION = "20261220-233000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
+  "Math.random is seeded from the match seed and seat, locally and in official matches.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261220-230001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261220-233001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
+  "Math.random is seeded from the match seed and seat, locally and in official matches.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261220-230002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261220-233002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
+  "Math.random is seeded from the match seed and seat, locally and in official matches.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261220-230003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261220-233003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "decisionHardCapMs and initTimeoutMs count normalized CPU time, not elapsed time.";
+  "Math.random is seeded from the match seed and seat, locally and in official matches.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -249,7 +249,7 @@ function testSection(variant: GameVariant, headless: boolean): string {
   const jobSeeds = `seeds: Array.from({ length: ${MAX_JOB_SEEDS} }, (_, i) => 1001 + i)`;
   return `## Test
 Testing is unrestricted: play as many local and online games as you like.
-- **Local**: \`node reference/play.mjs --a <file> --b <file> --seeds 1-20 --swap\` plays two strategy files with the server's own engine and match driver and prints each game, then wins, draws, losses, score and decision times; \`./reference/README.md\` lists its options, and \`engine.mjs\` runs matches from your own scripts. \`--think-latency off\` charges every decision exactly one tick, so results do not depend on timing. Local results equal official ones only while every decision stays well under \`thinkingUnitMs\`, and only for code that does not use \`Math.random\`, which is unseeded.
+- **Local**: \`node reference/play.mjs --a <file> --b <file> --seeds 1-20 --swap\` plays two strategy files with the server's own engine and match driver and prints each game, then wins, draws, losses, score and decision times; \`./reference/README.md\` lists its options, and \`engine.mjs\` runs matches from your own scripts. \`--think-latency off\` charges every decision exactly one tick, so results do not depend on timing. Local results equal official ones only while every decision stays well under \`thinkingUnitMs\`; \`Math.random\` is seeded from the match seed and seat, locally and officially.
 - **Online**: validation and games against the built-ins run only through the API${hidden}. Sparring plays \`code\` against built-ins named in \`opponentIds\`, inline \`baselineCode\` (any strategy source, reported as \`sparring-baseline\`) and \`selfPlay: true\` (a copy of \`code\`, reported as \`sparring-self\`). With none of the three it plays the built-ins ${codeList(defaults)}; \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces them.${byId}${opponents}
   - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s. At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.
   - Longer runs: \`POST ${API}/strategies/sparring/jobs\` queues the same body with up to ${MAX_JOB_SEEDS} seeds, ${MAX_JOB_OPPONENTS} opponents by ID and ${MAX_JOB_GAMES} games, and stops after about ${JOB_BUDGET_MS / 60_000} min of match time. At most ${JOBS_PER_PRINCIPAL} of your jobs can be queued or running at once. It answers 202 with \`job.id\` (use it as \`JOB_ID\`) and \`job.queuePosition\`. \`GET ${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}\` returns when the job ends or after ${MAX_JOB_WAIT_MS / 1000} s, with \`job.status\` (\`queued\`, \`running\`, \`succeeded\`, \`failed\` or \`cancelled\`), \`job.progress\` and \`job.report\`, which is partial until the job ends; your ${FINISHED_JOBS_PER_PRINCIPAL} most recent finished jobs stay readable for ${FINISHED_JOB_TTL_MS / 60_000} min. \`DELETE ${API}/strategies/sparring/jobs/$JOB_ID\` cancels it.
