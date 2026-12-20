@@ -20,7 +20,8 @@ export function tournamentGames(entries: number, seeds: number, swapSeats: boole
 export const SANDBOX_CPU_OPTIONS = [0.25, 0.5, 0.75, 1, 1.5, 2];
 export const DEFAULT_SANDBOX_CPUS = 1;
 export const SANDBOX_MEMORY_GB_OPTIONS = [2, 3, 4, 6, 8, 12, 16];
-export const DEFAULT_SANDBOX_MEMORY_GB = 4;
+/** Sandboxes use 0.2-0.5 GB, and 8 at 3 GB plus the reserve fit a 31 GB Runner. */
+export const DEFAULT_SANDBOX_MEMORY_GB = 3;
 /** The Runner's default `EVAL_MEMORY_RESERVE_GB`. */
 export const DEFAULT_EVAL_MEMORY_RESERVE_GB = 2;
 

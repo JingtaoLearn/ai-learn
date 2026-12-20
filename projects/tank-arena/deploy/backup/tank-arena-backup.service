@@ -1,0 +1,9 @@
+[Unit]
+Description=Tank Arena database backup
+
+[Service]
+Type=oneshot
+# Runs from the server's checkout, so a pull updates it.
+ExecStart=%h/ai-learn/projects/tank-arena/deploy/backup/backup-db.sh
+# A hung run would otherwise block every later one.
+TimeoutStartSec=1h

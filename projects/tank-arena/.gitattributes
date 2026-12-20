@@ -1,0 +1,2 @@
+# Bash runs these on the server and in tests on Windows checkouts: keep LF.
+*.sh text eol=lf
