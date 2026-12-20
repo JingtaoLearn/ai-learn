@@ -99,6 +99,13 @@ export function thinkTicksFor(effectiveCpuMs: number, cfg: ThinkingLatencyConfig
   return Math.max(1, Math.min(cfg.maxStallTicks, Math.ceil(effectiveCpuMs / cfg.unitCpuMs)));
 }
 
+let thinkingLatencyOn = true;
+
+/** Off makes every decision take one tick with telemetry.lastCpuMs 0, so outcomes do not depend on timing. Local runs and tests only. */
+export function setThinkingLatency(on: boolean): void {
+  thinkingLatencyOn = on;
+}
+
 export interface CompiledActorRuntime {
   ctx: vm.Context;
   hasInit: boolean;
@@ -426,11 +433,12 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
       warmedUp[i] = true;
 
       const effectiveCpuMs = isColdTick ? res.cpuMs * FIRST_CALL_CPU_WEIGHT : res.cpuMs;
+      const latencyCpuMs = thinkingLatencyOn ? effectiveCpuMs : 0;
 
       decisionCounts[i]++;
       totalCpuMs[i] += effectiveCpuMs;
       if (effectiveCpuMs > maxCpuMs[i]) maxCpuMs[i] = effectiveCpuMs;
-      lastCpuMs[i] = effectiveCpuMs;
+      lastCpuMs[i] = latencyCpuMs;
 
       let errMsg: string | null = res.error ?? null;
       let parsedAction: TAction | null = null;
@@ -468,7 +476,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
         }
       } else if (parsedAction !== null) {
         consecutiveFaults[i] = 0;
-        const thinkTicks = thinkTicksFor(effectiveCpuMs, cfg);
+        const thinkTicks = thinkTicksFor(latencyCpuMs, cfg);
         lastThinkTicks[i] = thinkTicks;
 
         if (thinkTicks === 1) {

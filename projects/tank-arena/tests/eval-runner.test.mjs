@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { EventEmitter } from "node:events";
 import path from "node:path";
 import { test } from "node:test";
@@ -267,6 +268,11 @@ const GUIDES = {
   "tactical-fog": { initial: "20261201-100000", iterate: "20261201-100001" }
 };
 
+// What the arena serves at games/:variant/reference: the hash covers the serialized files array.
+function referenceManifest(files = [{ path: "README.md", content: "# Reference" }, { path: "src/engine/prng.ts", content: "export {};" }]) {
+  return { variant: "classic", hash: crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex"), files };
+}
+
 // The EXACT metadata block a faithful agent copies from its prompt.
 function promptMetadata(prompt) {
   return Object.fromEntries([...prompt.matchAll(/^ {3}- (\w+): "([^"]*)"$/gm)].map((m) => [m[1], m[2]]));
@@ -368,6 +374,7 @@ function jobHost({
         current = body.experiment;
         return { experiment: current };
       }
+      if (url === `${jobApi}/games/${gameVariant}/reference`) return referenceManifest();
       if (url === `${jobApi}/games/${gameVariant}/spec`) {
         return { activePromptVersion: active.initial, activeIteratePromptVersion: active.iterate };
       }
@@ -1603,6 +1610,72 @@ test("P-02/P-03: the parent copy is read-only and the parent comparison is separ
   host.runner.fs.chmodSync = (file, mode) => modes.set(file, mode);
   assert.equal((await host.runner.pollOnce()).status, "completed");
   assert.deepEqual(checked, [["final a-R1", 0o444], ["final b-R1", 0o444]]);
+});
+
+test("every launch gets the engine reference read-only in ./reference/ and its task records the hash", async () => {
+  const modes = new Map();
+  const launches = [];
+  const host = jobHost({
+    rounds: 2,
+    run({ name, options, submit, files }) {
+      const ref = path.join(options.workspace, "reference");
+      launches.push([files.get(path.join(ref, "README.md")), files.get(path.join(ref, "src", "engine", "prng.ts")),
+        modes.get(path.join(ref, "README.md")), options.prompt.includes("start with ./reference/README.md")]);
+      submit(name, `final ${name}`);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  host.runner.fs.chmodSync = (file, mode) => modes.set(file, mode);
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.equal(launches.length, 4);
+  assert.ok(launches.every((l) => JSON.stringify(l) === JSON.stringify(["# Reference", "export {};", 0o444, true])));
+  const { hash } = referenceManifest();
+  assert.deepEqual(host.states().at(-1).rounds.flatMap((r) => r.tasks.map((t) => t.referenceHash)), [hash, hash, hash, hash]);
+});
+
+test("a reference that fails its hash or names an unsafe path is not written, and the agent is not pointed to it", async () => {
+  const tampered = { ...referenceManifest(), hash: "0".repeat(64) };
+  const escaping = referenceManifest([{ path: "../strategy.js", content: "planted" }]);
+  for (const manifest of [tampered, escaping]) {
+    const launches = [];
+    const host = jobHost({
+      intercept: ({ path: url }) => (url.endsWith("/reference") ? manifest : undefined),
+      run({ name, options, submit, files }) {
+        launches.push([[...files.keys()].some((f) => f.includes("reference")), options.prompt.includes("./reference/")]);
+        submit(name, `final ${name}`);
+        return { cost: { source: "header", totalUsd: 0 } };
+      }
+    });
+    assert.equal((await host.runner.pollOnce()).status, "completed");
+    assert.deepEqual(launches, [[false, false], [false, false]]);
+    assert.ok(host.states().at(-1).rounds[0].tasks.every((t) => t.referenceHash === undefined));
+    assert.match(host.errors.join("\n"), /No engine reference for a-R1/);
+  }
+});
+
+test("the local game socket serves the engine reference of either game", async () => {
+  const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
+  const envId = "c".repeat(64);
+  const origin = "https://arena.invalid";
+  const seen = [];
+  const fetch = async (url) => {
+    seen.push(url);
+    return Response.json(referenceManifest());
+  };
+  await withSeatApi({ envId, origin, fetch }, async ({ socketPath }) => {
+    const get = (urlPath) => new Promise((resolve, reject) => {
+      http.get({ socketPath, path: urlPath }, (res) => {
+        let data = "";
+        res.on("data", (chunk) => data += chunk);
+        res.on("end", () => resolve({ status: res.statusCode, data }));
+      }).once("error", reject);
+    });
+    const ok = await get("/api/env/local/games/tactical-fog/reference");
+    assert.equal(ok.status, 200);
+    assert.deepEqual(JSON.parse(ok.data), referenceManifest());
+    assert.equal((await get("/api/env/local/games/chess/reference")).status, 403);
+  });
+  assert.deepEqual(seen, [`${origin}/api/env/${envId}/games/tactical-fog/reference`]);
 });
 
 test("workspace seeding replaces a planted symlink instead of writing through it", (t) => {

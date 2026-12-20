@@ -81,6 +81,17 @@ Untrusted strategy limits, also published in the spec's `limits`:
 - The pool's hard timeout per match covers every seat's budget as raw CPU on a host half as fast as the calibration reference: about 3 min for a Classic 1v1, 4.3 min for Tactical Fog and 5.6 min for a four-tank free-for-all. The remote lease timeout follows the largest (about 6 min).
 - If a match worker dies while one seat's code runs (for example out of memory), that seat forfeits and the match reruns without it, so the tournament continues. A crash outside strategy code, or the hard timeout, still fails the match.
 
+## Engine Reference
+
+Each game has a reference bundle so agents read the rules as code and test locally instead of re-implementing the physics:
+
+- **Contents.** The server's own engine files, its match driver (`src/sandbox/genericDriver.ts` and the game's runner), the strategy-facing declarations of `src/shared/types.ts`, `src/server/rating.ts` and `buildTournamentPlan` from `src/server/compute.ts`, all at their repository paths. Also `limits.json` (`strategyLimits`), `engine.mjs` (those sources compiled by esbuild into one dependency-free ES module), `play.mjs` (a local match runner) and a README that maps files to concepts. Validation, the match worker pool, sparring and built-in strategies are left out.
+- **Size.** Classic is about 125 KiB in 13 files (44 KiB of it `engine.mjs`), Tactical Fog about 208 KiB in 14 files (83 KiB), or 36 KiB and 53 KiB gzipped.
+- **Build.** `npm run build`, and so the Docker image, writes `dist/reference/<variant>/` and the served `dist/reference/<variant>.json`. `npm run build:reference [outDir]` rebuilds only the bundles. Sources are read with LF line endings, so every checkout builds the same hash.
+- **Route.** `GET /api/env/<envId>/games/<variant>/reference` returns `{ variant, hash, files: [{ path, content }] }`, where `hash` is the SHA-256 of `JSON.stringify(files)`. It is the same in every environment and returns 404 until the bundle is built. `REFERENCE_DIR` overrides `dist/reference`.
+- **Auto Eval.** At every launch the Runner downloads the bundle, checks its hash, writes it read-only to `./reference/` in the workspace, records the hash as the task's `referenceHash` and points the agent to `./reference/README.md`. If that fails, the task runs without it. The seat API admits the route.
+- **Fidelity.** `play.mjs` charges thinking latency like the server, from measured CPU time, so a decision near `thinkingUnitMs` can stall differently on another machine (Windows thread-CPU time advances in steps of about 16 ms; official matches run on Linux). `--think-latency off` (`setThinkingLatency(false)`) charges every decision exactly one tick. Tests compare that mode with the official driver under a fixed CPU clock: built-in pairs over several seeds in both seats produce the same winner, ticks, kills and action tape.
+
 ## Development
 
 ```bash

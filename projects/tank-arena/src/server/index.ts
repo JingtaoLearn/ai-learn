@@ -97,6 +97,18 @@ const PORT = Number(process.env.PORT || 3000);
 const DB_PATH = process.env.DB_PATH || path.resolve(process.cwd(), "data/tank-arena.db");
 const PUBLIC_DIR = path.resolve(__dirname, "../public");
 
+const references = new Map<string, unknown>();
+
+/** A manifest from scripts/reference/build.mjs, or null before it is built. */
+function readReference(variant: GameVariant): unknown {
+  const file = path.join(process.env.REFERENCE_DIR || path.resolve(__dirname, "../reference"), `${variant}.json`);
+  if (!references.has(file)) {
+    if (!fs.existsSync(file)) return null;
+    references.set(file, JSON.parse(fs.readFileSync(file, "utf8")));
+  }
+  return references.get(file);
+}
+
 function resolveBaseUrl(req: FastifyRequest): string {
   if (process.env.PUBLIC_BASE_URL) {
     return process.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
@@ -485,6 +497,17 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.get(`${prefix}/spec`, async (req, reply) => {
       const q = req.query as { variant?: string };
       return handleSpec(req, reply, parseVariant(q.variant));
+    });
+
+    // The engine reference is the same in every environment: it holds no strategy code.
+    app.get(`${prefix}/games/:variant/reference`, async (req, reply) => {
+      const envId = getEnv(req, reply);
+      if (!envId) return;
+      const variant = (req.params as { variant: string }).variant;
+      if (!isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+      const manifest = readReference(variant);
+      if (!manifest) return reply.code(404).send({ error: "Engine reference not built (npm run build:reference)." });
+      return sendJsonCompressed(req, reply, manifest);
     });
 
     // Prompts

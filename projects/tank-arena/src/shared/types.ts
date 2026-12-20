@@ -588,6 +588,8 @@ export interface EvalCompetitorRoundState {
   error: string | null;
   /** Guide revision assigned at the first launch; absent on tasks that never launched. */
   promptVersion?: string;
+  /** Content hash of the engine reference written into the workspace for the latest launch. */
+  referenceHash?: string;
   /** Sandbox launches so far, including a transient-failure retry. */
   attempts?: number;
   /** Reconcile prior submissions before continuing in the kept workspace. */

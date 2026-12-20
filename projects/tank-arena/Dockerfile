@@ -7,6 +7,7 @@ RUN npm ci --no-audit --no-fund || npm install --no-audit --no-fund
 COPY tsconfig.json vite.config.ts ./
 COPY src/ ./src/
 COPY web/ ./web/
+COPY scripts/reference/ ./scripts/reference/
 RUN npm run build
 
 FROM node:24-slim AS runtime

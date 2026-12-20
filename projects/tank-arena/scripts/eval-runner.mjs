@@ -126,6 +126,27 @@ function writeReadOnly(fs, file, text) {
   writeSafeFile(fs, file, text, 0o444);
 }
 
+const REFERENCE_PATH_RE = /^[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/;
+
+// The official engine, match driver and scoring code with a local match runner, as ./reference/.
+async function writeReference(fs, apiJson, envApi, variant, workDir) {
+  const { hash, files } = await apiJson(`${envApi}/games/${variant}/reference`);
+  if (!Array.isArray(files) || crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex") !== hash) {
+    throw new Error("The engine reference does not match its hash.");
+  }
+  if (files.some((f) => typeof f.content !== "string" || !REFERENCE_PATH_RE.test(f.path))) {
+    throw new Error("The engine reference has an unsafe path.");
+  }
+  const dir = path.join(workDir, "reference");
+  fs.rmSync(dir, { recursive: true, force: true });
+  for (const { path: rel, content } of files) {
+    const file = path.join(dir, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeReadOnly(fs, file, content);
+  }
+  return hash;
+}
+
 function delay(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
@@ -182,13 +203,16 @@ async function loadSandboxModule() {
 }
 
 // The Runner registers ./strategy.js itself when an agent stops without a verified submission.
-function runConditions(timeoutSec) {
+function runConditions(timeoutSec, reference) {
   return [
     timeoutSec > 0
       ? `Time budget: ${Math.round(timeoutSec / 60)} minutes of wall-clock time for this run; the process is stopped at the limit.`
       : `Time budget: none set. Stop once further changes no longer improve your results.`,
     `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js with your assigned metadata, provided it passes validation and differs from the parent. Keep it valid at every step.`,
-    `Use only this environment's API: never fetch strategies from another environment (including public) or from source repositories.`
+    `Use only this environment's API: never fetch strategies from another environment (including public) or from source repositories.`,
+    ...(reference
+      ? [`./reference/ (read-only) holds the official engine, match driver and scoring code with a local match runner for unlimited local games; start with ./reference/README.md.`]
+      : [])
   ];
 }
 
@@ -204,7 +228,8 @@ function buildHeadlessPrompt({
   prevTournamentName,
   rivals,
   timeoutSec = 0,
-  parentBytes = null
+  parentBytes = null,
+  reference = false
 }) {
   const envApi = `${serverUrl}/api/env/${envId}`;
   const isTactical = variant === "tactical-fog";
@@ -215,7 +240,7 @@ function buildHeadlessPrompt({
     return [
       `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round 1 Cold-Start).`,
       `Do NOT ask the user questions or wait for confirmation — complete development, validation, sparring, and final HTTP submission autonomously.`,
-      ...runConditions(timeoutSec),
+      ...runConditions(timeoutSec, reference),
       ``,
       `1. Read the assigned rules and contract first: curl -fsS '${guideUrl}'`,
       `2. Write your ${isTactical ? "decideSquad" : "decide"} strategy into ./strategy.js inside your current workspace.`,
@@ -240,7 +265,7 @@ function buildHeadlessPrompt({
   return [
     `NON-INTERACTIVE HEADLESS BENCHMARK RUN (Round ${round} Black-Box Iteration).`,
     `Do NOT ask the user questions or wait for confirmation — diagnose, improve, validate, spar, and submit autonomously.`,
-    ...runConditions(timeoutSec),
+    ...runConditions(timeoutSec, reference),
     ``,
     `[Iteration Context]`,
     `- Environment: ${envId} (blindMode: competitor source code is hidden and sparring against rivals is disabled by the server; your registered parent strategy is placed at ./strategy.js and a read-only copy at ./prev-strategy.js)`,
@@ -559,6 +584,15 @@ async function executeExperiment(exp, runner) {
           return;
         }
       }
+      // Optional: without it the agent still has the guide and the online endpoints.
+      try {
+        task.referenceHash = await writeReference(fs, apiJson, envApi, exp.gameVariant, workDir);
+      } catch (err) {
+        if (err instanceof LocalDisconnect) throw err;
+        delete task.referenceHash;
+        logger.error(`[eval-runner] No engine reference for ${task.strategyName}:`, err.message);
+      }
+      if (terminal) return;
       // Host-only, like the bills: the agent could plant a symlink at any path inside its workspace.
       const logOutPath = path.join(workspaceRoot, ".agent-logs", exp.id, `round-${round}`, `${task.competitorKey}.log`);
       const listPath = `${envApi}/games/${exp.gameVariant}/strategies`;
@@ -617,7 +651,8 @@ async function executeExperiment(exp, runner) {
         prevTournamentName: prevTournament?.name || "",
         rivals: rivalsFromPrev,
         timeoutSec: exp.timeoutSec,
-        parentBytes: parentCode == null ? null : Buffer.byteLength(parentCode, "utf8")
+        parentBytes: parentCode == null ? null : Buffer.byteLength(parentCode, "utf8"),
+        reference: Boolean(task.referenceHash)
       });
       const retryPrompt = `Your previous attempt was interrupted before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
 
