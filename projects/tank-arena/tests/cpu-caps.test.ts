@@ -1,11 +1,7 @@
 import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import {
-  runCappedCall,
-  setCpuNormalizationScaleForTest,
-  setThreadCpuCapsForTest,
-  setThreadCpuClockForTest
-} from "../src/sandbox/genericDriver.js";
+import { setCpuNormalizationScaleForTest, setThreadCpuClockForTest } from "../src/sandbox/cpuCalibration.js";
+import { runCappedCall, setThreadCpuCapsForTest } from "../src/sandbox/genericDriver.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";

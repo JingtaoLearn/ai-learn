@@ -5,11 +5,11 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { GameVariant, MatchReplay, StrategyRecord } from "../shared/types.js";
 import { DEFAULT_RULES } from "../engine/index.js";
+import { getCpuNormalizationScale, MIN_CPU_SCALE } from "./cpuCalibration.js";
 import {
   actorDecisionBudgetMs,
   CLASSIC_THINKING_CONFIG,
   INIT_TIMEOUT_MS,
-  MIN_CPU_SCALE,
   TACTICAL_THINKING_CONFIG,
   wallLimitMs
 } from "./genericDriver.js";
@@ -180,7 +180,9 @@ export class MatchWorkerPool {
       strategies: task.strategies,
       seed: task.seed,
       maxTicks: task.maxTicks,
-      forfeits: task.forfeits
+      forfeits: task.forfeits,
+      // Measured here once, so no match thread calibrates while others run.
+      cpuScale: getCpuNormalizationScale()
     });
   }
 

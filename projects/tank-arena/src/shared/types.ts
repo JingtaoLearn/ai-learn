@@ -1112,6 +1112,18 @@ export interface ThreadBudgetStatus {
   waiting: Record<ThreadClass, number>;
 }
 
+/** How a host's CPU-speed normalization was obtained (`src/sandbox/cpuCalibration.ts`). */
+export interface CpuCalibrationInfo {
+  /** normalizedMs = rawThreadCpuMs * scale. */
+  scale: number;
+  /** "measured" by the benchmark once per process, or "pinned" by the CPU_SCALE environment variable. */
+  source: "measured" | "pinned";
+  /** Benchmark trials behind a measured scale. */
+  trials?: number;
+  /** How much slower the median trial ran than the 3rd-percentile one the scale comes from, in percent. */
+  spreadPct?: number;
+}
+
 export interface ComputeWorkerInfo {
   workerId: string;
   hostname: string;
@@ -1128,6 +1140,8 @@ export interface ComputeWorkerInfo {
   platform?: string | null;
   /** The worker's CPU-speed normalization; null when it reports none (pre-chunk or non-Linux workers). */
   cpuScale?: number | null;
+  /** How the worker obtained `cpuScale`; null from workers that predate it. */
+  cpuCalibration?: CpuCalibrationInfo | null;
   slots?: number | null;
   /** Why the worker may not lease tournament chunks; null when it may. */
   ineligibleReason?: string | null;
@@ -1172,6 +1186,7 @@ export interface ComputeStatusResponse {
     loadAvg1m: number;
     freeMemMb: number;
     threadBudget?: ThreadBudgetStatus;
+    cpuCalibration?: CpuCalibrationInfo;
   };
   workers: ComputeWorkerInfo[];
   sparring?: SparringRelayStatus;

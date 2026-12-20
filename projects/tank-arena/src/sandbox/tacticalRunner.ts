@@ -6,6 +6,7 @@ import type {
   ValidationStage
 } from "../shared/types.js";
 import { TacticalFogSimulation } from "../engine/index.js";
+import { strategyRandomSeed } from "../engine/prng.js";
 import {
   decisionBudgetError,
   hashCode,
@@ -186,7 +187,7 @@ export async function validateTacticalStrategyCode(
         squadSize: sim.rules.squadSize,
         strategyName: "ValidationCandidate",
         variant: "tactical-fog"
-      });
+      }, strategyRandomSeed(seed, team));
       if (!resetRes.ok) {
         smokeErrors.push(`init() failed (${where}): ${resetRes.error || "Unknown error"}`);
         break;

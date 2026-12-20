@@ -1,3 +1,5 @@
+import { REALM_RANDOM_SOURCE } from "../engine/prng.js";
+
 /**
  * Self-contained Worker thread source executed with `new Worker(WORKER_SOURCE, { eval: true })`.
  * Runs untrusted strategy code inside a strictly isolated `node:vm` Realm with ZERO host objects
@@ -11,14 +13,15 @@ const vm = require("node:vm");
 
 const {
   code, mode = "classic", tickTimeoutMs = 25, initTimeoutMs, threadCpu = false, cpuScale = 1,
-  tickWallMs = tickTimeoutMs, initWallMs = initTimeoutMs
+  tickWallMs = tickTimeoutMs, initWallMs = initTimeoutMs, randomSeed = 0
 } = workerData;
 
 // Guards the harness setup against hangs; not a strategy budget, so it must survive a saturated host.
 const HARNESS_TIMEOUT_MS = 1000;
 
+// As cpuCalibration.readThreadCpuUs: the process-wide read first adds the CPU time since the last scheduler tick.
 const readCpuUs = threadCpu && typeof process.threadCpuUsage === "function"
-  ? () => { const u = process.threadCpuUsage(); return u.user + u.system; }
+  ? () => { process.cpuUsage(); const u = process.threadCpuUsage(); return u.user + u.system; }
   : null;
 
 // Same rule as genericDriver.runCappedCall: on thread CPU a call runs on to its wall-clock limit and faults only if
@@ -45,8 +48,8 @@ function runCapped(run, capMs, wallMs, label) {
   return { value, error, timedOut: error !== undefined && error.includes("timed out"), elapsedMs, cpuMs };
 }
 
-// Same realm hardening as genericDriver.createDriverRealm, so validation sees the match environment.
-function buildIsolatedRealm() {
+// Same realm hardening and seeded Math.random as genericDriver.createDriverRealm, so validation sees the match environment.
+function buildIsolatedRealm(randomSeed) {
   const ctx = vm.createContext(Object.create(null), {
     codeGeneration: { strings: false, wasm: false },
     microtaskMode: "afterEvaluate"
@@ -57,6 +60,7 @@ function buildIsolatedRealm() {
     delete globalThis.FinalizationRegistry;
     delete Atomics.wait;
     delete Atomics.waitAsync;
+    ${REALM_RANDOM_SOURCE}
     let __mem = Object.create(null);
     let __decideFn = null;
     let __initFn = null;
@@ -73,9 +77,13 @@ function buildIsolatedRealm() {
       return JSON.stringify(res);
     }
   \`, ctx, { timeout: HARNESS_TIMEOUT_MS });
+  ctx.__argJson = String(randomSeed >>> 0);
+  seedScript.runInContext(ctx, { timeout: HARNESS_TIMEOUT_MS });
+  ctx.__argJson = "";
   return ctx;
 }
 
+const seedScript = new vm.Script("__seedRandom(+__argJson)", { filename: "worker-random.js" });
 const initScript = new vm.Script("__invokeInit(__argJson)", { filename: "worker-init.js" });
 const decideScript = new vm.Script("__invokeDecide(__argJson)", { filename: "worker-tick.js" });
 
@@ -84,7 +92,7 @@ let strategyScript;
 let hasInit = false;
 
 try {
-  ctx = buildIsolatedRealm();
+  ctx = buildIsolatedRealm(randomSeed);
   const wrapper = mode === "tactical-fog"
     ? \`
       "use strict";
@@ -154,7 +162,7 @@ parentPort.on("message", (msg) => {
   if (msg.type === "reset") {
     try {
       // Rebuild a fresh vm.Context per match/seat just like GenericMatchDriver so module-level state never leaks across seats.
-      ctx = buildIsolatedRealm();
+      ctx = buildIsolatedRealm(msg.randomSeed || 0);
       const load = runCapped((timeout) => strategyScript.runInContext(ctx, { timeout }), initTimeoutMs, initWallMs, "Loading the strategy");
       if (load.error !== undefined) throw new Error(load.error);
       if (hasInit) {

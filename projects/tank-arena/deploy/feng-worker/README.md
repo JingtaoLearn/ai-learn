@@ -26,8 +26,8 @@ Workers need a Node release with `process.threadCpuUsage`: Node 22.x as on `feng
   - A worker retries a finished result through network errors and server errors, such as a server restart, for as long as the chunk's lease lasts.
   - Each match records the worker that ran it (`workerId`, `ailearn-local` for the server). The tournament records `workerMatches`, `activeWorkers` and `uncalibratedWorkers`.
 - **Fallback**: the server runs chunks of a remote tournament itself only while no remote worker can take them. This is the case when no worker is online, when every worker is stopping or waiting out a failure, or when none has asked for work for 35 s. When a worker can take the tournament again, the server finishes its current chunk and leaves the rest to the remote pool. A stopping worker finishes its running matches and returns the unstarted ones at once.
-- **Platform and calibration**: thinking latency is measured in thread CPU time and scaled by each host's CPU calibration, and every worker keeps applying its own. Windows thread clocks advance in about 15.6 ms steps, which makes outcomes there effectively random.
-  - Workers must run on Linux (WSL2 counts) and report a calibration. The server refuses other chunk leases with HTTP 403 and shows the reason in `GET /api/compute/status`.
+- **Platform and calibration**: thinking latency is measured in thread CPU time and scaled by each host's CPU calibration (`cpuScale`). A worker measures it once at start, before it takes work (about 0.3 s), and all its matches use that value; `CPU_SCALE` pins it instead. Windows thread clocks advance in about 15.6 ms steps, which makes outcomes there effectively random.
+  - Workers must run on Linux (WSL2 counts) and report a calibration from 0.5 to 8. The server refuses other chunk leases with HTTP 403 and shows the reason in `GET /api/compute/status`.
   - A worker from before chunk leases reports neither. It is still served, one chunk per claim, and the tournament flags it as uncalibrated.
 - **Sparring**: each of the worker's `WORKER_SPARRING_SLOTS` (default: its core count, at least 2; 0 disables) waits in a long-poll claim. A worker counts as busy for sparring only while every tournament slot holds a leased match. The server hands an idle sparring slot of a worker that is not busy one batch of a sparring job: both seats of one seed against one opponent, played one game at a time, with the candidate's validation report so the worker does not validate it again. Batches go to idle remote slots before the server's own. The relay is off unless `COMPUTE_WORKER_TOKEN` is set, because batches carry unsubmitted code.
   - The worker plays the batch within its share of the job's remaining budget, pings every 2 s and reports how long the batch took, which is what the job is charged. On a worker error, a stopping worker, 6 s without a ping, or a batch that outlasts its share by more than one game's hard timeout, the server plays the batch itself. A worker that vanishes without closing its connections (power loss, network cut) can therefore delay up to `WORKER_SPARRING_SLOTS` batches 6 s each.
@@ -37,13 +37,13 @@ Workers need a Node release with `process.threadCpuUsage`: Node 22.x as on `feng
   - A freed thread goes to the waiting class that runs the fewest threads, so tournament chunks and sparring both keep moving when they compete. Within a class, requests are served in order.
   - The server's scoring, analysis, highlight and replay workers are not matches and stay outside the budget.
 
-`GET /api/compute/status` lists each worker's protocol, platform, calibration, slots and leased matches, with a count of its tournaments. Their ids are included only with the worker token or the Console token (`x-eval-console-token`), because they span private environments. `threadBudget` gives a host's budget size, threads in use, and threads running and requests waiting per class: the server's under `local`, each worker's as of its last heartbeat (`null` for a worker older than the budget).
+`GET /api/compute/status` lists each worker's protocol, platform, calibration (`cpuScale`, and `cpuCalibration` with its source, trials and spread), slots and leased matches, with a count of its tournaments. Their ids are included only with the worker token or the Console token (`x-eval-console-token`), because they span private environments. `threadBudget` gives a host's budget size, threads in use, and threads running and requests waiting per class: the server's under `local`, each worker's as of its last heartbeat (`null` for a worker older than the budget).
 
 Leave `LOCAL_TOURNAMENT_CONCURRENCY` empty on the server for automatic scheduling of its own slots.
 
 ## Upgrade order
 
-1. **Server first.** Workers that are not yet upgraded keep working. Each claim now returns one chunk (`slots × 8` matches) instead of the whole tournament, and the old worker claims again when it finishes. Their matches are flagged as uncalibrated.
+1. **Server first.** Workers that are not yet upgraded keep working. A server from before the calibration fix refuses scales above 2, which current workers on fast hosts report. Each claim now returns one chunk (`slots × 8` matches) instead of the whole tournament, and the old worker claims again when it finishes. Their matches are flagged as uncalibrated.
 2. **Then each worker.** A new worker facing a server without chunk leases, for example after a rollback, claims whole tournaments as before and checks again every 5 minutes. A worker facing a server without the sparring relay serves tournaments only and checks again every 5 minutes.
 
 ## Configuration
@@ -58,6 +58,7 @@ Set these in `~/tank-arena-worker/.env` (mode 600). The file overrides the unit'
 | `WORKER_CONCURRENCY` | Tournament slots, at most 8 or the number of cores, whichever is larger. Empty sizes them from the cores and the load when the worker starts a run of chunks. |
 | `WORKER_SPARRING_SLOTS` | Sparring requests served at once (default: the core count, at least 2; 0 leaves sparring to the server). |
 | `MATCH_THREAD_BUDGET` | Tournament games, sparring games and validations that run at once on this host, all together (default: the cores the process may use). The server reads it too. |
+| `CPU_SCALE` | Pins this host's `cpuScale` (0.5 to 8) instead of measuring it at start, for example to the value the status showed on an idle host. Empty measures. The server reads it too. |
 
 `COMPUTE_WORKER_TOKEN` also authorizes the Cloud eval Runner's routes. Keep it in this file only, never in the repository, a Local Runner profile or anywhere an agent sandbox can read.
 
@@ -100,7 +101,7 @@ systemctl --user enable --now tank-arena-worker.service
 journalctl --user -u tank-arena-worker -f
 ```
 
-Check that `GET /api/compute/status` shows the worker online with platform `linux`, a `cpuScale` and no `ineligibleReason`. The unit pins `/usr/bin/node`; adjust `ExecStart` if Node is installed elsewhere. To update, stop the unit, replace `dist` as above and start it again. On WSL2 the worker runs only while the distro is running. A stopped distro is an offline worker, and the server falls back as described above.
+Check that `GET /api/compute/status` shows the worker online with platform `linux`, a `cpuScale` and no `ineligibleReason`. A `cpuCalibration.spreadPct` well above 10 means the host was busy while it measured; restart the worker when it is idle, or pin `CPU_SCALE`. The unit pins `/usr/bin/node`; adjust `ExecStart` if Node is installed elsewhere. To update, stop the unit, replace `dist` as above and start it again. On WSL2 the worker runs only while the distro is running. A stopped distro is an offline worker, and the server falls back as described above.
 
 ### Sharing the workstation with the AI runner
 

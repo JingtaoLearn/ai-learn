@@ -2,12 +2,19 @@ import crypto from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { ComputeLease, ComputeMatchAck, MatchReplay, StrategyRecord, TournamentPlanItem } from "../shared/types.js";
+import type {
+  ComputeLease,
+  ComputeMatchAck,
+  CpuCalibrationInfo,
+  MatchReplay,
+  StrategyRecord,
+  TournamentPlanItem
+} from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { runSparring, type SparringJob } from "../sandbox/sparring.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
 import { hostThreadBudget } from "../sandbox/threadBudget.js";
-import { getCpuNormalizationScale } from "../sandbox/genericDriver.js";
+import { cpuCalibration } from "../sandbox/cpuCalibration.js";
 import { compactReplayForStorage } from "../engine/hydrateReplay.js";
 import { extractMatchHighlights } from "../engine/matchHighlights.js";
 import { chooseDynamicConcurrency, estimateTournamentCost, runTournamentSlots } from "../server/scheduler.js";
@@ -45,9 +52,9 @@ const LEASE_REQUEST_TIMEOUT_MS = 30_000;
 const RESULT_REQUEST_TIMEOUT_MS = 60_000;
 
 /** Thread-CPU calibration is only fine-grained on Linux; elsewhere the worker reports none. */
-function cpuCalibration(): number | null {
+function hostCalibration(): CpuCalibrationInfo | null {
   const threadCpu = typeof (process as unknown as { threadCpuUsage?: unknown }).threadCpuUsage === "function";
-  return process.platform === "linux" && threadCpu ? getCpuNormalizationScale() : null;
+  return process.platform === "linux" && threadCpu ? cpuCalibration() : null;
 }
 
 class HttpError extends Error {
@@ -112,6 +119,7 @@ export class RemoteComputeWorker {
         busy: Boolean(this.activeJobId),
         activeJobId: this.activeJobId,
         threadBudget: hostThreadBudget().status(),
+        cpuCalibration: hostCalibration(),
         ...this.capabilities()
       },
       this.token
@@ -124,7 +132,7 @@ export class RemoteComputeWorker {
       protocol: 2,
       session: this.session,
       platform: process.platform,
-      cpuScale: cpuCalibration(),
+      cpuScale: hostCalibration()?.scale ?? null,
       slots: this.slots || this.chooseSlots()
     };
   }
@@ -497,8 +505,11 @@ export class RemoteComputeWorker {
   async startLoop(pollIntervalMs = 3000, heartbeatIntervalMs = 10_000): Promise<void> {
     this.running = true;
     if (this.halt.signal.aborted) this.halt = new AbortController();
+    // Measured here, before the worker takes any work.
+    const cal = hostCalibration();
+    const scale = cal ? `${cal.scale} (${cal.source}${cal.spreadPct !== undefined ? `, spread ${cal.spreadPct}%` : ""})` : "none";
     console.log(
-      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, threadBudget=${hostThreadBudget().size}, sparringSlots=${this.sparringSlots}, mode=dynamic-warm-pool)`
+      `[worker:${this.workerId}] Starting Tank Arena remote compute worker -> ${this.baseUrl} (cores=${os.cpus().length}, threadBudget=${hostThreadBudget().size}, sparringSlots=${this.sparringSlots}, cpuScale=${scale}, mode=dynamic-warm-pool)`
     );
     const lanes = Array.from({ length: this.sparringSlots }, () => this.sparringLane(pollIntervalMs));
 

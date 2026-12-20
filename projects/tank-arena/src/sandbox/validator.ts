@@ -9,13 +9,9 @@ import type {
   ValidationStage
 } from "../shared/types.js";
 import { TankSimulation } from "../engine/index.js";
-import {
-  callTimeoutMs,
-  CLASSIC_THINKING_CONFIG,
-  getCpuNormalizationScale,
-  INIT_TIMEOUT_MS,
-  threadCpuCaps
-} from "./genericDriver.js";
+import { strategyRandomSeed } from "../engine/prng.js";
+import { getCpuNormalizationScale } from "./cpuCalibration.js";
+import { callTimeoutMs, CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, threadCpuCaps } from "./genericDriver.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import { hostThreadBudget } from "./threadBudget.js";
 import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
@@ -226,7 +222,8 @@ export class StrategyWorkerClient {
     return created;
   }
 
-  async reset(meta: Record<string, unknown>): Promise<{ ok: boolean; error?: string }> {
+  /** A fresh realm for the next run; its Math.random draws what a match with that seed draws for that seat. */
+  async reset(meta: Record<string, unknown>, randomSeed: number): Promise<{ ok: boolean; error?: string }> {
     if (this.disposed) return { ok: false, error: "Worker already terminated." };
     const id = this.nextId++;
     return new Promise((resolve) => {
@@ -244,7 +241,7 @@ export class StrategyWorkerClient {
         }
       };
       this.worker.on("message", onMsg);
-      this.worker.postMessage({ type: "reset", id, meta });
+      this.worker.postMessage({ type: "reset", id, meta, randomSeed });
     });
   }
 
@@ -496,7 +493,10 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
       const dummy = { strategyId: "sparring", name: "SparringDummy" };
       const sim = new TankSimulation(seed, seat === 0 ? [candidate, dummy] : [dummy, candidate]);
       const where = `seed ${seed}, seat ${seat}`;
-      const resetRes = await client.reset({ seed, seat, totalTanks: 2, strategyName: sim.tanks[seat].name });
+      const resetRes = await client.reset(
+        { seed, seat, totalTanks: 2, strategyName: sim.tanks[seat].name },
+        strategyRandomSeed(seed, seat)
+      );
       if (!resetRes.ok) {
         smokeErrors.push(`init() failed (${where}): ${resetRes.error}`);
         break;

@@ -8,6 +8,7 @@ import type { FastifyInstance } from "fastify";
 import type {
   ComputeLease, ComputeWorkerInfo, MatchReplay, MatchSummary, StrategyRecord, TournamentPlanItem, TournamentSummary
 } from "../src/shared/types.js";
+import { setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.js";
 import { runMatch } from "../src/sandbox/runner.js";
 import { hostThreadBudget } from "../src/sandbox/threadBudget.js";
 import { ArenaDatabase } from "../src/server/db.js";
@@ -253,6 +254,22 @@ describe("chunked tournament leases", () => {
     expect(claimed).toEqual([...Array(claimed.length).keys()]);
     expect(db.getTournament(t.id)).toMatchObject({ uncalibratedWorkers: ["old"], workerId: "old" });
     expect(indexes(lease(c, "linux-box"))).toEqual([0, 1, 2, 3].map((k) => claimed.length + k));
+  });
+
+  it("accepts any real host's scale, refuses broken ones and reports each host's calibration", () => {
+    const c = start();
+    setCpuNormalizationScaleForTest(2.5);
+    const measured = { scale: 2.72, source: "measured", trials: 300, spreadPct: 1.4 };
+    heartbeat(c, "fast", { cpuScale: 2.72, cpuCalibration: { ...measured, note: "<b>dropped</b>" } });
+    heartbeat(c, "broken", { cpuScale: 50, cpuCalibration: { scale: 50, source: "measured" } });
+    heartbeat(c, "odd", { cpuScale: 1.2, cpuCalibration: { scale: 1.2, source: "guessed" } });
+    const status = c.getComputeStatus();
+    expect(status.local?.cpuCalibration).toEqual({ scale: 2.5, source: "pinned" });
+    const byId = Object.fromEntries(status.workers.map((w) => [w.workerId, w]));
+    expect(byId.fast).toMatchObject({ cpuScale: 2.72, cpuCalibration: measured, ineligibleReason: null });
+    expect(byId.broken).toMatchObject({ cpuScale: null, cpuCalibration: null, ineligibleReason: expect.stringMatching(/calibration/) });
+    expect(byId.odd).toMatchObject({ cpuScale: 1.2, cpuCalibration: null, ineligibleReason: null });
+    setCpuNormalizationScaleForTest(null);
   });
 
   it("resumes a remote tournament after a server restart and leases only the matches it never recorded", async () => {
