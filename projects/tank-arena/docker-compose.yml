@@ -21,6 +21,7 @@ services:
       - COMPUTE_WORKER_TOKEN=${COMPUTE_WORKER_TOKEN:-}
       - EVAL_CONSOLE_TOKEN=${EVAL_CONSOLE_TOKEN:-}
       - EVAL_TRIGGER_PASSCODE=${EVAL_TRIGGER_PASSCODE:-}
+      - EVAL_CLAIM_GRACE_MS=${EVAL_CLAIM_GRACE_MS:-}
     volumes:
       - tank-arena-data:/data
     expose:

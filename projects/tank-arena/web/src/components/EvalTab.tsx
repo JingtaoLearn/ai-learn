@@ -29,6 +29,8 @@ import {
   saveRememberedConsoleToken,
   type SavedEvalLink
 } from "../storage";
+import { AutoResumes, TaskAttempts } from "./EvalAttempts";
+import { DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS } from "../../../src/shared/evaluation";
 
 interface Props {
   isCurrent: () => boolean;
@@ -116,7 +118,8 @@ function ResumeConcurrency({ value, onChange, pending }: {
 }
 
 export const EvalRunControls: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "cpuStatus" | "unavailableModels">;
+  experiment: Pick<EvalExperimentRecord,
+    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" | "unavailableModels">;
   providersReady?: boolean;
   onAction?: (action: EvalAction) => void;
   pending: boolean;
@@ -146,6 +149,7 @@ export const EvalRunControls: React.FC<{
           </div>
           <small role="status">
             Target: {experiment.concurrency} parallel × {sandboxCpus} vCPU = {experiment.concurrency * sandboxCpus} vCPU total
+            {experiment.sandboxMemoryGb ? ` · ${experiment.sandboxMemoryGb} GB memory per sandbox` : null}
             {status === "running" && (cpuStatus === "pending" ? " · Waiting for Runner"
               : cpuStatus === "failed" ? " · Not applied to all sandboxes" : " · Applied")}
           </small>
@@ -777,6 +781,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
 
           {actionError && <div className="alert alert-err" role="alert">{actionError}</div>}
           {expError && <div className="alert alert-err" role="alert">{expError}</div>}
+          <AutoResumes experiment={experiment} />
           {experiment.errorMessage && (
             <div className="alert alert-err" style={{ marginTop: 10, marginBottom: 0 }}>
               {experiment.errorMessage}
@@ -869,7 +874,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                             {t.status}
                           </span>
                         </td>
-                        <td className="mono"><TaskDuration task={t} nowMs={liveNowMs} /></td>
+                        <td className="mono"><TaskDuration task={t} nowMs={liveNowMs} /><TaskAttempts task={t} /></td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
                             ? `${Math.round(t.inputTokens / 1000)}k in / ${Math.round((t.outputTokens || 0) / 1000)}k out${
@@ -922,6 +927,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                     </div>
                     <div className="eval-mobile-task-stats mono">
                       <span>⏱ <TaskDuration task={t} nowMs={liveNowMs} /></span>
+                      <TaskAttempts task={t} />
                       <span>
                         💰{" "}
                         <CostDisplay
@@ -1018,6 +1024,7 @@ export const EvalConsole: React.FC<{
   const [seedCount, setSeedCount] = useState(5);
   const [concurrency, setConcurrency] = useState(2);
   const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
+  const [sandboxMemoryGb, setSandboxMemoryGb] = useState(DEFAULT_SANDBOX_MEMORY_GB);
   const [timeoutSec, setTimeoutSec] = useState(0);
   const [costInput, setCostInput] = useState("20");
   const [submitting, setSubmitting] = useState(false);
@@ -1104,6 +1111,7 @@ export const EvalConsole: React.FC<{
         swapSeats: true,
         concurrency,
         sandboxCpus,
+        sandboxMemoryGb,
         timeoutSec,
         maxTotalCostUsd: maxCostUsd,
         competitors
@@ -1235,6 +1243,12 @@ export const EvalConsole: React.FC<{
             <label htmlFor="eval-cpus">CPU per sandbox</label>
             <select id="eval-cpus" value={sandboxCpus} onChange={e => setSandboxCpus(Number(e.target.value))}>
               {SANDBOX_CPU_OPTIONS.map(n => <option key={n} value={n}>{n} vCPU</option>)}
+            </select>
+          </div>
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label htmlFor="eval-memory">Memory per sandbox</label>
+            <select id="eval-memory" value={sandboxMemoryGb} onChange={e => setSandboxMemoryGb(Number(e.target.value))}>
+              {SANDBOX_MEMORY_GB_OPTIONS.map(n => <option key={n} value={n}>{n} GB, no swap</option>)}
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>

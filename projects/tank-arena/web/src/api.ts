@@ -107,6 +107,7 @@ export interface EvalLaunchInput {
   swapSeats: boolean;
   concurrency: number;
   sandboxCpus?: number;
+  sandboxMemoryGb?: number;
   timeoutSec: number;
   maxTotalCostUsd: number;
   competitors: EvalCompetitorSpec[];

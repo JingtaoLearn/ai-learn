@@ -48,6 +48,7 @@ function sumKnown(costs) {
   return Number(costs.reduce((a, b) => a + b, 0).toFixed(8));
 }
 
+// Returns what this attempt added, for its own record.
 function settleAttempt(task, billing, summary) {
   const settled = billing.finish(summary);
   task.costUsd = sumKnown([task.costUsd ?? 0, settled.usd]);
@@ -62,6 +63,70 @@ function settleAttempt(task, billing, summary) {
     task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
   }
   delete task.pendingBill;
+  return settled;
+}
+
+// A final receipt, or else the charge journal, which a crash may leave without its last line: only a subtotal.
+function readSettlement(fs, bills, id, logger) {
+  if (!/^[0-9a-f-]{36}$/.test(id)) return null;
+  const receipt = path.join(bills, `${id}.json`);
+  if (fs.existsSync(receipt)) {
+    try {
+      return JSON.parse(fs.readFileSync(receipt, "utf8"));
+    } catch (err) {
+      logger.error("[eval-runner] Incomplete host billing receipt:", err.message);
+    }
+  }
+  if (!fs.existsSync(`${receipt}.charges`)) return null;
+  // Discard a partial final line after a crash. The subtotal may already include a peer snapshot.
+  const known = fs.readFileSync(`${receipt}.charges`, "utf8").split("\n").slice(0, -1).map(Number)
+    .filter(n => Number.isFinite(n) && n >= 0);
+  return { cost: { source: "unavailable", totalUsd: sumKnown(known), totalRequests: known.length } };
+}
+
+function attemptEnd(result, thrown) {
+  if (thrown || (typeof result?.exitCode === "number" && result.exitCode !== 0 && !result.timedOut)) return "error";
+  return result?.timedOut ? "timeout" : "completed";
+}
+
+// Durations sum attempts' active time; closing an attempt again replaces its earlier estimate.
+function closeAttempt(task, record, endedMs, exitCode, reason) {
+  const activeSec = Math.max(0, Math.round((endedMs - Date.parse(record.startedAt)) / 1000));
+  task.durationSec = (task.durationSec ?? 0) - (record.activeSec ?? 0) + activeSec;
+  Object.assign(record, { endedAt: new Date(endedMs).toISOString(), activeSec, exitCode, reason });
+}
+
+// Host-only and append-only, so every attempt keeps its output, even one cut short with its Runner.
+function agentLog(fs, file, logger) {
+  let stream = null;
+  const append = text => {
+    try {
+      fs.appendFileSync(file, text, { mode: 0o600 });
+    } catch (err) {
+      logger.error(`[eval-runner] Cannot write agent log ${file}:`, err.message);
+    }
+  };
+  return {
+    start(record, task) {
+      try {
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      } catch (err) {
+        logger.error(`[eval-runner] Cannot create agent log folder:`, err.message);
+      }
+      append(`\n=== attempt ${record.attempt} started ${record.startedAt} (${task.cli} / ${task.model}) ===\n`);
+    },
+    write(name, text) {
+      if (name !== stream) append(`--- ${(stream = name)} ---\n`);
+      append(text);
+    },
+    end(result, footer) {
+      // A sandbox that does not stream still returns its captured output.
+      if (stream === null && (result?.stdout || result?.stderr)) {
+        append(`--- stdout ---\n${result.stdout || ""}\n--- stderr ---\n${result.stderr || ""}\n`);
+      }
+      append(`\n=== attempt ${footer} ===\n`);
+    }
+  };
 }
 
 // Registry fields the assigned task fixes; anything else is not this task's submission.
@@ -153,8 +218,14 @@ function delay(ms) {
 }
 
 const TRANSIENT_HTTP = new Set([429, 500, 502, 503, 504]);
-// About a minute of backoff, well inside the server's 90 s lease, so a server restart is not an experiment failure.
+// About a minute of backoff; after it, an arena that answers nothing is an outage to wait out, not a failure.
 const RETRY_WAITS_MS = [600, 1200, 2400, 4800, 9600, 15_000, 15_000, 15_000];
+const OUTAGE_PROBE_MS = 15_000;
+// A probe has to fail this often, over at least this long, before it counts as an outage.
+const PROBE_MISSES = 3;
+const PROBE_WINDOW_MS = 120_000;
+const PROBE_RETRY_MS = 30_000;
+const BILL_SWEEP_MS = 5 * 60_000;
 const TRANSIENT_NETWORK = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH",
   "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"
@@ -168,7 +239,9 @@ function transientTransportError(err) {
 
 class LocalDisconnect extends Error {}
 
-async function requestJson({ fetch, serverUrl, token, sleep, claim, target }, urlPath, { method = "GET", body, keyed, replayable } = {}) {
+async function requestJson(
+  { fetch, serverUrl, token, sleep, claim, target, awaitArena }, urlPath, { method = "GET", body, keyed, replayable } = {}
+) {
   const headers = {};
   if (token && urlPath.startsWith("/api/eval/runner/")) {
     headers.Authorization = `Bearer ${token}`;
@@ -177,7 +250,8 @@ async function requestJson({ fetch, serverUrl, token, sleep, claim, target }, ur
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (keyed) headers["Idempotency-Key"] = typeof keyed === "string" ? keyed : crypto.randomUUID();
 
-  const maxAttempts = method === "GET" || keyed || replayable ? RETRY_WAITS_MS.length + 1 : 1;
+  const retryable = method === "GET" || keyed || replayable;
+  const maxAttempts = retryable ? RETRY_WAITS_MS.length + 1 : 1;
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
@@ -189,6 +263,11 @@ async function requestJson({ fetch, serverUrl, token, sleep, claim, target }, ur
       const transient = res && !res.ok ? TRANSIENT_HTTP.has(res.status) : transientTransportError(err);
       if (transient) err.transient = true;
       if (!transient || attempt >= maxAttempts) {
+        // Once the arena answers again, a request that was safe to repeat starts over.
+        if (transient && retryable && await awaitArena?.()) {
+          attempt = 0;
+          continue;
+        }
         if (target === "local" && (transient || !res || res.ok || res.status >= 500)) {
           throw new LocalDisconnect("Lost contact with the arena.", { cause: err });
         }
@@ -299,6 +378,105 @@ function buildHeadlessPrompt({
   ].join("\n");
 }
 
+// Neutral on purpose: an interruption must not change the task, its rules or its pace.
+export function resumeNotice(history) {
+  return `Your previous session was interrupted by an infrastructure restart. ` +
+    `Your workspace${history ? " and session history are" : " is"} preserved. Continue the same task under the same rules.`;
+}
+
+class ProbeHealth {
+  constructor(now) {
+    this.now = now;
+    this.runs = new Map();
+  }
+
+  ok(key) {
+    this.runs.delete(key);
+  }
+
+  // Records a failed probe; true once failures have repeated for long enough to call it an outage.
+  miss(key) {
+    const run = this.runs.get(key) ?? { count: 0, since: this.now() };
+    run.count++;
+    this.runs.set(key, run);
+    return run.count >= PROBE_MISSES && this.now() - run.since >= PROBE_WINDOW_MS;
+  }
+}
+
+// Seeded Fisher-Yates (mulberry32); seed 0 keeps competitor order.
+export function dispatchOrder(tasks, seed) {
+  const order = [...tasks];
+  let state = seed >>> 0;
+  const random = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), state | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
+  };
+  for (let i = order.length - 1; seed && i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order;
+}
+
+// Host memory kept free for the Runner, the arena and the OS on top of the sandboxes' limits.
+export function memoryReserveGb(raw) {
+  const gb = raw === undefined || raw === "" ? 2 : Number(raw);
+  return Number.isFinite(gb) && gb >= 0 ? gb : 2;
+}
+
+// The kernel's estimate of memory available without swapping (Linux, WSL); null leaves launches ungated.
+export function readMemAvailableGb(fs = nodeFs) {
+  try {
+    const kb = Number(/^MemAvailable:\s+(\d+) kB$/m.exec(fs.readFileSync("/proc/meminfo", "utf8"))?.[1]);
+    return kb > 0 ? kb / 1024 ** 2 : null;
+  } catch {
+    return null;
+  }
+}
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === "EPERM";
+  }
+}
+
+// One Runner process per workspace root: two would resume the same seats into the same folders.
+export function lockWorkspace(fs, root, { pid = process.pid, alive = processAlive } = {}) {
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const file = path.join(root, ".runner.lock");
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      fs.writeFileSync(file, `${pid}\n`, { flag: "wx", mode: 0o600 });
+      return () => {
+        try {
+          if (Number.parseInt(fs.readFileSync(file, "utf8"), 10) === pid) fs.rmSync(file, { force: true });
+        } catch {}
+      };
+    } catch (err) {
+      if (err.code !== "EEXIST") throw err;
+    }
+    let holder;
+    try {
+      holder = Number.parseInt(fs.readFileSync(file, "utf8"), 10);
+    } catch (err) {
+      if (err.code === "ENOENT") continue;
+      throw err;
+    }
+    // An unreadable lock may be a peer still writing its PID.
+    if (!Number.isSafeInteger(holder) || holder <= 0 || (holder !== pid && alive(holder))) {
+      throw new Error(`Another Runner${holder > 0 ? ` (pid ${holder})` : ""} is using ${root}. ` +
+        `Stop it first; delete ${file} only if no Runner is running.`);
+    }
+    fs.rmSync(file, { force: true });
+  }
+  throw new Error(`Cannot lock ${root}.`);
+}
+
 async function runPool(items, limit, fn, onFailure) {
   let idx = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -339,14 +517,27 @@ async function waitForTournament(apiJson, sleep, envId, tournamentId, halted) {
   }
 }
 
+const PARKED = new Set(["queued", "paused", "awaiting_budget", "awaiting_provider"]);
+
 async function executeExperiment(exp, runner) {
   const { sandbox: sandboxMod, apiJson, serverUrl, workspaceRoot, fs, sleep, now, logger } = runner;
   const timestamp = (ms = now()) => new Date(ms).toISOString();
+  // The pool drained every sandbox of the previous experiment before it returned.
+  runner.live = 0;
   let terminal = false;
+  let failure = null;
   const pause = new AbortController();
+  // This Runner can no longer record state for the claim: its sandboxes would spend outside it.
+  const lost = new AbortController();
   const shutdown = runner.shutdown.signal;
-  // Cloud leaves a stopped lease to expire. Local must checkpoint a pause before exiting.
-  const halted = () => pause.signal.aborted || shutdown.aborted;
+  const halted = () => pause.signal.aborted || shutdown.aborted || lost.signal.aborted;
+  const fail = (err) => {
+    if (err === failure) return;
+    if (terminal) logger.error(`[eval-runner] Error while stopping ${exp.id}:`, err);
+    else failure = err;
+    terminal = true;
+    lost.abort();
+  };
   const cpuControls = new Set();
   let cpuUpdates = Promise.resolve();
   const applyCpuLimit = () => {
@@ -364,14 +555,17 @@ async function executeExperiment(exp, runner) {
   const budget = createExperimentBudget(exp);
   let interruptedDuringRun = false;
   const observe = (experiment) => {
-    if (experiment?.claimLost) {
+    // Requeued or parked by the server, or taken by another Runner: stop at once and leave its state alone.
+    if (experiment?.claimLost || (PARKED.has(experiment?.status) && experiment.status !== exp.status)) {
+      if (!terminal) {
+        exp.status = experiment.claimLost ? "failed" : experiment.status;
+        exp.errorMessage = experiment.errorMessage ?? null;
+      }
       terminal = true;
-      exp.status = "failed";
-      exp.errorMessage = experiment.errorMessage;
-      pause.abort();
+      lost.abort();
       return;
     }
-    if (experiment?.status === "pausing" || experiment?.status === "paused") pause.abort();
+    if (experiment?.status === "pausing") pause.abort();
     if (isTerminal(experiment?.status)) {
       // Stop live agents too: a cancelled experiment must not keep spending. Bills still settle below.
       pause.abort();
@@ -389,7 +583,6 @@ async function executeExperiment(exp, runner) {
     }
   };
   runner.observeActive = observe;
-  if ((runner.target === "local" && shutdown.aborted) || runner.disconnected) pause.abort();
 
   const postState = async () => {
     try {
@@ -408,7 +601,28 @@ async function executeExperiment(exp, runner) {
   // Take each snapshot at the head of the queue, after seeing the previous acknowledgement.
   let writes = Promise.resolve();
   const pushState = () => {
-    writes = writes.then(() => terminal ? undefined : postState());
+    writes = writes.then(() => terminal ? undefined : postState()).catch(err => {
+      fail(err);
+      throw err;
+    });
+    return writes;
+  };
+  // A clean stop hands the claim back now instead of letting it expire into an automatic resume.
+  const release = () => {
+    writes = writes.then(async () => {
+      try {
+        const res = await apiJson(`/api/eval/runner/${exp.id}/release`, {
+          method: "POST",
+          replayable: true,
+          body: JSON.stringify({ experiment: exp })
+        });
+        exp.status = res.experiment?.status ?? exp.status;
+      } catch (err) {
+        // Unreleased, the claim expires after the grace like any silent one; never report it failed.
+        if (err instanceof LocalDisconnect) throw err;
+        throw new StateWriteError(`Release failed: ${err.message}`, { cause: err });
+      }
+    });
     return writes;
   };
 
@@ -433,19 +647,22 @@ async function executeExperiment(exp, runner) {
   const pending = tasks.filter(task => task.retryPending && task.pendingBill);
   for (const task of pending) {
     const bill = task.pendingBill;
-    let summary = readBill(bill.id);
-    const journal = `${receiptPath(bill.id)}.charges`;
-    if (!summary && /^[0-9a-f-]{36}$/.test(bill.id) && fs.existsSync(journal)) {
-      // Discard a partial final line after a crash. The subtotal may already include a peer snapshot.
-      const charges = fs.readFileSync(journal, "utf8").split("\n").slice(0, -1).map(Number);
-      const known = charges.filter(n => Number.isFinite(n) && n >= 0);
-      summary = { cost: { source: "unavailable", totalUsd: sumKnown(known), totalRequests: known.length } };
-    }
+    const summary = readSettlement(fs, bills, bill.id, logger);
     if ((summary?.exitCode === 0 || summary?.timedOut) && !exp.unavailableModels?.includes(task.model)) task.fallbackPending = true;
     task.attempts = bill.attempt;
     task.costIncomplete = bill.priorIncomplete || !summary;
-    settleAttempt(task, budget.startTask(bill.observedUsd), summary);
+    const settled = settleAttempt(task, budget.startTask(bill.observedUsd), summary);
     if (summary) delete task.costPending;
+    const record = task.attemptLog?.find(a => a.attempt === bill.attempt);
+    if (!record) continue;
+    // A receipt means the CLI ended before its Runner did: its own duration beats the server's estimate.
+    if (Number.isFinite(summary?.durationMs) && typeof summary.exitCode === "number") {
+      closeAttempt(task, record, Date.parse(record.startedAt) + summary.durationMs, summary.exitCode, attemptEnd(summary));
+    } else if (!record.endedAt) {
+      closeAttempt(task, record, Date.parse(record.startedAt), null, "interrupted");
+    }
+    record.costUsd = settled.usd;
+    if (settled.incomplete) record.costIncomplete = true;
   }
   if (pending.length) {
     exp.costIncomplete = tasks.some(task => task.costIncomplete || task.costPending);
@@ -478,6 +695,8 @@ async function executeExperiment(exp, runner) {
     exp.currentRound = round;
     roundObj.status = "coding";
     roundObj.startedAt ??= timestamp();
+    // With fewer slots than competitors the same seats would always start first.
+    if (exp.concurrency < roundObj.tasks.length) roundObj.dispatchSeed ??= runner.dispatchSeed();
     await pushState();
     if (terminal) break;
 
@@ -486,48 +705,68 @@ async function executeExperiment(exp, runner) {
       : [];
 
     // Execute all competitor sandboxes in this round with configured concurrency
-    let failure;
-    const queued = roundObj.tasks.filter(task => task.status === "queued");
+    const queued = dispatchOrder(roundObj.tasks, roundObj.dispatchSeed).filter(task => task.status === "queued");
+    const pairOf = task => `${task.cli} / ${task.model}`;
     const unavailable = new Set();
-    const signals = new Map();
-    const pauseProvider = (model, interrupt = true) => {
-      if (terminal || unavailable.has(model)) return;
-      unavailable.add(model);
-      exp.unavailableModels = [...unavailable];
-      delete runner.modelClis[model];
-      if (interrupt) signals.get(model)?.abort();
+    const blocked = task => unavailable.has(pairOf(task));
+    // Only new launches of this harness and model stop; running sandboxes and other pairs carry on.
+    const pauseProvider = (task) => {
+      if (terminal || blocked(task)) return;
+      unavailable.add(pairOf(task));
+      exp.unavailableModels = [...new Set(roundObj.tasks.filter(blocked).map(t => t.model))];
+      logger.error(`[eval-runner] ${pairOf(task)} stayed unavailable; its tasks wait for a manual resume.`);
       // Record the pause even if the runner restarts while other processes are draining.
-      void pushState().catch(err => { failure ??= err; terminal = true; });
+      void pushState().catch(() => {});
     };
-    runner.observeModels = (models) => {
-      for (const task of queued) {
-        if ((task.status === "queued" || task.status === "coding") && !models[task.model]?.includes?.(task.cli) &&
-            !sandboxMod.probeFailed?.(task.model)) {
-          pauseProvider(task.model);
+    // Shows why a task waits, until it launches or requeues.
+    const holding = new Set();
+    const hold = async (task, reason) => {
+      if (holding.has(task) && task.summary === reason) return;
+      holding.add(task);
+      task.summary = reason;
+      logger.error(`[eval-runner] ${task.strategyName}: ${reason}`);
+      await pushState();
+    };
+    const unhold = task => {
+      if (holding.delete(task)) task.summary = "";
+    };
+    const providerReady = async (task) => {
+      const pair = pairOf(task);
+      for (;;) {
+        if (terminal || halted()) return false;
+        if (runner.clis.includes(task.cli) && runner.modelClis[task.model]?.includes(task.cli)) {
+          runner.health.ok(pair);
+          return true;
         }
-      }
-    };
-    runner.observeImages = clis => {
-      for (const task of queued) {
-        if ((task.status === "queued" || task.status === "coding") && !clis.includes(task.cli)) pauseProvider(task.model);
-      }
-    };
-    if (queued.length && !halted()) {
-      await runner.refreshCapabilities();
-      for (const task of queued) {
-        if (!runner.catalogAt || !runner.clis.includes(task.cli) || !runner.modelClis[task.model]?.includes(task.cli)) {
-          pauseProvider(task.model);
+        if (runner.health.miss(pair)) {
+          pauseProvider(task);
+          return false;
         }
+        await hold(task, `Waiting for ${pair}: missing from the Runner's catalog or images. Retrying before parking.`);
+        await sleep(PROBE_RETRY_MS);
+        await runner.refreshCapabilities();
       }
-    }
+    };
+    const memoryGb = exp.sandboxMemoryGb ?? 2;
+    // Every running sandbox and this one could each reach their limit; the host keeps a reserve on top.
+    // The slot counts from the check itself, so parallel launches never pass it together.
+    const reserveMemory = async (task) => {
+      for (;;) {
+        if (terminal || halted()) return false;
+        const availableGb = runner.memAvailable();
+        const neededGb = (runner.live + 1) * memoryGb + runner.memoryReserveGb;
+        if (availableGb == null || availableGb >= neededGb) {
+          runner.live++;
+          return true;
+        }
+        await hold(task, `Waiting for host memory: ${runner.live + 1} × ${memoryGb} GB + ${runner.memoryReserveGb} GB reserve ` +
+          `needs ${neededGb} GB, ${availableGb.toFixed(1)} GB available.`);
+        await sleep(PROBE_RETRY_MS);
+      }
+    };
+    if (queued.length && !halted()) await runner.refreshCapabilities();
     await runPool(queued, exp.concurrency, async (task) => {
-      if (terminal || halted() || unavailable.size) return;
-      if (!runner.catalogAt) {
-        await runner.refreshModels();
-        if (!runner.catalogAt) return pauseProvider(task.model);
-        if (terminal || halted() || unavailable.size) return;
-      }
-      if (sandboxMod.probeFailed?.(task.model)) return pauseProvider(task.model, false);
+      if (terminal || halted() || blocked(task)) return;
       if (!COMPETITOR_KEY_RE.test(task.competitorKey)) {
         task.status = "failed";
         task.error = `Invalid competitor key ${JSON.stringify(task.competitorKey)}: not a plain folder name.`;
@@ -647,7 +886,7 @@ async function executeExperiment(exp, runner) {
       // A draft from before seats existed relaunches in its workspace instead of registering without one.
       if (!task.seatIds?.length) delete task.fallbackPending;
       let found = retrying ? await reconcile() : {};
-      if (terminal || (!found.receipt && (halted() || unavailable.size ||
+      if (terminal || (!found.receipt && (halted() || blocked(task) ||
           (!task.fallbackPending && budget.exhausted())))) return;
 
       const promptText = buildHeadlessPrompt({
@@ -665,16 +904,14 @@ async function executeExperiment(exp, runner) {
         parentBytes: parentCode == null ? null : Buffer.byteLength(parentCode, "utf8"),
         reference: Boolean(task.referenceHash)
       });
-      const retryPrompt = `Your previous attempt was interrupted before a verified submission was recorded. Inspect any existing ./strategy.js in this workspace, finish validation and sparring, and submit.\n\n${promptText}`;
+      const resumePrompt = `${resumeNotice(Boolean(historyDir))}\n\n${promptText}`;
 
-      task.status = "coding";
       delete task.runningSince;
-      const priorSec = retrying ? task.durationSec ?? 0 : 0;
-      let t0 = null;
       let last = { runResult: null, thrown: null };
       const requeue = async () => {
         delete task.pendingBill;
         delete task.runningSince;
+        unhold(task);
         task.status = "queued";
         if (task.attempts) {
           task.retryPending = true;
@@ -682,9 +919,13 @@ async function executeExperiment(exp, runner) {
             ? "Paused by operator. Workspace kept for resume."
             : shutdown.aborted
               ? "Interrupted by a runner shutdown. Workspace kept for resume."
-              : unavailable.size
-              ? "Provider unavailable. Workspace kept for manual resume."
-              : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
+              : lost.signal.aborted
+                ? "Interrupted: this Runner lost its claim. Workspace kept for resume."
+                : blocked(task)
+                  ? "Provider unavailable. Workspace kept for manual resume."
+                  : `Retry pending after transient failure on attempt ${task.attempts}; resumes after a budget top-up.`;
+        } else if (blocked(task)) {
+          task.summary = `${pairOf(task)} unavailable. Waits for a manual resume.`;
         }
         await pushState();
         if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
@@ -695,40 +936,78 @@ async function executeExperiment(exp, runner) {
           return;
         }
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
-        if (halted() || unavailable.size || budget.exhausted()) return requeue();
+        if (halted() || blocked(task) || budget.exhausted()) return requeue();
+        // A task waiting here stays queued, so recovery never takes the wait for an interrupted launch.
+        if (!(await providerReady(task)) || !(await reserveMemory(task))) return requeue();
+        let reserved = true;
+        const freeMemory = () => {
+          if (reserved) runner.live--;
+          reserved = false;
+        };
+        unhold(task);
+        task.status = "coding";
         const attempt = (task.attempts ?? 0) + 1;
         const pendingBill = task.pendingBill = {
           id: crypto.randomUUID(), attempt, observedUsd: 0, priorIncomplete: Boolean(task.costIncomplete)
         };
-        t0 ??= now();
+        const summaryOut = receiptPath(pendingBill.id);
+        // The journal exists before the checkpoint names it, so a kill before the first charge still settles.
+        fs.appendFileSync(`${summaryOut}.charges`, "", { mode: 0o600 });
+        const record = {
+          attempt, startedAt: timestamp(), endedAt: null, activeSec: null, costUsd: null, exitCode: null, reason: null
+        };
+        (task.attemptLog ??= []).push(record);
+        const firstStart = !task.startedAt;
+        task.startedAt ??= record.startedAt;
+        task.attempts = attempt;
         // Lets the UI tick a live duration; earlier attempts count, as in durationSec.
-        task.runningSince = timestamp(t0 - priorSec * 1000);
-        // Checkpointed with the launch, so a restart still recognizes this attempt's submissions.
-        const seat = await openSeat(attempt);
-        await pushState();
-        if (terminal) {
+        task.runningSince = timestamp(Date.parse(record.startedAt) - (task.durationSec ?? 0) * 1000);
+        // Nothing ran: the launch leaves no attempt behind.
+        const unlaunch = () => {
+          task.attemptLog.pop();
+          if (firstStart) delete task.startedAt;
+          if (attempt > 1) task.attempts = attempt - 1;
+          else delete task.attempts;
+          delete task.pendingBill;
+          delete task.runningSince;
+        };
+        let seat = null;
+        try {
+          // Checkpointed with the launch, so a restart still recognizes this attempt's submissions and bill.
+          seat = await openSeat(attempt);
+          await pushState();
+        } catch (err) {
+          freeMemory();
+          unlaunch();
+          await closeSeat(seat);
+          throw err;
+        }
+        if (terminal || !seat || halted() || blocked(task) || budget.exhausted()) {
+          freeMemory();
+          unlaunch();
+          await closeSeat(seat);
+          if (!terminal) return requeue();
           task.costUsd ??= 0;
           return;
         }
-        if (!seat || halted() || unavailable.size || budget.exhausted()) {
-          await closeSeat(seat);
-          return requeue();
-        }
-        task.attempts = attempt;
         if (task.retryPending) task.summary = "";
         delete task.retryPending;
-        task.startedAt ??= timestamp();
         const billing = budget.startTask();
-        const summaryOut = receiptPath(pendingBill.id);
+        const signal = AbortSignal.any([pause.signal, shutdown, lost.signal]);
+        const log = agentLog(fs, logOutPath, logger);
+        log.start(record, task);
         let runResult = null;
         let thrown = null;
+        let declined = null;
         try {
-          if (!signals.has(task.model)) signals.set(task.model, new AbortController());
           const cpus = exp.sandboxCpus ?? 2;
           // No network: the model is reached through the proxy socket and the arena through the seat's socket.
           const arena = { origin: serverUrl, envId: exp.envId, key: seat.key, fetch: runner.fetch };
           runResult = await withSeatApi(arena, api => sandboxMod.runSandbox({
             cpus,
+            // Swap stays off at the limit, and a host short of memory kills a sandbox first.
+            memory: `${memoryGb}g`,
+            onOutput: log.write,
             onCpuControl(update) {
               cpuControls.add(update);
               // An operator may have changed the limit during proxy initialization.
@@ -742,7 +1021,7 @@ async function executeExperiment(exp, runner) {
                 fs.appendFileSync(`${summaryOut}.charges`, `${usd}\n`, { mode: 0o600, flush: true });
               }
             },
-            signal: AbortSignal.any([pause.signal, shutdown, signals.get(task.model).signal]),
+            signal,
             cli: task.cli,
             model: task.model,
             allowedModels: [task.model],
@@ -758,43 +1037,53 @@ async function executeExperiment(exp, runner) {
             timeoutSec: exp.timeoutSec,
             captureOutput: true,
             quiet: true,
-            prompt: api.localize(attempt === 1 ? promptText : retryPrompt),
+            prompt: api.localize(attempt === 1 ? promptText : resumePrompt),
             // Final gate after async proxy setup, immediately before the container starts.
-            shouldLaunch: () => !terminal && !halted() && !unavailable.size && !budget.exhausted()
+            shouldLaunch: () => !terminal && !halted() && !blocked(task) && !budget.exhausted()
           }));
         } catch (err) {
-          if (err?.code === "SANDBOX_IMAGE_MISSING" || err?.code === "LOCAL_MODEL_UNAVAILABLE") {
-            if (err.code === "SANDBOX_IMAGE_MISSING") runner.clis = runner.clis.filter(cli => cli !== task.cli);
-            pauseProvider(task.model);
+          if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
+            declined = err.code;
+          } else {
+            thrown = err instanceof Error ? err.message : String(err);
+            logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
           }
-          if (err?.code === "SANDBOX_LAUNCH_DECLINED") {
-            // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
-            settleAttempt(task, billing, null);
-            if (attempt === 1) delete task.startedAt;
-            if (attempt > 1) task.attempts = attempt - 1;
-            else delete task.attempts;
-            if (terminal) return;
-            return requeue();
-          }
-          thrown = err instanceof Error ? err.message : String(err);
-          logger.error(`[eval-runner] Sandbox error for ${task.strategyName}:`, thrown);
         } finally {
+          freeMemory();
           await closeSeat(seat);
         }
-        if (runResult && (runResult.stdout || runResult.stderr)) {
-          const entry = `=== attempt=${attempt} exitCode=${runResult.exitCode} timedOut=${Boolean(runResult.timedOut)} ===\n--- STDOUT ---\n${runResult.stdout || ""}\n--- STDERR ---\n${runResult.stderr || ""}\n`;
-          fs.mkdirSync(path.dirname(logOutPath), { recursive: true, mode: 0o700 });
-          if (attempt === 1) fs.writeFileSync(logOutPath, entry, "utf8");
-          else fs.appendFileSync(logOutPath, `\n${entry}`, "utf8");
+        if (declined) {
+          log.end(null, `${attempt} not launched: ${declined}`);
+          // Nothing ran: a known $0, so a cancel here never leaves the cost unknown.
+          settleAttempt(task, billing, null);
+          unlaunch();
+          if (terminal) return;
+          if (declined === "SANDBOX_LAUNCH_DECLINED") return requeue();
+          // A harness or model missing at launch is one failed probe: retry before parking the pair.
+          if (declined === "SANDBOX_IMAGE_MISSING") runner.clis = runner.clis.filter(cli => cli !== task.cli);
+          if (runner.health.miss(`launch:${pairOf(task)}`)) {
+            pauseProvider(task);
+            return requeue();
+          }
+          task.status = "queued";
+          await hold(task, `${pairOf(task)} could not launch (${declined}). Retrying before parking.`);
+          await sleep(PROBE_RETRY_MS);
+          await runner.refreshCapabilities();
+          continue;
         }
+        runner.health.ok(`launch:${pairOf(task)}`);
+        closeAttempt(task, record, now(), runResult?.exitCode ?? null, signal.aborted ? "interrupted" : attemptEnd(runResult, thrown));
+        log.end(runResult, `${attempt} ended ${record.endedAt}: ${record.reason}, exit ${record.exitCode ?? "none"}` +
+          `${thrown ? `, ${thrown}` : ""}`);
 
         const sum = runResult ?? readBill(pendingBill.id);
         // Settle this attempt exactly once before any retry admission decision.
-        settleAttempt(task, billing, sum);
-        if ((runResult?.exitCode === 0 || runResult?.timedOut) && !halted() && !unavailable.has(task.model)) {
+        const settled = settleAttempt(task, billing, sum);
+        record.costUsd = settled.usd;
+        if (settled.incomplete) record.costIncomplete = true;
+        if ((runResult?.exitCode === 0 || runResult?.timedOut) && !halted() && !blocked(task)) {
           task.fallbackPending = true;
         }
-        task.durationSec = priorSec + Math.round((now() - t0) / 1000);
         last = { runResult, thrown };
 
         // Report metering even if the user cancelled while the sandbox was running.
@@ -802,7 +1091,7 @@ async function executeExperiment(exp, runner) {
         if (terminal) return;
         found = await reconcile();
         if (terminal) return;
-        if (!found.receipt && (halted() || unavailable.has(task.model))) return requeue();
+        if (!found.receipt && (halted() || blocked(task))) return requeue();
         if (found.receipt || attempt > 1 || thrown || !isTransientSandboxCrash(runResult)) break;
         logger.error(
           `[eval-runner] Transient upstream crash for ${task.strategyName} (exit=${runResult.exitCode}); retrying once in 5s preserving workspace.`
@@ -833,17 +1122,27 @@ async function executeExperiment(exp, runner) {
             return;
           }
           if (localCode) {
-            // Registration is not keyed. Never retry an ambiguous create. The server stamps the seat's metadata.
-            const sub = await apiJson(`/api/eval/runner/${exp.id}/seats/${seat.seat.id}/strategies`, {
-              method: "POST",
-              body: JSON.stringify({
-                runnerId: runner.runnerId,
-                claimGeneration: exp.claimGeneration,
-                iterationNotes: round > 1 ? `Round ${round} automated iteration` : "",
-                description: `AutoEval R${round} (${task.cli} / ${task.model})`,
-                code: localCode
-              })
-            });
+            // Registration is not keyed: after an outage, look for the create before sending it again.
+            // The server stamps the seat's metadata.
+            let sub;
+            while (!sub) {
+              try {
+                sub = await apiJson(`/api/eval/runner/${exp.id}/seats/${seat.seat.id}/strategies`, {
+                  method: "POST",
+                  body: JSON.stringify({
+                    runnerId: runner.runnerId,
+                    claimGeneration: exp.claimGeneration,
+                    iterationNotes: round > 1 ? `Round ${round} automated iteration` : "",
+                    description: `AutoEval R${round} (${task.cli} / ${task.model})`,
+                    code: localCode
+                  })
+                });
+              } catch (err) {
+                if (!(err.transient || err.cause?.transient) || !(await runner.awaitArena())) throw err;
+                const again = await reconcile();
+                if (again.receipt) sub = { strategy: again.receipt };
+              }
+            }
             const mismatch = sub.strategy ? receiptMismatch(sub.strategy, expected) : "no receipt";
             if (mismatch) task.error = `Fallback receipt ${sub.strategy?.id ?? ""} rejected: ${mismatch}.`;
             else receipt = sub.strategy;
@@ -901,15 +1200,8 @@ async function executeExperiment(exp, runner) {
       }
 
       await pushState();
-    }, (err) => {
-      if (terminal) logger.error(`[eval-runner] Error while stopping ${exp.id}:`, err);
-      else failure = err;
-      terminal = true;
-      if (err instanceof LocalDisconnect) pause.abort();
-    });
+    }, fail);
 
-    runner.observeModels = null;
-    runner.observeImages = null;
     await writes.catch(err => { failure ??= err; });
     if (failure && exp.status === "running") {
       if (failure instanceof LocalDisconnect) throw failure;
@@ -1033,14 +1325,18 @@ async function executeExperiment(exp, runner) {
     await postState();
   } else if (!terminal) {
     const current = exp.rounds.find(round => round.round === exp.currentRound);
-    if (pause.signal.aborted && current && current.status !== "completed") {
+    if (exp.rounds.every(round => round.status === "completed")) {
+      exp.status = "completed";
+      await pushState();
+    } else if (shutdown.aborted) {
+      // Requeues Cloud work, or parks Local work and requested pauses, without using an automatic resume.
+      await release();
+    } else if (pause.signal.aborted && current) {
       // Leave an accepted tournament attached. Compute may finish while the experiment is parked.
       current.status = "paused";
       exp.status = "paused";
-    } else if (!shutdown.aborted) {
-      exp.status = "completed";
+      await pushState();
     }
-    await pushState();
   }
 }
 
@@ -1068,7 +1364,8 @@ function validateLocalClaim(exp, id, runnerId) {
 export class Runner {
   constructor({
     sandbox, runnerId, serverUrl, workspaceRoot, historyRoot = "", token = "", target = "cloud",
-    fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console
+    fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console,
+    dispatchSeed = () => crypto.randomInt(1, 2 ** 31), memAvailable = () => null, memoryReserveGb = 2
   }) {
     this.sandbox = sandbox;
     this.target = target;
@@ -1096,8 +1393,14 @@ export class Runner {
     this.logger = logger;
     this.sleep = sleep;
     this.fetch = fetch;
+    this.dispatchSeed = dispatchSeed;
+    this.memAvailable = memAvailable;
+    this.memoryReserveGb = memoryReserveGb;
+    this.live = 0;
+    this.health = new ProbeHealth(now);
     this.apiJson = requestJson.bind(null, {
-      fetch, serverUrl, token, sleep, target, claim: () => `${this.activeEvalId}:${this.claimGeneration}`
+      fetch, serverUrl, token, sleep, target, claim: () => `${this.activeEvalId}:${this.claimGeneration}`,
+      awaitArena: () => this.awaitArena()
     });
     this.activeEvalId = null;
     this.modelClis = {};
@@ -1109,8 +1412,17 @@ export class Runner {
   stop() {
     if (this.shutdown.signal.aborted) return false;
     this.shutdown.abort();
-    if (this.target === "local") this.observeActive?.({ status: "pausing" });
     return true;
+  }
+
+  // True once an unreachable arena answers again; false if it answers now, so the failure was the request's own.
+  async awaitArena() {
+    for (let waited = false; ; waited = true) {
+      if (!this.activeEvalId || this.shutdown.signal.aborted) return false;
+      if (await this.sendHeartbeat()) return waited;
+      if (!waited) this.logger.error("[eval-runner] Arena unreachable; live sandboxes keep running while the Runner waits.");
+      await this.sleep(OUTAGE_PROBE_MS);
+    }
   }
 
   refreshModels() {
@@ -1119,32 +1431,62 @@ export class Runner {
   }
 
   async loadModels() {
-    const catalogAt = Date.now();
+    let list = null;
     try {
-      const list = await this.sandbox.listModels();
-      this.modelClis = Object.fromEntries(
-        list.filter((m) => m.id && Array.isArray(m.clis) && m.clis.length).map((m) => [m.id, m.clis])
-      );
-      this.catalogAt = catalogAt;
-    } catch {
-      this.catalogAt = undefined;
-      this.modelClis = {};
-      this.logger.error("[eval-runner] Model catalog unavailable; clearing advertised models.");
-      // An inconclusive probe is not evidence that a healthy in-flight inference was revoked.
-      return;
+      list = await this.sandbox.listModels();
+    } catch (err) {
+      this.logger.error("[eval-runner] Model catalog probe failed:", err.message);
     }
-    this.observeModels?.(this.modelClis);
+    const fresh = Object.fromEntries((list ?? [])
+      .filter((m) => m.id && Array.isArray(m.clis) && m.clis.length).map((m) => [m.id, m.clis]));
+    // A model that a failed probe could not confirm stays advertised until the failure is sustained.
+    const unconfirmed = Object.entries(this.modelClis)
+      .filter(([id]) => !(id in fresh) && (!list || this.sandbox.probeFailed?.(id)));
+    const degraded = !list || unconfirmed.length > 0;
+    if (!degraded) this.health.ok("catalog");
+    const sustained = degraded && this.health.miss("catalog");
+    if (sustained) this.logger.error("[eval-runner] Model catalog failing for 2 min; withdrawing unconfirmed models.");
+    this.modelClis = { ...fresh, ...(sustained ? {} : Object.fromEntries(unconfirmed)) };
+    // Freshness tells the server that every advertised model was confirmed.
+    if (list && (!unconfirmed.length || sustained)) this.catalogAt = Date.now();
+    else if (sustained) this.catalogAt = undefined;
   }
 
   async refreshCapabilities() {
     await this.refreshModels();
+    let doc = null;
     try {
-      const doc = await this.sandbox.runDoctor({ imagesOnly: true });
-      this.clis = this.sandbox.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
-      if (doc.docker?.ok !== false) this.observeImages?.(this.clis);
+      doc = await this.sandbox.runDoctor({ imagesOnly: true });
     } catch (err) {
-      this.clis = [];
       this.logger.error("[eval-runner] runDoctor failed:", err.message);
+    }
+    if (doc && doc.docker?.ok !== false) {
+      this.health.ok("doctor");
+      this.clis = this.sandbox.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
+    } else if (this.health.miss("doctor")) {
+      this.clis = [];
+    }
+  }
+
+  // Bills of experiments that ended while their Runner was away: only this host's journals hold them.
+  async settleBills() {
+    if (this.activeEvalId || this.now() - (this.billsSweptAt ?? -Infinity) < BILL_SWEEP_MS) return;
+    this.billsSweptAt = this.now();
+    try {
+      const { bills = [] } = await this.apiJson("/api/eval/runner/bills");
+      for (const bill of bills) {
+        const summary = readSettlement(this.fs, path.join(this.workspaceRoot, ".metering"), bill.id, this.logger);
+        if (!summary) continue;
+        const settled = createExperimentBudget({ totalCostUsd: 0, maxTotalCostUsd: Infinity })
+          .startTask(bill.observedUsd).finish(summary);
+        await this.apiJson(`/api/eval/runner/${bill.experimentId}/bills/${bill.id}`, {
+          method: "POST",
+          replayable: true,
+          body: JSON.stringify({ round: bill.round, competitorKey: bill.competitorKey, ...settled })
+        });
+      }
+    } catch (err) {
+      this.logger.error("[eval-runner] Bill settlement failed:", err.message);
     }
   }
 
@@ -1178,12 +1520,11 @@ export class Runner {
       if (activeExperiment && activeExperiment.id === this.activeEvalId) {
         await this.observeActive?.(activeExperiment);
       }
+      return true;
     } catch (err) {
+      // Silence is not a lost claim: sandboxes stop only when the server says the claim moved on.
       this.logger.error("[eval-runner] heartbeat error:", err.message);
-      if (this.target === "local" && this.activeEvalId) {
-        this.disconnected = true;
-        this.observeActive?.({ status: "pausing" });
-      }
+      return false;
     }
   }
 
@@ -1221,18 +1562,17 @@ export class Runner {
 
     this.activeEvalId = exp.id;
     this.claimGeneration = exp.claimGeneration;
-    this.disconnected = false;
     await this.sendHeartbeat();
     this.logger.log(`[eval-runner:${this.runnerId}] Claimed experiment ${exp.id} (${exp.name})`);
     try {
       onClaim?.(exp.id);
       await executeExperiment(exp, this);
-      const outcome = this.shutdown.signal.aborted && exp.status === "running" ? "Interrupted" : "Finished";
+      const outcome = this.shutdown.signal.aborted && exp.status !== "completed" ? "Released" : "Finished";
       const cost = exp.costIncomplete ? `unknown (known subtotal $${exp.totalCostUsd})` : `$${exp.totalCostUsd}`;
       this.logger.log(`[eval-runner:${this.runnerId}] ${outcome} experiment ${exp.id} status=${exp.status} cost=${cost}`);
     } catch (err) {
       if (exp.status !== "running" || err instanceof StateWriteError || err.transient) throw err;
-      if (err instanceof LocalDisconnect || this.disconnected) {
+      if (err instanceof LocalDisconnect) {
         // A lost POST response is ambiguous. Reconcile durable receipts before spending again.
         this.logger.error(`[eval-runner:${this.runnerId}] Connection lost; parking ${exp.id}.`);
         for (const round of exp.rounds) {
@@ -1259,8 +1599,6 @@ export class Runner {
       if (isTerminal(experiment?.status) || experiment?.status === "paused") return experiment;
     } finally {
       this.observeActive = null;
-      this.observeModels = null;
-      this.observeImages = null;
       this.activeEvalId = null;
       this.claimGeneration = undefined;
       await this.sendHeartbeat();
@@ -1273,17 +1611,21 @@ async function main() {
   if ((process.env.COMPUTE_WORKER_TOKEN || "").trim().length < 32) {
     throw new Error("Set COMPUTE_WORKER_TOKEN (at least 32 characters) to the server's value.");
   }
+  const workspaceRoot = process.env.EVAL_WORKSPACE_ROOT || path.join(os.homedir(), ".cache", "tank-arena-eval");
+  process.on("exit", lockWorkspace(nodeFs, workspaceRoot));
   const runner = new Runner({
     sandbox: await loadSandboxModule(),
     serverUrl: (process.env.TANK_ARENA_URL || "https://tank.ai.jingtao.fun").replace(/\/+$/, ""),
     token: (process.env.COMPUTE_WORKER_TOKEN || "").trim(),
     runnerId: (process.env.EVAL_RUNNER_ID || `eval-${os.hostname()}`).trim(),
     historyRoot: process.env.EVAL_SESSION_ROOT?.trim(),
-    workspaceRoot: process.env.EVAL_WORKSPACE_ROOT || path.join(os.homedir(), ".cache", "tank-arena-eval")
+    workspaceRoot,
+    memAvailable: readMemAvailableGb,
+    memoryReserveGb: memoryReserveGb(process.env.EVAL_MEMORY_RESERVE_GB)
   });
   const pollMs = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));
   const heartbeatMs = Math.max(5000, Number(process.env.EVAL_HEARTBEAT_MS || 10000));
-  // Each live sandbox also stops its container on these signals; the runner then requeues it as interrupted.
+  // Each live sandbox also stops its container on these signals; the runner then requeues it and releases the claim.
   for (const sig of ["SIGTERM", "SIGINT"]) {
     process.on(sig, () => {
       if (runner.stop()) console.log(`[eval-runner] ${sig}: interrupting live sandboxes, then exiting. Repeat to force.`);
@@ -1302,6 +1644,7 @@ async function main() {
     } catch (err) {
       console.error("[eval-runner] poll error:", err.message);
     }
+    await runner.settleBills();
     await wait(pollMs, undefined, { signal: stopping }).catch(() => {});
   }
   process.exit(0);

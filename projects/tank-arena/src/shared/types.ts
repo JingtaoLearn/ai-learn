@@ -549,6 +549,21 @@ export type EvalTaskStatus =
   | "failed"
   | "cancelled";
 
+/** One sandbox launch of a task. */
+export interface EvalTaskAttempt {
+  attempt: number;
+  /** Saved before the launch, so a launch that never reports back keeps its start. */
+  startedAt: string;
+  /** Null while running. For an attempt cut off with its Runner, the last heartbeat or state the server saw. */
+  endedAt: string | null;
+  activeSec: number | null;
+  /** This attempt's known spend; null until its bill settles. */
+  costUsd: number | null;
+  costIncomplete?: boolean;
+  exitCode: number | null;
+  reason: "completed" | "interrupted" | "timeout" | "error" | null;
+}
+
 export interface EvalCompetitorRoundState {
   round: number;
   competitorKey: string;
@@ -559,8 +574,10 @@ export interface EvalCompetitorRoundState {
   status: EvalTaskStatus;
   strategyId: string | null;
   parentStrategyId: string | null;
+  /** The first attempt's start. */
   startedAt: string | null;
   finishedAt: string | null;
+  /** Active time summed over every attempt, including interrupted ones. */
   durationSec: number | null;
   /** While coding: the live duration's origin, i.e. this run's start minus earlier attempts' durationSec. */
   runningSince?: string;
@@ -592,6 +609,8 @@ export interface EvalCompetitorRoundState {
   referenceHash?: string;
   /** Sandbox launches so far, including a transient-failure retry. */
   attempts?: number;
+  /** One record per launch, oldest first; absent on tasks launched before records existed. */
+  attemptLog?: EvalTaskAttempt[];
   /** Reconcile prior submissions before continuing in the kept workspace. */
   retryPending?: boolean;
 }
@@ -605,6 +624,8 @@ export interface EvalRoundSummary {
   tournamentName: string | null;
   startedAt: string | null;
   finishedAt: string | null;
+  /** Seed of the round's shuffled launch order; absent when every competitor starts at once. */
+  dispatchSeed?: number;
   tasks: EvalCompetitorRoundState[];
 }
 
@@ -624,6 +645,8 @@ export interface EvalExperimentRecord {
   concurrency: number;
   /** Older records used the sandbox's two-CPU default. */
   sandboxCpus?: number;
+  /** Memory limit per sandbox, without swap. Older records used the sandbox's 2 GB default. */
+  sandboxMemoryGb?: number;
   cpuRevision?: number;
   cpuStatus?: "pending" | "applied" | "failed";
   timeoutSec: number;
@@ -636,7 +659,7 @@ export interface EvalExperimentRecord {
   /** totalCostUsd is only the known subtotal when a provider did not report pricing. */
   costIncomplete?: boolean;
   runnerId: string | null;
-  /** Times a runner or server restart requeued this experiment. */
+  /** Times recovery requeued this experiment after its Runner went silent; a released claim does not count. */
   autoResumes?: number;
   /** Every fresh claim fences late reports from an earlier one, even on the same runner. */
   claimGeneration?: number;

@@ -724,3 +724,37 @@ it("shows a running task's elapsed time as in progress and keeps a finished task
   expect(render({ status: "coding", durationSec: null })).toBe("—");
   expect(render({ status: "queued", durationSec: null })).toBe("—");
 });
+
+it("lists every attempt of a task, including one cut off with its Runner, and counts automatic resumes", async () => {
+  const { AutoResumes, TaskAttempts } = await import("../web/src/components/EvalAttempts");
+  const attempt = (n: number, more: object) => ({
+    attempt: n, startedAt: "2026-01-01T00:00:00.000Z", endedAt: "2026-01-01T00:10:00.000Z", activeSec: 600,
+    costUsd: 0.4, exitCode: 0, reason: "completed" as const, ...more
+  });
+  const render = (attemptLog?: ReturnType<typeof attempt>[]) => renderToStaticMarkup(createElement(TaskAttempts, { task: { attemptLog } }));
+  expect(render()).toBe("");
+  expect(render([attempt(1, {})])).toBe("");
+  const cut = render([attempt(1, { reason: "interrupted", exitCode: null, costUsd: null })]);
+  expect(cut).toContain("1 attempt</summary>");
+  expect(cut).toMatch(/#1 · started .* · 10m · cost pending · interrupted<\/li>/);
+  const two = render([attempt(1, { reason: "interrupted", exitCode: 143, costIncomplete: true }),
+    attempt(2, { endedAt: null, activeSec: null, costUsd: null, exitCode: null, reason: null })]);
+  expect(two).toContain("2 attempts</summary>");
+  expect(two).toMatch(/#1 · .* · \$0\.4000\+ · interrupted \(exit 143\)<\/li><li>#2 · .* · — · cost pending · running<\/li>/);
+
+  const resumes = (autoResumes?: number) => renderToStaticMarkup(createElement(AutoResumes, { experiment: { autoResumes } }));
+  expect(resumes()).toBe("");
+  expect(resumes(1)).toContain("Automatic resumes after a silent Runner: 1 of 2.");
+  expect(resumes(2)).toContain("The next interruption pauses the experiment for an operator.");
+});
+
+it("offers a memory limit per sandbox next to the CPU limit and shows it on the run controls", () => {
+  const portal = page(`/console/${"b".repeat(64)}`);
+  expect(portal).toMatch(/<label for="eval-memory">Memory per sandbox<\/label>/);
+  expect(portal).toMatch(/<option value="4" selected="">4 GB, no swap<\/option>/);
+  const controls = renderToStaticMarkup(createElement(EvalRunControls, {
+    experiment: { executionTarget: "cloud", status: "running", concurrency: 2, sandboxCpus: 1, sandboxMemoryGb: 6, cpuStatus: "applied" },
+    onAction: () => {}, pending: false
+  }));
+  expect(controls).toContain("6 GB memory per sandbox");
+});
