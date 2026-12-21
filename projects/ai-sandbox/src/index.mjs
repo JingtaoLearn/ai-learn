@@ -42,9 +42,13 @@ export {
  * Optional host-only onInferenceCost(usd) observes each inference result once.
  * The charge comes from a response header or priced usage, or is null if unknown.
  * Observation is passive: neither pricing nor the callback controls forwarding.
- * Optional shouldLaunch() is checked right before the container starts; false rejects
- * with code SANDBOX_LAUNCH_DECLINED and nothing runs.
- * Optional onOutput(stream, text) observes captured CLI output as it arrives.
+ * Optional shouldLaunch({ network, dockerNetwork }) is checked right before the container starts, with the
+ * network it is about to get; false rejects with code SANDBOX_LAUNCH_DECLINED and nothing runs.
+ * Optional onOutput(stream, text) observes captured CLI output as it arrives; the result keeps only
+ * the start and the end of each stream.
+ * Optional maxFileSize caps every file the container writes, in bytes. Optional diskLimit { bytes, entries,
+ * intervalMs = 5000 } kills the container once its writable host mounts (workspace, session history, state)
+ * hold more; the result's diskLimitExceeded then gives the reason.
  * Optional onMemoryProbe(read) receives read(), which resolves to the container's memory use
  * in bytes, or null when Docker cannot tell; it may return an unregister function.
  * Optional transcriptOut is a host file that receives the CLI's session transcript after the run,
@@ -81,7 +85,6 @@ export async function runSandbox(rawOptions = {}) {
     if (opts.network === 'llm-only' || rawOptions.messagesClient) {
       if (opts.network === 'llm-only') dockerNetwork = 'none';
       socketDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-sandbox-sock-'));
-      fs.chmodSync(socketDir, 0o755);
       socketPath = path.join(socketDir, 'llm-proxy.sock');
 
       proxy = await startLlmProxy({
@@ -94,7 +97,8 @@ export async function runSandbox(rawOptions = {}) {
         onInferenceCost: rawOptions.onInferenceCost,
         socketPath,
       });
-      fs.chmodSync(socketPath, 0o666);
+      // The container runs as this process's UID (see buildDockerRunArgs), so only the owner has to connect.
+      fs.chmodSync(socketPath, 0o600);
       containerProxyUrl = 'http://127.0.0.1:4141';
     } else {
       const binding = resolveProxyBinding(dockerNetwork);
@@ -154,15 +158,23 @@ export async function runSandbox(rawOptions = {}) {
       cpus: opts.cpus,
       pidsLimit: opts.pidsLimit,
       tmpfsSize: opts.tmpfsSize,
+      maxFileSize: opts.maxFileSize,
       keepContainer: opts.keepContainer,
       interactive: opts.interactive,
     });
 
     // Host-side admission gate after async setup (pricing load), right before any model can run.
-    if (rawOptions.signal?.aborted || (rawOptions.shouldLaunch && !rawOptions.shouldLaunch())) {
+    const launch = { network: opts.network, dockerNetwork };
+    if (rawOptions.signal?.aborted || (rawOptions.shouldLaunch && !rawOptions.shouldLaunch(launch))) {
       throw Object.assign(new Error('Sandbox launch declined by shouldLaunch()'), { code: 'SANDBOX_LAUNCH_DECLINED' });
     }
 
+    // Every host directory the agent can write to; a read-only workspace cannot grow.
+    const writable = [
+      !opts.readOnly && { path: opts.workspace, label: '/workspace' },
+      historyDir && { path: historyDir, label: '/session-history' },
+      opts.stateDir && { path: opts.stateDir, label: '/home/sandbox' },
+    ].filter(Boolean);
     const execResult = await executeDockerRun(dockerArgs, {
       containerName,
       signal: rawOptions.signal,
@@ -172,6 +184,9 @@ export async function runSandbox(rawOptions = {}) {
       interactive: opts.interactive,
       timeoutMs: opts.timeoutMs,
       captureOutput: opts.captureOutput,
+      diskWatch: opts.diskLimit && {
+        roots: writable, maxBytes: opts.diskLimit.bytes, maxEntries: opts.diskLimit.entries, intervalMs: opts.diskLimit.intervalMs,
+      },
       env: buildDockerRunEnv({ sessionToken: proxy.sessionToken, prompt: opts.prompt }),
     });
 
@@ -201,6 +216,7 @@ export async function runSandbox(rawOptions = {}) {
       exitCode: execResult.exitCode,
       timedOut: execResult.timedOut,
       interrupted: execResult.interrupted,
+      diskLimitExceeded: execResult.diskLimitExceeded,
       durationMs: Date.now() - startedAt,
       usage: proxyMetrics.usage,
       cost: proxyMetrics.cost,

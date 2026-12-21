@@ -7,7 +7,8 @@ import fsReal from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import {
-  dispatchOrder, lockWorkspace, memoryNeededGb, readMemInfo, resumeNotice, Runner, writeSafeFile
+  agentLog, dispatchOrder, lockWorkspace, MAX_STRATEGY_BYTES, memoryNeededGb, readChangedStrategy, readMemInfo, resumeNotice,
+  Runner, writeSafeFile
 } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
@@ -317,6 +318,8 @@ test("a replayed claim that is already terminal cannot be restarted or overwritt
 
 const jobEnv = "ab".repeat(32);
 const jobApi = `/api/env/${jobEnv}`;
+// What runSandbox tells shouldLaunch about an llm-only container.
+const OFFLINE = { network: "llm-only", dockerNetwork: "none" };
 // What a sandbox sees instead of the arena origin and environment.
 const seatApi = "http://127.0.0.1:4142/api/env/local";
 
@@ -356,6 +359,8 @@ function jobHost({
   const submittedAt = () => new Date(Date.UTC(2026, 0, 1) + ++clock).toISOString();
   setup?.({ experiment, strategies });
   const files = new Map();
+  // Change times a test sets; any other file was written long before every deadline.
+  const mtimes = new Map();
   const fs = {
     mkdirSync() {},
     chmodSync() {},
@@ -369,7 +374,8 @@ function jobHost({
     rmSync: (file) => { files.delete(file); },
     appendFileSync: (file, value) => files.set(file, (files.get(file) ?? "") + value),
     lstatSync: (file) => ({
-      isFile: () => files.has(file), isDirectory: () => !files.has(file), isSymbolicLink: () => false, mtimeMs: 1
+      isFile: () => files.has(file), isDirectory: () => !files.has(file), isSymbolicLink: () => false,
+      mtimeMs: mtimes.get(file) ?? 1
     }),
     readdirSync(dir) {
       const entries = new Map();
@@ -379,7 +385,21 @@ function jobHost({
         entries.set(name, { name, isDirectory: () => !!child, isFile: () => !child });
       }
       return [...entries.values()];
-    }
+    },
+    opendirSync(dir) {
+      const entries = fs.readdirSync(dir);
+      return { readSync: () => entries.shift() ?? null, closeSync() {} };
+    },
+    // A file descriptor is the file's path.
+    openSync(file) {
+      if (!files.has(file)) throw Object.assign(new Error(`ENOENT: ${file}`), { code: "ENOENT" });
+      return file;
+    },
+    fstatSync: (fd) => ({
+      isFile: () => true, size: Buffer.byteLength(files.get(fd)), mtimeMs: mtimes.get(fd) ?? 1, ctimeMs: mtimes.get(fd) ?? 1
+    }),
+    readSync: (fd, buf, offset, length, position) => Buffer.from(files.get(fd)).copy(buf, offset, position, position + length),
+    closeSync() {}
   };
   // Mirrors the server: a seat's submission carries the seat's stamp whatever the body says; same name,
   // code, provenance and seat is a duplicate; lineage comes from the parent record.
@@ -442,7 +462,7 @@ function jobHost({
         // A faithful agent submits through its own seat; a foreign record copies the seat's metadata but carries no seat.
         const submit = (submitted, code) => register({ code }, seatByName.get(submitted));
         const foreign = (fields) => register({ ...seatByName.get(name).stamp, ...fields });
-        if (run) return run({ options, name, files, root, submit, foreign });
+        if (run) return run({ options, name, files, mtimes, root, submit, foreign });
         submit(name, `registered ${name}`);
         return { cost: { totalUsd: 0.25, source: "header" } };
       }
@@ -1331,7 +1351,7 @@ test("S-01: a peer charge during sandbox setup declines the launch and leaves th
         await charged.promise;
       }
       // Mirrors runSandbox: shouldLaunch is checked after async proxy setup, before the container.
-      if (options.shouldLaunch && !options.shouldLaunch()) {
+      if (options.shouldLaunch && !options.shouldLaunch(OFFLINE)) {
         throw Object.assign(new Error("declined"), { code: "SANDBOX_LAUNCH_DECLINED" });
       }
       launched.push(name);
@@ -1364,7 +1384,7 @@ test("S-01: a cancellation during sandbox setup declines the launch and records 
     async run({ options }) {
       coding = true;
       await runner.sendHeartbeat();
-      if (!options.shouldLaunch()) throw Object.assign(new Error("declined"), { code: "SANDBOX_LAUNCH_DECLINED" });
+      if (!options.shouldLaunch(OFFLINE)) throw Object.assign(new Error("declined"), { code: "SANDBOX_LAUNCH_DECLINED" });
       throw new Error("launched after cancellation");
     }
   });
@@ -3032,4 +3052,223 @@ test("bills of experiments that ended while the Runner was away are settled from
   assert.deepEqual(posted, [[`/api/eval/runner/eval-9/bills/${id}`, {
     round: 1, competitorKey: "a", usd: 0.5, incomplete: true, unmeteredRequests: 1, totalRequests: 2
   }]]);
+});
+
+test("an attempt's log keeps a bounded amount of output with one notice, and a failing disk never throws out of the stream handler", () => {
+  const files = new Map();
+  let failing = false;
+  const fs = {
+    mkdirSync() {},
+    appendFileSync(file, text) {
+      if (failing) throw new Error("ENOSPC: no space left on device");
+      files.set(file, (files.get(file) ?? "") + text);
+    }
+  };
+  const errors = [];
+  const logger = { error: (...args) => errors.push(args.join(" ")) };
+  const task = { cli: "pi", model: "m" };
+  const log = agentLog(fs, "a.log", logger, 100);
+  log.start({ attempt: 1, startedAt: "2026-01-01T00:00:00.000Z" }, task);
+  log.write("stdout", "A".repeat(60));
+  log.write("stdout", "B".repeat(30));
+  log.write("stderr", "C".repeat(5));
+  log.end({ stdout: "D".repeat(500) }, "1 ended: completed, exit 0");
+  const text = files.get("a.log");
+  assert.ok(text.includes(`--- stdout ---\n${"A".repeat(60)}\n--- output truncated: this log keeps 100 bytes of output per attempt ---\n`));
+  assert.ok(!/[BCD]/.test(text) && !text.includes("--- stderr ---"));
+  assert.equal(text.match(/output truncated/g).length, 1);
+  assert.match(text, /\n=== attempt 1 ended: completed, exit 0 ===\n$/);
+  // The next attempt has its own allowance.
+  const next = agentLog(fs, "a.log", logger, 100);
+  next.start({ attempt: 2, startedAt: "2026-01-01T00:10:00.000Z" }, task);
+  next.write("stdout", "E".repeat(50));
+  assert.ok(files.get("a.log").endsWith(`--- stdout ---\n${"E".repeat(50)}`));
+  failing = true;
+  for (let i = 0; i < 5; i++) assert.doesNotThrow(() => next.write("stdout", "F"));
+  assert.doesNotThrow(() => next.end(null, "2 ended: completed, exit 0"));
+  assert.equal(errors.length, 1);
+  assert.match(errors[0], /Cannot write agent log a\.log: ENOSPC/);
+});
+
+test("the fallback reads a draft only whole and within the size limit, never through a link, and only if changed by the deadline", (t) => {
+  const root = fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-draft-"));
+  t.after(() => fsReal.rmSync(root, { recursive: true, force: true }));
+  const logger = { error() {} };
+  const draft = (rel, text) => {
+    const file = path.join(root, rel);
+    fsReal.mkdirSync(path.dirname(file), { recursive: true });
+    fsReal.rmSync(file, { force: true });
+    fsReal.writeFileSync(file, text);
+    return file;
+  };
+  const later = Date.now() + 60_000;
+  // An oversized root draft is skipped, never cut short and registered; a changed subfolder draft counts instead.
+  draft("strategy.js", "x".repeat(MAX_STRATEGY_BYTES + 2048));
+  draft(path.join("src", "strategy.js"), "function decide(){}");
+  assert.deepEqual(readChangedStrategy(fsReal, root, null, logger, later), { code: "function decide(){}", late: false });
+  // A file that grew after its size was taken is still read no further than the limit and a small margin.
+  const reads = [];
+  const lying = {
+    ...fsReal,
+    openSync(...args) {
+      reads.push(0);
+      return fsReal.openSync(...args);
+    },
+    fstatSync: (fd) => Object.assign(fsReal.fstatSync(fd), { size: 10 }),
+    readSync(...args) {
+      const got = fsReal.readSync(...args);
+      reads[reads.length - 1] += got;
+      return got;
+    }
+  };
+  draft("strategy.js", "x".repeat(10 * MAX_STRATEGY_BYTES));
+  assert.equal(readChangedStrategy(lying, root, null, logger, later).code, "function decide(){}");
+  assert.deepEqual(reads, [MAX_STRATEGY_BYTES + 1024 + 1, "function decide(){}".length]);
+  // A draft at the limit is read whole.
+  draft("strategy.js", "y".repeat(MAX_STRATEGY_BYTES));
+  assert.equal(readChangedStrategy(fsReal, root, null, logger, later).code.length, MAX_STRATEGY_BYTES);
+  // An mtime set back before the deadline does not hide a change made after it.
+  fsReal.rmSync(path.join(root, "src"), { recursive: true });
+  const file = draft("strategy.js", "function late(){}");
+  const past = new Date(Date.now() - 3_600_000);
+  fsReal.utimesSync(file, past, past);
+  const deadline = Date.now() - 60_000;
+  assert.deepEqual(readChangedStrategy(fsReal, root, null, logger, deadline), { code: null, late: true });
+  assert.deepEqual(readChangedStrategy(fsReal, root, "function late(){}", logger, deadline), { code: null, late: false });
+  assert.deepEqual(readChangedStrategy(fsReal, root, null, logger, null), { code: "function late(){}", late: false });
+  const outside = path.join(fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-host-")), "host.js");
+  t.after(() => fsReal.rmSync(path.dirname(outside), { recursive: true, force: true }));
+  fsReal.writeFileSync(outside, "function host(){}");
+  fsReal.rmSync(file);
+  try {
+    fsReal.symlinkSync(outside, file);
+  } catch (err) {
+    t.diagnostic(`symlinks unavailable: ${err.code}`);
+    return;
+  }
+  assert.deepEqual(readChangedStrategy(fsReal, root, null, logger, null), { code: null, late: false });
+});
+
+test("the fallback examines a bounded number of entries and a folder's own files before its subfolders", async () => {
+  let handedOut = 0;
+  const { runner, requests, errors } = jobHost({
+    run({ name, files, root, options }) {
+      // Listed before the draft: a walk that entered it first would never reach ./strategy.js.
+      for (let i = 0; i < 12_000; i++) files.set(path.join(options.workspace, "junk", `f${i}`), "");
+      files.set(root, `draft ${name}`);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const opendir = runner.fs.opendirSync;
+  runner.fs.opendirSync = (dir) => {
+    const handle = opendir(dir);
+    return {
+      closeSync: handle.closeSync,
+      readSync() {
+        const entry = handle.readSync();
+        if (entry) handedOut++;
+        return entry;
+      }
+    };
+  };
+  await runner.pollOnce();
+  const fallbacks = requests.filter((r) => /\/seats\/[^/]+\/strategies$/.test(r.path)).map((r) => r.body.code);
+  assert.deepEqual(fallbacks, ["draft a-R1", "draft b-R1"]);
+  assert.equal(handedOut, 2 * 10_000);
+  assert.match(errors.join("\n"), /Looked for strategy\.js in only 10000 entries/);
+});
+
+test("only a draft last changed by the attempt's deadline is registered when the agent times out", async () => {
+  const host = jobHost({
+    run({ name, root, files, mtimes }) {
+      const { deadlineAt } = host.states().at(-1).rounds[0].tasks.find((t) => t.strategyName === name);
+      files.set(root, `draft ${name}`);
+      // a saved its draft before the deadline; b kept writing while its sandbox was being stopped.
+      mtimes.set(root, Date.parse(deadlineAt) + (name === "a-R1" ? -1000 : 1000));
+      return { exitCode: 124, timedOut: true, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  const [a, b] = done.rounds[0].tasks;
+  assert.deepEqual([a.status, b.status], ["submitted", "failed"]);
+  assert.match(a.summary, /\[after timeout fallback\]$/);
+  assert.equal(host.strategies.find((s) => s.id === a.strategyId).code, "draft a-R1");
+  assert.equal(b.error, "./strategy.js changed after the deadline, so the Runner registered nothing.");
+  assert.ok(!host.strategies.some((s) => s.code === "draft b-R1"));
+});
+
+test("a sandbox stopped at its disk limit is not retried, registers no draft and records why", async () => {
+  const stop = { reason: "/workspace and /session-history hold 2.10 GiB, over the 2.00 GiB limit.", bytes: 2.1 * 2 ** 30, entries: 12 };
+  const limits = [];
+  let files;
+  const host = jobHost({
+    run({ name, options, root, submit, files: store }) {
+      files = store;
+      limits.push([name, options.maxFileSize, options.diskLimit]);
+      files.set(root, `draft ${name}`);
+      if (name === "b-R1") submit(name, `final ${name}`);
+      // Agent-written stderr that looks transient must not buy a retry.
+      return { exitCode: 137, stderr: "ECONNRESET", diskLimitExceeded: stop, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  // 1 GiB per file and 2 GiB or 50,000 entries per sandbox.
+  assert.deepEqual(limits, ["a-R1", "b-R1"].map((name) => [name, 2 ** 30, { bytes: 2 ** 31, entries: 50_000 }]));
+  const [a, b] = done.rounds[0].tasks;
+  assert.deepEqual([a.status, a.error, a.attempts, a.attemptLog[0].reason], ["failed", `Sandbox stopped: ${stop.reason}`, 1, "error"]);
+  assert.equal(b.status, "submitted");
+  assert.ok(b.summary.endsWith(` [sandbox stopped: ${stop.reason}]`), b.summary);
+  assert.ok(!host.requests.some((r) => /\/seats\/[^/]+\/strategies$/.test(r.path)));
+  const log = files.get(path.join("memory", ".agent-logs", "eval-1", "round-1", "a.log"));
+  assert.ok(log.endsWith(`: error, exit 137, stopped: ${stop.reason} ===\n`), log);
+});
+
+test("the Runner refuses to start a sandbox that does not report an llm-only network", async () => {
+  for (const launch of [{ network: "open", dockerNetwork: "bridge" }, { network: "llm-only", dockerNetwork: "bridge" }, undefined]) {
+    const started = [];
+    const host = jobHost({
+      run({ name, options }) {
+        // Mirrors runSandbox: the gate runs right before the container would start.
+        if (!options.shouldLaunch(launch)) throw Object.assign(new Error("declined"), { code: "SANDBOX_LAUNCH_DECLINED" });
+        started.push(name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+    });
+    const result = await host.runner.pollOnce();
+    assert.deepEqual(started, []);
+    assert.equal(result.status, "failed");
+    assert.match(result.errorMessage, /^Refused to launch pi \/ a: Auto Eval needs an llm-only sandbox/);
+    const [a, b] = result.rounds[0].tasks;
+    assert.deepEqual([a.status, a.costUsd, a.attempts, a.attemptLog], ["failed", 0, undefined, []]);
+    assert.equal(b.status, "queued");
+    assert.ok([...host.seats.values()].every((seat) => seat.revoked));
+  }
+});
+
+test("receipts, charge journals and transcripts stay outside every mount the agent can write", async () => {
+  const seen = [];
+  const host = jobHost({
+    run({ name, options, submit }) {
+      seen.push(options);
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  host.runner.historyRoot = path.resolve("private-history");
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.equal(seen.length, 2);
+  for (const { workspace, historyDir, summaryOut, transcriptOut } of seen) {
+    for (const mount of [workspace, historyDir]) {
+      for (const file of [summaryOut, `${summaryOut}.charges`, transcriptOut]) {
+        const rel = path.relative(path.resolve(mount), path.resolve(file));
+        assert.ok(rel.startsWith("..") || path.isAbsolute(rel), `${file} is inside ${mount}`);
+      }
+    }
+  }
+});
+
+test("the fallback's strategy size limit is the server's", () => {
+  const source = fsReal.readFileSync(new URL("../src/sandbox/validator.ts", import.meta.url), "utf8");
+  const [, expression] = /export const MAX_STRATEGY_BYTES = ([\d\s*]+);/.exec(source);
+  assert.equal(expression.split("*").reduce((n, factor) => n * Number(factor), 1), MAX_STRATEGY_BYTES);
 });

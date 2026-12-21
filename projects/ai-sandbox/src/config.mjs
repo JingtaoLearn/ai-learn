@@ -10,6 +10,8 @@ export const MESSAGES_CLIS = Object.freeze(['claude', 'copilot', 'pi']);
 export const RESUMABLE_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi']);
 export const SUPPORTED_NETWORKS = Object.freeze(['open', 'llm-only']);
 export const SUPPORTED_WIRE_APIS = Object.freeze(['auto', 'responses', 'completions', 'messages', 'gemini']);
+// What a writer can add past a disk limit is what it writes between two checks.
+const DISK_POLL_MS = 5_000;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -223,6 +225,16 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     throw new Error(`Invalid oomScoreAdj "${raw.oomScoreAdj}": use 1-1000 so the host outlives a sandbox.`);
   }
   const memory = String(raw.memory || '2g');
+  const maxFileSize = raw.maxFileSize ?? 0;
+  if (!Number.isSafeInteger(maxFileSize) || maxFileSize < 0) {
+    throw new Error(`Invalid maxFileSize "${raw.maxFileSize}": use a whole number of bytes, or 0 for no limit.`);
+  }
+  const diskLimit = raw.diskLimit && {
+    bytes: raw.diskLimit.bytes, entries: raw.diskLimit.entries, intervalMs: raw.diskLimit.intervalMs ?? DISK_POLL_MS,
+  };
+  if (diskLimit && !Object.values(diskLimit).every((n) => Number.isSafeInteger(n) && n > 0)) {
+    throw new Error('Invalid diskLimit: give positive whole numbers of bytes, entries and intervalMs.');
+  }
 
   const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
   const historyDir = raw.historyDir ? path.resolve(raw.historyDir) : '';
@@ -270,6 +282,8 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     cpus: String(raw.cpus || '2'),
     pidsLimit: String(raw.pidsLimit || '512'),
     tmpfsSize: String(raw.tmpfsSize || '1g'),
+    maxFileSize,
+    diskLimit: diskLimit || null,
     keepContainer: Boolean(raw.keepContainer),
     summaryOut: raw.summaryOut ? path.resolve(raw.summaryOut) : '',
     interactive: raw.interactive !== undefined ? Boolean(raw.interactive) : !raw.prompt,

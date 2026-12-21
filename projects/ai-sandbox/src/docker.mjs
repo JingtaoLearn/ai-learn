@@ -1,6 +1,7 @@
 import os from 'node:os';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import process from 'node:process';
+import { diskLimitReason, measureDiskUse } from './disk-usage.mjs';
 
 function getLocalIpv4Addresses() {
   const out = new Set();
@@ -112,6 +113,8 @@ export function buildDockerRunArgs({
   cpus = '2',
   pidsLimit = '512',
   tmpfsSize = '1g',
+  // Bytes per file (RLIMIT_FSIZE) in every mount, bind mounts included; 0 leaves it unlimited.
+  maxFileSize = 0,
   keepContainer = false,
   interactive = false,
   uid = typeof process.getuid === 'function' ? process.getuid() : 1000,
@@ -139,12 +142,16 @@ export function buildDockerRunArgs({
     '--memory-swap', String(memorySwap),
     '--oom-score-adj', String(oomScoreAdj),
     '--cpus', String(cpus),
+    ...(maxFileSize > 0 ? ['--ulimit', `fsize=${maxFileSize}`] : []),
+    // The home keeps exec: CLIs create and load helper binaries there (see sandbox-entrypoint.sh).
     ...(stateDir
       ? ['-v', `${stateDir}:/home/sandbox:rw`]
       : ['--tmpfs', `/home/sandbox:rw,exec,nosuid,nodev,size=${tmpfsSize},mode=1777`]),
+    // Not noexec: /workspace and the home stay executable, so it would only break agents' scripts in /tmp.
     '--tmpfs', '/tmp:rw,exec,nosuid,nodev,size=512m',
     '--network', dockerNetwork,
     '-w', '/workspace',
+    // Docker cannot bind-mount nosuid/nodev; no-new-privileges disarms setuid files and the device cgroup blocks device nodes.
     '-v', `${workspace}:/workspace:${readOnly ? 'ro' : 'rw'}`
   );
 
@@ -204,11 +211,51 @@ export function parseMemUsage(text) {
   return unit ? Math.round(Number(match[1]) * unit) : null;
 }
 
+// Characters kept at each end of a captured stream; the whole stream still reaches onOutput.
+export const CAPTURE_KEEP_CHARS = 256 * 1024;
+// A disk check that runs longer stops and judges only what it has counted.
+const DISK_WALK_LIMIT_MS = 5_000;
+
+// A stream's first and last `keep` characters and a marker for the rest: a flood cannot exhaust the host process.
+function createOutputCapture(keep = CAPTURE_KEEP_CHARS) {
+  let head = '';
+  const tail = [];
+  let tailChars = 0;
+  let omitted = 0;
+  return {
+    push(text) {
+      if (head.length < keep) {
+        const room = keep - head.length;
+        head += text.slice(0, room);
+        text = text.slice(room);
+      }
+      if (!text) return;
+      tail.push(text);
+      tailChars += text.length;
+      // Whole chunks leave the front while the rest still fills the tail.
+      while (tailChars - tail[0].length >= keep) {
+        tailChars -= tail[0].length;
+        omitted += tail.shift().length;
+      }
+    },
+    text() {
+      const rest = tail.join('');
+      const dropped = omitted + Math.max(0, rest.length - keep);
+      return dropped
+        ? `${head}\n[ai-sandbox: ${dropped} characters omitted]\n${rest.slice(-keep)}`
+        : head + rest;
+    },
+  };
+}
+
 /**
  * Spawn docker run and wait for completion (with optional timeout & output capture).
+ * Optional diskWatch { roots: [{ path, label }], maxBytes, maxEntries, intervalMs } polls the agent-writable
+ * host trees and kills the container once they exceed a limit; the result's diskLimitExceeded says why.
  */
 export function executeDockerRun(dockerArgs, {
   containerName, interactive = false, timeoutMs = 0, captureOutput = false, signal, onCpuControl, onMemoryProbe, onOutput,
+  diskWatch = null,
   env = {},
 } = {}) {
   return new Promise((resolve, reject) => {
@@ -224,12 +271,13 @@ export function executeDockerRun(dockerArgs, {
 
     const child = spawn('docker', dockerArgs, { stdio, env: { ...process.env, ...env } });
 
-    let stdout = '';
-    let stderr = '';
+    const captured = { stdout: createOutputCapture(), stderr: createOutputCapture() };
     let timedOut = false;
     let timer = null;
     let stopping = false;
     let closed = false;
+    let diskTimer = null;
+    let diskLimitExceeded = null;
 
     const docker = (args, timeout) => new Promise((done, fail) => {
       execFile('docker', [...args, containerName], { timeout }, (err, out) => {
@@ -254,37 +302,39 @@ export function executeDockerRun(dockerArgs, {
     });
 
     // A host-side observer sees output as it arrives, so a run cut short still leaves its log.
+    let observerFailed = false;
     const observe = (stream, text) => {
       try {
         onOutput?.(stream, text);
       } catch (err) {
-        console.error('[ai-sandbox] Output observer failed:', err.message);
+        // Once per run: a flood of failing writes must not flood the host's log as well.
+        if (!observerFailed) console.error('[ai-sandbox] Output observer failed:', err?.message);
+        observerFailed = true;
       }
     };
     if (captureOutput) {
-      child.stdout?.on('data', (d) => {
-        const text = d.toString('utf8');
-        stdout += text;
-        observe('stdout', text);
-      });
-      child.stderr?.on('data', (d) => {
-        const text = d.toString('utf8');
-        stderr += text;
-        observe('stderr', text);
-      });
+      for (const name of ['stdout', 'stderr']) {
+        child[name]?.on('data', (d) => {
+          const text = d.toString('utf8');
+          captured[name].push(text);
+          observe(name, text);
+        });
+      }
     }
 
-    const stop = async () => {
+    // Forced for a broken limit: a graceful stop would give a flood ten more seconds.
+    const halt = async (force = false) => {
       if (stopping || closed) return;
       stopping = true;
       clearTimeout(timer);
-      if (!containerName) return child.kill('SIGTERM');
+      clearTimeout(diskTimer);
+      if (!containerName) return child.kill(force ? 'SIGKILL' : 'SIGTERM');
       // Keep docker run attached and the host event loop responsive while the CLI flushes.
       try {
-        await docker(['stop', '--time', '10'], 15_000);
+        await docker(force ? ['kill'] : ['stop', '--time', '10'], 15_000);
       } catch {
         if (closed) return;
-        console.warn('[ai-sandbox] Graceful stop failed; forcing removal.');
+        console.warn(`[ai-sandbox] ${force ? 'Kill' : 'Graceful stop'} failed; forcing removal.`);
         try {
           await docker(['rm', '-f'], 10_000);
         } catch {
@@ -295,6 +345,8 @@ export function executeDockerRun(dockerArgs, {
         }
       }
     };
+    // Listeners pass a signal name or an event, never a force flag.
+    const stop = () => halt();
 
     process.once('SIGINT', stop);
     process.once('SIGTERM', stop);
@@ -307,12 +359,31 @@ export function executeDockerRun(dockerArgs, {
       }, timeoutMs);
     }
 
+    // Never rejects: it runs from a timer.
+    const pollDisk = async () => {
+      try {
+        const use = await measureDiskUse(diskWatch.roots, { maxEntries: diskWatch.maxEntries, timeLimitMs: DISK_WALK_LIMIT_MS });
+        if (closed || stopping) return;
+        const reason = diskLimitReason(use, diskWatch);
+        if (reason) {
+          diskLimitExceeded = { reason, bytes: use.bytes, entries: use.entries };
+          void halt(true);
+          return;
+        }
+      } catch (err) {
+        console.error('[ai-sandbox] Disk check failed:', err?.message);
+      }
+      if (!closed && !stopping) diskTimer = setTimeout(pollDisk, diskWatch.intervalMs);
+    };
+    if (diskWatch?.roots?.length) diskTimer = setTimeout(pollDisk, diskWatch.intervalMs);
+
     const cleanup = () => {
       if (closed) return;
       closed = true;
       if (unregister) unregister();
       if (unregisterMemory) unregisterMemory();
       if (timer) clearTimeout(timer);
+      clearTimeout(diskTimer);
       process.removeListener('SIGINT', stop);
       process.removeListener('SIGTERM', stop);
       signal?.removeEventListener('abort', stop);
@@ -329,9 +400,10 @@ export function executeDockerRun(dockerArgs, {
         signal: signal || null,
         timedOut,
         // Stopped from outside (abort or host signal) instead of ending on its own.
-        interrupted: stopping && !timedOut,
-        stdout,
-        stderr,
+        interrupted: stopping && !timedOut && !diskLimitExceeded,
+        diskLimitExceeded,
+        stdout: captured.stdout.text(),
+        stderr: captured.stderr.text(),
       });
     });
   });

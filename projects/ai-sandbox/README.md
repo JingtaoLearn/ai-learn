@@ -32,6 +32,13 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - `--allow-all` enables full autonomous execution inside the container (ideal for AI Arena strategy loops).
   - Omitting `--allow-all` keeps each CLI in workspace-restricted / confirmation mode; `--read-only` additionally mounts `/workspace` read-only (`:ro`).
 - **Container hardening**: non-root UID/GID matching host user, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU/memory/PID limits, ephemeral RAM-backed `/home/sandbox` and `/tmp` tmpfs mounts, and optional `--network llm-only` (`--network none` + Unix domain socket relay). The memory limit has no swap (`--memory-swap` equals `--memory`), and `--oom-score-adj 500` makes the kernel kill a sandbox before the host processes that manage it.
+  - Both tmpfs mounts are `nosuid,nodev`. Neither is `noexec`: the CLIs create and load helper binaries in the home, and with `/workspace` executable anyway, a `noexec` `/tmp` would only break agents' scripts there. Docker cannot mount a bind `nosuid` or `nodev`; for `/workspace` and the other binds, `no-new-privileges` disarms setuid files and Docker's device cgroup blocks device nodes.
+  - The `llm-only` proxy socket is `0600` in a private `0700` directory: the container runs as the launching user's UID, so only the owner has to connect.
+- **Bounds for unattended runs** (programmatic API):
+  - With `captureOutput`, the result keeps the first and last 256 K characters of each stream, with an `[ai-sandbox: N characters omitted]` line in between, so an output flood cannot exhaust the host process. `onOutput` still receives every chunk; an observer that throws is reported once.
+  - `maxFileSize` (bytes) sets `--ulimit fsize`, the largest file any process in the container may write, bind mounts and tmpfs included. Off by default.
+  - `diskLimit: { bytes, entries, intervalMs = 5000 }` checks the host directories the agent can write (`/workspace` unless read-only, the session history and a `--state-dir`) every `intervalMs`. Each check reads at most `entries` + 1 entries, gives up after 5 s and never follows a link. Over `bytes` (allocated) or `entries`, or with a folder the host cannot read, the container is killed at once and the result and `summary.json` carry `diskLimitExceeded: { reason, bytes, entries }`; such a stop is neither `timedOut` nor `interrupted`. Off by default. What a writer adds between two checks can exceed the limit.
+  - `shouldLaunch({ network, dockerNetwork })` is called with the network the container is about to get, so a caller can refuse anything but `llm-only`.
 - **Programmatic Node.js ESM API**: zero runtime dependencies (`node >= 22`), importable directly by Tank Arena or other orchestrators.
 
 ## Architecture
@@ -127,6 +134,9 @@ const result = await runSandbox({
   tags: ['tank-arena', 'round-1'],
   timeoutSec: 600,
   prompt: 'Develop and validate a Tank Arena strategy following /llms.txt.',
+  // Optional bounds for unattended runs (see Key Features).
+  maxFileSize: 2 ** 30,
+  diskLimit: { bytes: 2 ** 31, entries: 50_000 },
 });
 
 console.log(result.exitCode, result.durationMs, result.proxy);

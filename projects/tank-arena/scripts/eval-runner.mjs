@@ -18,7 +18,8 @@ const TRANSIENT_TRANSPORT_ERROR_RE =
 const TRANSIENT_STATUS_RE = /\b(?:status(?:[ _]?code)?|HTTP(?:\/[\d.]+)?)["']?\s*[:=]?\s*(?:429|500|502|503|504)\b/i;
 
 function isTransientSandboxCrash(runResult) {
-  if (!runResult || typeof runResult.exitCode !== "number" || runResult.exitCode === 0 || runResult.timedOut) {
+  if (!runResult || typeof runResult.exitCode !== "number" || runResult.exitCode === 0 || runResult.timedOut ||
+      runResult.diskLimitExceeded) {
     return false;
   }
   if (TRANSIENT_UPSTREAM_STATUS.has(runResult.proxy?.lastStatus)) return true;
@@ -106,14 +107,42 @@ function closeAttempt(task, record, endedMs, exitCode, reason) {
   Object.assign(record, { endedAt: new Date(endedMs).toISOString(), activeSec, exitCode, reason });
 }
 
+// Per attempt, the bound of its transcript: a CLI's headless output is far smaller than its session record.
+const AGENT_LOG_MAX_BYTES = 20 * 1024 * 1024;
+
 // Host-only and append-only, so every attempt keeps its output, even one cut short with its Runner.
-function agentLog(fs, file, logger) {
+// Never throws: write() runs inside the sandbox's stream handlers.
+export function agentLog(fs, file, logger, maxBytes = AGENT_LOG_MAX_BYTES) {
   let stream = null;
+  let room = maxBytes;
+  let dropping = false;
+  let reported = false;
   const append = text => {
     try {
       fs.appendFileSync(file, text, { mode: 0o600 });
+      return true;
     } catch (err) {
-      logger.error(`[eval-runner] Cannot write agent log ${file}:`, err.message);
+      // Once per attempt: a full disk must not flood the Runner's own log too.
+      if (!reported) {
+        reported = true;
+        try {
+          logger.error(`[eval-runner] Cannot write agent log ${file}:`, err?.message);
+        } catch {}
+      }
+      return false;
+    }
+  };
+  // Output past the cap, or after a failed write, is dropped; the cap leaves one notice.
+  const output = text => {
+    if (dropping) return;
+    const bytes = Buffer.byteLength(text);
+    if (bytes > room) {
+      dropping = true;
+      append(`\n--- output truncated: this log keeps ${maxBytes} bytes of output per attempt ---\n`);
+    } else if (append(text)) {
+      room -= bytes;
+    } else {
+      dropping = true;
     }
   };
   return {
@@ -126,13 +155,14 @@ function agentLog(fs, file, logger) {
       append(`\n=== attempt ${record.attempt} started ${record.startedAt} (${task.cli} / ${task.model}) ===\n`);
     },
     write(name, text) {
-      if (name !== stream) append(`--- ${(stream = name)} ---\n`);
-      append(text);
+      try {
+        output(name === stream ? text : `--- ${(stream = name)} ---\n${text}`);
+      } catch {}
     },
     end(result, footer) {
       // A sandbox that does not stream still returns its captured output.
       if (stream === null && (result?.stdout || result?.stderr)) {
-        append(`--- stdout ---\n${result.stdout || ""}\n--- stderr ---\n${result.stderr || ""}\n`);
+        output(`--- stdout ---\n${result.stdout || ""}\n--- stderr ---\n${result.stderr || ""}\n`);
       }
       const transcript = result?.transcript;
       if (transcript) {
@@ -155,46 +185,93 @@ function receiptMismatch(record, expected) {
   return null;
 }
 
-function readChangedStrategy(fs, workDir, parentCode, logger) {
+// The server's limit (src/sandbox/validator.ts); a larger draft can never validate.
+export const MAX_STRATEGY_BYTES = 64 * 1024;
+// A draft over this is never read, let alone cut short and registered.
+const STRATEGY_READ_BYTES = MAX_STRATEGY_BYTES + 1024;
+// The agent decides how many entries its workspace holds.
+const FALLBACK_MAX_ENTRIES = 10_000;
+// A link or FIFO is refused at open, never followed or waited on.
+const DRAFT_OPEN_FLAGS = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0) | (nodeFs.constants.O_NONBLOCK ?? 0);
+
+// The whole text of a regular file of at most `max` bytes, else null.
+function readDraft(fs, fd, max) {
+  const buf = Buffer.alloc(max + 1);
+  let size = 0;
+  for (let got; size < buf.length && (got = fs.readSync(fd, buf, size, buf.length - size, size)) > 0;) size += got;
+  return size > max ? null : buf.toString("utf8", 0, size);
+}
+
+// A draft changed after deadlineMs does not count: ctime, unlike mtime, cannot be set back by the agent.
+export function readChangedStrategy(fs, workDir, parentCode, logger, deadlineMs = null) {
   const root = fs.realpathSync(workDir);
   const candidates = [];
+  let examined = 0;
   const walk = (dir, depth) => {
     if (depth > 3) return;
-    let entries;
+    let handle;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      handle = fs.opendirSync(dir);
     } catch (err) {
       logger.error(`[eval-runner] Cannot list ${dir}:`, err.message);
       return;
     }
-    for (const ent of entries) {
-      if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
-      const full = path.join(dir, ent.name);
-      if (!ent.isDirectory() && ent.name !== "strategy.js") continue;
-      try {
-        const stat = fs.lstatSync(full);
-        if (stat.isSymbolicLink()) continue;
-        const real = fs.realpathSync(full);
-        const rel = path.relative(root, real);
-        if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
-        if (stat.isDirectory()) walk(full, depth + 1);
-        else if (stat.isFile()) candidates.push({ real, atRoot: depth === 0, mtimeMs: stat.mtimeMs });
-      } catch (err) {
-        logger.error(`[eval-runner] Cannot inspect ${full}:`, err.message);
+    // A folder's own files before its subfolders, so a large subfolder cannot use up the entries first.
+    const subdirs = [];
+    try {
+      for (let ent; examined < FALLBACK_MAX_ENTRIES && (ent = handle.readSync());) {
+        examined++;
+        if (ent.name === "node_modules" || ent.name.startsWith(".")) continue;
+        const full = path.join(dir, ent.name);
+        if (!ent.isDirectory() && ent.name !== "strategy.js") continue;
+        try {
+          const stat = fs.lstatSync(full);
+          if (stat.isSymbolicLink()) continue;
+          const real = fs.realpathSync(full);
+          const rel = path.relative(root, real);
+          if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) continue;
+          if (stat.isDirectory()) subdirs.push(full);
+          else if (stat.isFile()) candidates.push({ real, atRoot: depth === 0, mtimeMs: stat.mtimeMs });
+        } catch (err) {
+          logger.error(`[eval-runner] Cannot inspect ${full}:`, err.message);
+        }
       }
+    } catch (err) {
+      logger.error(`[eval-runner] Cannot list ${dir}:`, err.message);
+    } finally {
+      handle.closeSync();
     }
+    for (const sub of subdirs) walk(sub, depth + 1);
   };
   walk(workDir, 0);
+  if (examined >= FALLBACK_MAX_ENTRIES) logger.error(`[eval-runner] Looked for strategy.js in only ${examined} entries of ${workDir}.`);
   candidates.sort((a, b) => Number(b.atRoot) - Number(a.atRoot) || b.mtimeMs - a.mtimeMs);
+  let late = false;
   for (const { real } of candidates) {
     try {
-      const code = fs.readFileSync(real, "utf8");
-      if (code.trim() && code !== parentCode) return code;
+      const fd = fs.openSync(real, DRAFT_OPEN_FLAGS);
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) continue;
+        const code = stat.size > STRATEGY_READ_BYTES ? null : readDraft(fs, fd, STRATEGY_READ_BYTES);
+        if (code === null) {
+          logger.error(`[eval-runner] Not registering ${real}: over ${MAX_STRATEGY_BYTES} bytes.`);
+          continue;
+        }
+        if (!code.trim() || code === parentCode) continue;
+        if (deadlineMs != null && Math.max(stat.mtimeMs, stat.ctimeMs) > deadlineMs) {
+          late = true;
+          continue;
+        }
+        return { code, late };
+      } finally {
+        fs.closeSync(fd);
+      }
     } catch (err) {
       logger.error(`[eval-runner] Cannot read ${real}:`, err.message);
     }
   }
-  return null;
+  return { code: null, late };
 }
 
 export function writeSafeFile(fs, file, text, mode) {
@@ -305,6 +382,17 @@ async function requestJson(
 
 async function loadSandboxModule() {
   return import(pathToFileURL(AI_SANDBOX_INDEX).href);
+}
+
+// Per file, far above any real one: a strategy is at most 64 KiB, replays and session transcripts run to MBs.
+const SANDBOX_MAX_FILE_BYTES = 2 ** 30;
+// Workspace plus session history: several times a heavy session's few hundred MB, and few enough
+// bytes that a dozen sandboxes at the limit fit the host's disk. The entry cap also bounds each check.
+const SANDBOX_DISK_LIMIT = Object.freeze({ bytes: 2 * 2 ** 30, entries: 50_000 });
+
+// Agents never reach the internet, whatever a sandbox default may become.
+function offlineLaunch(launch) {
+  return launch?.network === "llm-only" && launch.dockerNetwork === "none";
 }
 
 const utc = iso => iso.replace(/\.\d{3}Z$/, "Z");
@@ -1096,6 +1184,7 @@ async function executeExperiment(exp, runner) {
         let runResult = null;
         let thrown = null;
         let declined = null;
+        let refused = null;
         let endedMs = null;
         try {
           const cpus = exp.sandboxCpus ?? 2;
@@ -1131,6 +1220,8 @@ async function executeExperiment(exp, runner) {
             allowAll: true,
             network: "llm-only",
             seatSocketPath: api.socketPath,
+            maxFileSize: SANDBOX_MAX_FILE_BYTES,
+            diskLimit: SANDBOX_DISK_LIMIT,
             workspace: workDir,
             historyDir,
             resumeHistory: Boolean(historyDir && (retrying || attempt > 1)),
@@ -1143,11 +1234,19 @@ async function executeExperiment(exp, runner) {
             captureOutput: true,
             quiet: true,
             prompt: api.localize(attempt === 1 ? prompt : `${resumeNotice(Boolean(historyDir))}\n\n${prompt}`),
-            // Final gate after async proxy setup, immediately before the container starts.
-            shouldLaunch: () => !terminal && !halted() && !blocked(task) && !budget.exhausted()
+            // Final gate after async proxy setup, immediately before the container starts with this network.
+            shouldLaunch: (launch) => {
+              if (!offlineLaunch(launch)) {
+                throw Object.assign(new Error(`Refused to launch ${pairOf(task)}: Auto Eval needs an llm-only sandbox, ` +
+                  `and this one reported ${JSON.stringify(launch ?? null)}.`), { code: "SANDBOX_NETWORK_OPEN" });
+              }
+              return !terminal && !halted() && !blocked(task) && !budget.exhausted();
+            }
           }));
         } catch (err) {
-          if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
+          if (err?.code === "SANDBOX_NETWORK_OPEN") {
+            refused = err;
+          } else if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
             declined = err.code;
           } else {
             thrown = err instanceof Error ? err.message : String(err);
@@ -1158,6 +1257,15 @@ async function executeExperiment(exp, runner) {
           endedMs = now();
           freeMemory();
           await closeSeat(seat);
+        }
+        if (refused) {
+          // Nothing ran, and every other launch would be refused alike: fail the experiment with the reason.
+          log.end(null, `${attempt} not launched: ${refused.message}`);
+          settleAttempt(task, billing, null);
+          unlaunch();
+          delete task.retryPending;
+          Object.assign(task, { status: "failed", error: refused.message, finishedAt: timestamp() });
+          throw refused;
         }
         if (declined) {
           log.end(null, `${attempt} not launched: ${declined}`);
@@ -1180,8 +1288,9 @@ async function executeExperiment(exp, runner) {
         }
         runner.health.ok(`launch:${pairOf(task)}`);
         closeAttempt(task, record, endedMs, runResult?.exitCode ?? null, halting.aborted ? "interrupted" : attemptEnd(runResult, thrown));
+        const stopped = runResult?.diskLimitExceeded?.reason;
         log.end(runResult, `${attempt} ended ${record.endedAt}: ${record.reason}, exit ${record.exitCode ?? "none"}` +
-          `${thrown ? `, ${thrown}` : ""}`);
+          `${thrown ? `, ${thrown}` : ""}${stopped ? `, stopped: ${stopped}` : ""}`);
 
         const sum = runResult ?? readBill(pendingBill.id);
         // Settle this attempt exactly once before any retry admission decision.
@@ -1209,10 +1318,14 @@ async function executeExperiment(exp, runner) {
       delete task.runningSince;
       task.finishedAt = timestamp();
       const { runResult, thrown } = last;
+      const stoppedFor = runResult?.diskLimitExceeded?.reason;
       let receipt = found.receipt ?? null;
       if (!receipt && thrown) {
         // Never publish a draft left behind by a failed process.
         task.error = `Sandbox error: ${thrown}`;
+      } else if (!receipt && stoppedFor) {
+        // Nor one left by a sandbox stopped for breaking its disk limit.
+        task.error = `Sandbox stopped: ${stoppedFor}`;
       } else if (!receipt && runResult && typeof runResult.exitCode === "number" && runResult.exitCode !== 0 && !runResult.timedOut) {
         const stderrHint = (runResult.stderr || "").trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || "";
         task.error = stderrHint
@@ -1220,7 +1333,10 @@ async function executeExperiment(exp, runner) {
           : `Agent crashed with exit code ${runResult.exitCode} without submitting a strategy.`;
       } else if (!receipt) {
         try {
-          const localCode = readChangedStrategy(fs, workDir, parentCode, logger);
+          // Writes after the attempt's deadline, such as while its sandbox was stopping, never count.
+          const draft = readChangedStrategy(fs, workDir, parentCode, logger,
+            limitSec && task.deadlineAt ? Date.parse(task.deadlineAt) : null);
+          const localCode = draft.code;
           // Rebind the attempt's seat to this claim (the draft may predate a restart) and drop its fresh key.
           const seat = localCode ? await openSeat(task.attempts ?? 1) : null;
           await closeSeat(seat);
@@ -1253,6 +1369,8 @@ async function executeExperiment(exp, runner) {
             const mismatch = sub.strategy ? receiptMismatch(sub.strategy, expected) : "no receipt";
             if (mismatch) task.error = `Fallback receipt ${sub.strategy?.id ?? ""} rejected: ${mismatch}.`;
             else receipt = sub.strategy;
+          } else if (draft.late) {
+            task.error = "./strategy.js changed after the deadline, so the Runner registered nothing.";
           } else if (parentCode) {
             task.error = runResult?.timedOut
               ? `Timed out after ${exp.timeoutSec}s without modifying strategy.js.`
@@ -1271,7 +1389,8 @@ async function executeExperiment(exp, runner) {
         task.strategyId = receipt.id;
         task.status = "submitted";
         task.error = null;
-        task.summary = `Submitted ${task.strategyName} (${receipt.id})${runResult?.timedOut ? " [after timeout fallback]" : ""}`;
+        task.summary = `Submitted ${task.strategyName} (${receipt.id})${runResult?.timedOut ? " [after timeout fallback]" : ""}` +
+          `${stoppedFor ? ` [sandbox stopped: ${stoppedFor}]` : ""}`;
         // Attach telemetry to the strategy record
         await apiJson(`/api/eval/runner/strategies/${receipt.id}/telemetry`, {
           method: "POST",
