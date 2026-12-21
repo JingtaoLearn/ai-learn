@@ -1,4 +1,5 @@
 import type { MatchReplay, TacticalEvent } from "../../../src/shared/types";
+import { sightOf, teamSpots } from "./tacticalSight";
 
 export interface Rect {
   x: number;
@@ -160,16 +161,17 @@ export function tacticalKillMoments(
   knows: (frame: number, ev: TacticalEvent) => boolean
 ): KillMoment[] {
   const frames = replay.tacticalFrames || [];
+  const sight = sightOf(replay);
   const teamOf = new Map((frames[0]?.tanks || []).map((t) => [t.id, t.team]));
   const out: KillMoment[] = [];
   frames.forEach((f, frame) => {
     for (const ev of f.events) {
       if (ev.type !== "kill") continue;
       if (team !== null && !knows(frame, ev)) continue;
-      // A team's view names and frames the killer only if that team had it in sight.
+      // A team's view names and frames the killer, and says how it killed, only if that team had it in sight.
       const id = ev.cause === "zone" ? null : ev.killerId;
-      const seen = id !== null && (team === null || teamOf.get(id) === team ||
-        Boolean(f.spotted?.[team]?.includes(id) || frames[frame - 1]?.spotted?.[team]?.includes(id)));
+      const seen = id !== null && (team === null || teamOf.get(id) === team || teamSpots(sight, f, team, id) ||
+        (frame > 0 && teamSpots(sight, frames[frame - 1], team, id)));
       const k = seen && id !== ev.victimId ? f.tanks.find((t) => t.id === id) : undefined;
       out.push({
         frame,
@@ -178,8 +180,8 @@ export function tacticalKillMoments(
         victim: ev.victimId,
         killer: seen ? id : null,
         killerAt: k ? { x: k.x, y: k.y } : null,
-        tag: ev.cause === "zone" ? "SAFE ZONE" : ev.selfKill ? "SELF-KILL" : ev.friendlyFire ? "FRIENDLY FIRE"
-          : ev.cause === "ram" ? "RAM" : ev.ricochet ? "BANK SHOT" : null
+        tag: ev.cause === "zone" ? "SAFE ZONE" : !seen ? null : ev.selfKill ? "SELF-KILL"
+          : ev.friendlyFire ? "FRIENDLY FIRE" : ev.cause === "ram" ? "RAM" : ev.ricochet ? "BANK SHOT" : null
       });
     }
   });
