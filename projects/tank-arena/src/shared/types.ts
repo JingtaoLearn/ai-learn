@@ -421,6 +421,8 @@ export interface ClassicActionTape {
   ticks: Array<Array<[number, number, 0 | 1] | null>>;
   /** Sparse VM fault/DQ events (tick = -1 indicates init-time boot fault). */
   faults: Array<{ tick: number; seat: number; reason: string; disqualified: boolean }>;
+  /** Runs of ticks a seat coasted while its decision computed: [seat, first tick, ticks]; absent when none or in older replays. */
+  stalls?: Array<[number, number, number]>;
 }
 
 export interface TacticalActionTape {
@@ -429,6 +431,8 @@ export interface TacticalActionTape {
   ticks: Array<Array<[number, number, number, 0 | 1] | null>>;
   /** Sparse VM fault/DQ events (tick = -1 indicates init-time boot fault). */
   faults: Array<{ tick: number; team: number; reason: string; disqualified: boolean }>;
+  /** Runs of ticks a team coasted while its decision computed: [team, first tick, ticks]; absent when none or in older replays. */
+  stalls?: Array<[number, number, number]>;
 }
 
 export type MatchActionTape = ClassicActionTape | TacticalActionTape;

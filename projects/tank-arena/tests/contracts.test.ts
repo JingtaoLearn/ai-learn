@@ -68,6 +68,8 @@ it("counts only coasting ticks, not the ticks where delayed decisions execute", 
     const { replay } = executeMatchInProcess(bots, 101, 5);
     expect(replay.actionTape?.ticks.map(row => row[0]?.[1])).toEqual([0, 0, 0.1, 0.1, 0.3]);
     expect(replay.participants[0].stalledTicks).toBe(2);
+    // Replays mark exactly those ticks, so the viewer can show when each tank coasted.
+    expect(replay.actionTape?.stalls?.filter(([seat]) => seat === 0)).toEqual([[0, 1, 1], [0, 3, 1]]);
   } finally {
     clock.mockRestore();
     setCpuNormalizationScaleForTest(null);

@@ -154,6 +154,13 @@ The blocking `POST .../strategies/sparring` keeps its body, response and 35 s bu
 
 Tactical Fog replay frames record, per team, the enemy tanks and shells its strategy saw that tick (`spotted`, `spottedShells`), by the rule behind `visibleEnemies` and `visibleShells`. The replay page draws each team's vision at its true shape (360 px in line of sight, cut by walls and smoke) instead of whole 90 px cells, and a team view shows exactly what that team saw; explored cells stay the map memory strategies get. Replays rebuilt from an action tape gain the records on their next render.
 
+Replays offer two viewing aids, both on by default and remembered per browser; they only change what is shown and heard, never a match, a result or an experiment:
+
+- **Sound**: shots, ricochets, hits, rams, reloads, zone damage, explosions, disqualifications, the zone starting to close and the result, synthesized in the browser and panned by where they happen. A team's view plays only what that team knew, plus the shots and rams it heard as sound pings.
+- **Kill cam**: playback slows to 0.3× from half a second before each kill, zooms in on the victim (and the killer when close) and names who killed whom, then eases back. Untick it to watch at normal speed throughout. Viewers who prefer reduced motion get the slow-down without the zoom.
+
+Action tapes record the ticks each strategy coasted on its last drive and turn while its decision was still computing (`stalls`: `[seat or team, first tick, ticks]`, absent when there were none). Replays mark those tanks as thinking. Matches played before this have only the per-strategy total.
+
 Full replays (`GET .../matches/<id>`) are rendered by at most two workers and cached (64 MB of gzipped bodies). Strategy analyses run in at most two workers. When their queues are full, or the estimated wait is too long, they answer 503 with `Retry-After`. A session may have 4 renders and 2 analyses queued or running; beyond that it gets 429 with `Retry-After`, while a request identical to one already queued still shares it.
 
 Untrusted strategy limits, also published in the spec's `limits`:

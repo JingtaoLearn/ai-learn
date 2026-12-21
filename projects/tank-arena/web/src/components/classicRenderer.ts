@@ -1,8 +1,19 @@
 import type { MatchReplay } from "../../../src/shared/types";
 import { fitCanvasText, shortStrategyName } from "../format";
+import { applyCamera, drawKillCamOverlay, drawResultBanner, letterbox, type ReplayCamera } from "../replay/overlay";
+import { classicResult } from "../replay/result";
+import { shellsBetween } from "../replay/shellPath";
+import { drawTank, drawThinking, drawWreck } from "../replay/tankSprite";
 
 export interface ClassicRenderOptions {
   showTrails: boolean;
+  camera?: ReplayCamera | null;
+  /** Text scale for screen overlays; above 1 on small screens. */
+  ui?: number;
+  /** Whether a seat coasts in the step being drawn, its decision still computing. */
+  coasting?: (seat: number) => boolean;
+  /** Frame index each disqualified tank dropped out in. */
+  dqTanks?: ReadonlyMap<number, number>;
 }
 
 function lerp(a: number, b: number, t: number): number {
@@ -31,79 +42,48 @@ function shadeColor(hex: string, factor: number): string {
   return `rgb(${r}, ${g}, ${b})`;
 }
 
+/** Short label for a fault: a decision over the CPU cap is a timeout. */
+export function faultLabel(reason: string): string {
+  return /timed out/i.test(reason) ? "TIMEOUT" : "FAULT";
+}
+
 /**
- * High-craft 60 FPS interpolated Classic Ricochet 2D renderer.
- * Shared across inline ArenaCanvas and Fullscreen Cinema Modal.
+ * Interpolated Classic Ricochet frame at `time` (frame index, may run past the last frame so end effects finish).
+ * Shared by the inline replay and the fullscreen view.
  */
 export function renderClassicFrame(
   ctx: CanvasRenderingContext2D,
   replay: MatchReplay,
-  floatFrame: number,
+  time: number,
   options: ClassicRenderOptions
 ): void {
   const frames = replay.frames;
   if (!frames || frames.length === 0) return;
 
-  const clampedFloat = Math.max(0, Math.min(floatFrame, frames.length - 1));
-  const idx0 = Math.floor(clampedFloat);
-  const idx1 = Math.min(frames.length - 1, idx0 + 1);
-  const alpha = clampedFloat - idx0;
+  const last = frames.length - 1;
+  const clamped = Math.max(0, Math.min(time, last));
+  const fx = Math.max(0, time);
+  const idx0 = Math.floor(clamped);
+  const idx1 = Math.min(last, idx0 + 1);
+  const alpha = clamped - idx0;
 
   const f0 = frames[idx0];
   const f1 = frames[idx1];
-  const { width, height, cols, rows, cellSize, walls } = replay.arena;
+  const { width, height, walls } = replay.arena;
   const rules = replay.rules;
+  const ui = options.ui ?? 1;
 
-  // 1. Tactical slate arena floor with radial vignette & subtle elevation checkerboard
-  const bgGrad = ctx.createRadialGradient(
-    width * 0.5,
-    height * 0.5,
-    width * 0.12,
-    width * 0.5,
-    height * 0.5,
-    width * 0.72
-  );
+  ctx.save();
+  applyCamera(ctx, width, options.camera);
+
+  // 1. Plain arena floor; walls are the only map features in Classic.
+  const bgGrad = ctx.createRadialGradient(width * 0.5, height * 0.5, width * 0.12, width * 0.5, height * 0.5, width * 0.72);
   bgGrad.addColorStop(0, "#232a27");
   bgGrad.addColorStop(1, "#161b1d");
   ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, width, height);
 
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      if ((r + c) % 2 === 0) {
-        ctx.fillStyle = "rgba(255, 255, 255, 0.018)";
-        ctx.fillRect(c * cellSize, r * cellSize, cellSize, cellSize);
-      }
-    }
-  }
-
-  ctx.strokeStyle = "rgba(180, 200, 190, 0.065)";
-  ctx.lineWidth = 1;
-  for (let x = cellSize; x < width; x += cellSize) {
-    ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, height);
-    ctx.stroke();
-  }
-  for (let y = cellSize; y < height; y += cellSize) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(width, y);
-    ctx.stroke();
-  }
-
-  // Subtle sector coordinates (A..J, 1..7)
-  ctx.fillStyle = "rgba(195, 210, 200, 0.22)";
-  ctx.font = "600 10px JetBrains Mono, monospace";
-  ctx.textAlign = "left";
-  for (let c = 0; c < cols; c++) {
-    ctx.fillText(String.fromCharCode(65 + c), c * cellSize + 6, 13);
-  }
-  for (let r = 0; r < rows; r++) {
-    ctx.fillText(String(r + 1), 5, r * cellSize + 24);
-  }
-
-  // 2. Persistent fading tank tread marks (last 22 frames)
+  // 2. Fading tread marks (last 22 frames)
   const treadStart = Math.max(0, idx0 - 22);
   for (let fi = treadStart; fi < idx0; fi++) {
     const tf = frames[fi];
@@ -117,8 +97,8 @@ export function renderClassicFrame(
       const b = tfNext.tanks[ti];
       if (!a || !b || !a.alive || !b.alive) continue;
       if (Math.hypot(b.x - a.x, b.y - a.y) < 0.8) continue;
-      const nx = -Math.sin(a.angle) * 8.5;
-      const ny = Math.cos(a.angle) * 8.5;
+      const nx = -Math.sin(a.angle) * rules.tankRadius * 0.54;
+      const ny = Math.cos(a.angle) * rules.tankRadius * 0.54;
       ctx.beginPath();
       ctx.moveTo(a.x + nx, a.y + ny);
       ctx.lineTo(b.x + nx, b.y + ny);
@@ -128,9 +108,15 @@ export function renderClassicFrame(
     }
   }
 
-  // 2.5 Classic shrinking safe zone overlay (after shrinkStartTick = 1500)
+  // 3. Shrinking safe zone (frames carry it from shrinkStartTick on)
   if (f0.safeZone) {
-    const z = f0.safeZone;
+    const n = f1.safeZone ?? f0.safeZone;
+    const z = {
+      minX: lerp(f0.safeZone.minX, n.minX, alpha),
+      minY: lerp(f0.safeZone.minY, n.minY, alpha),
+      maxX: lerp(f0.safeZone.maxX, n.maxX, alpha),
+      maxY: lerp(f0.safeZone.maxY, n.maxY, alpha)
+    };
     ctx.save();
     ctx.fillStyle = "rgba(185, 28, 28, 0.22)";
     ctx.fillRect(0, 0, width, z.minY);
@@ -144,7 +130,7 @@ export function renderClassicFrame(
     ctx.restore();
   }
 
-  // 3. 3D-Beveled Steel Ricochet Walls (shadow + steel core + metallic highlight)
+  // 4. Beveled steel walls (shadow + steel core + highlight)
   ctx.lineCap = "round";
   ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
   ctx.lineWidth = rules.wallThickness + 4;
@@ -173,41 +159,26 @@ export function renderClassicFrame(
   }
   ctx.stroke();
 
-  // 4. Interpolated shell positions & glowing tapered tracer trails
-  const f1ShellById = new Map(f1.shells.map((s) => [s.id, s]));
-  const interpShells = f0.shells.map((s) => {
-    const next = f1ShellById.get(s.id);
-    const x =
-      next && Math.hypot(next.x - s.x, next.y - s.y) < 55
-        ? lerp(s.x, next.x, alpha)
-        : s.x + s.vx * rules.dt * alpha;
-    const y =
-      next && Math.hypot(next.x - s.x, next.y - s.y) < 55
-        ? lerp(s.y, next.y, alpha)
-        : s.y + s.vy * rules.dt * alpha;
-    return { ...s, x, y };
-  });
+  // 5. Shells between frames, stopped where they ended, and tapered tracer trails
+  const liveTanks = f0.tanks.filter((t) => t.alive);
+  const shells = shellsBetween(f0.shells, f1.shells, alpha, rules.dt, walls, liveTanks, rules.tankRadius + rules.shellRadius);
 
   if (options.showTrails) {
-    const lookback = 10;
-    const startF = Math.max(0, idx0 - lookback);
-    const trailMap = new Map<number, Array<{ x: number; y: number; ownerId: number }>>();
-    for (let fi = startF; fi <= idx0; fi++) {
-      const f = frames[fi];
-      if (!f) continue;
-      for (const s of f.shells) {
+    const trailStart = Math.max(0, idx0 - 10);
+    const trailMap = new Map<number, Array<{ x: number; y: number }>>();
+    for (let fi = trailStart; fi <= idx0; fi++) {
+      for (const s of frames[fi]?.shells || []) {
         if (!trailMap.has(s.id)) trailMap.set(s.id, []);
-        trailMap.get(s.id)!.push({ x: s.x, y: s.y, ownerId: s.ownerId });
+        trailMap.get(s.id)!.push({ x: s.x, y: s.y });
       }
     }
-    for (const s of interpShells) {
+    for (const s of shells) {
       const pts = trailMap.get(s.id);
       if (!pts || pts.length < 1) continue;
-      const allPts = [...pts, { x: s.x, y: s.y, ownerId: s.ownerId }];
-      const ownerColor = replay.participants[s.ownerId]?.color || "#f5c15c";
+      const allPts = [...pts, { x: s.x, y: s.y }];
+      ctx.strokeStyle = replay.participants[s.ownerId]?.color || "#f5c15c";
       for (let i = 1; i < allPts.length; i++) {
         const frac = i / allPts.length;
-        ctx.strokeStyle = ownerColor;
         ctx.globalAlpha = frac * 0.65;
         ctx.lineWidth = 1.2 + frac * 2.6;
         ctx.beginPath();
@@ -219,165 +190,43 @@ export function renderClassicFrame(
     }
   }
 
-  // Track recent firing per tank for cannon recoil & muzzle flash
+  // Recent firing per tank for recoil & muzzle flash
   const recentFireAge = new Map<number, number>();
   for (let fi = Math.max(0, idx0 - 4); fi <= idx0; fi++) {
-    const f = frames[fi];
-    if (!f) continue;
-    for (const ev of f.events) {
-      if (ev.type === "fire") {
-        const age = clampedFloat - fi;
-        const prev = recentFireAge.get(ev.tankId);
-        if (prev === undefined || age < prev) recentFireAge.set(ev.tankId, age);
-      }
+    for (const ev of frames[fi]?.events || []) {
+      if (ev.type !== "fire") continue;
+      const age = fx - fi;
+      const prev = recentFireAge.get(ev.tankId);
+      if (prev === undefined || age < prev) recentFireAge.set(ev.tankId, age);
     }
   }
 
-  // 5. Detailed Armored Tanks (interpolated motion, animated tracks, recoil, muzzle flash, charred wreck)
+  // 6. Tanks, drawn inside the engine's hit circle
   for (let ti = 0; ti < f0.tanks.length; ti++) {
     const t0 = f0.tanks[ti];
     const t1 = f1.tanks[ti] || t0;
     const x = lerp(t0.x, t1.x, alpha);
     const y = lerp(t0.y, t1.y, alpha);
     const angle = lerpAngle(t0.angle, t1.angle, alpha);
-
-    const part = replay.participants[t0.id];
-    const baseColor = part?.color || "#c96442";
-    const bodyLight = shadeColor(baseColor, 1.18);
-    const bodyDark = shadeColor(baseColor, 0.72);
-    const turretFill = shadeColor(baseColor, 1.32);
     const r = rules.tankRadius;
 
     if (!t0.alive) {
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(angle);
-      ctx.fillStyle = "#222428";
-      ctx.strokeStyle = "#484440";
-      ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.roundRect(-r, -r * 0.82, r * 2, r * 1.64, 4);
-      ctx.fill();
-      ctx.stroke();
-      ctx.strokeStyle = "rgba(255, 118, 52, 0.45)";
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      ctx.moveTo(-7, -7);
-      ctx.lineTo(7, 7);
-      ctx.moveTo(7, -7);
-      ctx.lineTo(-7, 7);
-      ctx.stroke();
-      ctx.restore();
+      drawWreck(ctx, x, y, angle, r, options.dqTanks?.has(t0.id) ?? false);
       continue;
     }
 
-    const fireAge = recentFireAge.get(t0.id);
-    const recoil = fireAge !== undefined && fireAge < 3 ? (1 - fireAge / 3) * 4.5 : 0;
+    const part = replay.participants[t0.id];
+    const baseColor = part?.color || "#c96442";
+    const moving = Math.hypot(t1.x - t0.x, t1.y - t0.y) > 0.2;
+    drawTank(ctx, {
+      x, y, hull: angle, turret: angle, r,
+      treadPhase: moving ? (clamped * 2.5) % 5 : 0,
+      fireAge: recentFireAge.get(t0.id) ?? null,
+      frontPlate: false
+    }, { light: shadeColor(baseColor, 1.18), dark: shadeColor(baseColor, 0.72), turret: shadeColor(baseColor, 1.32) });
 
-    ctx.save();
-    ctx.translate(x, y);
-    ctx.rotate(angle);
-
-    // Ground shadow
-    ctx.fillStyle = "rgba(0, 0, 0, 0.45)";
-    ctx.beginPath();
-    ctx.roundRect(-r - 1, -r * 0.92 + 3, r * 2 + 4, r * 1.84 + 2, 5);
-    ctx.fill();
-
-    // Dual armored caterpillar tracks
-    ctx.fillStyle = "#171a1f";
-    ctx.fillRect(-r - 1.5, -r * 0.98, r * 2 + 3, 5.2);
-    ctx.fillRect(-r - 1.5, r * 0.98 - 5.2, r * 2 + 3, 5.2);
-
-    // Animated track cleat ribs
-    const moveDelta = Math.hypot(t1.x - t0.x, t1.y - t0.y);
-    const treadPhase = moveDelta > 0.2 ? (clampedFloat * 2.5) % 5 : 0;
-    ctx.fillStyle = "#3a404a";
-    for (let tx = -r + treadPhase; tx < r; tx += 5) {
-      ctx.fillRect(tx, -r * 0.98 + 0.6, 2, 4);
-      ctx.fillRect(tx, r * 0.98 - 4.6, 2, 4);
-    }
-
-    // Sloped metallic armored hull
-    const hullGrad = ctx.createLinearGradient(-r, -r, r, r);
-    hullGrad.addColorStop(0, bodyLight);
-    hullGrad.addColorStop(1, bodyDark);
-    ctx.fillStyle = hullGrad;
-    ctx.strokeStyle = "#0e1116";
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    ctx.roundRect(-r, -r * 0.72, r * 2, r * 1.44, 4);
-    ctx.fill();
-    ctx.stroke();
-
-    // Rear engine deck grille
-    ctx.fillStyle = "rgba(15, 18, 22, 0.55)";
-    ctx.fillRect(-r + 2.5, -r * 0.45, 5.5, r * 0.9);
-    ctx.strokeStyle = "rgba(255,255,255,0.16)";
-    ctx.lineWidth = 1;
-    for (let gy = -r * 0.35; gy <= r * 0.36; gy += 3) {
-      ctx.beginPath();
-      ctx.moveTo(-r + 3, gy);
-      ctx.lineTo(-r + 7.5, gy);
-      ctx.stroke();
-    }
-
-    // Cannon barrel + muzzle brake + recoil
-    const barrelLen = r + 10 - recoil;
-    ctx.fillStyle = "#d9dee4";
-    ctx.strokeStyle = "#101318";
-    ctx.lineWidth = 1.4;
-    ctx.fillRect(2 - recoil, -2.5, barrelLen, 5);
-    ctx.strokeRect(2 - recoil, -2.5, barrelLen, 5);
-    ctx.fillStyle = "#2b313b";
-    ctx.fillRect(barrelLen, -3.6, 4.5, 7.2);
-
-    // Muzzle flash cone on fire!
-    if (fireAge !== undefined && fireAge < 2.2) {
-      const mAlpha = 1 - fireAge / 2.2;
-      const flashLen = 14 + fireAge * 4;
-      const flashGrad = ctx.createRadialGradient(barrelLen + 5, 0, 1, barrelLen + 8, 0, flashLen);
-      flashGrad.addColorStop(0, `rgba(255, 252, 220, ${mAlpha.toFixed(2)})`);
-      flashGrad.addColorStop(0.5, `rgba(255, 168, 48, ${(mAlpha * 0.85).toFixed(2)})`);
-      flashGrad.addColorStop(1, "rgba(255, 72, 24, 0)");
-      ctx.fillStyle = flashGrad;
-      ctx.beginPath();
-      ctx.moveTo(barrelLen + 4, -3);
-      ctx.lineTo(barrelLen + 4 + flashLen, -8);
-      ctx.lineTo(barrelLen + 4 + flashLen * 1.15, 0);
-      ctx.lineTo(barrelLen + 4 + flashLen, 8);
-      ctx.lineTo(barrelLen + 4, 3);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Chamfered hexagonal turret housing
-    ctx.fillStyle = turretFill;
-    ctx.strokeStyle = "#0e1116";
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.moveTo(8, -4.5);
-    ctx.lineTo(3, -7.5);
-    ctx.lineTo(-7.5, -6.5);
-    ctx.lineTo(-9, 0);
-    ctx.lineTo(-7.5, 6.5);
-    ctx.lineTo(3, 7.5);
-    ctx.lineTo(8, 4.5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Commander cupola hatch
-    ctx.fillStyle = bodyDark;
-    ctx.beginPath();
-    ctx.arc(-2, 0, 3.2, 0, Math.PI * 2);
-    ctx.fill();
-
-    ctx.restore();
-
-    // Name tag above tank (clean pill backdrop + auto-fitted short name so long names never collide)
-    const rawName = part?.name || `Tank ${t0.id}`;
-    const displayTag = shortStrategyName(rawName, 18);
+    // Name tag (pill + auto-fitted short name so long names never collide)
+    const displayTag = shortStrategyName(part?.name || `Tank ${t0.id}`, 18);
     ctx.font = "700 10.5px Inter, sans-serif";
     ctx.textAlign = "center";
     const tagW = Math.min(130, ctx.measureText(displayTag).width + 10);
@@ -387,30 +236,31 @@ export function renderClassicFrame(
     ctx.fill();
     ctx.fillStyle = "rgba(245, 243, 235, 0.96)";
     ctx.fillText(fitCanvasText(ctx, displayTag, tagW - 8), x, y - r - 9.5);
+    if (options.coasting?.(t0.id)) drawThinking(ctx, x + tagW / 2 + 3, y - r - 18, fx);
   }
 
-  // 6. Glowing Shells
-  for (const s of interpShells) {
+  // 7. Glowing shells at their true radius
+  for (const s of shells) {
     const ownerColor = replay.participants[s.ownerId]?.color || "#f5c15c";
     ctx.save();
     ctx.shadowColor = ownerColor;
     ctx.shadowBlur = 10;
     ctx.fillStyle = "#fff9e6";
     ctx.beginPath();
-    ctx.arc(s.x, s.y, rules.shellRadius + 1.2, 0, Math.PI * 2);
+    ctx.arc(s.x, s.y, rules.shellRadius, 0, Math.PI * 2);
     ctx.fill();
     ctx.strokeStyle = ownerColor;
-    ctx.lineWidth = 1.8;
+    ctx.lineWidth = 1.2;
     ctx.stroke();
     ctx.restore();
   }
 
-  // 7. Ricochet Spark Showers & Multi-Ring Explosions + Kill Callouts
-  const fxStart = Math.max(0, idx0 - 18);
+  // 8. Ricochet sparks, explosions, kill callouts and fault / disqualification callouts
+  const fxStart = Math.max(0, idx0 - 30);
   for (let fi = fxStart; fi <= idx0; fi++) {
     const f = frames[fi];
     if (!f) continue;
-    const age = clampedFloat - fi;
+    const age = fx - fi;
     for (const ev of f.events) {
       if (ev.type === "bounce" && age <= 7) {
         const a = Math.max(0, 1 - age / 7);
@@ -457,28 +307,26 @@ export function renderClassicFrame(
         ctx.textAlign = "center";
         ctx.fillText(label, ev.x, ev.y - 16 - age * 1.5);
       }
+      if (ev.type === "fault") {
+        const span = ev.disqualified ? 30 : 16;
+        if (age > span) continue;
+        const tank = f.tanks.find((t) => t.id === ev.tankId);
+        if (!tank) continue;
+        const a = Math.max(0, 1 - age / span);
+        ctx.fillStyle = ev.disqualified ? `rgba(255, 112, 104, ${a.toFixed(2)})` : `rgba(242, 193, 78, ${a.toFixed(2)})`;
+        ctx.font = "800 11px JetBrains Mono, monospace";
+        ctx.textAlign = "center";
+        ctx.fillText(ev.disqualified ? "DISQUALIFIED" : faultLabel(ev.reason), tank.x, tank.y + rules.tankRadius + 16 + age * 0.6);
+      }
     }
   }
 
-  // 8. Final frame winner banner (dynamically sized to text width so long names never overflow)
-  if (idx0 >= frames.length - 1) {
-    const winner = replay.winnerSeat !== null ? replay.participants[replay.winnerSeat] : null;
-    const rawBanner = winner
-      ? `WINNER: ${winner.name} (${winner.model || "bot"})`
-      : "DRAW — ROUND LIMIT REACHED";
-    ctx.font = "700 14px Inter, sans-serif";
-    ctx.textAlign = "center";
-    const maxBannerW = width - 48;
-    const fittedText = fitCanvasText(ctx, rawBanner, maxBannerW - 36);
-    const bw = Math.max(320, Math.min(maxBannerW, Math.ceil(ctx.measureText(fittedText).width) + 38));
-    ctx.fillStyle = "rgba(12, 15, 20, 0.88)";
-    ctx.beginPath();
-    ctx.roundRect(width / 2 - bw / 2, 14, bw, 38, 8);
-    ctx.fill();
-    ctx.strokeStyle = winner ? winner.color : "#b7b2a6";
-    ctx.lineWidth = 2;
-    ctx.stroke();
-    ctx.fillStyle = "#ffffff";
-    ctx.fillText(fittedText, width / 2, 38);
+  ctx.restore();
+
+  // 9. Screen overlays: kill cam, then the result once the last frame is reached
+  if (options.camera) drawKillCamOverlay(ctx, width, height, options.camera, ui);
+  if (time >= last) {
+    const result = classicResult(replay);
+    drawResultBanner(ctx, width, result.text, result.color, ui, letterbox(height, options.camera, ui));
   }
 }

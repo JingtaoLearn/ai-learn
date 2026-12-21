@@ -864,6 +864,47 @@ tr:last-child td {
   margin-top: 0;
 }
 
+.playback-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.playback-bar.dark .playback-toggle {
+  color: #c8d0dc;
+}
+
+.event-row-button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.event-row-button:hover {
+  border-color: var(--border-strong);
+}
+
+.thinking-badge {
+  animation: thinking-pulse 1s ease-in-out infinite;
+}
+
+@keyframes thinking-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-badge {
+    animation: none;
+  }
+}
+
 /* Tablet layout */
 @media (max-width: 1080px) {
   .warroom-grid,
