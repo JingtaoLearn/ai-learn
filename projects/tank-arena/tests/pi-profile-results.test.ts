@@ -69,9 +69,11 @@ it("shows the pinned Pi and Magic versions alongside the profile-specific offici
   exp.status = "completed";
   exp.finalEvaluation!.results = results;
   const html = renderToStaticMarkup(createElement(EvalFinalSection, { experiment: exp }));
-  const table = (name: string) => html.split(`<table aria-label="${name}">`)[1].split("</table>")[0];
+  const table = (name: string) => [...html.matchAll(/<table\b([^>]*)>(.*?)<\/table>/gs)]
+    .find(([, attributes]) => attributes.includes(`aria-label="${name}"`))?.[2];
   expect(table("Competitors")).toContain("pi [magic-astra-v1]");
   expect(table("By CLI")).toContain("pi [magic-memory-v1]");
   expect(table("By harness")).toContain("pi [bare-v1]");
-  expect(html).toMatch(/Pi 0\.52\.1.*Magic 2\.1\.4/);
+  expect(html).toContain(exp.piCatalog!.piVersion);
+  expect(html).toContain(exp.piCatalog!.magicVersion);
 });

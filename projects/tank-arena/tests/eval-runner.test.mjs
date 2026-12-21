@@ -3225,6 +3225,92 @@ test("a sandbox stopped at its disk limit is not retried, registers no draft and
   assert.ok(log.endsWith(`: error, exit 137, stopped: ${stop.reason} ===\n`), log);
 });
 
+test("a Pi retag during a claim returns the accepted lease without spending on other seats", async () => {
+  const original = {
+    imageId: `sha256:${"a".repeat(64)}`, piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
+  };
+  const changed = { ...original, imageId: `sha256:${"b".repeat(64)}` };
+  let catalog = original;
+  const host = runnerHost({
+    sandbox: {
+      runDoctor: async () => ({ images: { pi: { present: true } }, piCatalog: catalog }),
+      inspectPiCatalog: () => catalog,
+    },
+    async respond({ path, body }) {
+      if (path === "/api/eval/runner/claim") {
+        assert.deepEqual(body.piCatalog, catalog);
+        if (catalog !== original) return { experiment: null };
+        catalog = changed;
+        await host.runner.refreshCapabilities();
+        return { experiment: {
+          id: "exp", status: "running", claimGeneration: 2, runnerId: "local-runner", piCatalog: original,
+          rounds: [{ tasks: [{ cli: "codex" }, { cli: "pi", harnessProfile: "bare-v1" }] }]
+        } };
+      }
+      if (path === "/api/eval/runner/exp/release") return { experiment: { ...body.experiment, status: "awaiting_provider" } };
+      return { ok: true };
+    }
+  });
+  await host.runner.start();
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "awaiting_provider");
+  assert.deepEqual(result.unavailableProfiles, ["bare-v1"]);
+  assert.ok(!host.requests.some(r => r.path.endsWith("/seats")));
+  assert.equal(host.runner.activeEvalId, null);
+  catalog = { ...original, imageId: `sha256:${"c".repeat(64)}` };
+  assert.equal(await host.runner.pollOnce(), null);
+});
+
+test("Cloud keeps a confirmed Pi catalog through one failed probe and rechecks the pinned launch before spending", async () => {
+  const piCatalog = {
+    imageId: `sha256:${"a".repeat(64)}`, piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
+  };
+  for (const persistent of [false, true]) {
+    const started = [];
+    let first = true;
+    const host = jobHost({
+      setup({ experiment }) {
+        experiment.piCatalog = piCatalog;
+        experiment.rounds[0].tasks[0].harnessProfile = "bare-v1";
+      },
+      run({ options, name, submit }) {
+        const image = persistent || first ? `sha256:${"b".repeat(64)}` : piCatalog.imageId;
+        first = false;
+        if (options.shouldLaunch({
+          network: "llm-only", dockerNetwork: "none", harnessProfile: options.harnessProfile, profileImageId: image
+        })) {
+          started.push(name);
+          submit(name, name);
+          return { exitCode: 0, cost: { source: "header", totalUsd: 0.25 } };
+        }
+        throw new Error("Unexpected launch decline");
+      }
+    });
+    let failure = false;
+    host.runner.sandbox.runDoctor = async () => {
+      if (failure) throw new Error("transient image inspection error");
+      return { images: { pi: { present: true } }, piCatalog };
+    };
+    await host.runner.start();
+    failure = true;
+    await host.runner.refreshCapabilities();
+    await host.runner.sendHeartbeat();
+    assert.deepEqual(host.requests.findLast(r => r.path.endsWith("/heartbeat")).body.piCatalog, piCatalog);
+    failure = false;
+    const result = await host.runner.pollOnce();
+    assert.deepEqual(started, persistent ? ["b-R1"] : ["a-R1", "b-R1"]);
+    assert.equal(result.status, persistent ? "awaiting_provider" : "completed");
+    assert.equal(result.totalCostUsd, persistent ? 0.25 : 0.5);
+    if (persistent) {
+      assert.deepEqual(result.unavailableProfiles, ["bare-v1"]);
+      assert.ok(!result.unavailableModels?.length);
+    }
+    const a = result.rounds[0].tasks[0];
+    assert.equal(a.attemptLog.length, persistent ? 0 : 1);
+    assert.ok(host.waits.includes(30_000));
+  }
+});
+
 test("the Runner refuses to start a sandbox that does not report an llm-only network", async () => {
   for (const launch of [{ network: "open", dockerNetwork: "bridge" }, { network: "llm-only", dockerNetwork: "bridge" }, undefined]) {
     const started = [];

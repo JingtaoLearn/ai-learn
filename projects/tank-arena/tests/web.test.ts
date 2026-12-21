@@ -342,13 +342,13 @@ it("offers compatible Pi profiles from the selected Runner only, without profili
   const profiles = (html: string) => [...html.matchAll(/<select\b[^>]*aria-label="Pi profile[^"]*"[^>]*>(.*?)<\/select>/gs)]
     .map(([, options]) => {
       expect(selectedValues(options)).toEqual([""]);
-      return [...options.matchAll(/<option\b[^>]*>(.*?)<\/option>/g)].map(([, label]) => label);
+      return [...options.matchAll(/<option\b[^>]*\bvalue="([^"]*)"/g)].map(([, id]) => id);
     });
   expect(profiles(consoleView(status, "cloud"))).toEqual([
-    ["Default (no profile)", "Bare v1", "Magic Memory v1", "Magic Astra v1"],
-    ["Default (no profile)", "Bare v1", "Magic Memory v1"]
+    ["", "bare-v1", "magic-memory-v1", "magic-astra-v1"],
+    ["", "bare-v1", "magic-memory-v1"]
   ]);
-  expect(profiles(consoleView(status, "local"))).toEqual([["Default (no profile)", "Magic Memory v1"]]);
+  expect(profiles(consoleView(status, "local"))).toEqual([["", "magic-memory-v1"]]);
   expect(profiles(consoleView(desk, "local"))).toEqual([]);
   const noModelMap = consoleView({ ...cloud, runner: { ...cloud.runner, modelClis: undefined }, experiments: [] }, "cloud");
   expect(profiles(noModelMap)).toEqual([]);
@@ -577,6 +577,24 @@ it("offers pause and adjustable resume to operators only, never resume while sto
     [`${path}/pause`, "POST", null],
     [`${path}/resume`, "POST", { expectedUpdatedAt: "paused", concurrency: 1 }]
   ]);
+});
+
+it("blocks Cloud pause and budget resumes until the pinned Pi image is ready", () => {
+  const piCatalog: EvalPiCatalog = {
+    imageId: "pinned", piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
+  };
+  for (const providersReady of [false, true]) {
+    const props = { onAction: () => {}, pending: false, providersReady };
+    const pause = renderToStaticMarkup(createElement(EvalRunControls, {
+      ...props, experiment: { executionTarget: "cloud", status: "paused", concurrency: 2, piCatalog }
+    }));
+    const budget = renderToStaticMarkup(createElement(EvalBudget, {
+      ...props, amount: "5", onAmountChange: () => {},
+      experiment: { executionTarget: "cloud", status: "awaiting_budget", maxTotalCostUsd: 5, totalCostUsd: 5, piCatalog }
+    }));
+    expect(buttonDisabled(pause, /resume/i)).toBe(!providersReady);
+    expect(buttonDisabled(budget, /resume/i)).toBe(!providersReady);
+  }
 });
 
 it("requires operator action and available models for a provider resume, without a top-up", async () => {

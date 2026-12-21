@@ -91,6 +91,7 @@ function parseFlags(argv) {
         val = argv[++i];
       }
       const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      if (camel === 'harnessProfile' && (!val || val.startsWith('-'))) throw new Error('Missing --harness-profile value.');
       flags[camel] = val;
     } else {
       positionals.push(arg);

@@ -31,7 +31,7 @@ import {
 import {
   DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE,
   allowedPiProfiles, evalFinalMatches, evalProvidersReady, evalTopUp, feedbackSeedCount, finalEvalSizeIssue, finalSeedsPerPair,
-  isEvalModelCompatible, isEvalPiProfile, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FEEDBACK_GAMES_PER_STRATEGY,
+  canonicalPiProfiles, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FEEDBACK_GAMES_PER_STRATEGY,
   MAX_FINAL_GAMES_PER_STRATEGY, MIN_FEEDBACK_GAMES_PER_STRATEGY, MIN_FINAL_GAMES_PER_STRATEGY, SANDBOX_CPU_OPTIONS,
   tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
@@ -205,8 +205,8 @@ function reportedPiCatalog(catalog?: EvalPiCatalog): EvalPiCatalog | undefined {
   if (!catalog || typeof catalog.imageId !== "string" || !/^sha256:[a-f0-9]{64}$/.test(catalog.imageId) ||
       typeof catalog.piVersion !== "string" || !version.test(catalog.piVersion) ||
       typeof catalog.magicVersion !== "string" || !version.test(catalog.magicVersion) ||
-      !Array.isArray(catalog.profiles) || !catalog.profiles.every(isEvalPiProfile)) return;
-  const profiles = [...new Set(catalog.profiles)];
+      !Array.isArray(catalog.profiles)) return;
+  const profiles = canonicalPiProfiles(catalog.profiles);
   if (!profiles.length || profiles.length !== catalog.profiles.length) return;
   return { imageId: catalog.imageId, piVersion: catalog.piVersion, magicVersion: catalog.magicVersion, profiles };
 }

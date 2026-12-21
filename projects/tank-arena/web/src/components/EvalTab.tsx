@@ -111,7 +111,8 @@ function parallelOptions(max: number) {
   return Array.from({ length: Math.max(1, max) }, (_, i) => i + 1);
 }
 
-function localResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarget">, providersReady?: boolean) {
+function runnerResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarget" | "piCatalog">, providersReady?: boolean) {
+  if (experiment.piCatalog && !providersReady) return "Resume requires the pinned Pi image and a fresh Runner catalog.";
   return experiment.executionTarget === "local" && !providersReady
     ? "Resume requires the original Local Runner online with a fresh catalog covering every original harness and model."
     : null;
@@ -132,7 +133,8 @@ function ResumeConcurrency({ value, max, onChange, pending }: {
 
 export const EvalRunControls: React.FC<{
   experiment: Pick<EvalExperimentRecord,
-    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" | "unavailableModels"> &
+    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" |
+    "unavailableModels" | "unavailableProfiles" | "piCatalog"> &
     Partial<Pick<EvalExperimentRecord, "competitors">>;
   providersReady?: boolean;
   onAction?: (action: EvalAction) => void;
@@ -143,8 +145,8 @@ export const EvalRunControls: React.FC<{
   const [cpus, setCpus] = useState(sandboxCpus);
   const canPause = status === "queued" || status === "running";
   const paused = status === "paused" || status === "awaiting_provider";
-  const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length);
-  const resumeIssue = localResumeIssue(experiment, providersReady);
+  const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length || experiment.unavailableProfiles?.length);
+  const resumeIssue = runnerResumeIssue(experiment, providersReady);
   if (!paused && status !== "pausing" && !(onAction && (canPause || status === "awaiting_budget"))) return null;
 
   return (
@@ -173,8 +175,11 @@ export const EvalRunControls: React.FC<{
         {canPause && "CPU changes keep tasks running. Pausing stops AI tasks and saves their workspaces."}
         {status === "pausing" && "Stopping AI tasks and saving submissions and costs. Wait for Paused before changing resources."}
         {paused && "Progress saved. Only unfinished tasks restart, using their saved workspaces."}
-        {paused && outage && <div>Provider interruption{experiment.unavailableModels?.length ? `: ${experiment.unavailableModels.join(", ")}` : ""}. {providersReady
-          ? "Original models are available. Manual resume required."
+        {paused && outage && <div>
+          {experiment.unavailableProfiles?.length ? `Pi image unavailable: ${experiment.unavailableProfiles.map(piProfileLabel).join(", ")}. ` : ""}
+          {experiment.unavailableModels?.length ? `Provider interruption: ${experiment.unavailableModels.join(", ")}. ` : ""}
+          {providersReady
+          ? "Original configuration is available. Manual resume required."
           : resumeIssue ?? "Waiting for a fresh catalog with all original harnesses and models."}</div>}
         {paused && !outage && resumeIssue && <div>{resumeIssue}</div>}
       </div>
@@ -343,7 +348,7 @@ function useNowWhile(enabled: boolean): number | undefined {
 }
 
 export const EvalBudget: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> &
+  experiment: Pick<EvalExperimentRecord, "executionTarget" | "piCatalog" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> &
     Partial<Pick<EvalExperimentRecord, "concurrency" | "competitors">>;
   providersReady?: boolean;
   amount: string;
@@ -359,7 +364,7 @@ export const EvalBudget: React.FC<{
 
   const additionalUsd = Number(amount);
   const { maximum, nextThreshold, issue } = evalTopUp(maxTotalCostUsd, totalCostUsd, additionalUsd);
-  const resumeIssue = localResumeIssue(experiment, providersReady);
+  const resumeIssue = runnerResumeIssue(experiment, providersReady);
 
   return (
     <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
@@ -612,7 +617,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const handleAction = async (action: EvalAction) => {
     if (!experiment || !canManage || !rememberedConsoleToken || actionPending || !isCurrent()) return;
     if (typeof action === "object" && "concurrency" in action &&
-        localResumeIssue(experiment, runnerStatus?.online && runnerStatus.providersReady)) return;
+        runnerResumeIssue(experiment, runnerStatus?.online && runnerStatus.providersReady)) return;
     setActionPending(true);
     setRunnerStatus(undefined);
     setActionError(null);

@@ -37,7 +37,8 @@ export {
   formatRunTelemetry,
 };
 
-function inspectPiCatalog(image) {
+export function inspectPiCatalog(options = {}) {
+  const image = resolveImageName('pi', options);
   // `index` tolerates images whose Config has no Labels key at all.
   const format = '{{.Id}} {{with index .Config "Labels"}}{{index . "ai-sandbox.pi-profiles"}}{{end}}';
   const result = spawnSync('docker', ['image', 'inspect', '--format', format, image],
@@ -77,7 +78,7 @@ export async function runSandbox(rawOptions = {}) {
     ), { code: 'SANDBOX_IMAGE_MISSING' });
   }
   const profile = opts.harnessProfile && piProfile(opts.harnessProfile, opts.model);
-  const catalog = profile && inspectPiCatalog(opts.image);
+  const catalog = profile && inspectPiCatalog(opts);
   if (profile && (!catalog?.profiles.includes(opts.harnessProfile) ||
       (rawOptions.profileImageId !== undefined && rawOptions.profileImageId !== catalog.imageId))) {
     throw Object.assign(new Error('Pi profile unavailable on the selected image, or the pinned image changed.'),
@@ -362,7 +363,7 @@ export async function runDoctor(options = {}) {
       present: report.docker.ok ? dockerImageExists(image) : false,
     };
   }
-  if (report.images.pi.present) report.piCatalog = inspectPiCatalog(report.images.pi.image);
+  if (report.images.pi.present) report.piCatalog = inspectPiCatalog({ image: report.images.pi.image });
 
   if (options.imagesOnly) return report;
   try {

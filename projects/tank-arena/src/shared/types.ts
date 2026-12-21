@@ -723,6 +723,8 @@ export interface EvalExperimentRecord {
   claimGeneration?: number;
   /** An outage is latched until an operator resumes the original matrix. */
   unavailableModels?: string[];
+  /** A missing pinned image is not an outage of every seat using its model. */
+  unavailableProfiles?: EvalPiProfile[];
   /** Seeds per pair (both seats) in the final evaluation of experiments created before finalSeedsPerPair. */
   finalSeedCount?: number;
   /** The only official score. Round tournaments are feedback for the agents. */

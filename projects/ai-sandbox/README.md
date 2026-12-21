@@ -33,7 +33,7 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - Omitting `--allow-all` keeps each CLI in workspace-restricted / confirmation mode; `--read-only` additionally mounts `/workspace` read-only (`:ro`).
 - **Container hardening**: non-root UID/GID matching host user, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU/memory/PID limits, a read-only image with ephemeral RAM-backed `/home/sandbox`, `/tmp` and `/var/tmp` tmpfs mounts, and optional `--network llm-only` (`--network none` + Unix domain socket relay). The memory limit has no swap (`--memory-swap` equals `--memory`), and `--oom-score-adj 500` makes the kernel kill a sandbox before the host processes that manage it.
   - The image's own filesystem is read-only (`--read-only`), so nothing lands in the container's writable layer, which no disk check would see. The CLIs write only to the home, `/tmp` and `/var/tmp` (tmpfs, 512 MB each besides the home) and the bind mounts.
-  - Every tmpfs mount is `nosuid,nodev`. None is `noexec`: the CLIs create and load helper binaries in the home, and with `/workspace` executable anyway, a `noexec` `/tmp` would only break agents' scripts there. Docker cannot mount a bind `nosuid` or `nodev`; for `/workspace` and the other binds, `no-new-privileges` disarms setuid files and Docker's device cgroup blocks device nodes.
+  - Every tmpfs mount is `nosuid,nodev`. The home and temporary directories remain executable for helper binaries and scripts. Pi experiment profiles mask `/workspace/.cortexkit` with an empty read-only `noexec` mount to exclude project policy. Docker cannot mount a bind `nosuid` or `nodev`; for `/workspace` and the other binds, `no-new-privileges` disarms setuid files and Docker's device cgroup blocks device nodes.
   - The `llm-only` proxy socket is `0600` in a private `0700` directory: the container runs as the launching user's UID, so only the owner has to connect.
 - **Bounds for unattended runs** (programmatic API):
   - With `captureOutput`, the result keeps the first and last 256 K characters of each stream, with an `[ai-sandbox: N characters omitted]` line in between, so an output flood cannot exhaust the host process. Each stream is decoded as UTF-8 across chunk boundaries, and neither cut splits a character. `onOutput` still receives every chunk; an observer that throws is reported once.
@@ -167,6 +167,8 @@ can resume a retained Pi conversation but starts a fresh plugin database.
 ```bash
 # Offline fixture: real Docker and plugins, synthetic model responses, no key needed
 node scripts/verify-pi-profiles.mjs
+# Drive a long synthetic file-reading session. Require a metered Historian summary in the parent.
+node scripts/verify-pi-profiles.mjs --history
 ```
 
 For a real run use `--cli pi --harness-profile magic-astra-v1 --model gpt-6.3-astra --reasoning-effort max`

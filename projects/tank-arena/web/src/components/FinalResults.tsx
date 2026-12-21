@@ -200,7 +200,7 @@ export const EvalFinalResultsView: React.FC<{ experiment: EvalExperimentRecord; 
         <div className="name-wrap">
           <small>
             Pinned image: Pi {experiment.piCatalog.piVersion} · Magic {experiment.piCatalog.magicVersion}.
-            {" "}Each Pi profile counts as a separate CLI when grouping scores.
+            {" "}Each Pi profile is a separate CLI. Model averages span all CLIs and profiles.
           </small>
         </div>
       )}

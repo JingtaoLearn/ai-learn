@@ -1729,10 +1729,11 @@ export class ArenaDatabase {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
       // Past the cap a silent Cloud claim waits for an operator instead of failing for good.
-      const capped = exp.status === "running" && exp.executionTarget !== "local" && !exp.unavailableModels?.length &&
+      const unavailable = exp.unavailableModels?.length || exp.unavailableProfiles?.length;
+      const capped = exp.status === "running" && exp.executionTarget !== "local" && !unavailable &&
         resumes >= MAX_EVAL_AUTO_RESUMES;
       const park = exp.status === "pausing" || exp.executionTarget === "local" || capped
-        ? "paused" : exp.unavailableModels?.length ? "awaiting_provider" : null;
+        ? "paused" : unavailable ? "awaiting_provider" : null;
       for (const rd of exp.rounds) {
         if (rd.status === "coding") rd.status = park ?? "pending";
         for (const t of rd.tasks) {
@@ -1775,7 +1776,7 @@ export class ArenaDatabase {
   /** A clean stop hands the claim back now, without using an automatic resume. */
   releaseEvalExperiment(existing: EvalExperimentRecord, incoming: EvalExperimentRecord): EvalExperimentRecord {
     const park = existing.executionTarget === "local" || existing.status === "pausing"
-      ? "paused" : incoming.unavailableModels?.length ? "awaiting_provider" : null;
+      ? "paused" : incoming.unavailableModels?.length || incoming.unavailableProfiles?.length ? "awaiting_provider" : null;
     const released: EvalExperimentRecord = {
       ...incoming,
       status: park ?? "queued",
@@ -1863,6 +1864,7 @@ export class ArenaDatabase {
       rounds: exp.rounds.map(round => round.status === exp.status ? { ...round, status: "pending" } : round)
     };
     delete resumed.unavailableModels;
+    delete resumed.unavailableProfiles;
     // An old tab or a retried click cannot add the same money twice.
     const result = this.db.prepare(`
       UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,

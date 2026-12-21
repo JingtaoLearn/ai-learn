@@ -57,6 +57,7 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
       return result;
     },
     runDoctor: () => sandbox.runDoctor({ ...images, imagesOnly: true }),
+    inspectPiCatalog: () => sandbox.inspectPiCatalog(images),
     async runSandbox(opts) {
       let provider = options;
       let model = opts.model;

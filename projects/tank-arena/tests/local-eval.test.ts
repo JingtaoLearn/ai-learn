@@ -109,7 +109,7 @@ it("pins supported Pi profiles to every round, not to the submitted display labe
   onTestFinished(() => arena.close());
   const launch = (cli = "pi", model = astra, harnessProfile: unknown = "magic-astra-v1") => post(`${portal}/experiments`, {
     executionTarget: "local", totalRounds: 2, piCatalog: { ...piCatalog, imageId: "untrusted" },
-    competitors: [{ cli: "pi", model: astra, harnessProfile: "bare-v1" }, { cli, model, harnessProfile }]
+    competitors: [{ cli: "pi", model: astra, harnessProfile: "bare-v1", label: "Magic Astra" }, { cli, model, harnessProfile }]
   });
   const heartbeat = (catalog?: object) => post("/api/eval/runner/heartbeat", {
     runnerId: "desk", clis: ["pi", "codex"], models: [astra, "other"],
@@ -150,7 +150,7 @@ it("fences Pi assignments against outdated runners, changed images and relabeled
   }, local, "claim-profile");
   expect((await claim(local, "desk", exp.id)).json().experiment).toBeNull();
   expect((await take(changed)).json().experiment).toBeNull();
-  const active = (await take(piCatalog)).json().experiment;
+  const active = (await take({ ...piCatalog, profiles: [...piCatalog.profiles].reverse() })).json().experiment;
   expect(active.status).toBe("running");
   expect((await take(changed)).json().experiment).toBeNull();
   const switched = structuredClone(active);

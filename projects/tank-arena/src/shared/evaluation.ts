@@ -171,13 +171,13 @@ export function piProfileLabel(profile: EvalPiProfile): string {
   return PI_PROFILES[profile];
 }
 
-export function isEvalPiProfile(value: unknown): value is EvalPiProfile {
-  return typeof value === "string" && Object.hasOwn(PI_PROFILES, value);
+export function canonicalPiProfiles(ids: unknown[]): EvalPiProfile[] {
+  return (Object.keys(PI_PROFILES) as EvalPiProfile[]).filter(id => ids.includes(id));
 }
 
 export function allowedPiProfiles(cli: EvalCli, model: string, catalog?: EvalPiCatalog): EvalPiProfile[] {
   if (cli !== "pi" || !catalog) return [];
-  return catalog.profiles.filter(id => isEvalPiProfile(id) &&
+  return catalog.profiles.filter(id => Object.hasOwn(PI_PROFILES, id) &&
     (id !== "magic-astra-v1" || model === "gpt-6.3-astra"));
 }
 
