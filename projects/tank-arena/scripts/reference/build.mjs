@@ -53,6 +53,7 @@ export const sampleSeed = (i) => 2 ** 31 + i;
  */
 export const HIDDEN = [
   "generateArena", "getSpawnPoints", "generateTacticalArena", "createClassicSimulation", "createTacticalSimulation",
+  "drawArenaWalls", "drawTacticalLayout", "MAP_REVISION",
   "maze", /tacticalArena\.[jt]s/i, "inProcessRunner", "realmRandomSeed", "realm:",
   "0x51a7c311", "1369948945", "0x2f6e2b1", "49734321", "0x9e3779b9", "2654435769",
   ...Array.from({ length: SAMPLE_MAPS }, (_, i) => String(sampleSeed(i)))

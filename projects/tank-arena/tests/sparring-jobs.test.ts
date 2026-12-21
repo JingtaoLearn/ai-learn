@@ -473,16 +473,21 @@ describe("sparring job API", () => {
   });
 
   it("plays two fresh random seeds when a request names none, reports them, and plays the same games when they are named", async () => {
-    const body = { code, opponentIds: ["builtin-target-dummy"], maxTicks: 120 };
+    // Cheap opponents only: a decision's CPU time sets its think ticks, so a heavier bot's games vary with host load.
+    const body = { code, opponentIds: ["builtin-target-dummy"], selfPlay: true, maxTicks: 120 };
+    const opponents = ["builtin-target-dummy", "sparring-self"];
     const spar = (payload: object) => app.inject({ method: "POST", url: "/api/strategies/sparring", headers: from("10.2.0.1"), payload });
-    const games = (report: { matches: SparringMatchDiagnostic[] }) => report.matches.map((m) => [m.seed, m.candidateSeat, m.outcome, m.ticks]);
+    const games = (report: { matches: SparringMatchDiagnostic[] }) => report.matches.map((m) => [m.opponentId, m.seed, m.candidateSeat, m.outcome, m.ticks]);
+    // Every opponent plays exactly the reported seeds.
+    const seedsBy = (report: { matches: SparringMatchDiagnostic[] }, opponentId: string) =>
+      [...new Set(report.matches.filter((m) => m.opponentId === opponentId).map((m) => m.seed))];
 
     const first = (await spar(body)).json().report;
     expect(first.seeds).toHaveLength(2);
     expect(new Set(first.seeds).size).toBe(2);
     for (const seed of first.seeds) expect(Number.isInteger(seed) && seed >= 0 && seed < 2 ** 31, String(seed)).toBe(true);
     expect(first.seeds).not.toEqual([101, 202]);
-    expect([...new Set(first.matches.map((m: SparringMatchDiagnostic) => m.seed))]).toEqual(first.seeds);
+    for (const id of opponents) expect(seedsBy(first, id), id).toEqual(first.seeds);
     expect((await spar(body)).json().report.seeds).not.toEqual(first.seeds);
     const named = (await spar({ ...body, seeds: first.seeds })).json().report;
     expect(named.seeds).toEqual(first.seeds);
@@ -499,8 +504,9 @@ describe("sparring job API", () => {
     }
     expect(view.status).toBe("succeeded");
     expect(view.report.seeds).toEqual(view.seeds);
-    expect([...new Set(view.report.matches.map((m: SparringMatchDiagnostic) => m.seed))]).toEqual(view.seeds);
-  });
+    for (const id of opponents) expect(seedsBy(view.report, id), id).toEqual(view.seeds);
+    // 32 games and four validations, which a loaded host slows down.
+  }, 60_000);
 
   it("rejects requests beyond the published limits and rival opponents in blind environments", async () => {
     const post = (payload: Record<string, unknown>, url = jobs) => app.inject({ method: "POST", url, payload: { code, ...payload } });

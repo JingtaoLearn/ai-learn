@@ -9,14 +9,14 @@ import {
   drawTacticalLayout,
   generateArena,
   generateTacticalArena,
+  getSpawnPoints,
   hydrateMatchReplay,
   MAP_REVISION,
+  normalizeAngle,
   recordedMapRevision,
   TACTICAL_CELL_SIZE,
   TACTICAL_COLS,
   TACTICAL_ROWS,
-  TACTICAL_RULES,
-  TACTICAL_RULES_REVISION,
   type MapRevision
 } from "../src/engine/index.js";
 import { BUILTIN_STRATEGIES } from "../src/builtins/strategies.js";
@@ -93,8 +93,11 @@ const tacticalSymmetric = (seed: number, revision: MapRevision) => {
   return sameSet(walls, halfTurn(walls, TACTICAL_COLS, TACTICAL_ROWS)) && sameSet(new Set(bushes), turnedBushes);
 };
 
-const classicWalls = (seed: number, revision: MapRevision) =>
-  once(`c:${seed}:${revision}`, () => edgesOf(generateArena(seed, revision).walls, ARENA_COLS, ARENA_ROWS, CELL_SIZE));
+const classicArena = (seed: number, revision: MapRevision) => once(`c:${seed}:${revision}`, () => {
+  const arena = generateArena(seed, revision);
+  return { arena, walls: edgesOf(arena.walls, ARENA_COLS, ARENA_ROWS, CELL_SIZE) };
+});
+const classicWalls = (seed: number, revision: MapRevision) => classicArena(seed, revision).walls;
 
 describe("map revisions", () => {
   it("plays new matches on revision 2 and reads a replay without a revision as revision 1", () => {
@@ -110,11 +113,16 @@ describe("map revisions", () => {
       expect(blocked.size).toBeGreaterThanOrEqual(24);
       expect(blocked.size).toBeLessThanOrEqual(33);
       expect(grid(blocked, ARENA_COLS, ARENA_ROWS), `seed ${seed}`).toEqual({ reachable: ARENA_COLS * ARENA_ROWS, minExits: 2 });
+      // After the four border segments, the walls are maximal runs of the drawn edges: one cell of length per edge, and no
+      // two runs of the same direction meet end to end.
+      const interior = classicArena(seed, 2).arena.walls.slice(4);
+      expect(interior.reduce((sum, w) => sum + Math.abs(w.x2 - w.x1) + Math.abs(w.y2 - w.y1), 0), `seed ${seed}`).toBe(CELL_SIZE * blocked.size);
+      const ends = interior.flatMap((w) => [`${w.y1 === w.y2 ? "h" : "v"}:${w.x1}:${w.y1}`, `${w.y1 === w.y2 ? "h" : "v"}:${w.x2}:${w.y2}`]);
+      expect(new Set(ends).size, `seed ${seed}`).toBe(ends.length);
     }
-    expect(generateArena(SEEDS[0], 2).walls.slice(0, 4)).toEqual(generateArena(SEEDS[0], 1).walls.slice(0, 4));
   });
 
-  it("keeps revision 1's rules in revision 2 Tactical Fog arenas: walls, 6 valid bushes, the same depots and spawns", () => {
+  it("keeps revision 1's rules in revision 2 Tactical Fog arenas: walls, 6 valid bushes and the same depots", () => {
     const depots = generateTacticalArena(SEEDS[0], 1).depots;
     for (const seed of SEEDS) {
       const { arena, walls, bushes } = tacticalCells(seed, 2);
@@ -130,10 +138,30 @@ describe("map revisions", () => {
       }
       expect(arena.bushes.map((b) => [b.id, b.radius])).toEqual([1, 2, 3, 4, 5, 6].map((id) => [id, 34]));
       expect(arena.depots).toEqual(depots);
+      // One segment per walled cell edge, after the border's cell-long segments.
+      expect(arena.walls, `seed ${seed}`).toHaveLength(2 * (TACTICAL_COLS + TACTICAL_ROWS) + walls.size);
     }
-    const spawns = (revision: MapRevision) =>
-      createTacticalSimulation(7, TACTICAL_RULES, TACTICAL_RULES_REVISION, revision).tanks.map((t) => [t.x, t.y, t.hullAngle]);
-    expect(spawns(2)).toEqual(spawns(1));
+  });
+
+  it("keeps spawns and depots at half-turn twins of each other, so the coin's turn favours neither side", () => {
+    const W = TACTICAL_COLS * TACTICAL_CELL_SIZE;
+    const H = TACTICAL_ROWS * TACTICAL_CELL_SIZE;
+    const tanks = createTacticalSimulation(SEEDS[0]).tanks;
+    for (const i of [0, 1]) {
+      expect([tanks[i + 2].x, tanks[i + 2].y]).toEqual([W - tanks[i].x, H - tanks[i].y]);
+      expect(Math.abs(normalizeAngle(tanks[i + 2].hullAngle - tanks[i].hullAngle - Math.PI))).toBeLessThan(1e-9);
+    }
+    const depots = generateTacticalArena(SEEDS[0]).depots;
+    expect(new Set(depots.map((d) => `${W - d.x}:${H - d.y}`))).toEqual(new Set(depots.map((d) => `${d.x}:${d.y}`)));
+    // Classic spawn corners depend on the seed; in 1v1 and four-tank games they are twins too.
+    const key = (x: number, y: number, angle: number) => `${x}:${y}:${Math.round(normalizeAngle(angle) * 1e6)}`;
+    for (const seed of SEEDS.slice(0, 20)) {
+      for (const n of [2, 4]) {
+        const spawns = getSpawnPoints(n, seed);
+        expect(new Set(spawns.map((p) => key(ARENA_COLS * CELL_SIZE - p.x, ARENA_ROWS * CELL_SIZE - p.y, p.angle + Math.PI))), `seed ${seed}`)
+          .toEqual(new Set(spawns.map((p) => key(p.x, p.y, p.angle))));
+      }
+    }
   });
 
   it("never makes a revision 2 map point-symmetric, while every revision 1 map is", () => {

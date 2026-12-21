@@ -135,6 +135,7 @@ describe("engine reference bundle", () => {
   it("hides map generation and its modules, the seeded entry points, the realm-seed derivation, RNG constants and sample seeds", () => {
     const shown = [
       "generateTacticalArena", "generateArena", "getSpawnPoints", "createTacticalSimulation", "createClassicSimulation",
+      "drawArenaWalls", "drawTacticalLayout", "MAP_REVISION",
       "src/engine/maze.ts", "the maze", "./engine/tacticalArena.js", "src/engine/tacticalArena.ts", "inProcessRunner",
       "realmRandomSeed", "`realm:${seed}:${seat}`",
       // esbuild prints the RNG constants in decimal.
@@ -145,8 +146,8 @@ describe("engine reference bundle", () => {
       expect(hiddenTermIn(text), text).toBeDefined();
       expect(hiddenTermIn(text.toUpperCase()), text).toBeDefined();
     }
-    // The replay field, the layout type and the realm source keep their names.
-    expect(hiddenTermIn("tacticalArena?: TacticalArenaLayout; a realm, REALM_RANDOM_SOURCE")).toBeUndefined();
+    // The replay fields, the layout type and the realm source keep their names.
+    expect(hiddenTermIn("tacticalArena?: TacticalArenaLayout; mapRevision?: number; a realm, REALM_RANDOM_SOURCE")).toBeUndefined();
   });
 
   it.each(VARIANTS)("%s samples deterministic revision 2 maps from seeds no real game uses, without the seeds", (variant) => {

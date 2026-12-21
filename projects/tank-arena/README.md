@@ -150,7 +150,7 @@ Maps are random and have no symmetry (map revision 2, `src/engine/mapRevision.ts
 
 - **Revisions.** Revision 1, the point-symmetric generator (walls and bushes in mirrored pairs), stays for old replays. Every new replay records `mapRevision`; a replay without one was played on revision 1. Replay hydration, and with it every re-simulation of a stored replay (replay pages, analyses, highlights), rebuilds the map from the seed under the recorded revision, so old replays re-simulate bit-identically. `tests/engine.test.ts` pins revision 1's maps and frames for two seeds.
 - **Fairness.** The two sides of a map differ, so fairness comes from playing both: tournaments do by default (`swapSeats`) and the final evaluation always does, scoring both seats of a seed as one cluster, so a map's side advantage cancels in a strategy's score. A game played from one side only, such as a manual Arena match or sparring with `swapSeats: false`, carries that map's luck.
-- **Rollout.** Workers play on the map revision of their own release, and their replays record it, so a worker left on an older release plays revision 1 until it is upgraded.
+- **Rollout.** A match takes the map revision of the release that plays it, and a tournament's plan does not record one. Deploy the server and every worker together, with no tournament in flight, or the two games of one seed can land on different revisions; a worker still on an older release plays revision 1, and its replays say so. A server older than revision 2 hydrates revision-2 replays as revision 1, so do not roll back past it without accounting for the replays recorded since.
 
 ### Sparring jobs
 
