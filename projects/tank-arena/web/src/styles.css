@@ -1990,6 +1990,11 @@ tr:last-child td {
   color: var(--ink-muted);
 }
 
+/* The narrow Duration column must not break "N submissions so far" mid-phrase. */
+.eval-submissions {
+  white-space: nowrap;
+}
+
 .eval-attempts summary {
   cursor: pointer;
 }

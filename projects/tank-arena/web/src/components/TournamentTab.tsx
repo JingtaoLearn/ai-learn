@@ -99,16 +99,18 @@ export const TournamentTab: React.FC<Props> = ({
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
-  const superseded = customStrategies.filter((s) => s.supersededBy).length;
-  const pickable = showSuperseded ? customStrategies : customStrategies.filter((s) => !s.supersededBy);
-  const showBuiltins = showBaselines ?? pickable.length < 2;
+  const current = customStrategies.filter((s) => !s.supersededBy);
+  const superseded = customStrategies.length - current.length;
+  const pickable = showSuperseded ? customStrategies : current;
+  const showBuiltins = showBaselines ?? current.length < 2;
   const limit = mode === "ffa" ? 4 : maxStrategies;
   const baseline = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
-  const defaults = pickable.length === 0
+  // Showing superseded entries never selects them.
+  const defaults = current.length === 0
     ? builtinStrategies.slice(0, 4)
-    : pickable.length === 1 && baseline
-      ? [pickable[0], baseline]
-      : pickable.slice(0, Math.min(limit, DEFAULT_PICKS));
+    : current.length === 1 && baseline
+      ? [current[0], baseline]
+      : current.slice(0, Math.min(limit, DEFAULT_PICKS));
   // null follows the current roster; an explicit Clear must stay empty on refresh. Hidden entries drop out.
   const validIds = new Set([...pickable, ...builtinStrategies].map((s) => s.id));
   const versionOf = (id: string) => strategies.find((s) => s.id === id)?.version;
@@ -373,8 +375,9 @@ export const TournamentTab: React.FC<Props> = ({
                         <span className={`badge ${s.iterationRound > 1 ? "badge-green" : "badge-amber"} mono`}>
                           R{s.iterationRound}
                         </span>
+                        {/* Superseded cards share name and model with the one that counts; the version tells them apart. */}
                         <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          {s.model}
+                          {s.supersededBy ? s.version : s.model}
                         </span>
                         {s.supersededBy && <SupersededBadge version={versionOf(s.supersededBy)} />}
                       </div>
