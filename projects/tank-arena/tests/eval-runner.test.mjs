@@ -7,8 +7,8 @@ import fsReal from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import {
-  agentLog, dispatchOrder, lockWorkspace, MAX_STRATEGY_BYTES, memoryNeededGb, readChangedStrategy, readMemInfo, resumeNotice,
-  Runner, writeSafeFile
+  agentLog, diskFloor, dispatchOrder, lockWorkspace, MAX_STRATEGY_BYTES, memoryNeededGb, readChangedStrategy, readMemInfo,
+  resumeNotice, Runner, writeSafeFile
 } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
@@ -3212,8 +3212,10 @@ test("a sandbox stopped at its disk limit is not retried, registers no draft and
     }
   });
   const done = await host.runner.pollOnce();
-  // 1 GiB per file and 2 GiB or 50,000 entries per sandbox.
-  assert.deepEqual(limits, ["a-R1", "b-R1"].map((name) => [name, 2 ** 30, { bytes: 2 ** 31, entries: 50_000 }]));
+  // 1 GiB per file, 2 GiB or 50,000 entries per sandbox, and 5 GiB left free on its disks.
+  assert.deepEqual(limits, ["a-R1", "b-R1"].map((name) => [name, 2 ** 30, {
+    bytes: 2 ** 31, entries: 50_000, minFreeBytes: 5 * 2 ** 30, freeSpacePaths: []
+  }]));
   const [a, b] = done.rounds[0].tasks;
   assert.deepEqual([a.status, a.error, a.attempts, a.attemptLog[0].reason], ["failed", `Sandbox stopped: ${stop.reason}`, 1, "error"]);
   assert.equal(b.status, "submitted");
@@ -3271,4 +3273,56 @@ test("the fallback's strategy size limit is the server's", () => {
   const source = fsReal.readFileSync(new URL("../src/sandbox/validator.ts", import.meta.url), "utf8");
   const [, expression] = /export const MAX_STRATEGY_BYTES = ([\d\s*]+);/.exec(source);
   assert.equal(expression.split("*").reduce((n, factor) => n * Number(factor), 1), MAX_STRATEGY_BYTES);
+});
+
+test("a recovered receipt of a disk-limit stop never gets its draft registered, whether the CLI exited or timed out", async () => {
+  const stop = { reason: "/workspace holds 2.10 GiB, over the 2.00 GiB limit.", bytes: 2.1 * 2 ** 30, entries: 12 };
+  for (const ending of [{ exitCode: 0 }, { exitCode: 124, timedOut: true }]) {
+    const pendingId = "3f2504e0-4f89-41d3-9a0c-0305e82c3301";
+    const host = jobHost({
+      setup({ experiment }) {
+        experiment.timeoutSec = 3600;
+        Object.assign(experiment.rounds[0].tasks[0], {
+          retryPending: true, costPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z", durationSec: 600,
+          promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
+          pendingBill: { id: pendingId, attempt: 1, observedUsd: 0, priorIncomplete: false },
+          attemptLog: [{
+            attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:10:00.000Z", activeSec: 600,
+            costUsd: null, exitCode: null, reason: "interrupted"
+          }]
+        });
+      },
+      // The kept workspace is still over the limit, so the resumed attempt is stopped again.
+      run({ name, submit }) {
+        if (name === "a-R1") return { exitCode: 137, diskLimitExceeded: stop, cost: { source: "header", totalUsd: 0 } };
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+    });
+    host.runner.fs.writeFileSync(path.join("memory", "eval-1", "round-1", "a", "strategy.js"), "draft a");
+    // The Runner died after the sandbox was stopped, before it recorded the attempt.
+    host.runner.fs.writeFileSync(path.join("memory", ".metering", `${pendingId}.json`), JSON.stringify({
+      ...ending, diskLimitExceeded: stop, durationMs: 300_000, cost: { source: "header", totalUsd: 0 }
+    }));
+    const a = (await host.runner.pollOnce()).rounds[0].tasks[0];
+    assert.ok(!host.strategies.some((s) => s.code === "draft a"), JSON.stringify(ending));
+    assert.deepEqual([a.status, a.error], ["failed", `Sandbox stopped: ${stop.reason}`]);
+    assert.deepEqual(a.attemptLog.map((r) => [r.attempt, r.reason]), [[1, "error"], [2, "error"]]);
+  }
+});
+
+test("the free-space floor defaults to 5 GiB, follows its settings and takes only readable absolute extra paths", () => {
+  const statfs = (p) => {
+    if (p === "/missing") throw Object.assign(new Error("no such file"), { code: "ENOENT" });
+  };
+  assert.deepEqual(diskFloor(undefined, undefined, statfs), { minFreeBytes: 5 * 2 ** 30, freeSpacePaths: [] });
+  assert.deepEqual(diskFloor("0", "", statfs), { minFreeBytes: 0, freeSpacePaths: [] });
+  assert.deepEqual(diskFloor("1.5", " /mnt/c , /srv ", statfs), { minFreeBytes: 1.5 * 2 ** 30, freeSpacePaths: ["/mnt/c", "/srv"] });
+  assert.equal(diskFloor("lots", "", statfs).minFreeBytes, 5 * 2 ** 30);
+  assert.throws(() => diskFloor("5", "mnt/c", statfs), /"mnt\/c", not an absolute path/);
+  assert.throws(() => diskFloor("5", "/missing", statfs), /cannot read the free space of \/missing \(ENOENT\)/);
+  const runner = new Runner({
+    serverUrl: "https://arena.invalid", workspaceRoot: "memory", sandbox: {}, minFreeBytes: 7, freeSpacePaths: ["/mnt/c"]
+  });
+  assert.deepEqual(runner.diskLimit, { bytes: 2 ** 31, entries: 50_000, minFreeBytes: 7, freeSpacePaths: ["/mnt/c"] });
 });

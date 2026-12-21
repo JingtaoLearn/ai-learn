@@ -93,11 +93,17 @@ function readSettlement(fs, bills, id, logger) {
 }
 
 function attemptEnd(result, thrown) {
-  if (thrown || (typeof result?.exitCode === "number" && result.exitCode !== 0 && !result.timedOut)) {
+  if (thrown || result?.diskLimitExceeded ||
+      (typeof result?.exitCode === "number" && result.exitCode !== 0 && !result.timedOut)) {
     // A receipt from a CLI stopped from outside, e.g. after a lost claim, is an interruption.
     return result?.interrupted ? "interrupted" : "error";
   }
   return result?.timedOut ? "timeout" : "completed";
+}
+
+// A CLI that ended on its own or at its deadline leaves a draft to register; one stopped at its disk limit never does.
+function leftDraft(result) {
+  return Boolean((result?.exitCode === 0 || result?.timedOut) && !result.diskLimitExceeded);
 }
 
 // Durations sum attempts' active time; closing an attempt again replaces its earlier estimate.
@@ -525,6 +531,22 @@ export function memoryReserveGb(raw) {
   return Number.isFinite(gb) && gb >= 0 ? gb : 2;
 }
 
+// Free space each sandbox's disks must keep, the backstop for writes no walk sees (an unlinked open file);
+// 0 GB turns it off. Extra paths name filesystems that back the watched ones, such as /mnt/c under WSL.
+export function diskFloor(minFreeGb, paths, statfs = nodeFs.statfsSync) {
+  const gb = minFreeGb === undefined || minFreeGb === "" ? 5 : Number(minFreeGb);
+  const freeSpacePaths = String(paths ?? "").split(",").map(p => p.trim()).filter(Boolean);
+  for (const p of freeSpacePaths) {
+    if (!path.isAbsolute(p)) throw new Error(`EVAL_FREE_SPACE_PATHS lists ${JSON.stringify(p)}, not an absolute path.`);
+    try {
+      statfs(p);
+    } catch (err) {
+      throw new Error(`EVAL_FREE_SPACE_PATHS: cannot read the free space of ${p} (${err.code ?? err.message}).`);
+    }
+  }
+  return { minFreeBytes: Math.round((Number.isFinite(gb) && gb >= 0 ? gb : 5) * 2 ** 30), freeSpacePaths };
+}
+
 // The host's memory and the kernel's estimate of what is available without swapping (Linux, WSL).
 // Unknown values are null, which leaves launches ungated.
 export function readMemInfo(fs = nodeFs) {
@@ -779,7 +801,7 @@ async function executeExperiment(exp, runner) {
   for (const task of pending) {
     const bill = task.pendingBill;
     const summary = readSettlement(fs, bills, bill.id, logger);
-    if ((summary?.exitCode === 0 || summary?.timedOut) && !exp.unavailableModels?.includes(task.model)) task.fallbackPending = true;
+    if (leftDraft(summary) && !exp.unavailableModels?.includes(task.model)) task.fallbackPending = true;
     task.attempts = bill.attempt;
     task.costIncomplete = bill.priorIncomplete || !summary;
     const settled = settleAttempt(task, budget.startTask(bill.observedUsd), summary);
@@ -1221,7 +1243,7 @@ async function executeExperiment(exp, runner) {
             network: "llm-only",
             seatSocketPath: api.socketPath,
             maxFileSize: SANDBOX_MAX_FILE_BYTES,
-            diskLimit: SANDBOX_DISK_LIMIT,
+            diskLimit: runner.diskLimit,
             workspace: workDir,
             historyDir,
             resumeHistory: Boolean(historyDir && (retrying || attempt > 1)),
@@ -1297,7 +1319,7 @@ async function executeExperiment(exp, runner) {
         const settled = settleAttempt(task, billing, sum);
         record.costUsd = settled.usd;
         if (settled.incomplete) record.costIncomplete = true;
-        if ((runResult?.exitCode === 0 || runResult?.timedOut) && !halted() && !blocked(task)) {
+        if (leftDraft(runResult) && !halted() && !blocked(task)) {
           task.fallbackPending = true;
         }
         last = { runResult, thrown };
@@ -1600,7 +1622,7 @@ export class Runner {
     sandbox, runnerId, serverUrl, workspaceRoot, historyRoot = "", token = "", target = "cloud",
     fetch = globalThis.fetch, fs = nodeFs, sleep = delay, now = Date.now, logger = console,
     dispatchSeed = () => crypto.randomInt(1, 2 ** 31), memInfo = () => ({ totalGb: null, availableGb: null }),
-    memoryReserveGb = 2
+    memoryReserveGb = 2, minFreeBytes = 5 * 2 ** 30, freeSpacePaths = []
   }) {
     this.sandbox = sandbox;
     this.target = target;
@@ -1631,6 +1653,7 @@ export class Runner {
     this.dispatchSeed = dispatchSeed;
     this.memInfo = memInfo;
     this.memoryReserveGb = memoryReserveGb;
+    this.diskLimit = Object.freeze({ ...SANDBOX_DISK_LIMIT, minFreeBytes, freeSpacePaths: [...freeSpacePaths] });
     this.live = new Set();
     this.health = new ProbeHealth(now);
     this.apiJson = requestJson.bind(null, {
@@ -1871,7 +1894,8 @@ async function main() {
     historyRoot: process.env.EVAL_SESSION_ROOT?.trim(),
     workspaceRoot,
     memInfo: readMemInfo,
-    memoryReserveGb: memoryReserveGb(process.env.EVAL_MEMORY_RESERVE_GB)
+    memoryReserveGb: memoryReserveGb(process.env.EVAL_MEMORY_RESERVE_GB),
+    ...diskFloor(process.env.EVAL_MIN_FREE_GB, process.env.EVAL_FREE_SPACE_PATHS)
   });
   const pollMs = Math.max(2000, Number(process.env.EVAL_POLL_MS || 4000));
   const heartbeatMs = Math.max(5000, Number(process.env.EVAL_HEARTBEAT_MS || 10000));

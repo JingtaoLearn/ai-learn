@@ -15,6 +15,9 @@ import { runSandbox } from '../src/index.mjs';
 const POSIX = process.platform !== 'win32';
 // Root reads every folder, so permissions cannot hide anything from it.
 const ROOT = typeof process.getuid === 'function' && process.getuid() === 0;
+// The free-space floor leaves tmpfs alone.
+const ramBacked = (dir) => fs.statfsSync(dir).type === 0x01021994;
+const timeouts = () => process.getActiveResourcesInfo().filter((type) => type === 'Timeout').length;
 
 function tmpDir(t, prefix) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -67,6 +70,28 @@ describe('Captured output', () => {
     assert.equal(stdout.length, 2 * CAPTURE_KEEP_CHARS + marker[0].length);
   });
 
+  it('decodes a character split across chunks whole and never cuts a surrogate pair at the head or the tail', async (t) => {
+    const { child } = fakeDocker(t);
+    const seen = [];
+    const run = executeDockerRun(['run'], { captureOutput: true, onOutput: (stream, text) => seen.push(text) });
+    const emoji = Buffer.from('😀');
+    // The pair would straddle the head's last character and the tail's first one.
+    child.stdout.emit('data', Buffer.concat([Buffer.from('a'.repeat(CAPTURE_KEEP_CHARS - 1)), emoji.subarray(0, 2)]));
+    child.stdout.emit('data', emoji.subarray(2));
+    child.stdout.emit('data', Buffer.from('x'.repeat(CAPTURE_KEEP_CHARS)));
+    // With the U+FFFD below, the tail's window starts on this pair's second half.
+    child.stdout.emit('data', Buffer.concat([emoji, Buffer.from('b'.repeat(CAPTURE_KEEP_CHARS - 2))]));
+    // A character cut off when the stream ends becomes U+FFFD, not a lost byte.
+    child.stdout.emit('data', Buffer.from('é').subarray(0, 1));
+    child.emit('close', 0);
+    const { stdout } = await run;
+    assert.ok(!seen.join('').includes('��'), 'no character is decoded in halves');
+    assert.ok(seen.join('').includes('a😀x'));
+    assert.ok(stdout.isWellFormed());
+    assert.ok(stdout.startsWith(`${'a'.repeat(CAPTURE_KEEP_CHARS - 1)}\n[ai-sandbox: `), 'the head ends before the pair');
+    assert.ok(stdout.endsWith(`]\n${'b'.repeat(CAPTURE_KEEP_CHARS - 2)}�`), 'the tail starts after the pair');
+  });
+
   it('reports a failing observer once and keeps feeding it', async (t) => {
     const { child } = fakeDocker(t);
     const errors = t.mock.method(console, 'error', () => {});
@@ -96,27 +121,42 @@ describe('Container limits', () => {
     assert.ok(!buildDockerRunArgs(base).includes('--ulimit'));
   });
 
-  it('mounts every tmpfs nosuid and nodev', () => {
+  it('runs the image read-only and mounts every tmpfs nosuid and nodev, /var/tmp included', () => {
     const args = buildDockerRunArgs(base);
+    assert.ok(args.includes('--read-only'));
     const mounts = args.filter((_, i) => args[i - 1] === '--tmpfs');
-    assert.deepEqual(mounts.map((m) => m.split(':')[0]), ['/home/sandbox', '/tmp']);
+    assert.deepEqual(mounts.map((m) => m.split(':')[0]), ['/home/sandbox', '/tmp', '/var/tmp']);
     for (const mount of mounts) {
       const flags = mount.slice(mount.indexOf(':') + 1).split(',');
       assert.ok(flags.includes('nosuid') && flags.includes('nodev'), mount);
     }
+    assert.equal(mounts[2], '/var/tmp:rw,exec,nosuid,nodev,size=512m');
+    // A state directory replaces only the home's tmpfs.
+    const stateful = buildDockerRunArgs({ ...base, stateDir: '/tmp/state' });
+    assert.ok(stateful.includes('--read-only'));
+    assert.deepEqual(stateful.filter((_, i) => stateful[i - 1] === '--tmpfs').map((m) => m.split(':')[0]), ['/tmp', '/var/tmp']);
   });
 
-  it('validates the file size and disk limits', () => {
+  it('validates the file size and disk limits', (t) => {
     const env = { S_LITELLM_API_URL: 'https://litellm.example.com', S_LITELLM_API_KEY: 'sk-test-placeholder' };
     const opts = { cli: 'pi', model: 'm', workspace: os.tmpdir() };
     const plain = normalizeRunOptions(opts, env);
     assert.deepEqual([plain.maxFileSize, plain.diskLimit], [0, null]);
     const limited = normalizeRunOptions({ ...opts, maxFileSize: 1024, diskLimit: { bytes: 10, entries: 5 } }, env);
-    assert.deepEqual([limited.maxFileSize, limited.diskLimit], [1024, { bytes: 10, entries: 5, intervalMs: 5000 }]);
+    assert.deepEqual([limited.maxFileSize, limited.diskLimit], [1024, {
+      bytes: 10, entries: 5, intervalMs: 5000, minFreeBytes: 0, freeSpacePaths: [],
+    }]);
+    const extra = tmpDir(t, 'ai-sandbox-floor-');
+    const floored = normalizeRunOptions({ ...opts, diskLimit: { bytes: 10, entries: 5, minFreeBytes: 4096, freeSpacePaths: [extra] } }, env);
+    assert.deepEqual([floored.diskLimit.minFreeBytes, floored.diskLimit.freeSpacePaths], [4096, [extra]]);
     for (const maxFileSize of [-1, 1.5, '1g']) {
       assert.throws(() => normalizeRunOptions({ ...opts, maxFileSize }, env), /maxFileSize/);
     }
-    for (const diskLimit of [{ bytes: 10 }, { bytes: 0, entries: 1 }, { bytes: 1, entries: 2.5 }, { bytes: 1, entries: 1, intervalMs: 0 }]) {
+    for (const diskLimit of [
+      { bytes: 10 }, { bytes: 0, entries: 1 }, { bytes: 1, entries: 2.5 }, { bytes: 1, entries: 1, intervalMs: 0 },
+      { bytes: 1, entries: 1, minFreeBytes: -1 }, { bytes: 1, entries: 1, freeSpacePaths: ['relative'] },
+      { bytes: 1, entries: 1, freeSpacePaths: [path.join(extra, 'missing')] },
+    ]) {
       assert.throws(() => normalizeRunOptions({ ...opts, diskLimit }, env), /diskLimit/);
     }
   });
@@ -167,6 +207,57 @@ describe('Disk use of agent-writable trees', () => {
     assert.equal(result.diskLimitExceeded.entries, 1);
     // An agent's own limit breach is neither a timeout nor an interruption from outside.
     assert.deepEqual([result.exitCode, result.timedOut, result.interrupted], [137, false, false]);
+  });
+
+  it('counts files and folders whose names are not valid UTF-8', { skip: process.platform !== 'linux' && 'needs a filesystem that takes any bytes in a name' }, async (t) => {
+    const root = tmpDir(t, 'ai-sandbox-disk-');
+    const odd = Buffer.from([0x66, 0xff, 0x2e]);
+    const inRoot = (...names) => Buffer.concat([Buffer.from(root), ...names.flatMap((name) => [Buffer.from(path.sep), name])]);
+    fs.mkdirSync(inRoot(odd));
+    fs.writeFileSync(inRoot(odd, Buffer.from([0xfe, 0x62])), Buffer.alloc(256 * 1024, 1));
+    const use = await measureDiskUse([{ path: root, label: '/workspace' }], { maxEntries: 100, timeLimitMs: 5000 });
+    assert.deepEqual([use.complete, use.hidden, use.entries], [true, null, 2]);
+    assert.ok(use.bytes >= 256 * 1024, `${use.bytes}`);
+  });
+
+  it('kills the container once a watched filesystem has less free space than the floor', async (t) => {
+    const root = tmpDir(t, 'ai-sandbox-disk-');
+    if (ramBacked(root)) return t.skip('the temporary folder is RAM-backed here');
+    const { commands } = fakeDocker(t, closeOnKill);
+    const roots = [{ path: root, label: '/workspace' }];
+    const result = await executeDockerRun(['run'], {
+      containerName: 'test-sandbox',
+      diskWatch: {
+        roots, maxBytes: 1 << 30, maxEntries: 100, intervalMs: 5, minFreeBytes: Number.MAX_SAFE_INTEGER, freeSpace: roots,
+      },
+    });
+    assert.deepEqual(commands, [['kill', 'test-sandbox']]);
+    assert.match(result.diskLimitExceeded.reason, /^\/workspace has [\d.]+ (GiB|MiB|bytes) free on the host, below the [\d.]+ GiB floor\.$/);
+    assert.ok(Number.isFinite(result.diskLimitExceeded.freeBytes));
+  });
+
+  it('keeps checking through a graceful stop, escalates to a kill, and stops checking once the run ends', async (t) => {
+    const root = tmpDir(t, 'ai-sandbox-disk-');
+    fs.writeFileSync(path.join(root, 'strategy.js'), 'x');
+    // docker stop returns at once here, but the stand-in docker run only closes on a kill.
+    const { commands } = fakeDocker(t, closeOnKill);
+    const before = timeouts();
+    const pause = new AbortController();
+    const run = executeDockerRun(['run'], {
+      containerName: 'test-sandbox',
+      signal: pause.signal,
+      diskWatch: { roots: [{ path: root, label: '/workspace' }], maxBytes: 64 * 1024, maxEntries: 100, intervalMs: 5 },
+    });
+    pause.abort();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.deepEqual(commands, [['stop', '--time', '10', 'test-sandbox']]);
+    // A process of the stopping CLI keeps writing.
+    fs.writeFileSync(path.join(root, 'flood'), Buffer.alloc(256 * 1024, 1));
+    const result = await run;
+    assert.deepEqual(commands, [['stop', '--time', '10', 'test-sandbox'], ['kill', 'test-sandbox']]);
+    assert.match(result.diskLimitExceeded.reason, /over the 65536 bytes limit/);
+    assert.equal(result.interrupted, false);
+    assert.equal(timeouts(), before);
   });
 
   it('leaves a run within its limits alone, then stops it for too many entries', async (t) => {
@@ -251,6 +342,21 @@ describe('Sandbox launch', () => {
     }));
     assert.deepEqual(seen, [{ network: 'llm-only', dockerNetwork: 'none' }, 'none']);
     assert.deepEqual(modes, [0o600, 0o700]);
+  });
+
+  it('holds the free-space floor on the mounts and on extra paths, but not on a RAM-backed mount', { skip: process.platform !== 'linux' && 'needs /dev/shm' }, async (t) => {
+    const extra = tmpDir(t, 'ai-sandbox-extra-');
+    if (!ramBacked('/dev/shm') || ramBacked(extra)) return t.skip('needs /dev/shm on tmpfs and the temporary folder on disk');
+    const workspace = fs.mkdtempSync('/dev/shm/ai-sandbox-ws-');
+    t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+    const litellm = await fakeLiteLLM(t);
+    mockDockerCli(t);
+    fakeDocker(t, closeOnKill);
+    const result = await runSandbox(sandboxOptions(t, litellm, {
+      workspace,
+      diskLimit: { bytes: 1 << 30, entries: 1000, intervalMs: 5, minFreeBytes: Number.MAX_SAFE_INTEGER, freeSpacePaths: [extra] },
+    }));
+    assert.ok(result.diskLimitExceeded.reason.startsWith(`${extra} has `), result.diskLimitExceeded.reason);
   });
 
   it('stops a sandbox whose workspace and session history outgrow the disk limit, and records why', async (t) => {

@@ -164,6 +164,25 @@ export function harnessEnv(cli, limits, reasoningEffort = '') {
   return env;
 }
 
+function normalizeDiskLimit({ bytes, entries, intervalMs = DISK_POLL_MS, minFreeBytes = 0, freeSpacePaths = [] }) {
+  if (![bytes, entries, intervalMs].every((n) => Number.isSafeInteger(n) && n > 0) ||
+      !Number.isSafeInteger(minFreeBytes) || minFreeBytes < 0) {
+    throw new Error('Invalid diskLimit: give positive whole numbers of bytes, entries and intervalMs, and minFreeBytes of 0 or more.');
+  }
+  if (!Array.isArray(freeSpacePaths) || freeSpacePaths.some((p) => typeof p !== 'string' || !path.isAbsolute(p))) {
+    throw new Error('Invalid diskLimit.freeSpacePaths: give absolute paths.');
+  }
+  // A path the floor cannot measure would leave it silently unchecked.
+  for (const p of freeSpacePaths) {
+    try {
+      fs.statfsSync(p);
+    } catch (err) {
+      throw new Error(`Invalid diskLimit.freeSpacePaths: cannot read the free space of ${p} (${err.code ?? err.message}).`);
+    }
+  }
+  return { bytes, entries, intervalMs, minFreeBytes, freeSpacePaths: [...freeSpacePaths] };
+}
+
 /**
  * Normalize and validate sandbox run options.
  */
@@ -229,12 +248,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
   if (!Number.isSafeInteger(maxFileSize) || maxFileSize < 0) {
     throw new Error(`Invalid maxFileSize "${raw.maxFileSize}": use a whole number of bytes, or 0 for no limit.`);
   }
-  const diskLimit = raw.diskLimit && {
-    bytes: raw.diskLimit.bytes, entries: raw.diskLimit.entries, intervalMs: raw.diskLimit.intervalMs ?? DISK_POLL_MS,
-  };
-  if (diskLimit && !Object.values(diskLimit).every((n) => Number.isSafeInteger(n) && n > 0)) {
-    throw new Error('Invalid diskLimit: give positive whole numbers of bytes, entries and intervalMs.');
-  }
+  const diskLimit = raw.diskLimit ? normalizeDiskLimit(raw.diskLimit) : null;
 
   const stateDir = raw.stateDir ? path.resolve(raw.stateDir) : '';
   const historyDir = raw.historyDir ? path.resolve(raw.historyDir) : '';
@@ -283,7 +297,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     pidsLimit: String(raw.pidsLimit || '512'),
     tmpfsSize: String(raw.tmpfsSize || '1g'),
     maxFileSize,
-    diskLimit: diskLimit || null,
+    diskLimit,
     keepContainer: Boolean(raw.keepContainer),
     summaryOut: raw.summaryOut ? path.resolve(raw.summaryOut) : '',
     interactive: raw.interactive !== undefined ? Boolean(raw.interactive) : !raw.prompt,

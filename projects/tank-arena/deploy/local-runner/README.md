@@ -105,6 +105,10 @@ WSL2 gets only part of the host's RAM (half by default). To run N sandboxes of M
 N × M GB plus the reserve and room for Docker and the Runner: set `memory=` (and optionally `processors=`)
 under `[wsl2]` in `%UserProfile%\.wslconfig`, run `wsl --shutdown` in Windows, then start the Runner again.
 The Console shows the Runner's memory check before launch.
+A sandbox is also stopped once a filesystem it writes to has less than `EVAL_MIN_FREE_GB` (default 5; 0 turns
+it off) GiB free. Under WSL2 the ext4 disk reports the free space of its virtual disk, which can exceed what the
+Windows drive behind it still has, so put `EVAL_FREE_SPACE_PATHS=/mnt/c` (comma-separated absolute paths) in the
+profile to hold the floor on that drive as well. The Runner refuses to start if it cannot read a listed path.
 To update the installed runtime, stop the unit and rerun the installer. It pins the current Node
 executable; reinstall after changing Node versions.
 

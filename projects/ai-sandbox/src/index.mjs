@@ -47,8 +47,9 @@ export {
  * Optional onOutput(stream, text) observes captured CLI output as it arrives; the result keeps only
  * the start and the end of each stream.
  * Optional maxFileSize caps every file the container writes, in bytes. Optional diskLimit { bytes, entries,
- * intervalMs = 5000 } kills the container once its writable host mounts (workspace, session history, state)
- * hold more; the result's diskLimitExceeded then gives the reason.
+ * intervalMs = 5000, minFreeBytes = 0, freeSpacePaths = [] } kills the container once its writable host mounts
+ * (workspace, session history, state) hold more, or once their filesystems or those of freeSpacePaths have
+ * less than minFreeBytes free; the result's diskLimitExceeded then gives the reason.
  * Optional onMemoryProbe(read) receives read(), which resolves to the container's memory use
  * in bytes, or null when Docker cannot tell; it may return an unregister function.
  * Optional transcriptOut is a host file that receives the CLI's session transcript after the run,
@@ -185,7 +186,12 @@ export async function runSandbox(rawOptions = {}) {
       timeoutMs: opts.timeoutMs,
       captureOutput: opts.captureOutput,
       diskWatch: opts.diskLimit && {
-        roots: writable, maxBytes: opts.diskLimit.bytes, maxEntries: opts.diskLimit.entries, intervalMs: opts.diskLimit.intervalMs,
+        roots: writable,
+        maxBytes: opts.diskLimit.bytes,
+        maxEntries: opts.diskLimit.entries,
+        intervalMs: opts.diskLimit.intervalMs,
+        minFreeBytes: opts.diskLimit.minFreeBytes,
+        freeSpace: [...writable, ...opts.diskLimit.freeSpacePaths.map((p) => ({ path: p, label: p }))],
       },
       env: buildDockerRunEnv({ sessionToken: proxy.sessionToken, prompt: opts.prompt }),
     });
