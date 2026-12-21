@@ -19,7 +19,8 @@ which one wrote the strongest strategy, what more time buys, and how the strateg
    - Astra did the opposite. It took 1.1 h without a deadline and 1.8–1.9 h with one, and scored the same or 0.12
      higher.
 5. **The fog does not hide the map.** 17 of 24 strategies rebuild the whole maze and every bush at tick 0 from
-   `meta.seed` and the engine code they are given.
+   `meta.seed` and the engine code they are given. Three Astra strategies also replay the engine's own random stream
+   from the seed to strip the noise from sound pings, which locates hidden shooters exactly.
 6. **Games are short brawls, and the first kill decides them.**
    - The median game lasts 12.9 s of the 120 s limit.
    - 92.5% of hits land within 180 px, the distance inside which a bush hides nothing.
@@ -161,6 +162,16 @@ In practice the map needs no memory. `init` receives `meta.seed`, the map is gen
 layout at tick 0 and plan paths through walls they have never seen. They include every Claude Code strategy, every
 Astra strategy and Copilot + Opus's no-deadline strategy. The other seven, all Copilot with Opus or Fable, explore as
 designed. Knowing the map is not decisive, though: the best Opus strategy, Copilot's round 3, does not rebuild it.
+
+Three Astra strategies go further: Claude Code's rounds 2 and 3, and Copilot's run without a deadline.
+
+- **What they do.** The engine adds ±20 px of noise to a sound ping, drawn from its own random stream
+  (`createPrng(seed ^ 0x2f6e2b1)`), which is also derived from the match seed. These strategies replay that stream from
+  `meta.seed`. They count the draws each ping consumes and subtract the noise, which turns "a shot somewhere near here"
+  into the shooter's exact position.
+- **Who else.** No Opus or Fable strategy does this.
+- **Does it decide games?** Apparently not. The winning strategy, Copilot + Astra's round 3, does not use it, and
+  Claude Code + Astra's rounds that do are no stronger.
 
 ### Why are there so few bush ambushes?
 
