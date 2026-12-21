@@ -2,7 +2,7 @@ import { parentPort } from "node:worker_threads";
 import type { StrategyRecord } from "../shared/types.js";
 import { adoptCpuScale } from "./cpuCalibration.js";
 import { playMatchInSeats } from "./inProcessRunner.js";
-import { SeatProcessPool } from "./seatProcess.js";
+import { SeatHostFaultError, SeatProcessPool } from "./seatProcess.js";
 
 // This thread steps the simulation; every strategy runs in a process of its own, kept for later matches.
 const seats = new SeatProcessPool();
@@ -33,7 +33,8 @@ if (parentPort) {
       parentPort!.postMessage({
         id: msg.id,
         ok: false,
-        error: err instanceof Error ? err.message : String(err)
+        error: err instanceof Error ? err.message : String(err),
+        hostFault: err instanceof SeatHostFaultError
       });
     }
   });

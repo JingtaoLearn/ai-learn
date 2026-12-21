@@ -232,7 +232,8 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
       // Re-hydrate from compact action tape and verify bit-for-bit equality with full server simulation!
       const hydrated = hydrateMatchReplay(compactPayload.replay);
       expect(hydrated.tacticalFrames?.length).toBe(matchJson.replay.tacticalFrames.length);
-      expect(hydrated.tacticalFrames).toEqual(matchJson.replay.tacticalFrames);
+      // As JSON, like the response it is compared with, where -0 reads as 0.
+      expect(JSON.parse(JSON.stringify(hydrated.tacticalFrames))).toEqual(matchJson.replay.tacticalFrames);
 
       // Verify compact action tape is dramatically smaller than full frame snapshots
       const fullBytes = JSON.stringify(matchJson.replay).length;

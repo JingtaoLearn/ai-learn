@@ -14,7 +14,7 @@ import { getCpuNormalizationScale } from "./cpuCalibration.js";
 import { CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, threadCpuCaps } from "./genericDriver.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import { SeatProcess } from "./seatProcess.js";
-import type { SeatBootSpec } from "./seatRuntime.js";
+import type { SeatBootResult, SeatBootSpec } from "./seatRuntime.js";
 import { realmRandomSeed } from "./seeds.js";
 import { hostThreadBudget } from "./threadBudget.js";
 
@@ -267,7 +267,10 @@ export class StrategyWorkerClient {
     readonly measure: ValidationLatencyProfile["measure"]
   ) {}
 
-  /** Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, then a host thread; both are held until dispose(). */
+  /**
+   * Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, then a host thread; both are held until dispose(). Like
+   * reset() and decide(), throws `SeatHostFaultError` (503) when the host, not the candidate, loses its process.
+   */
   static async create(
     code: string,
     tickTimeoutMs = TICK_TIMEOUT_MS,
@@ -312,7 +315,14 @@ export class StrategyWorkerClient {
       threadCpu: onCpu
     };
     // Loads without init(), which each run's reset() calls with that run's meta.
-    const boot = await seat.boot({ ...spec, randomSeed: 0, metaJson: null });
+    let boot: SeatBootResult;
+    try {
+      boot = await seat.boot({ ...spec, randomSeed: 0, metaJson: null });
+    } catch (err) {
+      seat.kill();
+      release();
+      throw err;
+    }
     if (!boot.ok) {
       seat.kill();
       release();

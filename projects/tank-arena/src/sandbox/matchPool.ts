@@ -14,7 +14,7 @@ import {
   wallLimitMs
 } from "./genericDriver.js";
 import { playMatchInSeats } from "./inProcessRunner.js";
-import { SEAT_KILL_SLACK_MS, SEAT_START_TIMEOUT_MS, SeatProcessPool } from "./seatProcess.js";
+import { SEAT_KILL_SLACK_MS, SEAT_START_TIMEOUT_MS, SeatHostFaultError, SeatProcessPool } from "./seatProcess.js";
 import { hostThreadBudget } from "./threadBudget.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -185,7 +185,7 @@ export class MatchWorkerPool {
 
     worker.on(
       "message",
-      (msg: { id: number; ok: boolean; replay?: MatchReplay; durationMs?: number; cpuMs?: number; error?: string }) => {
+      (msg: { id: number; ok: boolean; replay?: MatchReplay; durationMs?: number; cpuMs?: number; error?: string; hostFault?: boolean }) => {
         const task = slot.currentTask;
         if (!task || msg.id !== task.id) return;
         if (slot.timer) {
@@ -198,7 +198,8 @@ export class MatchWorkerPool {
         if (msg.ok && msg.replay) {
           task.resolve({ replay: msg.replay, durationMs: msg.durationMs ?? 0, cpuMs: msg.cpuMs });
         } else {
-          task.reject(new Error(msg.error || "Match execution failed in worker."));
+          const message = msg.error || "Match execution failed in worker.";
+          task.reject(msg.hostFault ? new SeatHostFaultError(message) : new Error(message));
         }
         this.dispatch();
       }

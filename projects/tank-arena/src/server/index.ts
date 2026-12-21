@@ -43,6 +43,7 @@ import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
 import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
+import { SeatHostFaultError } from "../sandbox/seatProcess.js";
 import { MAX_STRATEGY_BYTES, validateStrategyCode, ValidationQueueFullError } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
@@ -106,7 +107,7 @@ async function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payl
   return sendRenderedJson(reply, await renderJsonText(JSON.stringify(payload), acceptsGzip(req)));
 }
 
-function sendBusy(reply: FastifyReply, err: ServerBusyError | ValidationQueueFullError) {
+function sendBusy(reply: FastifyReply, err: ServerBusyError | ValidationQueueFullError | SeatHostFaultError) {
   return reply.code(err.statusCode).header("Retry-After", String(err.retryAfterSec)).send({ error: err.message, retryAfterSec: err.retryAfterSec });
 }
 
@@ -655,7 +656,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         ? await validateTacticalStrategyCode(code, options)
         : await validateStrategyCode(code, options);
     } catch (err) {
-      if (err instanceof ValidationQueueFullError) return sendBusy(reply, err);
+      if (err instanceof ValidationQueueFullError || err instanceof SeatHostFaultError) return sendBusy(reply, err);
       throw err;
     }
     if (!report.valid) {
@@ -1044,7 +1045,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           : await validateStrategyCode(code, options);
         return reply.code(200).send({ report });
       } catch (err) {
-        if (err instanceof ValidationQueueFullError) return sendBusy(reply, err);
+        if (err instanceof ValidationQueueFullError || err instanceof SeatHostFaultError) return sendBusy(reply, err);
         throw err;
       }
     });

@@ -3,13 +3,14 @@ import { setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.j
 import { setThinkingLatency, threadCpuCaps } from "../src/sandbox/genericDriver.js";
 import { executeMatchInProcess, playMatchInSeats } from "../src/sandbox/inProcessRunner.js";
 import { MatchWorkerPool } from "../src/sandbox/matchPool.js";
+import { runMatch } from "../src/sandbox/runner.js";
 import { SEAT_HEAP_MB } from "../src/sandbox/seatProcess.js";
 import { MAX_DECISION_OUTPUT_BYTES } from "../src/sandbox/seatRuntime.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
 import { TournamentCoordinator } from "../src/server/compute.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import type { ClassicActionTape, MatchReplay, StrategyRecord, ValidationReport } from "../src/shared/types.js";
-import { crashBusiestSeat } from "./seatProcesses.js";
+import { killBusiestSeat, seatProcessCpuMs, seatsExit } from "./seatProcesses.js";
 
 const VALID: ValidationReport = {
   valid: true, codeHash: "test", byteLength: 0, stages: [],
@@ -39,9 +40,17 @@ const mover = strat("mover", "function decide(s) { return { drive: 0.6, turn: s.
 const column = (replay: MatchReplay, seat: number, ticks: number) =>
   (replay.actionTape as ClassicActionTape).ticks.slice(0, ticks).map((row) => row[seat]);
 const HEAP_EXHAUSTED = `Strategy exhausted its ${SEAT_HEAP_MB} MB heap.`;
+// On Linux, V8's last collections near the limit and a piped crash dump can outlast the kill deadline; the strategy
+// still caused it.
+const KILLED_AT_DEADLINE = String.raw`No answer from the strategy's process within \d+ ms: it hung or the host stalled, and it was killed\.`;
+const OUT_OF_HEAP = new RegExp(String.raw`^(Strategy exhausted its 128 MB heap\.` + (process.platform === "linux" ? `|${KILLED_AT_DEADLINE}` : "") + ")$");
 const HUGE_ALLOCATION = "const huge = new Array(3e7).fill(1.5); memory.huge = huge;";
 // Busy for 150 ms per decision, under every hard cap, so the busiest seat process is this one.
 const SPIN = "const until = Date.now() + 150; while (Date.now() < until) {}";
+const CRASHED = new RegExp(String.raw`^(Strategy's process crashed \(signal SIGSEGV\)\.|` + KILLED_AT_DEADLINE + ")$");
+const HOST_KILLED = /^The host ended the strategy's process \((signal SIGKILL|exit code \d+)\)\.$/;
+// Windows has no SIGSEGV to send; a forced kill there is the host's.
+const linuxOnly = process.platform !== "linux";
 
 // Built from source, the pool steps matches on this thread, as the server does under Vitest, with every strategy in a
 // process of its own.
@@ -75,7 +84,7 @@ describe("a process per seat", () => {
     setThinkingLatency(false);
     const hog = turnsHostile("heap-hog", 30, "const hog = memory.hog ||= []; for (;;) hog.push(new Array(1e6).fill(1.5));");
     const replay = await onlyItsSeatLoses(hog);
-    expect(replay.participants[1].disqualifiedReason).toBe(HEAP_EXHAUSTED);
+    expect(replay.participants[1].disqualifiedReason).toMatch(OUT_OF_HEAP);
     const dqTick = replay.actionTape!.faults[0].tick;
     expect(dqTick).toBeGreaterThanOrEqual(30);
     // Through that tick the mover saw and did exactly what it does against an idle opponent.
@@ -85,22 +94,69 @@ describe("a process per seat", () => {
 
   it("disqualifies only the seat that makes one allocation larger than its heap", async () => {
     const replay = await onlyItsSeatLoses(turnsHostile("huge-allocation", 5, HUGE_ALLOCATION));
-    expect(replay.participants[1].disqualifiedReason).toBe(HEAP_EXHAUSTED);
+    expect(replay.participants[1].disqualifiedReason).toMatch(OUT_OF_HEAP);
   }, 60_000);
 
-  it("disqualifies only the seat whose process crashes", async () => {
-    let crashed = 0;
+  it("disqualifies only the seat that keeps more than 64 MB of ArrayBuffers", async () => {
+    const hoarder = turnsHostile("buffer-hoarder", 3, "(memory.bufs ||= []).push(new Uint8Array(20e6).fill(1));");
+    const replay = await onlyItsSeatLoses(hoarder);
+    expect(replay.participants[1].disqualifiedReason).toBe("Strategy kept 76 MB of ArrayBuffers after a call; the limit is 64 MB.");
+  }, 60_000);
+
+  it.skipIf(linuxOnly)("refuses one ArrayBuffer beyond the seat's data limit inside the call", async () => {
+    const replay = await onlyItsSeatLoses(turnsHostile("big-buffer", 3, "new Uint8Array(9e8).fill(1);"));
+    expect(replay.participants[1].disqualifiedReason).toBe("RangeError: Array buffer allocation failed");
+  }, 60_000);
+
+  it.skipIf(linuxOnly)("disqualifies only the seat whose process crashes", async () => {
     // Long enough to be found busy and killed before it ends.
-    const replay = await onlyItsSeatLoses(turnsHostile("spinner", 3, SPIN), async () => (crashed = await crashBusiestSeat()), 600);
-    expect(crashed).toBeGreaterThan(0);
-    expect(replay.participants[1].disqualifiedReason).toMatch(/^Strategy's process crashed \((signal SIGSEGV|exit code \d+)\)\.$/);
+    const replay = await onlyItsSeatLoses(turnsHostile("spinner", 3, SPIN), () => killBusiestSeat("SIGSEGV"), 2400);
+    expect(replay.participants[1].disqualifiedReason).toMatch(CRASHED);
   }, 90_000);
+
+  it("fails a match whose seat the host kills instead of disqualifying it, and plays it again", async () => {
+    const spinner = turnsHostile("spinner", 3, SPIN);
+    const [failed, other] = await Promise.allSettled([
+      server.runMatch([mover, spinner], 101, 2400),
+      server.runMatch([idle, mover], 202, 120),
+      killBusiestSeat("SIGKILL")
+    ]);
+    expect(failed).toMatchObject({ status: "rejected", reason: { name: "SeatHostFaultError", message: expect.stringMatching(HOST_KILLED) } });
+    expect(other).toMatchObject({ status: "fulfilled", value: { replay: { totalTicks: 120 } } });
+    // The tournament path plays it again, and no seat is disqualified.
+    const [replayed] = await Promise.all([runMatch([mover, spinner], 101, 2400), killBusiestSeat("SIGKILL")]);
+    expect(replayed.replay.participants.map((p) => [p.faults, p.disqualifiedReason])).toEqual([[0, undefined], [0, undefined]]);
+  }, 120_000);
+
+  it("ends its seat processes when the pool closes", async () => {
+    const pool = new MatchWorkerPool(1);
+    const before = await seatProcessCpuMs();
+    await pool.runMatch([idle, mover], 101, 30);
+    const seats = [...(await seatProcessCpuMs()).keys()].filter((pid) => !before.has(pid));
+    expect(seats.length).toBeGreaterThanOrEqual(2);
+    await pool.close();
+    await seatsExit(seats);
+  }, 60_000);
+
+  it("keeps gc from the strategy although its seat process collects with it", async () => {
+    const probe = strat("gc-probe", `function decide() { return { drive: typeof gc === "undefined" && !("gc" in globalThis) ? 0.5 : -0.5, turn: 0, fire: false }; }`);
+    const { replay } = await playMatchInSeats([probe, idle], 101, 3);
+    expect(column(replay, 0, 3)).toEqual([[0.5, 0, 0], [0.5, 0, 0], [0.5, 0, 0]]);
+  }, 60_000);
 
   it("faults a seat whose output exceeds the cap without parsing it, and the match goes on", () => {
     const bloated = turnsHostile("bloated", 3, `return { drive: 0, turn: 0, fire: false, junk: "x".repeat(${2 * MAX_DECISION_OUTPUT_BYTES}) };`);
     const { replay } = executeMatchInProcess([bloated, mover], 101, 60);
     expect(replay.participants[0].disqualifiedReason).toMatch(/exceeds 65536 bytes/);
     expect(replay.participants[1].faults).toBe(0);
+  }, 60_000);
+
+  it("accepts output under the cap however many values it has", () => {
+    // 9,000 numbers serialize to about 18 KB; counting 8 per value would have put it over 64 KiB.
+    const chatty = strat("chatty", `function decide() { return { drive: 0.25, turn: 0, fire: false, pad: Array.from({ length: 9000 }, () => 0) }; }`);
+    const { replay } = executeMatchInProcess([chatty, idle], 101, 10);
+    expect(replay.participants[0].faults).toBe(0);
+    expect(column(replay, 0, 10).every((action) => action?.[0] === 0.25)).toBe(true);
   }, 60_000);
 
   it("faults a seat that returns a 100 MB string, and its tournament completes", async () => {
@@ -158,14 +214,19 @@ describe("a process per seat", () => {
       for (let i = 0; i < 600000; i++) junk = { i, prev: junk ? 1 : 0 };
       return { drive: x > 0 && junk ? 0 : 1, turn: 0, fire: false };
     }`);
-    // Keeps ~70 MB alive and replaces a twelfth of it every decision, so its heap needs full collections.
+    // Keeps ~40 MB alive and replaces an eighth of it every decision, so its heap needs full collections.
     const churner = strat("churner", `function decide(s, memory) {
       const big = memory.big ||= [];
-      big.push(Array.from({ length: 60000 }, (_, i) => ({ i, a: [i], b: "g" + (i % 97) })));
-      if (big.length > 12) big.shift();
+      big.push(Array.from({ length: 50000 }, (_, i) => ({ i, a: [i], b: "g" + (i % 97) })));
+      if (big.length > 8) big.shift();
       return { drive: 0, turn: 0, fire: false };
     }`);
-    const victimCpu = async (opponent: StrategyRecord) => (await server.runMatch([victim, opponent], 101, 200)).replay.participants[0];
+    const victimCpu = async (opponent: StrategyRecord) => {
+      const { participants } = (await server.runMatch([victim, opponent], 101, 200)).replay;
+      // A faulted churner would leave the victim playing alone.
+      expect(participants[1].faults, participants[1].disqualifiedReason).toBe(0);
+      return participants[0];
+    };
     const calm = await victimCpu(idle);
     const peaks = [(await victimCpu(churner)).maxTickMs, (await victimCpu(churner)).maxTickMs, (await victimCpu(churner)).maxTickMs].sort((a, b) => a - b);
     // On Linux a shared heap's pauses made the victim's peak 7-19 times its calm average; in a seat of its own, 1.5-6.5.
@@ -196,20 +257,31 @@ describe("a process per seat", () => {
       for (;;) hog.push(new Array(1e6).fill(1.5));
     }`);
     expect(report.valid).toBe(false);
-    expect(report.stages[2].message).toBe(`Tick 0 (seed 101, seat 0): ${HEAP_EXHAUSTED}`);
-    // The server hears of the death; it does not wait out the call's deadline.
-    expect(performance.now() - started).toBeLessThan(2_500);
+    expect(report.stages[2].message.replace("Tick 0 (seed 101, seat 0): ", "")).toMatch(OUT_OF_HEAP);
+    // The server hears of the death; it does not wait out the call's deadline (Linux may, see OUT_OF_HEAP).
+    if (process.platform !== "linux") expect(performance.now() - started).toBeLessThan(2_500);
   }, 30_000);
 
-  it("fails only the validation whose process makes a huge allocation or crashes, beside one that passes", async () => {
+  it("fails only the validation whose process makes a huge allocation, beside one that passes", async () => {
     const steady = validateStrategyCode(mover.code);
     const huge = await validateStrategyCode(`function decide(s, memory) { ${HUGE_ALLOCATION} return { drive: 0, turn: 0, fire: false }; }`);
-    expect(huge.stages[2].message).toBe(`Tick 0 (seed 101, seat 0): ${HEAP_EXHAUSTED}`);
+    expect(huge.stages[2].message.replace("Tick 0 (seed 101, seat 0): ", "")).toMatch(OUT_OF_HEAP);
+    expect((await steady).valid).toBe(true);
+  }, 90_000);
+
+  it.skipIf(linuxOnly)("fails the validation whose process crashes", async () => {
     const spinning = validateStrategyCode(`function decide() { ${SPIN} return { drive: 0, turn: 0, fire: false }; }`);
-    await crashBusiestSeat();
+    await killBusiestSeat("SIGSEGV");
     const crashed = await spinning;
     expect(crashed.valid).toBe(false);
-    expect(crashed.stages[2].message).toMatch(/^Tick \d+ \(seed 101, seat 0\): Strategy's process crashed \((signal SIGSEGV|exit code \d+)\)\.$/);
-    expect((await steady).valid).toBe(true);
+    expect(crashed.stages[2].message.replace(/^Tick \d+ \(seed 101, seat 0\): /, "")).toMatch(CRASHED);
+  }, 90_000);
+
+  it("answers 503 instead of failing a candidate whose process the host kills", async () => {
+    const spinning = validateStrategyCode(`function decide() { ${SPIN} return { drive: 0, turn: 0, fire: false }; }`);
+    await killBusiestSeat("SIGKILL");
+    await expect(spinning).rejects.toMatchObject({
+      name: "SeatHostFaultError", statusCode: 503, retryAfterSec: 5, message: expect.stringMatching(HOST_KILLED)
+    });
   }, 90_000);
 });

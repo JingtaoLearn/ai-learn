@@ -17,6 +17,9 @@ export const MAX_DECISION_OUTPUT_BYTES = 64 * 1024;
 
 export const OUTPUT_TOO_LARGE = `Strategy output exceeds ${MAX_DECISION_OUTPUT_BYTES} bytes.`;
 
+/** ArrayBuffer contents a strategy may hold after any call in a server seat; beyond it the seat is disqualified. */
+export const MAX_OUTSIDE_HEAP_BYTES = 64 * 1024 * 1024;
+
 const MAX_REASON_CHARS = 500;
 const MAX_SCRIPT_CACHE = 64;
 
@@ -131,7 +134,9 @@ function realmPrelude(randomSource: string): vm.Script {
        let __decideFn = null;
        let __initFn = null;
        let __staticData = Object.create(null);
+       const __isArray = Array.isArray;
        let __outputChars = 0;
+       let __outputRoot = true;
        function __setup(setupJson) {
          const setup = JSON.parse(setupJson);
          __staticData = setup.staticData;
@@ -142,9 +147,14 @@ function realmPrelude(randomSource: string): vm.Script {
            __initFn(JSON.parse(metaJson), __mem);
          }
        }
-       // Stops serializing an oversized result early instead of building it in full.
+       // Stops serializing an oversized result early. It counts no more characters than each value adds to the JSON,
+       // so it stops only output over the cap; the host checks the exact size of the rest.
        function __capOutput(key, value) {
-         __outputChars += key.length + (typeof value === "string" ? value.length : 8);
+         const type = typeof value;
+         if (type === "undefined" || type === "function" || type === "symbol") return value;
+         if (__outputRoot) __outputRoot = false;
+         else if (!__isArray(this)) __outputChars += key.length + 3;
+         __outputChars += type === "string" ? value.length + 2 : type === "object" && value !== null ? 2 : 1;
          if (__outputChars > ${MAX_DECISION_OUTPUT_BYTES}) throw new RangeError(${JSON.stringify(OUTPUT_TOO_LARGE)});
          return value;
        }
@@ -155,6 +165,7 @@ function realmPrelude(randomSource: string): vm.Script {
          }
          const res = __decideFn(state, __mem);
          __outputChars = 0;
+         __outputRoot = true;
          return JSON.stringify(res, __capOutput);
        }`,
       { filename: "driver-realm.js" }
