@@ -34,8 +34,11 @@ import {
   saveRememberedConsoleToken,
   type SavedEvalLink
 } from "../storage";
-import { AutoResumes, TaskAttempts } from "./EvalAttempts";
-import { DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS, sandboxMemoryFit } from "../../../src/shared/evaluation";
+import { AutoResumes, TaskAttempts, TaskSubmissions, timeLimitLabel } from "./EvalAttempts";
+import {
+  DEFAULT_EVAL_TIME_LIMIT_SEC, DEFAULT_SANDBOX_MEMORY_GB, EVAL_TIME_LIMIT_OPTIONS_SEC, MAX_EVAL_TIME_LIMIT_SEC,
+  MIN_EVAL_TIME_LIMIT_SEC, SANDBOX_MEMORY_GB_OPTIONS, sandboxMemoryFit
+} from "../../../src/shared/evaluation";
 
 interface Props {
   isCurrent: () => boolean;
@@ -230,12 +233,14 @@ export const CostDisplay: React.FC<{
 export const TaskDuration: React.FC<{
   task: Pick<EvalCompetitorRoundState, "status" | "durationSec" | "runningSince">;
   nowMs?: number;
-}> = ({ task, nowMs }) => {
+  /** The round's time limit, shown after the time used. */
+  limitSec?: number;
+}> = ({ task, nowMs, limitSec }) => {
   const since = task.status === "coding" && nowMs !== undefined && task.runningSince ? Date.parse(task.runningSince) : NaN;
   const live = Number.isFinite(since);
   const sec = live ? Math.max(0, Math.floor((nowMs! - since) / 1000)) : task.durationSec;
   if (sec === null) return <>—</>;
-  const label = formatDurationSec(sec);
+  const label = `${formatDurationSec(sec)}${limitSec ? ` / ${formatDurationSec(limitSec)}` : ""}`;
   return live
     ? <span className="eval-duration-live" title={`Running: ${sec}s elapsed so far`}>{label}</span>
     : <span title={`${sec}s`}>{label}</span>;
@@ -795,6 +800,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
               <div className="metric-val">{experiment.competitors.length}</div>
               <div className="metric-lbl">Competitors</div>
             </div>
+            <div className="metric-box">
+              <div className="metric-val">{timeLimitLabel(experiment.timeoutSec)}</div>
+              <div className="metric-lbl">Time Limit per Round</div>
+            </div>
             {showFinal ? (
               <div className="metric-box">
                 <div className="metric-val">
@@ -932,7 +941,10 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                             {t.status}
                           </span>
                         </td>
-                        <td className="mono"><TaskDuration task={t} nowMs={liveNowMs} /><TaskAttempts task={t} /></td>
+                        <td className="mono">
+                          <TaskDuration task={t} nowMs={liveNowMs} limitSec={experiment.timeoutSec} />
+                          <TaskSubmissions task={t} /><TaskAttempts task={t} />
+                        </td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
                             ? `${Math.round(t.inputTokens / 1000)}k in / ${Math.round((t.outputTokens || 0) / 1000)}k out${
@@ -984,7 +996,8 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                       <span>· effort: {t.effortsObserved.length > 0 ? t.effortsObserved.join(",") : t.reasoningEffort}</span>
                     </div>
                     <div className="eval-mobile-task-stats mono">
-                      <span>⏱ <TaskDuration task={t} nowMs={liveNowMs} /></span>
+                      <span>⏱ <TaskDuration task={t} nowMs={liveNowMs} limitSec={experiment.timeoutSec} /></span>
+                      <TaskSubmissions task={t} />
                       <TaskAttempts task={t} />
                       <span>
                         💰{" "}
@@ -1084,7 +1097,7 @@ export const EvalConsole: React.FC<{
   const [concurrencyChoice, setConcurrency] = useState<number | null>(null);
   const [sandboxCpus, setSandboxCpus] = useState(DEFAULT_SANDBOX_CPUS);
   const [sandboxMemoryGb, setSandboxMemoryGb] = useState(DEFAULT_SANDBOX_MEMORY_GB);
-  const [timeoutSec, setTimeoutSec] = useState(0);
+  const [timeoutSec, setTimeoutSec] = useState(DEFAULT_EVAL_TIME_LIMIT_SEC);
   const [costInput, setCostInput] = useState("20");
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -1128,8 +1141,9 @@ export const EvalConsole: React.FC<{
     : competitors.length < 2 || competitors.length > limit ? `Choose 2–${limit} competitors.`
     : !Number.isFinite(maxCostUsd) || maxCostUsd < 1 || maxCostUsd > MAX_EVAL_BUDGET_USD
       ? `Start threshold must be between $1 and $${MAX_EVAL_BUDGET_USD}.`
-    : !Number.isInteger(timeoutSec) || (timeoutSec !== 0 && (timeoutSec < 180 || timeoutSec > 7200))
-      ? "Timeout must be 0 (unlimited) or 180–7200 seconds."
+    : !Number.isInteger(timeoutSec) ||
+        (timeoutSec !== 0 && (timeoutSec < MIN_EVAL_TIME_LIMIT_SEC || timeoutSec > MAX_EVAL_TIME_LIMIT_SEC))
+      ? `Time limit must be none or ${MIN_EVAL_TIME_LIMIT_SEC}–${MAX_EVAL_TIME_LIMIT_SEC} seconds.`
     : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
     : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedsPerPair(finalGames, competitors.length * totalRounds))));
 
@@ -1342,12 +1356,9 @@ export const EvalConsole: React.FC<{
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Run Time Limit</label>
-            <select value={timeoutSec} onChange={(e) => setTimeoutSec(Number(e.target.value))}>
-              <option value={0}>No limit (let AI finish)</option>
-              <option value={900}>15 min</option>
-              <option value={1800}>30 min</option>
-              <option value={3600}>60 min</option>
+            <label htmlFor="eval-time-limit">Time limit per round</label>
+            <select id="eval-time-limit" value={timeoutSec} onChange={(e) => setTimeoutSec(Number(e.target.value))}>
+              {EVAL_TIME_LIMIT_OPTIONS_SEC.map(n => <option key={n} value={n}>{timeLimitLabel(n)}</option>)}
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>

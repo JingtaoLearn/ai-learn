@@ -62,6 +62,11 @@ export const MAX_EVAL_AUTO_RESUMES = 2;
 /** How long a running experiment may go unheard before the server recovers its claim. */
 export const DEFAULT_EVAL_CLAIM_GRACE_MS = 10 * 60_000;
 export const MAX_EVAL_BUDGET_USD = 500;
+/** Per-round agent time limits (`timeoutSec`); 0 is none. The API still accepts any value in the min-max range. */
+export const EVAL_TIME_LIMIT_OPTIONS_SEC = [3600, 7200, 10800, 14400, 0];
+export const DEFAULT_EVAL_TIME_LIMIT_SEC = 7200;
+export const MIN_EVAL_TIME_LIMIT_SEC = 180;
+export const MAX_EVAL_TIME_LIMIT_SEC = 14400;
 // A key names the competitor's workspace folder, so "." and ".." must never pass.
 export const EVAL_COMPETITOR_KEY_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 

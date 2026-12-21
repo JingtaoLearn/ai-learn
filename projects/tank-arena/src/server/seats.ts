@@ -60,6 +60,16 @@ export const denySeat = (reply: FastifyReply) => reply.code(403).send({ error: "
 export const seatKeyStillValid = (req: FastifyRequest, db: ArenaDatabase) =>
   db.getActiveEvalSeat(hashSeatKey(req.headers.authorization?.slice("Bearer ".length) ?? ""))?.id === req.seat?.id;
 
+/** Why a seat key no longer works; a key past its deadline says so, since its agent's submissions are closed. */
+export function seatKeyRefusal(req: FastifyRequest, db: ArenaDatabase): string {
+  const key = req.headers.authorization?.slice("Bearer ".length) ?? "";
+  const seat = SEAT_KEY_RE.test(key) ? db.getEvalSeatByKey(hashSeatKey(key)) : null;
+  const expired = seat && Date.parse(seat.expiresAt) <= Date.now() && !(seat.revokedAt && seat.revokedAt < seat.expiresAt);
+  return expired
+    ? `The round's deadline (${seat.expiresAt}) has passed: this seat key no longer works and submissions are closed.`
+    : "Invalid, expired or revoked seat key.";
+}
+
 /** A prompt's usage count rises as rivals submit, so a seat never sees it. */
 export const seatSafePrompt = (req: FastifyRequest, prompt: PromptRecord) =>
   req.seat ? { ...prompt, strategyCount: undefined } : prompt;
@@ -71,7 +81,7 @@ export function registerSeatAuth(app: FastifyInstance, db: ArenaDatabase) {
     if (!auth?.startsWith("Bearer seat_")) return;
     const key = auth.slice("Bearer ".length);
     const seat = SEAT_KEY_RE.test(key) ? db.getActiveEvalSeat(hashSeatKey(key)) : null;
-    if (!seat) return reply.code(401).send({ error: "Invalid, expired or revoked seat key." });
+    if (!seat) return reply.code(401).send({ error: seatKeyRefusal(req, db) });
     const envId = (req.params as { envId?: string }).envId?.toLowerCase();
     if (envId !== seat.envId || !SEAT_ROUTES.has(`${req.method} ${req.routeOptions.url}`)) return denySeat(reply);
     req.seat = seat;
@@ -128,9 +138,22 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
     return null;
   };
 
+  // An expired key ends its seat's sparring jobs as a revoke does, unless the seat was reissued with a later deadline.
+  const expiryTimers = new Set<NodeJS.Timeout>();
+  app.addHook("onClose", async () => expiryTimers.forEach(clearTimeout));
+  const endJobsAtExpiry = (seat: EvalSeat) => {
+    const timer = setTimeout(() => {
+      expiryTimers.delete(timer);
+      const current = db.getEvalSeat(seat.id);
+      if (current && !current.revokedAt && Date.parse(current.expiresAt) <= Date.now()) db.onSeatsRevoked?.([seat.id]);
+    }, Math.max(0, Date.parse(seat.expiresAt) - Date.now()) + 1000);
+    timer.unref();
+    expiryTimers.add(timer);
+  };
+
   app.post<{
     Params: { id: string };
-    Body: ClaimBody & { round?: number; competitorKey?: string; attempt?: number; promptVersion?: string };
+    Body: ClaimBody & { round?: number; competitorKey?: string; attempt?: number; promptVersion?: string; expiresAt?: string };
   }>("/api/eval/runner/:id/seats", async (req, reply) => {
     const exp = ownExperiment(req, reply);
     if (!exp) return reply;
@@ -149,7 +172,16 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
     }
     const previous = exp.rounds.find(r => r.round === round - 1);
     const key = `seat_${crypto.randomBytes(32).toString("base64url")}`;
-    const ttlMs = (exp.timeoutSec > 0 ? exp.timeoutSec * 1000 : UNTIMED_SEAT_TTL_MS) + SEAT_GRACE_MS;
+    const now = Date.now();
+    const latestMs = now + (exp.timeoutSec > 0 ? exp.timeoutSec * 1000 : UNTIMED_SEAT_TTL_MS) + SEAT_GRACE_MS;
+    // The Runner's deadline for the attempt may only shorten the seat's default life.
+    const { expiresAt } = req.body;
+    const deadlineMs = expiresAt === undefined ? latestMs : typeof expiresAt === "string" ? Date.parse(expiresAt) : NaN;
+    if (!(deadlineMs > now && deadlineMs <= latestMs)) {
+      return reply.code(400).send({
+        error: "expiresAt must be a future time within the seat's maximum life: the time limit plus 10 minutes, or 24 hours without one."
+      });
+    }
     const seat = db.issueEvalSeat({
       experimentId: exp.id,
       envId: exp.envId,
@@ -158,7 +190,7 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
       attempt,
       claimGeneration: exp.claimGeneration ?? 0,
       keyHash: hashSeatKey(key),
-      expiresAt: new Date(Date.now() + ttlMs).toISOString(),
+      expiresAt: new Date(deadlineMs).toISOString(),
       stamp: {
         gameVariant: exp.gameVariant,
         name: task.strategyName,
@@ -172,6 +204,7 @@ export function registerSeatRoutes(app: FastifyInstance, { db, authorizeRunner, 
         priorTournamentIds: exp.rounds.flatMap(r => r.round < round && r.tournamentId ? [r.tournamentId] : [])
       }
     });
+    endJobsAtExpiry(seat);
     return { seat: { id: seat.id, expiresAt: seat.expiresAt }, key };
   });
 

@@ -1305,8 +1305,10 @@ test("S-01: a retry is admitted only after the failed attempt's bill settles and
   assert.equal(done.status, "completed");
   assert.deepEqual(host.runs.slice(3), [{ name: "a-R2", parent: "draft a-R2" }, { name: "b-R2", parent: "final b-R1" }]);
   assert.ok(prompts[3].startsWith(`${resumeNotice(false)}\n\n`));
-  // The resumed attempt gets the neutral notice before the same prompt the first attempt had.
-  assert.equal(prompts[3], `${resumeNotice(false)}\n\n${prompts[2]}`);
+  // The resumed attempt gets the neutral notice before the same prompt, with its own start and deadline.
+  const timeLine = /^Time limit: .*$/m;
+  assert.equal(prompts[3].replace(timeLine, ""), `${resumeNotice(false)}\n\n${prompts[2]}`.replace(timeLine, ""));
+  assert.match(prompts[3], /time lost to the interruption was not counted/);
   assert.match(prompts[2], /^NON-INTERACTIVE HEADLESS BENCHMARK RUN \(Iteration\)\./);
   assert.deepEqual(
     [done.rounds[1].tasks[0].status, done.rounds[1].tasks[0].attempts, done.rounds[1].tasks[0].costUsd],
@@ -1613,10 +1615,13 @@ test("prompts state the time budget, the deadline fallback and the network scope
   assert.deepEqual([...prompts.keys()], ["a-R1", "b-R1", "a-R2", "b-R2"]);
   for (const [name, prompt] of prompts) {
     const iterate = name.endsWith("R2");
-    assert.match(prompt, /Time budget: 5 minutes of wall-clock time for this run; the process is stopped at the limit\./);
-    assert.match(prompt, /the Runner registers the current \.\/strategy\.js under your seat, provided it passes validation/);
+    const [, start, deadline] = prompt.match(
+      /^Time limit: 5 minutes of wall-clock time for this task\. This session started at (\S+Z)\. Deadline: (\S+Z) \(UTC\)\. Check the time with `date -u`\.$/m
+    );
+    assert.equal(Date.parse(deadline) - Date.parse(start), 300_000, name);
+    assert.match(prompt, /At the deadline the session is stopped and your seat key stops working\. Submit a valid strategy early, then resubmit improvements: only your latest submission before the deadline counts, and edits you have not submitted do not count\./);
+    assert.match(prompt, /If you stop without a verified submission, including at the deadline, the Runner registers the current \.\/strategy\.js under your seat, provided it passes validation/);
     assert.equal(prompt.includes("and differs from the parent"), iterate, name);
-    assert.match(prompt, /only your latest submission counts: later edits count only if you submit again/);
     assert.match(prompt, /The sandbox has no internet\./);
     assert.match(prompt, iterate ? /RUN \(Iteration\)/ : /RUN \(Initial Development\)/);
     // The server stamps the seat's identity, guide and lineage, so the body lists only what the agent writes.
@@ -2506,6 +2511,7 @@ test("an interrupted attempt keeps its own record, and resumed work adds a secon
   const host = jobHost({
     setup({ experiment }) {
       experiment.totalCostUsd = 0.25;
+      experiment.timeoutSec = 3600;
       Object.assign(experiment.rounds[0].tasks[0], {
         retryPending: true, costPending: true, costIncomplete: true, attempts: 1,
         startedAt: "2025-12-31T23:00:00.000Z", durationSec: 600, promptVersion: GUIDES.classic.initial,
@@ -2545,6 +2551,7 @@ test("a receipt from a sandbox stopped after a lost claim keeps its attempt inte
   const pendingId = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
   const host = jobHost({
     setup({ experiment }) {
+      experiment.timeoutSec = 3600;
       Object.assign(experiment.rounds[0].tasks[0], {
         retryPending: true, costPending: true, attempts: 1, startedAt: "2025-12-31T23:00:00.000Z", durationSec: 600,
         promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
@@ -2870,6 +2877,105 @@ test("a resumed round relaunches its interrupted attempts before unstarted tasks
   assert.equal(done.status, "completed");
   assert.deepEqual(dispatchOrder(done.rounds[0].tasks, 12345).map((t) => t.strategyName), ["a-R1", "c-R1", "d-R1", "b-R1", "e-R1"]);
   assert.deepEqual(host.runs.map((r) => r.name), ["b-R1", "e-R1", "a-R1", "c-R1", "d-R1"]);
+});
+
+test("without a time limit the prompt keeps the open budget, and neither the seat nor the sandbox gets a deadline", async () => {
+  const seen = [];
+  const host = jobHost({
+    setup({ experiment }) { experiment.timeoutSec = 0; },
+    run({ name, options, submit }) {
+      seen.push(options);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  for (const { prompt, timeoutSec } of seen) {
+    assert.equal(timeoutSec, 0);
+    assert.match(prompt, /^Time budget: none set\. Stop once further changes no longer improve your results\.$/m);
+    assert.match(prompt, /Once you have submitted, only your latest submission counts: later edits count only if you submit again\./);
+    assert.doesNotMatch(prompt, /deadline|date -u/i);
+  }
+  const seats = host.requests.filter((r) => r.path === "/api/eval/runner/eval-1/seats");
+  assert.ok(seats.length && seats.every((r) => !("expiresAt" in r.body)));
+  assert.ok(done.rounds[0].tasks.every((t) => t.deadlineAt === undefined && t.submissionCount === 1));
+});
+
+test("attempts share one time limit: a crash does not reset the clock, and the seat expires at the attempt's deadline", async () => {
+  const seen = [];
+  const host = jobHost({
+    run({ name, options, submit }) {
+      seen.push([name, options.timeoutSec, options.prompt]);
+      if (name === "a-R1" && seen.length === 1) {
+        host.clock.now += 100_000;
+        return { exitCode: 1, stderr: "upstream_stream_read_error", cost: { source: "header", totalUsd: 0 } };
+      }
+      host.clock.now += 10_000;
+      submit(name, name);
+      submit(name, `${name} v2`);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.equal(done.status, "completed");
+  // The 5 s retry backoff between the attempts is not agent time.
+  assert.deepEqual(seen.map(([name, sec]) => [name, sec]), [["a-R1", 300], ["a-R1", 200], ["b-R1", 300]]);
+  const resumed = seen[1][2];
+  assert.ok(resumed.startsWith(`${resumeNotice(false)}\n\n`));
+  assert.match(resumed, /^Time limit: 5 minutes of wall-clock time for this task\. This session started at 2026-01-01T00:01:45Z; time lost to the interruption was not counted\. New deadline: 2026-01-01T00:05:05Z \(UTC\), 3 minutes from the start of this session\. Check the time with `date -u`\.$/m);
+  const a = done.rounds[0].tasks[0];
+  assert.deepEqual(a.attemptLog.map((r) => [r.attempt, r.deadlineAt, r.activeSec]), [
+    [1, "2026-01-01T00:05:00.000Z", 100],
+    [2, "2026-01-01T00:05:05.000Z", 10]
+  ]);
+  assert.deepEqual([a.deadlineAt, a.durationSec, a.submissionCount], ["2026-01-01T00:05:05.000Z", 110, 2]);
+  assert.ok(a.firstSubmittedAt < a.lastSubmittedAt);
+  const seats = host.requests.filter((r) => r.path === "/api/eval/runner/eval-1/seats").map((r) => r.body.expiresAt);
+  assert.deepEqual(seats.slice(0, 2), ["2026-01-01T00:05:00.000Z", "2026-01-01T00:05:05.000Z"]);
+});
+
+test("a resumed task with no time left launches nothing and registers its draft as at the deadline", async () => {
+  const host = jobHost({
+    setup({ experiment }) {
+      Object.assign(experiment.rounds[0].tasks[0], {
+        retryPending: true, attempts: 1, durationSec: 250, costUsd: 0, startedAt: "2025-12-31T23:00:00.000Z",
+        promptVersion: GUIDES.classic.initial, seatIds: ["seat-1-a-1"],
+        attemptLog: [{
+          attempt: 1, startedAt: "2025-12-31T23:00:00.000Z", endedAt: "2025-12-31T23:04:10.000Z", activeSec: 250,
+          costUsd: 0, exitCode: null, reason: "interrupted"
+        }]
+      });
+    }
+  });
+  host.runner.fs.writeFileSync(path.join("memory", "eval-1", "round-1", "a", "strategy.js"), "draft a");
+  const done = await host.runner.pollOnce();
+  assert.deepEqual(host.runs.map((r) => r.name), ["b-R1"]);
+  const a = done.rounds[0].tasks[0];
+  assert.deepEqual([a.status, a.attempts, a.submissionCount], ["submitted", 1, 0]);
+  assert.match(a.summary, /\[after timeout fallback\]$/);
+  assert.equal(host.strategies.find((s) => s.id === a.strategyId).code, "draft a");
+});
+
+test("a launch checkpoint that waits out an outage relaunches with a fresh deadline", async () => {
+  let slow = true;
+  const seen = [];
+  const host = jobHost({
+    intercept({ path: url }) {
+      if (url === "/api/eval/runner/eval-1/state" && slow && host.requests.some((r) => r.path.endsWith("/seats"))) {
+        slow = false;
+        host.clock.now += 120_000;
+      }
+    },
+    run({ name, options, submit }) {
+      seen.push([name, options.timeoutSec]);
+      submit(name, name);
+      return { cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const done = await host.runner.pollOnce();
+  assert.deepEqual(seen, [["a-R1", 300], ["b-R1", 300]]);
+  assert.deepEqual(done.rounds[0].tasks[0].attemptLog.map((r) => [r.attempt, r.deadlineAt]), [[1, "2026-01-01T00:07:00.000Z"]]);
 });
 
 test("a resumed agent gets a neutral notice and the unchanged task, with or without its session history", () => {

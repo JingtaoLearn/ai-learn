@@ -803,6 +803,24 @@ it("lists every attempt of a task, including one cut off with its Runner, and co
   expect(resumes(2)).toContain("The next interruption pauses the experiment for an operator.");
 });
 
+it("offers a per-round time limit of 1-4 hours, 2 by default, and shows time used against it with the submissions", async () => {
+  const portal = page(`/console/${"b".repeat(64)}`);
+  expect(portal).toMatch(/<label for="eval-time-limit">Time limit per round<\/label>/);
+  const options = [...portal.matchAll(/<option value="(\d+)"( selected="")?>(\d h|No limit)<\/option>/g)]
+    .filter(m => ["3600", "7200", "10800", "14400", "0"].includes(m[1]));
+  expect(options.map(m => [m[1], m[3], Boolean(m[2])])).toEqual([
+    ["3600", "1 h", false], ["7200", "2 h", true], ["10800", "3 h", false], ["14400", "4 h", false], ["0", "No limit", false]
+  ]);
+  const used = renderToStaticMarkup(createElement(TaskDuration, { task: { status: "submitted", durationSec: 4500 }, limitSec: 7200 }));
+  expect(used).toContain("1h15m / 2h");
+  const { TaskSubmissions } = await import("../web/src/components/EvalAttempts");
+  const count = (task: object) => renderToStaticMarkup(createElement(TaskSubmissions, { task }));
+  expect(count({})).toBe("");
+  expect(count({ submissionCount: 0 })).toContain("0 submissions");
+  expect(count({ submissionCount: 3, firstSubmittedAt: "2026-01-01T00:10:00.000Z", lastSubmittedAt: "2026-01-01T01:50:00.000Z" }))
+    .toContain("3 submissions");
+});
+
 it("offers a memory limit per sandbox next to the CPU limit and shows it on the run controls", () => {
   const portal = page(`/console/${"b".repeat(64)}`);
   expect(portal).toMatch(/<label for="eval-memory">Memory per sandbox<\/label>/);

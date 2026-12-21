@@ -1936,6 +1936,12 @@ export class ArenaDatabase {
     return row ? this.mapEvalSeat(row) : null;
   }
 
+  /** Any seat with this key, usable or not. */
+  getEvalSeatByKey(keyHash: string): EvalSeat | null {
+    const row = this.db.prepare("SELECT * FROM eval_seats WHERE key_hash = ?").get(keyHash) as Record<string, unknown> | undefined;
+    return row ? this.mapEvalSeat(row) : null;
+  }
+
   revokeEvalSeats(experimentId: string, seatId?: string): void {
     const revoked = this.db.prepare(`UPDATE eval_seats SET revoked_at = ? WHERE experiment_id = ? AND revoked_at IS NULL
       AND (? IS NULL OR id = ?) RETURNING id`)
