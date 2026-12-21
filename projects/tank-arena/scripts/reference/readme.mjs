@@ -56,7 +56,7 @@ The server's own rules, match driver and ranking code for \`${variant}\`, sample
 
 ## Maps
 
-Every game is played on a new map that the server generates and no strategy can know in advance; during the game ${g.seen}. Map generation is not part of this bundle. The samples come from the same generator, from seeds no real game uses, so they show what maps are like but are never played officially: write code for any map, not for these.
+Every game is played on a new map that the server generates and no strategy can know in advance; during the game ${g.seen}. Map generation is not part of this bundle. The samples are illustrative and never played officially: write code for any map, not for these.
 
 Maps are random and have no symmetry: the two sides of a map differ, so a single game carries that map's luck. The final evaluation plays every map from both sides, as tournaments do by default, and \`--swap\` does the same here.
 
@@ -77,7 +77,7 @@ node reference/play.mjs --a ./strategy.js --b ./prev-strategy.js --swap
 - \`--max-ticks N\`: shorter matches (default: the full match).
 - \`--think-latency off\`: every decision takes exactly one tick and \`telemetry.lastCpuMs\` reads 0, so results do not depend on timing (default \`on\`, as on the server).
 - \`--random-seed N\`: draw the maps \`random:N\` picks and each map's \`Math.random\` seeds${tactical ? " and sound-ping jitter" : ""} from N, so a run repeats exactly (default: fresh draws).
-- \`--replays DIR\`: write each game as \`{ summary, replay }\`, the shape \`GET .../matches/<id>\` returns, without a seed.
+- \`--replays DIR\`: write each game as \`{ summary, replay }\`, the shape \`GET .../matches/<id>\` returns, without a seed. In an Auto Eval sandbox the workspace and session history must stay under 2 GiB and 50,000 files, with no file over 1 GiB; past that the sandbox stops and no draft is registered, so keep replay output small.
 - \`--json\`: print one JSON report instead of text; each game lists its \`randomSeeds\`${tactical ? " and `pingSeed`" : ""}.
 
 Each game prints its map, winner, ticks and kills. The summary gives A's wins, draws and losses, its score (a draw counts half), kills, and each side's decision times with warnings for stalls, faults and disqualifications.

@@ -29,6 +29,22 @@ it("preserves a custom guide created in the same second as a shipped revision", 
   }
 });
 
+// Public and headless content hashes of the 20261222-00000x guides as production served them, and the versions replacing them.
+const SHIPPED_20261222 = [
+  ["classic", "initial", "20261222-000000",
+    "f46a4592240aa4e360ea9a312a536d782f1d6e7e096065fafbbe7ccb6b88fb8f",
+    "560ac9adfef8ddccf8b5a63e5ed4b24a314544c282e11d8c29d7af83f4a8e4f1", DEFAULT_PROMPT_VERSION],
+  ["classic", "iterate", "20261222-000001",
+    "96d96ab720fd64b384a0af80b1f86aba53b1235bcbb5410bc81896f4520d8be9",
+    "01f3e11497f334cddcd4073cb8e285d8a37f52dccfe3d3b76666eba45ae106cb", DEFAULT_ITERATE_PROMPT_VERSION],
+  ["tactical-fog", "initial", "20261222-000002",
+    "41a73cceab68f229a26617e0bd2569eca233470e9bef830546598f4f9640e5a5",
+    "6ae839e8af83e6adf3a9c3b63aef80a32231e31250cd91ffe5c9c61f57f41145", DEFAULT_TACTICAL_PROMPT_VERSION],
+  ["tactical-fog", "iterate", "20261222-000003",
+    "eb3c54db02c105458bb50acec61c1b0278be3f98ae236f932f8e4aebc714b303",
+    "d52f871a4334ce1c0138e53a9ccb76f24297d8ffa007bae001771d931e70b53f", DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION]
+] as const;
+
 // Public and headless content hashes of earlier built-in releases; null where the public guide is still current.
 const RELEASES = {
   "8b56e50": [
@@ -137,8 +153,49 @@ const RELEASES = {
       "cfc51dfb292f15d1962a9c1878dbadbfa386aa3f71dc5ee09006d59ad359f950"],
     ["tactical-fog", "iterate", "20261220-233003", null,
       "7991299dc0098f54f4c4d3913a17e6ae15bf7ea64f4323531345781fe0f89f9f"]
-  ]
+  ],
+  // The last guides that described point-symmetric maps and default sparring seeds (production, 2026-12-22).
+  "20261222-00000x": SHIPPED_20261222.map(([variant, kind, version, publicHash, headlessHash]) =>
+    [variant, kind, version, publicHash, headlessHash] as const)
 } as const;
+
+it("moves every environment off the shipped 20261222-00000x guides to the current ones, and seeds a fresh one with them", () => {
+  const dir = mkdtempSync(join(tmpdir(), "arena-20261222-"));
+  const file = join(dir, "arena.db");
+  try {
+    const initial = new ArenaDatabase(file);
+    initial.seedPrompts();
+    const env = initial.createEnvironment();
+    for (const [variant, kind, , , , current] of SHIPPED_20261222) {
+      for (const envId of ["public", env.id]) expect(initial.getActivePrompt(kind, variant, envId).version).toBe(current);
+    }
+    initial.close();
+
+    // The rows production holds: the shipped versions, active, with their public and headless hashes.
+    const legacy = new DatabaseSync(file);
+    const replace = legacy.prepare(`UPDATE prompts SET version = ?, content = 'shipped',
+      content_hash = CASE WHEN env_id = 'public' THEN ? ELSE ? END WHERE game_variant = ? AND kind = ?`);
+    for (const [variant, kind, version, publicHash, headlessHash] of SHIPPED_20261222) {
+      replace.run(version, publicHash, headlessHash, variant, kind);
+    }
+    legacy.close();
+
+    const db = new ArenaDatabase(file);
+    try {
+      for (const envId of ["public", env.id]) {
+        db.seedPrompts(envId);
+        for (const [variant, kind, version, , , current] of SHIPPED_20261222) {
+          expect(db.getActivePrompt(kind, variant, envId).version).toBe(current);
+          expect(db.getPrompt(version, envId)).toMatchObject({ content: "shipped", isActive: false });
+        }
+      }
+    } finally {
+      db.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
 
 it.each(Object.entries(RELEASES))("promotes every %s built-in guide in public and existing evaluation environments", (_, previous) => {
   const dir = mkdtempSync(join(tmpdir(), "arena-guides-"));
