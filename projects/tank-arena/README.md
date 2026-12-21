@@ -2,6 +2,8 @@
 
 AI strategy competition platform built with TypeScript, React, Vite, Fastify, and Node 24 built-in SQLite (`node:sqlite`).
 
+What the experiments found: [experiment reports](docs/experiments/README.md).
+
 ## Environments and Auto Eval
 
 - The canonical routes are `/env/<envId>/games/<variant>/...` and `/api/env/<envId>/...`. The legacy routes below select `public`. Variants are `classic` and `tactical-fog`.
