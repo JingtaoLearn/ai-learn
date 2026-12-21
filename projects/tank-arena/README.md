@@ -157,7 +157,7 @@ Tactical Fog replay frames record, per team, the enemy tanks and shells its stra
 Replays offer two viewing aids, both on by default and remembered per browser; they only change what is shown and heard, never a match, a result or an experiment:
 
 - **Sound**: shots, ricochets, hits, rams, reloads, zone damage, explosions, disqualifications, the zone starting to close and the result, synthesized in the browser and panned by where they happen. A team's view plays only what that team knew, plus the shots and rams it heard as sound pings.
-- **Kill cam**: playback slows to 0.3× from half a second before each kill, zooms in on the victim (and the killer when close) and names who killed whom, then eases back. Untick it to watch at normal speed throughout. Viewers who prefer reduced motion get the slow-down without the zoom.
+- **Kill cam**: playback slows to 0.3× from half a second before each kill, zooms in on the victim (and the killer when close) and names who killed whom, then eases back. Untick it to watch at normal speed throughout.
 
 Action tapes record the ticks each strategy coasted on its last drive and turn while its decision was still computing (`stalls`: `[seat or team, first tick, ticks]`, absent when there were none). Replays mark those tanks as thinking. Matches played before this have only the per-strategy total.
 

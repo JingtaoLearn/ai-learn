@@ -110,8 +110,27 @@ export function drawResultBanner(
   ctx.restore();
 }
 
-/** Text scale for screen overlays so they stay readable when the canvas is shown smaller than its world. */
-export function uiScale(canvas: HTMLCanvasElement, worldWidth: number): number {
-  const shown = canvas.clientWidth;
-  return shown > 0 ? Math.min(2.6, Math.max(1, worldWidth / shown)) : 1;
+/**
+ * Sizes the canvas backing store and returns a context drawing in world units, plus the overlay text scale.
+ * `fill` canvases fill their box (fullscreen panes) and get a backing store at their shown size, so they stay sharp.
+ */
+export function prepareCanvas(
+  canvas: HTMLCanvasElement, worldW: number, worldH: number, fill: boolean
+): { ctx: CanvasRenderingContext2D; ui: number } | null {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const fit = fill && canvas.clientWidth > 0 && canvas.clientHeight > 0
+    ? Math.min(canvas.clientWidth / worldW, canvas.clientHeight / worldH)
+    : 0;
+  const scale = fit > 0 ? Math.min(fit * dpr, 2560 / worldW) : dpr;
+  const w = Math.round(worldW * scale);
+  const h = Math.round(worldH * scale);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  const shown = fit > 0 ? fit * worldW : canvas.clientWidth;
+  return { ctx, ui: shown > 0 ? Math.min(2.6, Math.max(1, worldW / shown)) : 1 };
 }

@@ -57,11 +57,7 @@ export function useReplayViewing(
   return { clock, prefs, setPrefs, killCam: prefs.killCam ? killCamAt(shots, clock.time, dt) : null, togglePlay };
 }
 
-function prefersReducedMotion(): boolean {
-  return typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
-}
-
-/** The renderer's camera for a kill cam state; viewers who prefer reduced motion get the slow-down without the zoom. */
+/** The renderer's camera for a kill cam state. */
 export function cameraFor(
   world: { width: number; height: number },
   state: KillCamState | null,
@@ -71,7 +67,7 @@ export function cameraFor(
 ): ReplayCamera | null {
   if (!state) return null;
   return {
-    view: prefersReducedMotion() ? { x: 0, y: 0, w: world.width, h: world.height } : cameraRect(world, state),
+    view: cameraRect(world, state),
     weight: state.weight,
     rate: Math.min(speed, KILL_CAM_RATE),
     lines: state.shot.kills.filter((k) => k.frame <= time).map(lineFor)

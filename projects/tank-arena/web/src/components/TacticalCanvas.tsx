@@ -1,8 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { MatchReplay, TacticalEvent, TacticalRules } from "../../../src/shared/types";
-import { shortStrategyName } from "../format";
 import { planKillCam, tacticalKillMoments, type KillMoment } from "../replay/killCam";
-import { uiScale, type KillLine, type ReplayCamera } from "../replay/overlay";
+import { prepareCanvas, type KillLine, type ReplayCamera } from "../replay/overlay";
 import { replayIntegrity } from "../replay/result";
 import { tacticalCues } from "../replay/soundCues";
 import { stallLookup } from "../replay/stalls";
@@ -164,10 +163,7 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
 
   const tankSide = (id: number) => {
     const team = teamOf.get(id) ?? 0;
-    return {
-      name: `${shortStrategyName(replay?.participants[team]?.name || TEAM_NAME[team], 16)} T${id}`,
-      color: replay?.participants[team]?.color || TEAM_COLOR[team]
-    };
+    return { name: `${TEAM_NAME[team]} T${id}`, color: replay?.participants[team]?.color || TEAM_COLOR[team] };
   };
   const lineFor = (k: KillMoment): KillLine => ({
     killer: k.killer !== null && k.killer !== k.victim ? tankSide(k.killer) : null,
@@ -176,39 +172,29 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
   });
   const camera = cameraFor(world, view.killCam, clock.speed, clock.time, lineFor);
 
-  const paint = (canvas: HTMLCanvasElement | null, mode: ViewMode, compact: boolean, cam: ReplayCamera | null) => {
+  const paint = (canvas: HTMLCanvasElement | null, mode: ViewMode, compact: boolean, cam: ReplayCamera | null, fill: boolean) => {
     if (!canvas || !replay || !arena || frames.length === 0) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetW = Math.round(arena.width * dpr);
-    const targetH = Math.round(arena.height * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    renderTacticalFrame(ctx, replay, clock.time, {
+    const prepared = prepareCanvas(canvas, arena.width, arena.height, fill);
+    if (!prepared) return;
+    renderTacticalFrame(prepared.ctx, replay, clock.time, {
       viewMode: mode,
       showGodVisionOverlay: showVisionOverlay,
       compact,
       camera: cam,
-      ui: uiScale(canvas, arena.width),
+      ui: prepared.ui,
       coasting: (team) => stalls?.coasting(team, Math.floor(clock.time)) ?? false,
       dqTanks
     });
-    ctx.restore();
   };
 
   // Repaint after every render; the inline canvas pauses while the fullscreen panes cover it.
   useEffect(() => {
     if (fullscreenOpen) {
-      paint(modalGodRef.current, "god", false, camera);
-      paint(modalTeam0Ref.current, "team0", true, null);
-      paint(modalTeam1Ref.current, "team1", true, null);
+      paint(modalGodRef.current, "god", false, camera, true);
+      paint(modalTeam0Ref.current, "team0", true, null, true);
+      paint(modalTeam1Ref.current, "team1", true, null, true);
     } else {
-      paint(mainCanvasRef.current, viewMode, false, camera);
+      paint(mainCanvasRef.current, viewMode, false, camera, false);
     }
   });
 

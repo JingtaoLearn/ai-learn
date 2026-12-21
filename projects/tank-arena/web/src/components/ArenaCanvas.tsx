@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { MatchEvent, MatchReplay } from "../../../src/shared/types";
 import { shortStrategyName } from "../format";
 import { classicKillMoments, planKillCam, type KillMoment } from "../replay/killCam";
-import { uiScale, type KillLine } from "../replay/overlay";
+import { prepareCanvas, type KillLine } from "../replay/overlay";
 import { replayIntegrity } from "../replay/result";
 import { classicCues } from "../replay/soundCues";
 import { stallLookup } from "../replay/stalls";
@@ -78,32 +78,23 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     tag: k.tag
   });
 
-  const paint = (canvas: HTMLCanvasElement | null) => {
+  const paint = (canvas: HTMLCanvasElement | null, fill: boolean) => {
     if (!canvas || !replay || frames.length === 0) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetW = Math.round(world.width * dpr);
-    const targetH = Math.round(world.height * dpr);
-    if (canvas.width !== targetW || canvas.height !== targetH) {
-      canvas.width = targetW;
-      canvas.height = targetH;
-    }
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    renderClassicFrame(ctx, replay, clock.time, {
+    const prepared = prepareCanvas(canvas, world.width, world.height, fill);
+    if (!prepared) return;
+    renderClassicFrame(prepared.ctx, replay, clock.time, {
       showTrails,
       camera: cameraFor(world, view.killCam, clock.speed, clock.time, lineFor),
-      ui: uiScale(canvas, world.width),
+      ui: prepared.ui,
       coasting: (seat) => stalls?.coasting(seat, Math.floor(clock.time)) ?? false,
       dqTanks: dqFrames
     });
-    ctx.restore();
   };
 
   // Repaint after every render: playback renders each animation frame, settings changes render once.
   useEffect(() => {
-    paint(fullscreenOpen ? modalCanvasRef.current : canvasRef.current);
+    if (fullscreenOpen) paint(modalCanvasRef.current, true);
+    else paint(canvasRef.current, false);
   });
 
   if (!replay || frames.length === 0) {

@@ -173,17 +173,17 @@ export function drawThinking(ctx: CanvasRenderingContext2D, bx: number, by: numb
   ctx.strokeStyle = "rgba(16, 18, 22, 0.9)";
   ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.roundRect(bx, by, 19, 10, 4);
-  ctx.moveTo(bx + 3, by + 10);
-  ctx.lineTo(bx - 1, by + 14);
-  ctx.lineTo(bx + 7, by + 10);
+  ctx.roundRect(bx, by, 24, 13, 5);
+  ctx.moveTo(bx + 4, by + 13);
+  ctx.lineTo(bx - 1, by + 18);
+  ctx.lineTo(bx + 9, by + 13);
   ctx.fill();
   ctx.stroke();
   for (let i = 0; i < 3; i++) {
     const a = 0.35 + 0.65 * Math.max(0, Math.sin(time * 0.35 - i * 0.9));
     ctx.fillStyle = `rgba(24, 20, 10, ${a.toFixed(2)})`;
     ctx.beginPath();
-    ctx.arc(bx + 5 + i * 4.5, by + 5, 1.4, 0, Math.PI * 2);
+    ctx.arc(bx + 6 + i * 6, by + 6.5, 1.9, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();

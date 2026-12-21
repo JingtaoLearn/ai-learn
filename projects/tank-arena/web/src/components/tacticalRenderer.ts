@@ -548,7 +548,7 @@ export function renderTacticalFrame(
       ctx.textAlign = "center";
       ctx.fillText(own ? `T${t0.id} · ${t0.ammo}` : `T${t0.id}`, x, y - r - 18);
     }
-    if (own && options.coasting?.(t0.team)) drawThinking(ctx, x + barW / 2 + 8, y - r - 20, fx);
+    if (own && options.coasting?.(t0.team)) drawThinking(ctx, x + barW / 2 + 8, y - r - 22, fx);
   }
 
   // 11. Glowing shells at their true radius

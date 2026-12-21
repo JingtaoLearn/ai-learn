@@ -236,7 +236,7 @@ export function renderClassicFrame(
     ctx.fill();
     ctx.fillStyle = "rgba(245, 243, 235, 0.96)";
     ctx.fillText(fitCanvasText(ctx, displayTag, tagW - 8), x, y - r - 9.5);
-    if (options.coasting?.(t0.id)) drawThinking(ctx, x + tagW / 2 + 3, y - r - 18, fx);
+    if (options.coasting?.(t0.id)) drawThinking(ctx, x + tagW / 2 + 3, y - r - 19.5, fx);
   }
 
   // 7. Glowing shells at their true radius
