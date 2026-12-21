@@ -9,6 +9,7 @@ import { TacticalFogSimulation } from "../engine/index.js";
 import { strategyRandomSeed } from "../engine/prng.js";
 import {
   decisionBudgetError,
+  forbiddenApis,
   hashCode,
   MAX_STRATEGY_BYTES,
   StrategyWorkerClient,
@@ -29,29 +30,6 @@ const TACTICAL_TICK_TIMEOUT_MS = 30;
 const TACTICAL_MAX_AVG_MS = 12;
 const TACTICAL_MAX_PEAK_MS = 30;
 
-const FORBIDDEN_RULES: Array<{ pattern: RegExp; label: string }> = [
-  { pattern: /\brequire\s*\(/, label: "require(...)" },
-  { pattern: /\bimport\s*\(/, label: "dynamic import(...)" },
-  { pattern: /^\s*import\s+/m, label: "ES module import statement" },
-  { pattern: /\bprocess\b/, label: "process global" },
-  { pattern: /\bchild_process\b/, label: "child_process reference" },
-  { pattern: /\bworker_threads\b/, label: "worker_threads reference" },
-  { pattern: /\bglobalThis\b/, label: "globalThis escape" },
-  { pattern: /\beval\s*\(/, label: "eval(...)" },
-  { pattern: /\bnew\s+Function\b/, label: "new Function(...)" },
-  { pattern: /\bFunction\s*\(/, label: "Function(...)" },
-  { pattern: /\bfetch\s*\(/, label: "fetch(...)" },
-  { pattern: /\bWebSocket\b/, label: "WebSocket" },
-  { pattern: /\bXMLHttpRequest\b/, label: "XMLHttpRequest" },
-  { pattern: /__proto__/, label: "__proto__ access" },
-  { pattern: /\bconstructor\s*\.\s*constructor\b/, label: "constructor.constructor escape" },
-  { pattern: /\bsetTimeout\b|\bsetInterval\b/, label: "async timer usage" }
-];
-
-function stripComments(source: string): string {
-  return source.replace(/\/\*[\s\S]*?\*\//g, " ").replace(/\/\/[^\n]*/g, " ");
-}
-
 /**
  * 4-stage unified validator for `tactical-fog` 2v2 squad strategies.
  */
@@ -59,7 +37,7 @@ export async function validateTacticalStrategyCode(
   code: string,
   options: ValidationOptions = {}
 ): Promise<ValidationReport> {
-  const { signal, decisionBudgetMs = VALIDATION_DECISION_BUDGET_MS } = options;
+  const { signal, decisionBudgetMs = VALIDATION_DECISION_BUDGET_MS, principal } = options;
   const byteLength = Buffer.byteLength(code || "", "utf8");
   const codeHash = hashCode(code || "");
   const stages: ValidationStage[] = [];
@@ -78,12 +56,7 @@ export async function validateTacticalStrategyCode(
     staticErrors.push(`Code exceeds ${MAX_STRATEGY_BYTES} bytes limit (got ${byteLength} bytes).`);
   }
 
-  const stripped = stripComments(code || "");
-  for (const rule of FORBIDDEN_RULES) {
-    if (rule.pattern.test(stripped)) {
-      staticErrors.push(`Forbidden API or syntax detected: ${rule.label}`);
-    }
-  }
+  for (const label of forbiddenApis(code || "")) staticErrors.push(`Forbidden API or syntax detected: ${label}`);
   if (staticErrors.length === 0) {
     try {
       new vm.Script(`"use strict";\n${code}\n`, { filename: "tactical-syntax.js" });
@@ -133,7 +106,8 @@ export async function validateTacticalStrategyCode(
     code,
     TACTICAL_THINKING_CONFIG.hardTimeoutMs,
     "tactical-fog",
-    signal
+    signal,
+    principal
   );
   if (!client) {
     stages.push({

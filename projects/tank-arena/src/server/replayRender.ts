@@ -118,9 +118,11 @@ export function createFullReplayRenderer(options: ReplayRendererOptions = {}) {
     loadReplayJson: () => string | null,
     acceptsGzip: boolean,
     owner: string,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    /** Distinguishes renders of one match from differently redacted sources. */
+    view = ""
   ): Promise<RenderedJson> => {
-    const key = `${summary.id}:${summary.highlights ? "h" : ""}`;
+    const key = `${summary.id}:${summary.highlights ? "h" : ""}:${view}`;
     const rendered = cache.get(key) ?? await queue.run(key, async () => {
       const replayJson = loadReplayJson();
       if (replayJson === null) throw new Error("Match replay is no longer stored.");

@@ -68,6 +68,8 @@ Set these in `~/tank-arena-worker/.env` (mode 600). The file overrides the unit'
 
 `COMPUTE_WORKER_TOKEN` also authorizes the Cloud eval Runner's routes. Keep it in this file only, never in the repository, a Local Runner profile or anywhere an agent sandbox can read.
 
+A worker is trusted. The token lets it name itself, lease queued matches and sparring batches with the strategy code they carry, and report results, which the server checks against the plan but does not replay. Run workers only on hosts you control, under an account that no agent sandbox or untrusted user shares.
+
 ## Setup on `feng-learn`
 
 ```bash

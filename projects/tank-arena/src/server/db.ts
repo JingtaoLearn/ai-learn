@@ -1658,6 +1658,14 @@ export class ArenaDatabase {
     return rows.map((r) => JSON.parse(r.state_json) as EvalExperimentRecord);
   }
 
+  /** Every strategy one Auto Eval competitor's seats submitted in an experiment, all rounds and attempts. */
+  competitorStrategyIds(experimentId: string, competitorKey: string): Set<string> {
+    const rows = this.db.prepare(
+      `SELECT s.id FROM strategies s JOIN eval_seats e ON e.id = s.seat_id WHERE e.experiment_id = ? AND e.competitor_key = ?`
+    ).all(experimentId, competitorKey) as Array<{ id: string }>;
+    return new Set(rows.map((r) => r.id));
+  }
+
   getEvalExperimentByEnv(envId: string): EvalExperimentRecord | null {
     const row = this.db
       .prepare("SELECT state_json FROM eval_experiments WHERE env_id = ? ORDER BY created_at DESC LIMIT 1")

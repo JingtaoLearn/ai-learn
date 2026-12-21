@@ -541,6 +541,8 @@ export class RemoteComputeWorker {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Strategies read Date; one time zone on every host keeps it from telling them where they run.
+  process.env.TZ = "UTC";
   // Matches charge thinking latency in thread CPU time; without it they would fall back to the wall clock.
   if (typeof (process as unknown as { threadCpuUsage?: unknown }).threadCpuUsage !== "function") {
     console.error(

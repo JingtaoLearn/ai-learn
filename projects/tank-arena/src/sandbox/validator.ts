@@ -39,10 +39,15 @@ export const VALIDATION_DECISION_BUDGET_MS = 15_000;
 /** Validation workers alive at once; each can keep a core busy. */
 export const MAX_CONCURRENT_VALIDATIONS = 2;
 
+/** Validations one caller may have waiting for a slot; a guard on memory, far above what any honest client queues. */
+export const MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL = 32;
+
 export interface ValidationOptions {
   /** Aborting cancels a queued or running validation with a 503 ValidationCancelledError. */
   signal?: AbortSignal;
   decisionBudgetMs?: number;
+  /** Who asks, e.g. an Auto Eval competitor: waiting callers take turns for free slots. */
+  principal?: string;
 }
 
 export class ValidationCancelledError extends Error {
@@ -57,30 +62,65 @@ export function throwIfValidationCancelled(signal?: AbortSignal): void {
   if (signal?.aborted) throw new ValidationCancelledError();
 }
 
+export class ValidationQueueFullError extends Error {
+  readonly statusCode = 429;
+  readonly retryAfterSec = 5;
+  constructor() {
+    super(`This client already has ${MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL} validations waiting. Retry when some finish.`);
+    this.name = "ValidationQueueFullError";
+  }
+}
+
 let validationSlotsInUse = 0;
-const validationWaiters: Array<() => void> = [];
+// Waiters per principal; Map order is the rotation, and a served principal moves to the back.
+const validationWaiters = new Map<string, Array<() => void>>();
 
 export function validationsRunning(): number {
   return validationSlotsInUse;
 }
 
-/** Waits for a validation slot; the returned release hands it to the next waiter. */
-async function acquireValidationSlot(signal?: AbortSignal): Promise<() => void> {
+/** Validations waiting for a slot, in all. */
+export function validationsQueued(): number {
+  let n = 0;
+  for (const queue of validationWaiters.values()) n += queue.length;
+  return n;
+}
+
+function nextValidationWaiter(): (() => void) | undefined {
+  for (const [principal, queue] of validationWaiters) {
+    const next = queue.shift();
+    validationWaiters.delete(principal);
+    if (queue.length) validationWaiters.set(principal, queue);
+    if (next) return next;
+  }
+  return undefined;
+}
+
+/**
+ * Waits for a validation slot. Waiting principals take turns, each in its own order, so one caller's burst delays
+ * only itself. The returned release hands the slot to the next turn.
+ */
+async function acquireValidationSlot(signal?: AbortSignal, principal = ""): Promise<() => void> {
   throwIfValidationCancelled(signal);
-  if (validationSlotsInUse < MAX_CONCURRENT_VALIDATIONS) {
+  if (validationSlotsInUse < MAX_CONCURRENT_VALIDATIONS && validationWaiters.size === 0) {
     validationSlotsInUse++;
   } else {
+    const queue = validationWaiters.get(principal) ?? [];
+    if (queue.length >= MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL) throw new ValidationQueueFullError();
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => {
-        const i = validationWaiters.indexOf(granted);
-        if (i >= 0) validationWaiters.splice(i, 1);
+        const waiting = validationWaiters.get(principal);
+        const i = waiting ? waiting.indexOf(granted) : -1;
+        if (i >= 0) waiting!.splice(i, 1);
+        if (waiting && !waiting.length) validationWaiters.delete(principal);
         reject(new ValidationCancelledError());
       };
       const granted = () => {
         signal?.removeEventListener("abort", onAbort);
         resolve();
       };
-      validationWaiters.push(granted);
+      queue.push(granted);
+      if (!validationWaiters.has(principal)) validationWaiters.set(principal, queue);
       signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
@@ -88,7 +128,7 @@ async function acquireValidationSlot(signal?: AbortSignal): Promise<() => void> 
   return () => {
     if (released) return;
     released = true;
-    const next = validationWaiters.shift();
+    const next = nextValidationWaiter();
     if (next) next();
     else validationSlotsInUse--;
   };
@@ -127,12 +167,45 @@ export function hashCode(code: string): string {
 }
 
 /**
- * Strip JS comments so benign comment mentions don't trigger false positives.
+ * The source as the scan reads it: `\u` escapes decoded, comments blanked, string text kept. Advisory only; the realm
+ * has no host globals and no code generation from strings.
  */
-function stripComments(source: string): string {
-  return source
-    .replace(/\/\*[\s\S]*?\*\//g, " ")
-    .replace(/\/\/[^\n]*/g, " ");
+export function scanText(source: string): string {
+  const text = source.replace(/\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})/g, (_, wide?: string, short?: string) => {
+    const cp = parseInt(wide ?? short ?? "", 16);
+    return cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
+  });
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\") {
+      out += ch + (text[i + 1] ?? "");
+      i++;
+    } else if (quote) {
+      out += ch;
+      if (ch === quote) quote = "";
+    } else if (ch === "'" || ch === '"' || ch === "`") {
+      quote = ch;
+      out += ch;
+    } else if (ch === "/" && text[i + 1] === "/") {
+      while (i + 1 < text.length && text[i + 1] !== "\n") i++;
+      out += " ";
+    } else if (ch === "/" && text[i + 1] === "*") {
+      const end = text.indexOf("*/", i + 2);
+      i = end < 0 ? text.length : end + 1;
+      out += " ";
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+/** Labels of the restricted APIs the source names outside comments. */
+export function forbiddenApis(source: string): string[] {
+  const text = scanText(source);
+  return FORBIDDEN_RULES.filter((rule) => rule.pattern.test(text)).map((rule) => rule.label);
 }
 
 export class StrategyWorkerClient {
@@ -156,13 +229,14 @@ export class StrategyWorkerClient {
     code: string,
     tickTimeoutMs = TICK_TIMEOUT_MS,
     mode: "classic" | "tactical-fog" = "classic",
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    principal?: string
   ): Promise<{
     client: StrategyWorkerClient | null;
     error?: string;
     hasInit?: boolean;
   }> {
-    const releaseSlot = await acquireValidationSlot(signal);
+    const releaseSlot = await acquireValidationSlot(signal, principal);
     let releaseThread: () => void;
     try {
       releaseThread = await hostThreadBudget().acquire("validation", signal, () => new ValidationCancelledError());
@@ -368,7 +442,7 @@ export class StrategyWorkerClient {
  * 4. Hard-cap check plus decision percentiles and the stalls the match driver would charge
  */
 export async function validateStrategyCode(code: string, options: ValidationOptions = {}): Promise<ValidationReport> {
-  const { signal, decisionBudgetMs = VALIDATION_DECISION_BUDGET_MS } = options;
+  const { signal, decisionBudgetMs = VALIDATION_DECISION_BUDGET_MS, principal } = options;
   const byteLength = Buffer.byteLength(code || "", "utf8");
   const codeHash = hashCode(code || "");
   const stages: ValidationStage[] = [];
@@ -390,12 +464,7 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
     staticErrors.push(`Code exceeds ${MAX_STRATEGY_BYTES} bytes limit (got ${byteLength} bytes).`);
   }
 
-  const stripped = stripComments(code || "");
-  for (const rule of FORBIDDEN_RULES) {
-    if (rule.pattern.test(stripped)) {
-      staticErrors.push(`Forbidden API or syntax detected: ${rule.label}`);
-    }
-  }
+  for (const label of forbiddenApis(code || "")) staticErrors.push(`Forbidden API or syntax detected: ${label}`);
 
   if (staticErrors.length === 0) {
     try {
@@ -442,7 +511,7 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
   });
 
   // Stage 2: Load in isolated worker & check unified interface
-  const created = await StrategyWorkerClient.create(code, CLASSIC_THINKING_CONFIG.hardTimeoutMs, "classic", signal);
+  const created = await StrategyWorkerClient.create(code, CLASSIC_THINKING_CONFIG.hardTimeoutMs, "classic", signal, principal);
   if (!created.client) {
     stages.push({
       stage: "interface_contract",
