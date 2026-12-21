@@ -28,6 +28,12 @@ export function pairwiseResults(m: RatedMatchInput): Array<{ a: string; b: strin
   return out;
 }
 
+/**
+ * Across differing schedules, a leaderboard ranks an entry from this many games, a full pairing of a 10-seed
+ * tournament; fewer leave its rating near the prior.
+ */
+export const LEADERBOARD_MIN_GAMES = 20;
+
 /** Virtual games against an anchor at strength 1 (half won, half lost) keep unbeaten and winless entries finite. */
 export const BT_PRIOR_GAMES = 0.25;
 export const BT_TOLERANCE = 1e-9;
@@ -220,7 +226,8 @@ const cellScore = (cell: HeadToHeadCell | undefined) =>
  */
 export function computeRatings(
   strategies: StrategyRecord[],
-  matches: Iterable<RatedMatchInput>
+  matches: Iterable<RatedMatchInput>,
+  options: { minRankedGames?: number } = {}
 ): {
   standings: RatingEntry[];
   matrix: Record<string, Record<string, HeadToHeadCell>>;
@@ -228,7 +235,7 @@ export function computeRatings(
 } {
   const ratings = new RatingAccumulator(strategies);
   for (const m of matches) ratings.add(m);
-  return ratings.result();
+  return ratings.result(undefined, options);
 }
 
 /** Running totals behind `computeRatings`: adding a match is O(seats²), and only `result()` solves the ratings. */
@@ -280,8 +287,9 @@ export class RatingAccumulator {
   /**
    * `labels` supplies current names and versions; the matrix is the live one, so serialize it before adding more.
    * `maxSteps` bounds the solve for live progress; final standings use the default and converge.
+   * `minRankedGames` leaves entries with fewer games unranked and `provisional`, after the ranked ones.
    */
-  result(labels?: StrategyRecord[], options: { maxSteps?: number } = {}): {
+  result(labels?: StrategyRecord[], options: { maxSteps?: number; minRankedGames?: number } = {}): {
     standings: RatingEntry[];
     matrix: Record<string, Record<string, HeadToHeadCell>>;
     totalMatches: number;
@@ -313,19 +321,24 @@ export class RatingAccumulator {
     const ratingById = new Map(ids.map((id, k) => [id, Math.round(btRating(strength[k]))]));
 
     // Equal records give equal strengths only up to the solver's tolerance, which a warm start can leave behind.
-    // An entry without games has nothing to rank by, so it follows every ranked entry, unranked.
+    // An entry without games has nothing to rank by, so it follows every ranked entry, unranked; one with too few
+    // games for its rating to leave the prior follows them too, by rating.
     const all = ids.map((_, k) => k);
-    const hasGames = (k: number) => stats.get(ids[k])!.games > 0;
-    const played = all.filter(hasGames);
-    const order: Array<{ k: number; rank?: number; tied: boolean }> = [
+    const gamesOf = (k: number) => stats.get(ids[k])!.games;
+    const minGames = Math.max(1, options.minRankedGames ?? 1);
+    const ranked = all.filter((k) => gamesOf(k) >= minGames);
+    const order: Array<{ k: number; rank?: number; tied: boolean; provisional?: boolean }> = [
       ...rankEntries(
-        played.map((k) => Math.log(strength[k])),
-        (a, b) => cellScore(matrix[ids[played[a]]][ids[played[b]]]),
+        ranked.map((k) => Math.log(strength[k])),
+        (a, b) => cellScore(matrix[ids[ranked[a]]][ids[ranked[b]]]),
         1e-6
-      ).map(({ index, rank, tied }) => ({ k: played[index], rank, tied })),
-      ...all.filter((k) => !hasGames(k)).map((k) => ({ k, tied: false }))
+      ).map(({ index, rank, tied }) => ({ k: ranked[index], rank, tied })),
+      ...all.filter((k) => gamesOf(k) > 0 && gamesOf(k) < minGames)
+        .sort((a, b) => strength[b] - strength[a] || a - b)
+        .map((k) => ({ k, tied: false, provisional: true })),
+      ...all.filter((k) => gamesOf(k) === 0).map((k) => ({ k, tied: false }))
     ];
-    const standings: RatingEntry[] = order.map(({ k, rank, tied }) => {
+    const standings: RatingEntry[] = order.map(({ k, rank, tied, provisional }) => {
       const id = ids[k];
       const rec = byId.get(id)!;
       const st = stats.get(id)!;
@@ -352,6 +365,7 @@ export class RatingAccumulator {
         rating,
         ...(rank === undefined ? {} : { rank }),
         ...(tied ? { tied } : {}),
+        ...(provisional ? { provisional } : {}),
         wins: st.wins,
         draws: st.draws,
         losses: st.losses,

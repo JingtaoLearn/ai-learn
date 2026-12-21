@@ -889,6 +889,34 @@ it("hides superseded Auto Eval submissions until asked and lists unplayed entrie
   expect(registered).not.toContain("20261201-000000");
 });
 
+it("says which games the leaderboard rates and lists provisional entries unranked", () => {
+  const entry = (id: string, games: number, extra: Partial<RatingEntry> = {}): RatingEntry => ({
+    strategyId: id, name: id, version: `v-${id}`, model: "m", promptVersion: "p", iterationRound: 1, parentStrategyId: null,
+    ratingDelta: null, isBuiltin: false, rating: 950, wins: 0, draws: 0, losses: games, games, score: 0, winRate: 0,
+    kills: 0, faults: 0, ...extra
+  });
+  const render = (scope: { scope: "final" | "all"; scopes: Array<"final" | "all">; minRankedGames: number }) =>
+    renderToStaticMarkup(createElement(LeaderboardTab, {
+      variant: "classic", standings: [entry("Pi-A-R1", 40, { rank: 1, rating: 1100 }), entry("ShadowPincer", 1, { provisional: true })],
+      strategies: [], matrix: {}, totalMatches: 41, selectedPromptVersion: "", selectedRound: "all", availablePromptVersions: [],
+      scope, evalPath: "/env/x/eval?variant=classic", onChangeFilter: () => {}, onRefresh: () => {}
+    }));
+  const final = render({ scope: "final", scopes: ["final", "all"], minRankedGames: 1 });
+  expect(final).toMatch(/<option value="final" selected="">Final evaluation games<\/option>/);
+  expect(final).toContain("Rates only the final evaluation");
+  expect(final).toContain('href="/env/x/eval?variant=classic"');
+  expect(final).not.toContain("provisional");
+  const all = render({ scope: "all", scopes: ["final", "all"], minRankedGames: 20 });
+  expect(all).toContain("Entries with fewer than 20 games are provisional and unranked.");
+  expect(all).toContain("The official ranking is the");
+  expect([...all.matchAll(/<td class="mono"><strong>([^<]+)<\/strong><\/td>/g)].map((m) => m[1])).toEqual(["#1", "1100", "—"]);
+  expect(all).toContain('title="Provisional: 1 game, too few to rank"');
+  // Without a final evaluation there is nothing to choose between.
+  const plain = render({ scope: "all", scopes: ["all"], minRankedGames: 20 });
+  expect(plain).not.toContain("Games to rate");
+  expect(plain).not.toContain("official ranking");
+});
+
 it("offers a memory limit per sandbox next to the CPU limit and shows it on the run controls", () => {
   const portal = page(`/console/${"b".repeat(64)}`);
   expect(portal).toMatch(/<label for="eval-memory">Memory per sandbox<\/label>/);

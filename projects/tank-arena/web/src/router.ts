@@ -1,4 +1,4 @@
-import type { GameVariant } from "../../src/shared/types";
+import type { GameVariant, LeaderboardScope } from "../../src/shared/types";
 import { ENV_ID_PUBLIC, isGameVariant, isValidEnvId, parseGameVariant } from "../../src/shared/variants";
 
 export type TabKey = "hub" | "arena" | "submit" | "tournament" | "leaderboard" | "prompts" | "eval";
@@ -16,6 +16,8 @@ export interface AppRoute {
   tournamentId?: string;
   promptVersion?: string;
   round?: "all" | "initial" | "iterated";
+  /** Leaderboard games; absent lets the server choose. */
+  games?: LeaderboardScope;
 }
 
 /**
@@ -191,6 +193,7 @@ function parseSubRoute(
   }
   if (rest === "leaderboard") {
     const r = params.get("round");
+    const g = params.get("games");
     return {
       envId,
       tab: "leaderboard",
@@ -198,7 +201,8 @@ function parseSubRoute(
       path: fullPath,
       isLegacyPath,
       promptVersion: params.get("promptVersion") || undefined,
-      round: r === "initial" || r === "iterated" ? r : "all"
+      round: r === "initial" || r === "iterated" ? r : "all",
+      ...(g === "final" || g === "all" ? { games: g } : {})
     };
   }
   if (rest === "prompts") {

@@ -3,6 +3,7 @@ import type {
   ComputeStatusResponse,
   GameVariant,
   HeadToHeadCell,
+  LeaderboardScope,
   MatchReplay,
   MatchSummary,
   RatingEntry,
@@ -73,6 +74,8 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
   const [matrix, setMatrix] = useState<Record<string, Record<string, HeadToHeadCell>>>({});
   const [totalMatches, setTotalMatches] = useState(0);
   const [availablePromptVersions, setAvailablePromptVersions] = useState<string[]>([]);
+  const [leaderboardScope, setLeaderboardScope] =
+    useState<{ scope: LeaderboardScope; scopes: LeaderboardScope[]; minRankedGames: number } | null>(null);
   const [activeMatchId, setActiveMatchId] = useState<string | null>(null);
   const [activeReplay, setActiveReplay] = useState<MatchReplay | null>(null);
   const [loadingReplay, setLoadingReplay] = useState(false);
@@ -101,6 +104,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
     if (route.strategyId) q.set("strategy", route.strategyId);
     if (route.promptVersion) q.set("promptVersion", route.promptVersion);
     if (route.round && route.round !== "all") q.set("round", route.round);
+    if (route.games) q.set("games", route.games);
     const qs = q.toString();
     if (qs) target += `?${qs}`;
     replaceTo(target);
@@ -117,7 +121,7 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
       api.listStrategies({ envId, variant }, signal),
       api.listMatches(REPLAY_PAGE_SIZE, variant, signal, envId),
       api.listTournaments(variant, signal, envId),
-      api.getLeaderboard(variant, route.promptVersion, route.round, signal, envId),
+      api.getLeaderboard(variant, route.promptVersion, route.round, signal, envId, route.games),
       api.getComputeStatus(signal)
     ]).then(([sp, pr, st, ms, ts, lb, cs]) => {
       if (signal.aborted) return;
@@ -133,13 +137,14 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
       setMatrix(lb.matrix);
       setTotalMatches(lb.totalMatches);
       setAvailablePromptVersions(lb.availablePromptVersions);
+      setLeaderboardScope({ scope: lb.scope, scopes: lb.scopes, minRankedGames: lb.minRankedGames });
       setComputeStatus(cs);
       setLoadError(null);
     }).catch((err) => {
       if (!signal.aborted) setLoadError(err instanceof Error ? err.message : String(err));
     });
     return () => ac.abort();
-  }, [envId, variant, route.promptVersion, route.round, route.tab, refreshNonce]);
+  }, [envId, variant, route.promptVersion, route.round, route.games, route.tab, refreshNonce]);
 
   const selectReplay = useCallback((summary: MatchSummary, replay: MatchReplay) => {
     const cache = matchCacheRef.current;
@@ -453,10 +458,13 @@ const ScopedApp: React.FC<{ route: AppRoute; isCurrent: () => boolean }> = ({ ro
             selectedPromptVersion={route.promptVersion || ""}
             selectedRound={route.round || "all"}
             availablePromptVersions={availablePromptVersions}
-            onChangeFilter={(pv, round) => {
+            scope={leaderboardScope}
+            evalPath={envGamePath(envId, variant, "eval")}
+            onChangeFilter={(pv, round, games) => {
               const q = new URLSearchParams();
               if (pv) q.set("promptVersion", pv);
               if (round && round !== "all") q.set("round", round);
+              if (games) q.set("games", games);
               const qs = q.toString();
               navigateTo(envGamePath(envId, variant, qs ? `leaderboard?${qs}` : "leaderboard"));
             }}

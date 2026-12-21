@@ -1321,16 +1321,22 @@ export class ArenaDatabase {
     return rows.map((r) => this.mapMatchSummary(r));
   }
 
-  countMatches(variant: GameVariant, envId: string): number {
-    const row = this.db.prepare("SELECT COUNT(*) AS n FROM matches WHERE env_id = ? AND game_variant = ?")
-      .get(normalizeEnvId(envId), variant) as { n: number };
+  /** `tournamentIds` limits the count to those tournaments' games. */
+  countMatches(variant: GameVariant, envId: string, tournamentIds?: readonly string[]): number {
+    const only = tournamentIds ? ` AND tournament_id IN (${tournamentIds.map(() => "?").join(", ") || "NULL"})` : "";
+    const row = this.db.prepare(`SELECT COUNT(*) AS n FROM matches WHERE env_id = ? AND game_variant = ?${only}`)
+      .get(normalizeEnvId(envId), variant, ...(tournamentIds ?? [])) as { n: number };
     return Number(row.n);
   }
 
-  *listAllMatchesForRatings(variant: GameVariant, envId: string): Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">> {
+  /** `tournamentIds` limits the games to those tournaments'. */
+  *listAllMatchesForRatings(
+    variant: GameVariant, envId: string, tournamentIds?: readonly string[]
+  ): Iterable<Pick<MatchSummary, "participants" | "outcome" | "winnerStrategyId">> {
+    const only = tournamentIds ? ` AND tournament_id IN (${tournamentIds.map(() => "?").join(", ") || "NULL"})` : "";
     const rows = this.db.prepare(
-      `SELECT participants_json, winner_strategy_id, outcome FROM matches WHERE env_id = ? AND game_variant = ?`
-    ).iterate(normalizeEnvId(envId), variant);
+      `SELECT participants_json, winner_strategy_id, outcome FROM matches WHERE env_id = ? AND game_variant = ?${only}`
+    ).iterate(normalizeEnvId(envId), variant, ...(tournamentIds ?? []));
     for (const row of rows) {
       yield {
         participants: JSON.parse(String(row.participants_json)),

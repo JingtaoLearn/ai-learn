@@ -12,6 +12,7 @@ import type {
   EvalSeat,
   EvalTarget,
   GameVariant,
+  LeaderboardScope,
   MatchReplay,
   PromptKind,
   StrategyRecord,
@@ -63,13 +64,13 @@ import {
   type SparringJobInput, type SparringSchedulerOptions
 } from "./sparringJobs.js";
 import { ServerBusyError } from "./workQueue.js";
-import { computeRatings } from "./rating.js";
+import { computeRatings, LEADERBOARD_MIN_GAMES } from "./rating.js";
 import {
   denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyRefusal, seatKeyStillValid, seatPrincipal, seatSafePrompt,
   seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
-import { createFinalEvaluator, evalRole, finalEvaluationIssue, finalStages } from "./finalEvaluation.js";
+import { completedFinalTournaments, createFinalEvaluator, evalRole, finalEvaluationIssue, finalStages } from "./finalEvaluation.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -434,15 +435,23 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 
   // Matches are only ever added, so their count and the rated fields of every strategy identify a result.
   const ratingCache = new Map<string, { version: string; result: ReturnType<typeof computeRatings> }>();
-  const leaderboardRatings = (envId: string, variant: GameVariant, strategies: StrategyRecord[]) => {
-    const key = `${envId}:${variant}`;
+  /**
+   * `tournamentIds` rates only those tournaments' games: a final evaluation, where every pair plays alike, so like a
+   * tournament it ranks every entry that played. Otherwise schedules differ and only established entries rank.
+   */
+  const leaderboardMinGames = (tournamentIds?: string[]) => (tournamentIds ? 1 : LEADERBOARD_MIN_GAMES);
+  const leaderboardRatings = (envId: string, variant: GameVariant, strategies: StrategyRecord[], tournamentIds?: string[]) => {
+    const key = `${envId}:${variant}:${tournamentIds ? "final" : "all"}`;
     const version = crypto.createHash("sha256").update(JSON.stringify([
-      db.countMatches(variant, envId),
+      db.countMatches(variant, envId, tournamentIds),
+      tournamentIds ?? null,
       strategies.map((s) => [s.id, s.name, s.version, s.model, s.promptVersion, s.iterationRound, s.parentStrategyId, s.isBuiltin])
     ])).digest("hex");
     const hit = ratingCache.get(key);
     if (hit?.version === version) return hit.result;
-    const result = computeRatings(strategies, db.listAllMatchesForRatings(variant, envId));
+    const result = computeRatings(strategies, db.listAllMatchesForRatings(variant, envId, tournamentIds), {
+      minRankedGames: leaderboardMinGames(tournamentIds)
+    });
     ratingCache.delete(key);
     ratingCache.set(key, { version, result });
     if (ratingCache.size > 32) ratingCache.delete(ratingCache.keys().next().value!);
@@ -1349,9 +1358,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const handleLeaderboard = async (req: FastifyRequest, reply: FastifyReply, variant: GameVariant) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      const q = req.query as { promptVersion?: string; round?: string };
+      const q = req.query as { promptVersion?: string; round?: string; games?: string };
       const allStrategies = db.listStrategies({ envId, gameVariant: variant });
-      const { standings: fullStandings, matrix, totalMatches } = leaderboardRatings(envId, variant, allStrategies);
+      // A final evaluation's completed stages play every pair alike, so rated alone they keep the mean-score order.
+      const experiment = db.getEvalExperimentByEnv(envId);
+      const finalIds = experiment?.gameVariant === variant ? completedFinalTournaments(experiment) : [];
+      const scopes: LeaderboardScope[] = finalIds.length && db.countMatches(variant, envId, finalIds) > 0 ? ["final", "all"] : ["all"];
+      const scope: LeaderboardScope = q.games !== "all" && scopes.includes("final") ? "final" : "all";
+      const ratedIds = scope === "final" ? finalIds : undefined;
+      const { standings: fullStandings, matrix, totalMatches } = leaderboardRatings(envId, variant, allStrategies, ratedIds);
       const filterPv = q.promptVersion?.trim() || "";
       const filterRound = q.round?.trim() || "all";
 
@@ -1378,6 +1393,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         standings,
         matrix,
         totalMatches,
+        scope,
+        scopes,
+        minRankedGames: leaderboardMinGames(ratedIds),
         promptVersion: filterPv || null,
         round: filterRound,
         availablePromptVersions

@@ -1131,10 +1131,12 @@ export interface RatingEntry {
   rating: number;
   /**
    * Standing by unrounded rating, then head-to-head; tied entries share it. Absent on entries without games,
-   * which come last, and on standings stored before ranks.
+   * which come last, on provisional entries and on standings stored before ranks.
    */
   rank?: number;
   tied?: boolean;
+  /** In a leaderboard of every game: fewer than `LEADERBOARD_MIN_GAMES`, so unranked and after the ranked entries. */
+  provisional?: boolean;
   wins: number;
   draws: number;
   losses: number;
@@ -1147,6 +1149,9 @@ export interface RatingEntry {
   /** In leaderboards: the submission of the same Auto Eval task that counts instead of this one. */
   supersededBy?: string;
 }
+
+/** Which games a leaderboard rates: an Auto Eval final evaluation only, or every recorded game. */
+export type LeaderboardScope = "final" | "all";
 
 export interface HeadToHeadCell {
   wins: number;

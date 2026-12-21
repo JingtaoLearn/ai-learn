@@ -1,5 +1,5 @@
 import React from "react";
-import type { GameVariant, HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
+import type { GameVariant, HeadToHeadCell, LeaderboardScope, RatingEntry, StrategyRecord } from "../../../src/shared/types";
 import { gamePath, navigateTo } from "../router";
 import { shortStrategyName } from "../format";
 import { COMPACT_MATRIX_ENTRIES, rankLabels, RatingValue, SupersededBadge, SupersededToggle } from "./StandingBadges";
@@ -13,7 +13,10 @@ interface Props {
   selectedPromptVersion: string;
   selectedRound: "all" | "initial" | "iterated";
   availablePromptVersions: string[];
-  onChangeFilter: (pv: string, round: "all" | "initial" | "iterated") => void;
+  /** Which games the standings rate; null before the first load. */
+  scope: { scope: LeaderboardScope; scopes: LeaderboardScope[]; minRankedGames: number } | null;
+  evalPath: string;
+  onChangeFilter: (pv: string, round: "all" | "initial" | "iterated", games?: LeaderboardScope) => void;
   onRefresh: () => void;
 }
 
@@ -26,6 +29,8 @@ export const LeaderboardTab: React.FC<Props> = ({
   selectedPromptVersion,
   selectedRound,
   availablePromptVersions,
+  scope,
+  evalPath,
   onChangeFilter,
   onRefresh
 }) => {
@@ -35,17 +40,34 @@ export const LeaderboardTab: React.FC<Props> = ({
   const labels = rankLabels(shown);
   const played = shown.filter((r) => r.games > 0);
   const versionOf = (id: string) => standings.find((r) => r.strategyId === id)?.version;
+  const games = scope?.scopes.includes("final") ? scope.scope : undefined;
+  const toEval = (e: React.MouseEvent) => {
+    e.preventDefault();
+    navigateTo(evalPath);
+  };
   return (
     <div>
       <div className="card">
         <div className="card-title">
-          <span>Global Bradley-Terry Leaderboard</span>
+          <span>Bradley-Terry Leaderboard</span>
           <div className="row" style={{ gap: 8 }}>
-            <div style={{ width: 175 }}>
+            {games && (
+              <div style={{ width: 205 }}>
+                <select
+                  value={games}
+                  onChange={(e) => onChangeFilter(selectedPromptVersion, selectedRound, e.target.value as LeaderboardScope)}
+                  aria-label="Games to rate"
+                >
+                  <option value="final">Final evaluation games</option>
+                  <option value="all">All recorded games</option>
+                </select>
+              </div>
+            )}
+            <div style={{ width: 190 }}>
               <select
                 value={selectedRound}
                 onChange={(e) =>
-                  onChangeFilter(selectedPromptVersion, e.target.value as "all" | "initial" | "iterated")
+                  onChangeFilter(selectedPromptVersion, e.target.value as "all" | "initial" | "iterated", games)
                 }
                 aria-label="Filter by iteration stage"
               >
@@ -57,7 +79,7 @@ export const LeaderboardTab: React.FC<Props> = ({
             <div style={{ width: 225 }}>
               <select
                 value={selectedPromptVersion}
-                onChange={(e) => onChangeFilter(e.target.value, selectedRound)}
+                onChange={(e) => onChangeFilter(e.target.value, selectedRound, games)}
                 aria-label="Filter by prompt version"
               >
                 <option value="">All Prompt Versions</option>
@@ -75,6 +97,29 @@ export const LeaderboardTab: React.FC<Props> = ({
             </button>
           </div>
         </div>
+
+        {scope && (
+          <p className="leaderboard-scope">
+            {scope.scope === "final" ? (
+              <>
+                Rates only the final evaluation's completed stages, where every pair plays the same number of games on
+                fresh seeds: the order is that of the official mean score, and no other match moves it. Means by
+                competitor, model and CLI are on the <a href={evalPath} onClick={toEval}>experiment page</a>.
+              </>
+            ) : (
+              <>
+                Rates every recorded game in this environment, so a rating depends on which strategies met and moves
+                when a match is added; compare strategies that played the same opponents.
+                {scope.minRankedGames > 1 && ` Entries with fewer than ${scope.minRankedGames} games are provisional and unranked.`}
+                {games && (
+                  <>
+                    {" "}The official ranking is the <a href={evalPath} onClick={toEval}>final evaluation</a>.
+                  </>
+                )}
+              </>
+            )}
+          </p>
+        )}
 
         {(selectedPromptVersion || selectedRound !== "all") && (
           <div className="alert alert-info">
