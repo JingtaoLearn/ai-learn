@@ -46,16 +46,17 @@ const SubHead: React.FC<{ children: React.ReactNode }> = ({ children }) => (
 );
 
 /** Best final score first; whatever never reached the last round follows by its mean. */
-const byFinal = <T extends { final: EvalEstimate | null; mean: EvalEstimate }>(rows: T[]): T[] =>
-  [...rows].sort((a, b) => (b.final?.value ?? -Infinity) - (a.final?.value ?? -Infinity) || b.mean.value - a.mean.value);
+const byFinal = <T extends { final: EvalEstimate | null; mean: EvalEstimate | null }>(rows: T[]): T[] =>
+  [...rows].sort((a, b) => (b.final?.value ?? -Infinity) - (a.final?.value ?? -Infinity) ||
+    (b.mean?.value ?? -Infinity) - (a.mean?.value ?? -Infinity));
 
-/** A competitor's active time and known spend over every round. */
+/** A competitor's active time and known spend over every round; a task that never ran adds nothing. */
 export function competitorTotals(experiment: Pick<EvalExperimentRecord, "rounds">, key: string) {
   const tasks = experiment.rounds.flatMap((r) => r.tasks.filter((t) => t.competitorKey === key));
   return {
     durationSec: tasks.reduce((sum, t) => sum + (t.durationSec ?? 0), 0),
     costUsd: tasks.reduce((sum, t) => sum + (t.costUsd ?? 0), 0),
-    costIncomplete: tasks.some((t) => t.costIncomplete || t.costUsd === null)
+    costIncomplete: tasks.some((t) => t.costIncomplete)
   };
 }
 

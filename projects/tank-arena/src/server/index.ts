@@ -2008,7 +2008,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const experiment = db.getEvalExperimentByEnv(envId);
     if (!experiment) return reply.code(404).send({ error: "No automated experiment in this environment." });
     const out = await finalEval.rescore(experiment);
-    return "error" in out ? reply.code(409).send({ error: out.error }) : { ok: true, experiment: out.experiment };
+    return "error" in out ? reply.code(out.status).send({ error: out.error }) : { ok: true, experiment: out.experiment };
   });
 
   app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/cancel", async (req, reply) => {

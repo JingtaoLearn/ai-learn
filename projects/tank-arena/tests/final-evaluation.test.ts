@@ -564,6 +564,30 @@ describe("Final evaluator", () => {
     expect(score).toHaveBeenCalledTimes(1);
   });
 
+  it("scores a completed evaluation again only from cluster results, once at a time, keeping them when scoring fails", async () => {
+    let fail = false;
+    const score = vi.fn<FinalScorer>(() => (fail ? Promise.reject(new Error("worker crashed")) : Promise.resolve({ ...scored, clusters: 4 })));
+    const { exp, evaluator, setTournament, current, stages } = fixture({ score });
+    evaluator.finalize(exp);
+    expect(await evaluator.rescore(current())).toEqual({ error: "Only a completed final evaluation can be scored again.", status: 409 });
+    setTournament(stages()[0].tournamentId, "completed");
+    evaluator.advance(current());
+    await vi.waitFor(() => expect(current().status).toBe("completed"));
+    const first = current().finalEvaluation!.results!;
+    const [again, busy] = await Promise.all([evaluator.rescore(current()), evaluator.rescore(current())]);
+    expect(busy).toEqual({ error: "This evaluation is being scored.", status: 409 });
+    expect("experiment" in again && again.experiment.finalEvaluation!.results).toMatchObject({ ...scored, clusters: 4 });
+    expect(score).toHaveBeenCalledTimes(2);
+    fail = true;
+    expect(await evaluator.rescore(current()))
+      .toEqual({ error: "Scoring failed; the stored results are unchanged: worker crashed", status: 500 });
+    expect(current().finalEvaluation!.results).toMatchObject({ clusters: 4 });
+    // Results from before (pair, seed) clusters keep their numbers.
+    const legacy = { ...current(), finalEvaluation: { ...current().finalEvaluation!, results: { ...first, clusters: undefined } } };
+    expect(await evaluator.rescore(legacy)).toMatchObject({ status: 409, error: expect.stringMatching(/whole seeds/) });
+    expect(score).toHaveBeenCalledTimes(3);
+  });
+
   it("is passed by when claims are recovered", () => {
     const { db, exp, evaluator, current } = fixture();
     evaluator.finalize(exp);
