@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // Builds the per-variant engine reference served at /games/:variant/reference: <out>/<variant>/ and <out>/<variant>.json.
 import crypto from "node:crypto";
 import fs from "node:fs";
