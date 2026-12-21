@@ -103,6 +103,8 @@ export function finalScoringJob(db: ArenaDatabase, exp: EvalExperimentRecord, db
       round: r.round,
       lineage: c.key,
       harness: `${task.cli} / ${task.model} @ ${task.reasoningEffort}`,
+      cli: task.cli,
+      model: `${task.model} @ ${task.reasoningEffort}`,
       parentId: task.parentStrategyId
     }];
   }));
@@ -383,6 +385,32 @@ export function createFinalEvaluator(
       .finally(() => scoring.delete(exp.id));
   };
 
+  /**
+   * Scores a completed evaluation again from its recorded games with the current scoring, e.g. to add results a newer
+   * release computes. The bootstrap is seeded by the stage tournaments, so every number scored before comes out the same.
+   */
+  const rescore = async (exp: EvalExperimentRecord): Promise<{ experiment: EvalExperimentRecord } | { error: string }> => {
+    if (exp.status !== "completed" || exp.finalEvaluation?.status !== "completed") {
+      return { error: "Only a completed final evaluation can be scored again." };
+    }
+    if (closed || scoring.has(exp.id)) return { error: "This evaluation is being scored." };
+    const job = finalScoringJob(db, exp, dbPath);
+    scoring.add(exp.id);
+    try {
+      const results = await score(job);
+      const current = db.getEvalExperiment(exp.id);
+      if (current?.status !== "completed" || current.finalEvaluation?.status !== "completed" ||
+          finalScoringJob(db, current, dbPath).key !== job.key) {
+        return { error: "The evaluation changed while it was scored; nothing was saved." };
+      }
+      current.finalEvaluation = { ...current.finalEvaluation, results: { computedAt: new Date().toISOString(), ...results } };
+      db.saveEvalExperiment(current);
+      return { experiment: current };
+    } finally {
+      scoring.delete(exp.id);
+    }
+  };
+
   /** Scores once every stage completed, waits for queued, running or resumed ones, and reruns failed or never enqueued ones. */
   const advance = (exp: EvalExperimentRecord): EvalExperimentRecord => {
     if (closed || exp.status !== "evaluating" || scoring.has(exp.id)) return exp;
@@ -425,6 +453,7 @@ export function createFinalEvaluator(
     refresh,
     cancel,
     abandon,
+    rescore,
     close() {
       closed = true;
       clearInterval(timer);

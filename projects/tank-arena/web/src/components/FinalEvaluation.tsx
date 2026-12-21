@@ -1,28 +1,8 @@
 import React from "react";
-import type { EvalEstimate, EvalExperimentRecord, EvalFinalStage, TournamentSummary } from "../../../src/shared/types";
+import type { EvalExperimentRecord, EvalFinalStage, TournamentSummary } from "../../../src/shared/types";
 import { DEFAULT_FINAL_SEED_COUNT, evalFinalStageGames } from "../../../src/shared/evaluation";
 import { envGamePath, navigateTo } from "../router";
-import { RoundBadge } from "./StandingBadges";
-
-const fixed = (value: number, digits: number, signed: boolean) =>
-  `${signed && value >= 0 ? "+" : ""}${value.toFixed(digits)}`;
-
-function formatShare(p: number): string {
-  if (p === 0) return "0%";
-  return p < 0.001 ? "<0.1%" : `${(p * 100).toFixed(1)}%`;
-}
-
-const Estimate: React.FC<{ e: EvalEstimate | null; digits?: number; signed?: boolean }> = ({ e, digits = 3, signed = false }) => {
-  if (!e) return <span style={{ color: "var(--ink-subtle)" }}>—</span>;
-  return (
-    <span className="mono" style={{ whiteSpace: "nowrap" }}>
-      <strong>{fixed(e.value, digits, signed)}</strong>{" "}
-      <span style={{ color: "var(--ink-subtle)", fontSize: 11.5 }}>
-        [{fixed(e.lo, digits, signed)}, {fixed(e.hi, digits, signed)}]{e.n !== undefined && ` n=${e.n}`}
-      </span>
-    </span>
-  );
-};
+import { EvalFinalResultsView } from "./FinalResults";
 
 type SizedExperiment = Pick<EvalExperimentRecord,
   "status" | "rounds" | "totalRounds" | "competitors" | "finalSeedCount" | "finalSeedsPerPair" | "finalEvaluation">;
@@ -77,7 +57,6 @@ export const EvalFinalSection: React.FC<{
   const evaluating = experiment.status === "evaluating";
   const scoring = fe?.status === "running" && evaluating && rows.length > 0 && rows.every((r) => r.tournament?.status === "completed");
   const tourPath = (id: string) => envGamePath(experiment.envId, experiment.gameVariant, `tournaments/${id}`);
-  const rounds = Array.from({ length: Math.max(0, experiment.totalRounds - 1) }, (_, i) => i + 2);
   // The plan for an automatic evaluation sized at creation; a rerun plays everything after the last round.
   const split = experiment.finalSeedsPerPair !== undefined && experiment.totalRounds > 1 && !results && fe?.trigger !== "manual"
     ? evalFinalStageGames(experiment.competitors.length, experiment.totalRounds, experiment.finalSeedsPerPair)
@@ -178,117 +157,7 @@ export const EvalFinalSection: React.FC<{
         </div>
       )}
 
-      {results && (
-        <>
-          {results.btConverged === false && (
-            <div className="alert alert-err" style={{ marginTop: 10 }}>Some Bradley-Terry fits did not converge; trust the scores, not BT.</div>
-          )}
-          <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", margin: "14px 0 6px" }}>Strategies</div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>#</th>
-                  <th>Strategy</th>
-                  <th>Lineage</th>
-                  <th title="Mean score against every other strategy, 95% interval">Score [95% CI]</th>
-                  <th title="Share of bootstrap resamples in which it scores highest">P(#1)</th>
-                  <th title="Bradley-Terry, 1000 + 400·log10(strength)">BT [95% CI]</th>
-                  <th>W-D-L</th>
-                </tr>
-              </thead>
-              <tbody>
-                {results.strategies.map((s) => (
-                  <tr key={s.strategyId}>
-                    <td className="mono"><strong>{s.tied ? "=" : "#"}{s.rank}</strong></td>
-                    <td className="name-wrap" style={{ minWidth: 150 }}>
-                      <strong>{s.name}</strong> <RoundBadge round={s.round} />
-                    </td>
-                    <td className="mono" style={{ fontSize: 12 }}>
-                      {s.lineage}
-                      <div style={{ color: "var(--ink-subtle)", fontSize: 11 }}>{s.harness}</div>
-                    </td>
-                    <td><Estimate e={s.score} /></td>
-                    <td className="mono">{formatShare(s.pFirst)}</td>
-                    <td><Estimate e={s.bt} digits={0} /></td>
-                    <td className="mono">{s.wins}-{s.draws}-{s.losses}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", margin: "14px 0 6px" }}>Lineages</div>
-          <small>R1 is the starting level; each gain is the child&apos;s score minus its parent&apos;s, both from the same resamples.</small>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Lineage</th>
-                  <th>R1</th>
-                  {rounds.map((r) => <th key={r}>Gain R{r}</th>)}
-                  <th>Final (R{experiment.totalRounds})</th>
-                  <th>Lineage mean</th>
-                </tr>
-              </thead>
-              <tbody>
-                {results.lineages.map((l) => (
-                  <tr key={l.lineage}>
-                    <td className="mono" style={{ fontSize: 12 }}>
-                      <strong>{l.lineage}</strong>
-                      <div style={{ color: "var(--ink-subtle)", fontSize: 11 }}>{l.harness}</div>
-                    </td>
-                    <td><Estimate e={l.r1} /></td>
-                    {rounds.map((r) => (
-                      <td key={r}><Estimate e={l.gains.find((g) => g.round === r)?.gain ?? null} signed /></td>
-                    ))}
-                    <td><Estimate e={l.final} /></td>
-                    <td><Estimate e={l.mean} /></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-
-          <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", margin: "14px 0 6px" }}>Harnesses</div>
-          {results.harnesses.length === 0 ? (
-            <small>Harness means need at least two lineages of the same harness and model.</small>
-          ) : (
-            <>
-              <small>
-                Means over each harness&apos;s lineages (cli / model @ effort); n counts the lineages in a cell, and only lineages
-                that reached the last round have a final and a gain. Intervals resample those lineages and each pair&apos;s seeds.
-              </small>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Harness</th>
-                      <th>Lineages</th>
-                      <th>R1 (start)</th>
-                      <th>Gain (final − R1)</th>
-                      <th>Final</th>
-                      <th>Mean</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {results.harnesses.map((h) => (
-                      <tr key={h.harness}>
-                        <td className="mono"><strong>{h.harness}</strong></td>
-                        <td className="mono">{h.lineages}</td>
-                        <td><Estimate e={h.r1} /></td>
-                        <td><Estimate e={h.gain} signed /></td>
-                        <td><Estimate e={h.final} /></td>
-                        <td><Estimate e={h.mean} /></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-        </>
-      )}
+      {results && <EvalFinalResultsView experiment={experiment} results={results} />}
     </div>
   );
 };
