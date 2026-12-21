@@ -47,9 +47,44 @@ export const SupersededToggle: React.FC<{ count: number; shown: boolean; onToggl
   ) : null;
 
 /** Mean score from 0 to 1; standings stored before it carry only the percentage. */
+export const scoreOf = (entry: Pick<RatingEntry, "score" | "winRate">) => entry.score ?? entry.winRate / 100;
+
 export function meanScore(entry: Pick<RatingEntry, "score" | "winRate">): string {
-  return (entry.score ?? entry.winRate / 100).toFixed(3);
+  return scoreOf(entry).toFixed(3);
 }
+
+type Scored = Pick<RatingEntry, "score" | "winRate" | "games">;
+
+/** Highest mean score first, entries without games last; equal scores keep the given (rating) order. */
+export function byScore<T extends Scored>(entries: readonly T[]): T[] {
+  return [...entries].sort((a, b) => Number(b.games !== 0) - Number(a.games !== 0) || scoreOf(b) - scoreOf(a));
+}
+
+/** For a list in `byScore` order: "#n" by position, "=n" for entries level on score, "—" without games. */
+export function scoreLabels(entries: readonly Scored[]): string[] {
+  const level = (i: number, j: number) =>
+    entries[j] !== undefined && entries[i].games !== 0 && entries[j].games !== 0 && scoreOf(entries[i]) === scoreOf(entries[j]);
+  return entries.map((e, i) => {
+    if (e.games === 0) return "—";
+    let first = i;
+    while (first > 0 && level(first - 1, i)) first--;
+    return `${(i > 0 && level(i - 1, i)) || level(i, i + 1) ? "=" : "#"}${first + 1}`;
+  });
+}
+
+export const SCORE_DELTA_HINT = "Child minus parent mean score, both in this tournament";
+
+/** A child's mean score minus its parent's in the same tournament, or null unless both played. */
+export function parentScoreDelta(entry: Scored & Pick<RatingEntry, "parentStrategyId">, field: readonly (Scored & Pick<RatingEntry, "strategyId">)[]) {
+  const parent = entry.parentStrategyId ? field.find((s) => s.strategyId === entry.parentStrategyId) : undefined;
+  return parent && parent.games !== 0 && entry.games !== 0 ? scoreOf(entry) - scoreOf(parent) : null;
+}
+
+export const ScoreDelta: React.FC<{ delta: number | null; suffix?: string }> = ({ delta, suffix = "" }) => delta === null ? null : (
+  <span className={`badge ${delta >= 0 ? "badge-green" : "badge-red"}`} title={SCORE_DELTA_HINT}>
+    {delta >= 0 ? "+" : ""}{delta.toFixed(3)}{suffix}
+  </span>
+);
 
 export const FEEDBACK_HINT = "Feedback for the agents during the run. Only the final evaluation is official.";
 

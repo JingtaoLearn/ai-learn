@@ -2000,6 +2000,17 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return reply.code(202).send({ ok: true, experiment: finalEval.start(experiment, "manual") });
   });
 
+  // Scores a completed evaluation again from its games, e.g. after a release adds results; replays nothing.
+  app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/final-evaluation/rescore", async (req, reply) => {
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    if (!canManageEnvironment(req, envId)) return reply.code(403).send({ error: "Use the private Console." });
+    const experiment = db.getEvalExperimentByEnv(envId);
+    if (!experiment) return reply.code(404).send({ error: "No automated experiment in this environment." });
+    const out = await finalEval.rescore(experiment);
+    return "error" in out ? reply.code(out.status).send({ error: out.error }) : { ok: true, experiment: out.experiment };
+  });
+
   app.post<{ Params: { envId: string } }>("/api/env/:envId/eval/cancel", async (req, reply) => {
     if (!verifyEvalTriggerAuth(req)) {
       return reply.code(401).send({ error: "Invalid or missing eval trigger passcode." });

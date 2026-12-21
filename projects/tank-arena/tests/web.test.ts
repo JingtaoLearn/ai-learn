@@ -16,7 +16,7 @@ import {
   CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRoundStandings, EvalRunControls, TaskDuration, TaskResult
 } from "../web/src/components/EvalTab";
 import { LeaderboardTab } from "../web/src/components/LeaderboardTab";
-import { isCarried, PARENT_DELTA_HINT } from "../web/src/components/StandingBadges";
+import { isCarried, SCORE_DELTA_HINT } from "../web/src/components/StandingBadges";
 import { formatDurationSec } from "../web/src/format";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
 import { PromptsTab } from "../web/src/components/PromptsTab";
@@ -237,14 +237,14 @@ it("keeps public and anonymous tournaments at the old field and caps their games
   expect(tournamentGames(4, 10, true, "ffa")).toBe(40);
 });
 
-it("marks carried entries, labels the parent delta and ranks each task's own strategy", () => {
-  const entry = (strategyId: string, iterationRound: number, rating: number, ratingDelta: number | null): RatingEntry => ({
+it("marks carried entries, orders feedback by mean score and gives each child its score change over its parent", () => {
+  const entry = (strategyId: string, iterationRound: number, rating: number, wins: number, parentStrategyId: string | null = null): RatingEntry => ({
     strategyId, name: strategyId, version: "20261201-010000", model: "m", promptVersion: "p", iterationRound,
-    parentStrategyId: null, ratingDelta, isBuiltin: false, rating, wins: 2, draws: 0, losses: 2, games: 4, winRate: 50,
-    kills: 0, faults: 0
+    parentStrategyId, ratingDelta: null, isBuiltin: false, rating, wins, draws: 0, losses: 8 - wins, games: 8, score: wins / 8,
+    winRate: (wins / 8) * 100, kills: 0, faults: 0
   });
   // The carried parent outranks its own child.
-  const standings = [entry("a-R1", 1, 1040, null), entry("a-R2", 2, 1010, -30), entry("b-R2", 2, 990, 10), entry("b-R1", 1, 960, null)];
+  const standings = [entry("a-R1", 1, 1040, 6), entry("a-R2", 2, 1010, 4, "a-R1"), entry("b-R2", 2, 990, 3, "b-R1"), entry("b-R1", 1, 960, 1)];
   const tour = { id: "tour-2", envId, standings, completedMatches: 12, totalMatches: 12, status: "completed" } as TournamentSummary;
   const task = (strategyId: string) => ({ strategyId, status: "submitted", summary: `Submitted ${strategyId}`, error: null });
   const rounds = [1, 2].map((round) => ({ round, tasks: ["a", "b"].map((k) => task(`${k}-R${round}`)) })) as unknown as EvalRoundSummary[];
@@ -253,12 +253,14 @@ it("marks carried entries, labels the parent delta and ranks each task's own str
   expect(html.match(/carried · R1/g)).toHaveLength(2);
   expect(html).toMatch(/a-R1<\/strong> <span[^>]*>carried · R1/);
   expect(html).toMatch(/a-R2<\/strong> <span[^>]*>R2</);
-  expect(html).toContain(`title="${PARENT_DELTA_HINT}">Child − Parent</th>`);
-  expect(html).toMatch(/>-30<\/span>[\s\S]*>\+10<\/span>/);
+  expect(html).toContain(`title="${SCORE_DELTA_HINT}">Child − Parent</th>`);
+  // Score leads and orders the table; BT follows as a companion column.
+  expect(html).toMatch(/<th[^>]*>Score<\/th><th[^>]*>Child − Parent<\/th><th>W-D-L<\/th><th[^>]*>BT<\/th>/);
+  expect(html).toMatch(/>-0\.250<\/span>[\s\S]*>\+0\.250<\/span>/);
 
   const own = renderToStaticMarkup(createElement(TaskResult, { task: rounds[1].tasks[0], standings }));
-  expect(own).toContain("#2/4 · BT 1010");
-  expect(own).toContain("-30 vs parent");
+  expect(own).toContain("score 0.500 · #2/4");
+  expect(own).toContain("-0.250 vs parent");
   expect(own).toContain("Submitted a-R2");
   expect(own).not.toContain("1040");
   expect(renderToStaticMarkup(createElement(TaskResult, { task: { strategyId: null, error: null, summary: "" }, fallback: "—" }))).toBe("—");

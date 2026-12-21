@@ -9,7 +9,8 @@ import { build } from "esbuild";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import type {
-  EvalCompetitorSpec, EvalExperimentRecord, EvalFinalResults, RatingEntry, StrategyRecord, TournamentPair, TournamentSummary
+  EvalCompetitorSpec, EvalExperimentRecord, EvalFinalGroup, EvalFinalResults, RatingEntry, StrategyRecord, TournamentPair,
+  TournamentSummary
 } from "../src/shared/types";
 import { createPrng } from "../src/engine/prng.js";
 import { evalFinalMatches } from "../src/shared/evaluation";
@@ -27,8 +28,10 @@ import { EvalConsole, EvalRoundStandings } from "../web/src/components/EvalTab";
 import { EvalFinalSection } from "../web/src/components/FinalEvaluation";
 import { rankLabels } from "../web/src/components/StandingBadges";
 
-const entrant = (id: string, lineage: string, round = 1, parentId: string | null = null, harness = "pi / m"): FinalEntrant =>
-  ({ id, name: id, round, lineage, harness, parentId });
+const entrant = (id: string, lineage: string, round = 1, parentId: string | null = null, harness = "pi / m"): FinalEntrant => {
+  const [cli, model] = harness.split(" / ");
+  return { id, name: id, round, lineage, harness, cli, model, parentId };
+};
 
 /** Both seats of `a` against `b` on each seed, with a's result per seed. */
 const duel = (a: string, b: string, results: Record<number, number>): FinalGame[] =>
@@ -148,6 +151,34 @@ describe("Final evaluation scoring", () => {
     expect(pi.gain!.value).toBeCloseTo(a1.final!.value - a1.r1!.value, 3);
     expect(pi.mean.value).toBeCloseTo((a1.mean.value + out.lineages[1].mean.value) / 2, 3);
     expect(pi.mean.lo).toBeLessThan(pi.mean.hi);
+  });
+
+  it("adds model and CLI means for a crossed design without moving any other number", () => {
+    // Three models by two CLIs, one lineage each, over two rounds.
+    const lineages = ["A", "B", "C"].flatMap((model) => ["pi", "codex"].map((cli) => ({ key: `${cli}-${model}`, cli, model: `${model} @ high` })));
+    const entrants = lineages.flatMap(({ key, cli, model }) => [1, 2].map((round): FinalEntrant => ({
+      id: `${key}-R${round}`, name: `${key}-R${round}`, round, lineage: key, harness: `${cli} / ${model}`, cli, model,
+      parentId: round > 1 ? `${key}-R${round - 1}` : null
+    })));
+    const ids = entrants.map((e) => e.id);
+    const games = ids.flatMap((a, i) => ids.slice(i + 1).flatMap((b, j) =>
+      duel(a, b, bySeed(3, (seed) => ((i * 5 + j * 3 + seed) % 7 < 4 ? 1 : (i + seed) % 3 ? 0 : 0.5)))));
+    const crossed = scoreFinalEvaluation({ key: "tour-final-cross", entrants, games, lastRound: 2, replicates: 300 });
+    expect(crossed.models!.map((g) => [g.label, g.lineages])).toEqual([["A @ high", 2], ["B @ high", 2], ["C @ high", 2]]);
+    expect(crossed.clis!.map((g) => [g.label, g.lineages])).toEqual([["pi", 3], ["codex", 3]]);
+    const lineage = (key: string) => crossed.lineages.find((l) => l.lineage === key)!;
+    expect(crossed.models![0].mean.value).toBeCloseTo((lineage("pi-A").mean.value + lineage("codex-A").mean.value) / 2, 3);
+    expect(crossed.clis![1].final!.value)
+      .toBeCloseTo(["A", "B", "C"].reduce((sum, m) => sum + lineage(`codex-${m}`).final!.value, 0) / 3, 3);
+    expect(crossed.clis![1].gain!.value)
+      .toBeCloseTo(["A", "B", "C"].reduce((sum, m) => sum + lineage(`codex-${m}`).final!.value - lineage(`codex-${m}`).r1!.value, 0) / 3, 3);
+    for (const g of [...crossed.models!, ...crossed.clis!]) expect(g.mean.lo).toBeLessThan(g.mean.hi);
+    // The same games without the cross: no groups, and every other number exactly as before.
+    const flat = scoreFinalEvaluation({
+      key: "tour-final-cross", entrants: entrants.map((e) => ({ ...e, cli: "pi", model: "A @ high" })), games, lastRound: 2, replicates: 300
+    });
+    expect([flat.models, flat.clis]).toEqual([undefined, undefined]);
+    expect([flat.strategies, flat.lineages, flat.harnesses]).toEqual([crossed.strategies, crossed.lineages, crossed.harnesses]);
   });
 
   it("gives intervals whose width matches the score's true standard error, even with two seeds per pair", () => {
@@ -533,6 +564,30 @@ describe("Final evaluator", () => {
     expect(score).toHaveBeenCalledTimes(1);
   });
 
+  it("scores a completed evaluation again only from cluster results, once at a time, keeping them when scoring fails", async () => {
+    let fail = false;
+    const score = vi.fn<FinalScorer>(() => (fail ? Promise.reject(new Error("worker crashed")) : Promise.resolve({ ...scored, clusters: 4 })));
+    const { exp, evaluator, setTournament, current, stages } = fixture({ score });
+    evaluator.finalize(exp);
+    expect(await evaluator.rescore(current())).toEqual({ error: "Only a completed final evaluation can be scored again.", status: 409 });
+    setTournament(stages()[0].tournamentId, "completed");
+    evaluator.advance(current());
+    await vi.waitFor(() => expect(current().status).toBe("completed"));
+    const first = current().finalEvaluation!.results!;
+    const [again, busy] = await Promise.all([evaluator.rescore(current()), evaluator.rescore(current())]);
+    expect(busy).toEqual({ error: "This evaluation is being scored.", status: 409 });
+    expect("experiment" in again && again.experiment.finalEvaluation!.results).toMatchObject({ ...scored, clusters: 4 });
+    expect(score).toHaveBeenCalledTimes(2);
+    fail = true;
+    expect(await evaluator.rescore(current()))
+      .toEqual({ error: "Scoring failed; the stored results are unchanged: worker crashed", status: 500 });
+    expect(current().finalEvaluation!.results).toMatchObject({ clusters: 4 });
+    // Results from before (pair, seed) clusters keep their numbers.
+    const legacy = { ...current(), finalEvaluation: { ...current().finalEvaluation!, results: { ...first, clusters: undefined } } };
+    expect(await evaluator.rescore(legacy)).toMatchObject({ status: 409, error: expect.stringMatching(/whole seeds/) });
+    expect(score).toHaveBeenCalledTimes(3);
+  });
+
   it("is passed by when claims are recovered", () => {
     const { db, exp, evaluator, current } = fixture();
     evaluator.finalize(exp);
@@ -578,8 +633,9 @@ describe("Final evaluator", () => {
     });
     evaluator.finalize(exp);
     const job = finalScoringJob(db, current(), ":memory:");
-    expect(job.entrants.map((e) => [e.lineage, e.round, e.harness])).toEqual([
-      ["x", 1, "pi / A @ high"], ["x", 2, "pi / A @ high"], ["y", 1, "pi / A @ high"], ["z", 1, "pi / A @ low"], ["z", 2, "pi / A @ low"]
+    expect(job.entrants.map((e) => [e.lineage, e.round, e.harness, e.cli, e.model])).toEqual([
+      ["x", 1, "pi / A @ high", "pi", "A @ high"], ["x", 2, "pi / A @ high", "pi", "A @ high"], ["y", 1, "pi / A @ high", "pi", "A @ high"],
+      ["z", 1, "pi / A @ low", "pi", "A @ low"], ["z", 2, "pi / A @ low", "pi", "A @ low"]
     ]);
     const games = job.entrants.flatMap((a, i) => job.entrants.slice(i + 1).flatMap((b, j) =>
       duel(a.id, b.id, bySeed(4, (seed) => [1, 0.5, 0][(seed + i + 2 * j) % 3]))));
@@ -849,6 +905,9 @@ describe("Final evaluation lifecycle", () => {
     const tournament = async () => (await arena.inject(`/api/env/${envId}/tournaments/${cancelledId}?matches=0`)).json().tournament;
     const stopped = await tournament();
     expect(stopped).toMatchObject({ status: "failed", errorMessage: "Final evaluation cancelled by the operator." });
+    const rescore = (headers: Record<string, string> = owner) =>
+      arena.inject({ method: "POST", url: `/api/env/${envId}/eval/final-evaluation/rescore`, headers });
+    expect((await rescore()).json()).toEqual({ error: "Only a completed final evaluation can be scored again." });
 
     const restarted = await startFinal(arena, envId);
     expect(restarted.statusCode).toBe(202);
@@ -863,6 +922,15 @@ describe("Final evaluation lifecycle", () => {
     const before = new Set((await matchesOf(arena, envId, [cancelledId])).map((m) => m.seed));
     expect((await matchesOf(arena, envId, [fe.stages[0].tournamentId])).filter((m) => before.has(m.seed))).toEqual([]);
     expect((await tournament()).completedMatches).toBe(stopped.completedMatches);
+    // Scoring again from the recorded games reproduces every number, and only an operator may ask.
+    expect((await rescore({})).statusCode).toBe(403);
+    const again = await rescore();
+    expect(again.statusCode).toBe(200);
+    const { computedAt, ...stored } = experiment.finalEvaluation!.results!;
+    const { computedAt: rescoredAt, ...rescored } = again.json().experiment.finalEvaluation.results as EvalFinalResults;
+    expect(rescored).toEqual(stored);
+    expect(Date.parse(rescoredAt)).toBeGreaterThanOrEqual(Date.parse(computedAt));
+    expect((await view(arena, envId)).experiment.finalEvaluation!.results!.computedAt).toBe(rescoredAt);
   });
 
   it("keeps waiting while a restart resumes the final tournament from its recorded games", { timeout: 120_000 }, async () => {
@@ -1009,7 +1077,9 @@ describe("Final evaluation UI", () => {
   };
   const experiment = {
     id: "eval-1", envId: "e".repeat(64), gameVariant: "classic", status: "completed", totalRounds: 2, finalSeedCount: 8,
-    rounds: [1, 2].map((round) => ({ round, tasks: [{ strategyId: `s${round}`, status: "submitted" }] }))
+    rounds: [1, 2].map((round) => ({
+      round, tasks: [{ competitorKey: "a1", strategyId: `s${round}`, status: "submitted", durationSec: 3600, costUsd: 1.25 }]
+    }))
   } as unknown as EvalExperimentRecord;
   const running = {
     status: "running", trigger: "auto", seeds: [1, 2, 3, 4, 5, 6, 7, 8], strategyIds: ["s1", "s2"], tournamentId: "tour-final-1",
@@ -1017,8 +1087,21 @@ describe("Final evaluation UI", () => {
   } as const;
   const render = (props: Parameters<typeof EvalFinalSection>[0]) => renderToStaticMarkup(createElement(EvalFinalSection, props));
 
-  it("shows official scores with intervals, lineage gains and each harness cell's lineage count", () => {
-    const html = render({ experiment: { ...experiment, finalEvaluation: { ...running, status: "completed", finishedAt: "", results } } });
+  it("leads with each competitor's start, gains, final, time and cost, then group means, then every strategy", () => {
+    const group = (label: string, final: number): EvalFinalGroup => ({
+      label, lineages: 2, mean: { ...estimate(final - 0.1, final - 0.2, final), n: 2 }, r1: null, gain: null,
+      final: { ...estimate(final, final - 0.05, final + 0.05), n: 2 }
+    });
+    const grouped = { ...results, models: [group("B @ high", 0.4), group("A @ high", 0.7)], clis: [group("pi", 0.55), group("codex", 0.6)] };
+    const html = render({ experiment: { ...experiment, finalEvaluation: { ...running, status: "completed", finishedAt: "", results: grouped } } });
+    const order = ["Competitors", "By model", "By CLI", "By harness", "All 2 strategies"].map((title) => html.indexOf(title));
+    expect(order.every((at, i) => at > 0 && (i === 0 || at > order[i - 1]))).toBe(true);
+    expect(html).toMatch(/<details class="final-details"><summary>All 2 strategies/);
+    // Time and cost add up the competitor's rounds.
+    expect(html).toMatch(/<td class="mono">2h<\/td><td class="mono">\$(<!-- -->)?2\.50<\/td>/);
+    // Group means come best final first.
+    expect(html.indexOf(">A @ high<")).toBeLessThan(html.indexOf(">B @ high<"));
+    expect(html.indexOf(">codex<")).toBeLessThan(html.indexOf(">pi<"));
     expect(html).toContain("Final evaluation");
     expect(html).toContain("OFFICIAL");
     expect(html).toMatch(/<strong>0\.854<\/strong> <span[^>]*>\[0\.800, 0\.900\]/);
@@ -1038,7 +1121,7 @@ describe("Final evaluation UI", () => {
     const unsure = render({ experiment: { ...experiment, finalEvaluation: { ...running, status: "completed", finishedAt: "",
       results: { ...results, btConverged: false, harnesses: [] } } } });
     expect(unsure).toContain("Some Bradley-Terry fits did not converge");
-    expect(unsure).toContain("Harness means need at least two lineages");
+    expect(unsure).not.toContain("By harness");
   });
 
   it("shows progress and scoring, and offers run and cancel only to operators", () => {
@@ -1093,7 +1176,7 @@ describe("Final evaluation UI", () => {
 
   it("labels round standings as feedback with the mean score", () => {
     const entry = { strategyId: "s1", name: "Pi-A-R1", iterationRound: 1, rating: 1012, ratingDelta: null, rank: 1,
-      wins: 3, draws: 1, losses: 0, winRate: 87.5, score: 0.875, isBuiltin: false } as RatingEntry;
+      wins: 3, draws: 1, losses: 0, games: 4, winRate: 87.5, score: 0.875, isBuiltin: false } as RatingEntry;
     const tour = { id: "t1", envId: experiment.envId, standings: [entry], completedMatches: 4, totalMatches: 4, status: "completed" } as TournamentSummary;
     const html = renderToStaticMarkup(createElement(EvalRoundStandings, { round: 1, tour, rounds: experiment.rounds, strategies: [] }));
     expect(html).toContain("Round 1 feedback tournament — not official");

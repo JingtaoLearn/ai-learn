@@ -103,6 +103,8 @@ export function finalScoringJob(db: ArenaDatabase, exp: EvalExperimentRecord, db
       round: r.round,
       lineage: c.key,
       harness: `${task.cli} / ${task.model} @ ${task.reasoningEffort}`,
+      cli: task.cli,
+      model: `${task.model} @ ${task.reasoningEffort}`,
       parentId: task.parentStrategyId
     }];
   }));
@@ -383,6 +385,42 @@ export function createFinalEvaluator(
       .finally(() => scoring.delete(exp.id));
   };
 
+  /**
+   * Scores a completed evaluation again from its recorded games with the current scoring, e.g. to add results a newer
+   * release computes. The bootstrap is seeded by the stage tournaments, so every number scored before comes out the same;
+   * results from before (pair, seed) clusters would not, so they are left alone.
+   */
+  const rescore = async (exp: EvalExperimentRecord): Promise<{ experiment: EvalExperimentRecord } | { error: string; status: number }> => {
+    const fe = exp.finalEvaluation;
+    if (exp.status !== "completed" || fe?.status !== "completed") {
+      return { error: "Only a completed final evaluation can be scored again.", status: 409 };
+    }
+    if (fe.results?.clusters === undefined) {
+      return { error: "These results were scored on whole seeds; scoring them again would change their intervals.", status: 409 };
+    }
+    if (closed || scoring.has(exp.id)) return { error: "This evaluation is being scored.", status: 409 };
+    const job = finalScoringJob(db, exp, dbPath);
+    scoring.add(exp.id);
+    try {
+      let results: Awaited<ReturnType<FinalScorer>>;
+      try {
+        results = await score(job);
+      } catch (err) {
+        return { error: `Scoring failed; the stored results are unchanged: ${err instanceof Error ? err.message : String(err)}`, status: 500 };
+      }
+      const current = db.getEvalExperiment(exp.id);
+      if (current?.status !== "completed" || current.finalEvaluation?.status !== "completed" ||
+          finalScoringJob(db, current, dbPath).key !== job.key) {
+        return { error: "The evaluation changed while it was scored; nothing was saved.", status: 409 };
+      }
+      current.finalEvaluation = { ...current.finalEvaluation, results: { computedAt: new Date().toISOString(), ...results } };
+      db.saveEvalExperiment(current);
+      return { experiment: current };
+    } finally {
+      scoring.delete(exp.id);
+    }
+  };
+
   /** Scores once every stage completed, waits for queued, running or resumed ones, and reruns failed or never enqueued ones. */
   const advance = (exp: EvalExperimentRecord): EvalExperimentRecord => {
     if (closed || exp.status !== "evaluating" || scoring.has(exp.id)) return exp;
@@ -425,6 +463,7 @@ export function createFinalEvaluator(
     refresh,
     cancel,
     abandon,
+    rescore,
     close() {
       closed = true;
       clearInterval(timer);

@@ -791,6 +791,18 @@ export interface EvalFinalHarness {
   final: EvalEstimate | null;
 }
 
+/** Means over the lineages that share one factor of a crossed design: a model across CLIs, or a CLI across models. */
+export interface EvalFinalGroup {
+  /** "model @ effort" or the CLI. */
+  label: string;
+  lineages: number;
+  mean: EvalEstimate;
+  r1: EvalEstimate | null;
+  /** Final-round score minus R1 score. */
+  gain: EvalEstimate | null;
+  final: EvalEstimate | null;
+}
+
 export interface EvalFinalResults {
   computedAt: string;
   replicates: number;
@@ -805,6 +817,12 @@ export interface EvalFinalResults {
   lineages: EvalFinalLineage[];
   /** Only harnesses with two or more lineages. */
   harnesses: EvalFinalHarness[];
+  /**
+   * Only when competitors cross models with CLIs: by model across CLIs, and by CLI across models. Absent from results
+   * scored before groups; their bootstrap uses a stream of its own, so adding them leaves every other number unchanged.
+   */
+  models?: EvalFinalGroup[];
+  clis?: EvalFinalGroup[];
 }
 
 /**

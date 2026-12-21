@@ -1,6 +1,7 @@
 import { createPrng } from "../engine/prng.js";
 import type {
   EvalEstimate,
+  EvalFinalGroup,
   EvalFinalHarness,
   EvalFinalLineage,
   EvalFinalResults,
@@ -14,7 +15,8 @@ import { btRating, fitBradleyTerry, rankEntries } from "./rating.js";
  * them. Intervals come from a bootstrap of (pair, seed) clusters, both seats of one seed: every replicate
  * resamples each pair's clusters with replacement. A lineage is one competitor's strategies across rounds: its
  * R1 score, each child's score minus its parent's, its last-round score and its mean. Harness means average
- * lineages of the same cli, model and effort and also resample those lineages.
+ * lineages of the same cli, model and effort and also resample those lineages. When competitors cross models with
+ * CLIs, model means (across CLIs) and CLI means (across models) do the same, from a random stream of their own.
  */
 
 export const FINAL_BOOTSTRAP_REPLICATES = 2000;
@@ -35,6 +37,9 @@ export interface FinalEntrant {
   lineage: string;
   /** "cli / model @ effort". */
   harness: string;
+  /** The harness's parts, for crossed designs: the CLI and "model @ effort". */
+  cli: string;
+  model: string;
   parentId: string | null;
 }
 
@@ -186,6 +191,8 @@ export function scoreFinalEvaluation(input: {
     return {
       key,
       harness: members[0].e.harness,
+      cli: members[0].e.cli,
+      model: members[0].e.model,
       members: members.map(({ i }) => i),
       r1: at(1),
       final: at(lastRound),
@@ -218,6 +225,20 @@ export function scoreFinalEvaluation(input: {
     .filter((h) => h.lineages >= 2);
   const columnMean = (stats: LineageStats[], picks: number[], c: Column) =>
     picks.length ? mean(picks.map((k) => columnOf(stats[k], c))) : NaN;
+  type Lineage = (typeof lineages)[number];
+  // Groups by one factor, only when some group spans two or more values of the other: otherwise they repeat the harnesses.
+  const crossed = (factor: (l: Lineage) => string, other: (l: Lineage) => string) => {
+    const groups = [...new Set(lineages.map(factor))].map((label) => {
+      const members = lineages.flatMap((l, k) => (factor(l) === label ? [k] : []));
+      const sets = Object.fromEntries(COLUMNS.map((c) =>
+        [c, members.filter((k) => Number.isFinite(columnOf(pointLineages[k], c)))])) as Record<Column, number[]>;
+      return { label, lineages: members.length, sets, spans: new Set(members.map((k) => other(lineages[k]))).size };
+    });
+    return groups.length >= 2 && groups.some((g) => g.spans >= 2) ? groups : [];
+  };
+  const modelGroups = crossed((l) => l.model, (l) => l.cli);
+  const cliGroups = crossed((l) => l.cli, (l) => l.model);
+  const groups = [...modelGroups, ...cliGroups];
 
   // Bootstrap: resample each pair's clusters; for each harness also resample its lineages.
   const B = input.replicates ?? FINAL_BOOTSTRAP_REPLICATES;
@@ -231,8 +252,10 @@ export function scoreFinalEvaluation(input: {
     final: new Float64Array(B),
     gains: l.gains.map(() => new Float64Array(B))
   }));
-  const harnessDraws = harnesses.map(() =>
-    Object.fromEntries(COLUMNS.map((c) => [c, new Float64Array(B)])) as Record<Column, Float64Array>);
+  const columnDraws = () => Object.fromEntries(COLUMNS.map((c) => [c, new Float64Array(B)])) as Record<Column, Float64Array>;
+  const harnessDraws = harnesses.map(columnDraws);
+  const groupRng = createPrng(hashKey(`${input.key}|groups`));
+  const groupDraws = groups.map(columnDraws);
   const m = new Float64Array(C);
   const scores = new Float64Array(n);
   for (let b = 0; b < B; b++) {
@@ -268,6 +291,13 @@ export function scoreFinalEvaluation(input: {
         harnessDraws[k][c][b] = columnMean(stats, picks, c);
       }
     });
+    groups.forEach((g, k) => {
+      for (const c of COLUMNS) {
+        const set = g.sets[c];
+        const picks = set.map(() => set[Math.floor(groupRng() * set.length)]);
+        groupDraws[k][c][b] = columnMean(stats, picks, c);
+      }
+    });
   }
 
   const ranks = rankEntries(
@@ -299,13 +329,16 @@ export function scoreFinalEvaluation(input: {
     final: optional(pointLineages[k].final, lineageDraws[k].final),
     mean: estimate(pointLineages[k].mean, lineageDraws[k].mean, 4)
   }));
-  const harnessResults: EvalFinalHarness[] = harnesses.map((h, k) => {
+  const cells = (sets: Record<Column, number[]>, draws: Record<Column, Float64Array>) => {
     const cell = (c: Column) => {
-      const e = optional(columnMean(pointLineages, h.sets[c], c), harnessDraws[k][c]);
-      return e && { ...e, n: h.sets[c].length };
+      const e = optional(columnMean(pointLineages, sets[c], c), draws[c]);
+      return e && { ...e, n: sets[c].length };
     };
-    return { harness: h.harness, lineages: h.lineages, mean: cell("mean")!, r1: cell("r1"), gain: cell("gain"), final: cell("final") };
-  });
+    return { mean: cell("mean")!, r1: cell("r1"), gain: cell("gain"), final: cell("final") };
+  };
+  const harnessResults: EvalFinalHarness[] = harnesses.map((h, k) =>
+    ({ harness: h.harness, lineages: h.lineages, ...cells(h.sets, harnessDraws[k]) }));
+  const groupResults = groups.map((g, k): EvalFinalGroup => ({ label: g.label, lineages: g.lineages, ...cells(g.sets, groupDraws[k]) }));
 
   return {
     replicates: B,
@@ -315,6 +348,7 @@ export function scoreFinalEvaluation(input: {
     btConverged,
     strategies,
     lineages: lineageResults,
-    harnesses: harnessResults
+    harnesses: harnessResults,
+    ...(groups.length ? { models: groupResults.slice(0, modelGroups.length), clis: groupResults.slice(modelGroups.length) } : {})
   };
 }

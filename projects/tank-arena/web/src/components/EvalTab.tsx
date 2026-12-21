@@ -21,10 +21,11 @@ import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type EvalLaunchInput } from "../api";
 import { formatDurationSec } from "../format";
 import { envGamePath, experimentEvalPath, navigateTo } from "../router";
+import { CostDisplay } from "./CostDisplay";
 import { EvalFinalSection, finalEvaluationProgress, finalEvaluationSize } from "./FinalEvaluation";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
-  FEEDBACK_HINT, meanScore, PARENT_DELTA_HINT, ParentDelta, rankLabels, RatingValue, RoundBadge, signedDelta
+  byScore, FEEDBACK_HINT, meanScore, parentScoreDelta, RoundBadge, SCORE_DELTA_HINT, ScoreDelta, scoreLabels
 } from "./StandingBadges";
 import {
   clearRememberedConsoleToken,
@@ -193,41 +194,7 @@ export const EvalRunControls: React.FC<{
   );
 };
 
-export const CostDisplay: React.FC<{
-  costUsd?: number | null;
-  costIncomplete?: boolean;
-  unmeteredRequests?: number;
-  totalRequests?: number;
-  decimals?: number;
-}> = ({ costUsd, costIncomplete, unmeteredRequests, totalRequests, decimals = 4 }) => {
-  const hasKnown = typeof costUsd === "number" && Number.isFinite(costUsd);
-  if (hasKnown && !costIncomplete) {
-    return <>${costUsd.toFixed(decimals)}</>;
-  }
-  if (hasKnown && costUsd > 0 && costIncomplete) {
-    const missing = typeof unmeteredRequests === "number" && unmeteredRequests > 0 ? unmeteredRequests : null;
-    const total = typeof totalRequests === "number" && totalRequests > 0 ? totalRequests : null;
-    const detail =
-      missing && total
-        ? `Metered $${costUsd.toFixed(decimals)} across ${Math.max(0, total - missing)}/${total} calls (${missing} interrupted or unpriced)`
-        : missing
-        ? `Metered $${costUsd.toFixed(decimals)} (${missing} interrupted or unpriced call${missing === 1 ? "" : "s"})`
-        : `Known subtotal ($${costUsd.toFixed(decimals)}): some spend was not reported`;
-    return (
-      <span className="cost-partial" title={detail}>
-        ${costUsd.toFixed(decimals)}+
-      </span>
-    );
-  }
-  if (costIncomplete) {
-    return (
-      <span className="cost-unpriced" title="No inference calls returned billable usage or model pricing">
-        Unpriced
-      </span>
-    );
-  }
-  return <>—</>;
-};
+export { CostDisplay };
 
 // The Runner's clock sets runningSince; clamp so a skewed browser clock never shows a negative time.
 export const TaskDuration: React.FC<{
@@ -246,23 +213,25 @@ export const TaskDuration: React.FC<{
     : <span title={`${sec}s`}>{label}</span>;
 };
 
-/** Ranks the task's own strategy, never a carried entry from the same competitor. */
+/** Places the task's own strategy by mean score, never a carried entry from the same competitor. */
 export const TaskResult: React.FC<{
   task: Pick<EvalCompetitorRoundState, "strategyId" | "error" | "summary">;
   standings?: RatingEntry[];
   fallback?: React.ReactNode;
 }> = ({ task, standings = [], fallback = null }) => {
-  const rank = task.strategyId ? standings.findIndex((s) => s.strategyId === task.strategyId) : -1;
-  const own = standings[rank];
+  const ordered = byScore(standings);
+  const at = task.strategyId ? ordered.findIndex((s) => s.strategyId === task.strategyId) : -1;
+  const own = ordered[at];
+  const delta = own ? parentScoreDelta(own, standings) : null;
   if (!own && !task.error && !task.summary) return <>{fallback}</>;
   return (
     <div style={{ fontSize: 12 }}>
       {own && (
-        <div className="mono" title={`This task's strategy in the round tournament. ${FEEDBACK_HINT}`}>
+        <div className="mono" title={`This task's strategy in the round tournament${own.games === 0 ? "" : ` (BT ${own.rating})`}. ${FEEDBACK_HINT}`}>
           {own.games === 0 ? "Not played yet" : (
             <>
-              {rankLabels(standings)[rank]}/{standings.length} · BT {own.rating} · score {meanScore(own)}
-              {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
+              score {meanScore(own)} · {scoreLabels(ordered)[at]}/{standings.length}
+              {delta !== null && <span title={SCORE_DELTA_HINT}> · {delta >= 0 ? "+" : ""}{delta.toFixed(3)} vs parent</span>}
             </>
           )}
         </div>
@@ -283,14 +252,15 @@ export const EvalRoundStandings: React.FC<{
 }> = ({ round, tour, rounds, strategies }) => {
   const submittedIn = new Map(rounds.flatMap((r) => r.tasks.flatMap((t) => (t.strategyId ? [[t.strategyId, r.round] as const] : []))));
   const fromRound = (s: RatingEntry) => submittedIn.get(s.strategyId) ?? s.iterationRound;
-  const labels = rankLabels(tour.standings);
+  const ordered = byScore(tour.standings);
+  const labels = scoreLabels(ordered);
   return (
     <div style={{ marginTop: 14 }}>
       <div style={{ fontSize: 12.5, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6 }} title={FEEDBACK_HINT}>
         Round {round} feedback tournament — not official ({tour.completedMatches}/{tour.totalMatches} · {tour.status})
       </div>
       {tour.standings.some((s) => fromRound(s) < round) && (
-        <small>Carried entries were submitted in round {round - 1}. Child − Parent compares a child with its parent in this tournament.</small>
+        <small>Carried entries were submitted in round {round - 1}. Child − Parent is a child&apos;s mean score minus its parent&apos;s in this tournament.</small>
       )}
       <div className="table-wrap">
         <table>
@@ -298,16 +268,17 @@ export const EvalRoundStandings: React.FC<{
             <tr>
               <th>#</th>
               <th>Strategy</th>
-              <th>BT Rating</th>
-              <th title={PARENT_DELTA_HINT}>Child − Parent</th>
+              <th title="Mean score against this tournament's field; the order">Score</th>
+              <th title={SCORE_DELTA_HINT}>Child − Parent</th>
               <th>W-D-L</th>
-              <th title="Mean score against this tournament's field">Score</th>
+              <th title="Bradley-Terry rating, a companion scale">BT</th>
               <th>Cost</th>
             </tr>
           </thead>
           <tbody>
-            {tour.standings.map((s, idx) => {
+            {ordered.map((s, idx) => {
               const rec = strategies.find((x) => x.id === s.strategyId);
+              const delta = parentScoreDelta(s, tour.standings);
               return (
                 <tr key={s.strategyId}>
                   <td className="mono">
@@ -317,13 +288,13 @@ export const EvalRoundStandings: React.FC<{
                     <strong>{s.name}</strong> <RoundBadge round={fromRound(s)} carried={fromRound(s) < round} />
                   </td>
                   <td className="mono">
-                    <RatingValue entry={s} />
+                    <strong>{s.games === 0 ? "—" : meanScore(s)}</strong>
                   </td>
-                  <td className="mono">{s.ratingDelta === null ? "—" : <ParentDelta delta={s.ratingDelta} bare />}</td>
+                  <td className="mono">{delta === null ? "—" : <ScoreDelta delta={delta} />}</td>
                   <td className="mono">
                     {s.wins}-{s.draws}-{s.losses}
                   </td>
-                  <td className="mono">{meanScore(s)}</td>
+                  <td className="mono" style={{ color: "var(--ink-muted)" }}>{s.games === 0 ? "—" : s.rating}</td>
                   <td className="mono">
                     <CostDisplay
                       costUsd={rec?.telemetry?.costUsd}
