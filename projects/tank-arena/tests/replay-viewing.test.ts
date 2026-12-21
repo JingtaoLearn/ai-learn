@@ -5,7 +5,7 @@ import { compactReplayForStorage, hydrateMatchReplay } from "../src/engine/hydra
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner";
 import type { MatchReplay, ReplayFrame, StrategyRecord, TacticalReplayFrame } from "../src/shared/types";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
-import { cameraRect, KILL_CAM_RATE, killCamAt, killCamRate, planKillCam, type KillMoment } from "../web/src/replay/killCam";
+import { cameraRect, KILL_CAM_RATE, killCamAt, killCamRate, planKillCam, tacticalKillMoments, type KillMoment } from "../web/src/replay/killCam";
 import { classicResult, replayIntegrity, tacticalResult } from "../web/src/replay/result";
 import { classicCues, tacticalCues } from "../web/src/replay/soundCues";
 import { stallLookup } from "../web/src/replay/stalls";
@@ -135,6 +135,9 @@ it("gives a team's view only the sounds and kills that team knew of", () => {
   expect(tacticalCues(replay, 0, 2, 0, knows).map((c) => c.kind)).toEqual(["heardFire", "kill"]);
   expect(teamSeesPoint(sight, killed, 0, 300, 100)).toBe(false);
   expect(tacticalCues(replay, 0, 2, null, knows).map((c) => c.kind)).toEqual(["fire", "reload", "kill"]);
+  // Red never had the killer in sight, so its kill cam neither names nor frames it; the full map does.
+  expect(tacticalKillMoments(replay, 0, knows)[0]).toMatchObject({ victim: 2, killer: null, killerAt: null, tag: "FRIENDLY FIRE" });
+  expect(tacticalKillMoments(replay, null, knows)[0]).toMatchObject({ killer: 3, killerAt: { x: 1000, y: 650 } });
 });
 
 it("discovers walls by the engine's rule: midpoint in range and in line of sight", () => {

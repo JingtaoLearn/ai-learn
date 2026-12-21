@@ -160,18 +160,23 @@ export function tacticalKillMoments(
   knows: (frame: number, ev: TacticalEvent) => boolean
 ): KillMoment[] {
   const frames = replay.tacticalFrames || [];
+  const teamOf = new Map((frames[0]?.tanks || []).map((t) => [t.id, t.team]));
   const out: KillMoment[] = [];
   frames.forEach((f, frame) => {
     for (const ev of f.events) {
       if (ev.type !== "kill") continue;
       if (team !== null && !knows(frame, ev)) continue;
-      const k = ev.killerId !== null && ev.killerId !== ev.victimId ? f.tanks.find((t) => t.id === ev.killerId) : undefined;
+      // A team's view names and frames the killer only if that team had it in sight.
+      const id = ev.cause === "zone" ? null : ev.killerId;
+      const seen = id !== null && (team === null || teamOf.get(id) === team ||
+        Boolean(f.spotted?.[team]?.includes(id) || frames[frame - 1]?.spotted?.[team]?.includes(id)));
+      const k = seen && id !== ev.victimId ? f.tanks.find((t) => t.id === id) : undefined;
       out.push({
         frame,
         x: ev.x,
         y: ev.y,
         victim: ev.victimId,
-        killer: ev.cause === "zone" ? null : ev.killerId,
+        killer: seen ? id : null,
         killerAt: k ? { x: k.x, y: k.y } : null,
         tag: ev.cause === "zone" ? "SAFE ZONE" : ev.selfKill ? "SELF-KILL" : ev.friendlyFire ? "FRIENDLY FIRE"
           : ev.cause === "ram" ? "RAM" : ev.ricochet ? "BANK SHOT" : null

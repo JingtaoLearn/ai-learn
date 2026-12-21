@@ -13,6 +13,8 @@ import { renderTacticalFrame, type ViewMode } from "./tacticalRenderer";
 
 interface Props {
   replay: MatchReplay | null;
+  /** No sound, e.g. while a replay modal covers this inline replay. */
+  muted?: boolean;
 }
 
 const SPEEDS = [0.25, 0.5, 1, 2, 4];
@@ -94,7 +96,7 @@ const LegendStrip: React.FC<{ rules: TacticalRules; cellSize: number; dark?: boo
   </div>
 );
 
-export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
+export const TacticalCanvas: React.FC<Props> = ({ replay, muted }) => {
   const mainCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const modalGodRef = useRef<HTMLCanvasElement | null>(null);
   const modalTeam0Ref = useRef<HTMLCanvasElement | null>(null);
@@ -151,7 +153,8 @@ export const TacticalCanvas: React.FC<Props> = ({ replay }) => {
     dt,
     worldWidth: world.width,
     shots,
-    cues: (from, to) => (replay ? tacticalCues(replay, from, to, perspective, knows) : [])
+    cues: (from, to) => (replay ? tacticalCues(replay, from, to, perspective, knows) : []),
+    muted
   });
   const { clock } = view;
 

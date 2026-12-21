@@ -57,6 +57,7 @@ export function tacticalCues(
       (f.safeZone.minX !== z0.minX || f.safeZone.minY !== z0.minY)) {
       cues.push({ kind: "zone", x: null });
     }
+    const frameStart = cues.length;
     for (const ev of f.events) {
       if (team !== null && !knows(fi, ev)) continue;
       if (ev.type === "fault") cues.push({ kind: ev.disqualified ? "dq" : "fault", x: null });
@@ -64,8 +65,10 @@ export function tacticalCues(
     }
     if (team !== null) {
       // A ping is new in the frame whose step emitted it, which ran at the previous frame's tick.
+      const rammed = cues.slice(frameStart).some((c) => c.kind === "ram");
       for (const p of f.soundPings) {
-        if (p.targetTeam === team && p.tick >= prev.tick) cues.push({ kind: p.kind === "ram" ? "heardRam" : "heardFire", x: p.x });
+        if (p.targetTeam !== team || p.tick < prev.tick || (p.kind === "ram" && rammed)) continue;
+        cues.push({ kind: p.kind === "ram" ? "heardRam" : "heardFire", x: p.x });
       }
     }
   }

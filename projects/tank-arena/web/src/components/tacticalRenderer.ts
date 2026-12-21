@@ -114,14 +114,19 @@ function traceVision(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingCon
 
 type Layer = HTMLCanvasElement | OffscreenCanvas;
 type Layer2D = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-const layers = new Map<string, Layer>();
+const layersOf = new WeakMap<CanvasRenderingContext2D, Map<string, Layer>>();
 
-/** A reusable offscreen layer covering the world at the canvas' current scale (capped so a zoomed camera stays cheap). */
+/**
+ * A reusable offscreen layer of this canvas covering the world at its current scale, in half steps up to 3x,
+ * so an easing kill-cam zoom resizes it a few times instead of every frame.
+ */
 function offscreen(name: string, ctx: CanvasRenderingContext2D, width: number, height: number): { layer: Layer; g: Layer2D; scale: number } | null {
   const m = ctx.getTransform();
-  const scale = Math.min(3, Math.max(1, Math.hypot(m.a, m.b)));
+  const scale = Math.min(3, Math.max(1, Math.ceil(Math.hypot(m.a, m.b) * 2) / 2));
   const w = Math.ceil(width * scale);
   const h = Math.ceil(height * scale);
+  let layers = layersOf.get(ctx);
+  if (!layers) layersOf.set(ctx, (layers = new Map()));
   let layer = layers.get(name);
   if (!layer) {
     if (typeof OffscreenCanvas !== "undefined") layer = new OffscreenCanvas(w, h);

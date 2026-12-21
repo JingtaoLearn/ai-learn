@@ -13,6 +13,8 @@ import { renderClassicFrame } from "./classicRenderer";
 
 interface Props {
   replay: MatchReplay | null;
+  /** No sound, e.g. while a replay modal covers this inline replay. */
+  muted?: boolean;
 }
 
 const SPEEDS = [0.25, 0.5, 1, 2, 4];
@@ -21,7 +23,7 @@ const STALL_TITLE =
   "computing (includes the 10-tick restart after a timeout).";
 const MS_TITLE = "Whole match: average normalized CPU per decision (the first call counts 0.35).";
 
-export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
+export const ArenaCanvas: React.FC<Props> = ({ replay, muted }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const modalCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [showTrails, setShowTrails] = useState(true);
@@ -58,7 +60,8 @@ export const ArenaCanvas: React.FC<Props> = ({ replay }) => {
     dt,
     worldWidth: world.width,
     shots,
-    cues: (from, to) => (replay ? classicCues(replay, from, to) : [])
+    cues: (from, to) => (replay ? classicCues(replay, from, to) : []),
+    muted
   });
   const { clock } = view;
 

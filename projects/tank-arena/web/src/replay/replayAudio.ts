@@ -41,6 +41,7 @@ function hiss(
 ): void {
   const src = k.ctx.createBufferSource();
   src.buffer = k.noise;
+  src.loop = true;
   const bq = k.ctx.createBiquadFilter();
   bq.type = filter;
   bq.Q.value = 0.8;
@@ -107,16 +108,6 @@ class ReplayAudio {
   private kit: Kit | null = null;
   private master: GainNode | null = null;
   private lastAt = new Map<CueKind, number>();
-  /** Players by recency; only the last one is heard, e.g. a replay modal over a playing inline replay. */
-  private owners: symbol[] = [];
-
-  focus(owner: symbol): void {
-    this.owners = [...this.owners.filter((o) => o !== owner), owner];
-  }
-
-  release(owner: symbol): void {
-    this.owners = this.owners.filter((o) => o !== owner);
-  }
 
   /** Creates or resumes the context; call from a user gesture so browsers let it start. */
   unlock(): void {
@@ -124,9 +115,9 @@ class ReplayAudio {
     if (kit && kit.ctx.state === "suspended") void kit.ctx.resume().catch(() => undefined);
   }
 
-  /** Plays `owner`'s cues at its replay's current speed; `worldWidth` maps x to stereo position. */
-  play(owner: symbol, cues: SoundCue[], worldWidth: number, rate: number): void {
-    if (cues.length === 0 || this.owners[this.owners.length - 1] !== owner) return;
+  /** Plays cues at the replay's current speed; `worldWidth` maps x to stereo position. */
+  play(cues: SoundCue[], worldWidth: number, rate: number): void {
+    if (cues.length === 0) return;
     const kit = this.ensure();
     if (!kit || !this.master) return;
     if (kit.ctx.state !== "running") {

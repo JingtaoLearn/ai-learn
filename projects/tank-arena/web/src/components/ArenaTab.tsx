@@ -256,9 +256,9 @@ export const ArenaTab: React.FC<Props> = ({
               </button>
             </div>
           ) : showTacticalCanvas ? (
-            <TacticalCanvas key={activeMatchId || "tac-empty"} replay={activeReplay} />
+            <TacticalCanvas key={activeMatchId || "tac-empty"} replay={activeReplay} muted={modalMatchId !== null} />
           ) : (
-            <ArenaCanvas key={activeMatchId || "empty"} replay={activeReplay} />
+            <ArenaCanvas key={activeMatchId || "empty"} replay={activeReplay} muted={modalMatchId !== null} />
           )}
         </div>
       </div>

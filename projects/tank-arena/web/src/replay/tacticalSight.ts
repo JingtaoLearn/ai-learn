@@ -90,7 +90,8 @@ export function teamKnowsEvent(
   const spotted = (id: number) => Boolean(before.spotted?.[team]?.includes(id));
   switch (ev.type) {
     case "fire":
-      return ev.team === team || Boolean(frames[fi].spotted?.[team]?.includes(ev.tankId)) || teamSeesPoint(s, before, team, ev.x, ev.y);
+      // The engine pings a team exactly when it cannot see the shooter, so a seen shot is one not heard.
+      return ev.team === team || Boolean(frames[fi].spotted?.[team]?.includes(ev.tankId));
     case "bounce":
       return own(ev.ownerId) || teamSeesPoint(s, before, team, ev.x, ev.y);
     case "hit":

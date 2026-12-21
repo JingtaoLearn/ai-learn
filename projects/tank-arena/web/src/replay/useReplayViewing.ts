@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo } from "react";
+import { useCallback } from "react";
 import type { MatchReplay } from "../../../src/shared/types";
 import { cameraRect, EPILOGUE_S, KILL_CAM_RATE, killCamAt, killCamRate, type KillCamShot, type KillCamState, type KillMoment } from "./killCam";
 import type { KillLine, ReplayCamera } from "./overlay";
@@ -23,15 +23,18 @@ export interface ReplayViewing {
 /** Playback with the display-only viewing aids (sound, kill cam); never changes the replay itself. */
 export function useReplayViewing(
   replay: MatchReplay | null,
-  args: { frameCount: number; dt: number; worldWidth: number; shots: KillCamShot[]; cues: (from: number, to: number) => SoundCue[] }
+  args: {
+    frameCount: number;
+    dt: number;
+    worldWidth: number;
+    shots: KillCamShot[];
+    cues: (from: number, to: number) => SoundCue[];
+    /** Silences this player, e.g. an inline replay under a replay modal. */
+    muted?: boolean;
+  }
 ): ReplayViewing {
-  const { frameCount, dt, worldWidth, shots, cues } = args;
+  const { frameCount, dt, worldWidth, shots, cues, muted } = args;
   const [prefs, setPrefs] = useViewingPrefs();
-  const owner = useMemo(() => Symbol("replay"), []);
-  useEffect(() => {
-    replayAudio.focus(owner);
-    return () => replayAudio.release(owner);
-  }, [owner]);
 
   const endCueAt = Math.max(0, frameCount - 1) + Math.round(END_CUE_DELAY_S / dt);
   const clock = useReplayClock(replay, {
@@ -40,19 +43,18 @@ export function useReplayViewing(
     epilogue: Math.round(EPILOGUE_S / dt),
     rateAt: (t, speed) => (prefs.killCam ? killCamRate(speed, killCamAt(shots, t, dt)?.weight ?? 0) : speed),
     onAdvance: (from, to, rate) => {
-      if (!prefs.sound || !replay) return;
+      if (!prefs.sound || muted || !replay) return;
       const list = cues(from, to);
       if (from < endCueAt && to >= endCueAt) list.push(endCue(replay));
-      replayAudio.play(owner, list, worldWidth, rate);
+      replayAudio.play(list, worldWidth, rate);
     }
   });
 
   const { togglePlay: toggle } = clock;
   const togglePlay = useCallback(() => {
-    replayAudio.focus(owner);
     if (prefs.sound) replayAudio.unlock();
     toggle();
-  }, [owner, prefs.sound, toggle]);
+  }, [prefs.sound, toggle]);
 
   return { clock, prefs, setPrefs, killCam: prefs.killCam ? killCamAt(shots, clock.time, dt) : null, togglePlay };
 }
