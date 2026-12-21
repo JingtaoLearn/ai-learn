@@ -7,6 +7,7 @@ import type {
   EvalCompetitorRoundState,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalPiCatalog,
   EvalRoundSummary,
   EvalSeat,
   EvalTarget,
@@ -1502,6 +1503,7 @@ export class ArenaDatabase {
     timeoutSec: number;
     maxTotalCostUsd: number;
     competitors: EvalCompetitorSpec[];
+    piCatalog?: EvalPiCatalog;
   }): EvalExperimentRecord {
     const env = this.createEnvironment({ label: input.name, blindMode: true });
     const id = `eval-${crypto.randomUUID()}`;
@@ -1541,6 +1543,7 @@ export class ArenaDatabase {
             round: r,
             competitorKey: c.key,
             cli: c.cli,
+            harnessProfile: c.harnessProfile,
             model: c.model,
             reasoningEffort: effort,
             strategyName: candidateName,
@@ -1584,6 +1587,7 @@ export class ArenaDatabase {
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
       competitors: input.competitors,
+      piCatalog: input.piCatalog,
       promptVersions: {
         initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
         iterate: this.getActivePrompt("iterate", input.gameVariant, env.id).version
@@ -1620,7 +1624,8 @@ export class ArenaDatabase {
           sandboxMemoryGb: record.sandboxMemoryGb,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
-          competitors: record.competitors
+          competitors: record.competitors,
+          piCatalog: record.piCatalog
         }),
         JSON.stringify(record),
         now,
@@ -1774,11 +1779,16 @@ export class ArenaDatabase {
     return released;
   }
 
-  claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string): EvalExperimentRecord | null {
+  claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string, piCatalog?: EvalPiCatalog): EvalExperimentRecord | null {
+    // Match the server-normalized catalog even on a receipt replay. Older runners cannot execute profiles.
+    const catalog = piCatalog ? JSON.stringify(piCatalog) : null;
     const claimKey = key ? JSON.stringify(approvedId ? ["local", runnerId, approvedId, key] : [runnerId, key]) : null;
     if (claimKey) {
       const prior = this.db.prepare("SELECT id, status FROM eval_experiments WHERE claim_key = ?").get(claimKey);
-      if (prior) return prior.status === "running" ? this.getEvalExperiment(String(prior.id)) : null;
+      if (prior) {
+        const exp = prior.status === "running" ? this.getEvalExperiment(String(prior.id)) : null;
+        return exp?.piCatalog && JSON.stringify(exp.piCatalog) !== catalog ? null : exp;
+      }
     }
     // The receipt and the state transition must survive a dropped HTTP response together.
     const now = new Date().toISOString();
@@ -1786,7 +1796,8 @@ export class ArenaDatabase {
       UPDATE eval_experiments SET status = 'running', claim_key = ?, updated_at = ?,
         state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?, '$.cpuStatus', 'applied',
           '$.claimGeneration', coalesce(json_extract(state_json, '$.claimGeneration'), -1) + 1)
-      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' AND (
+      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued'
+      AND (json_extract(state_json, '$.piCatalog') IS NULL OR json_extract(state_json, '$.piCatalog') = ?) AND (
         (? IS NULL AND coalesce(json_extract(state_json, '$.executionTarget'), 'cloud') = 'cloud') OR
         (id = ? AND json_extract(state_json, '$.executionTarget') = 'local'
           AND json_extract(state_json, '$.targetRunnerId') = ?
@@ -1797,7 +1808,7 @@ export class ArenaDatabase {
           ))
       ) ORDER BY created_at, rowid LIMIT 1)
       RETURNING state_json
-    `).get(claimKey, now, runnerId, now, approvedId ?? null, approvedId ?? null, runnerId, runnerId);
+    `).get(claimKey, now, runnerId, now, catalog, approvedId ?? null, approvedId ?? null, runnerId, runnerId);
     return row ? JSON.parse(String(row.state_json)) : null;
   }
 

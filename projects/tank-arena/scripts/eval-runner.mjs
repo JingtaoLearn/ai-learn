@@ -70,6 +70,7 @@ function settleAttempt(task, billing, summary) {
     task.cacheHitRate = usage.usage?.cacheHitRate ?? null;
     task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
   }
+  if (task.harnessProfile && summary?.profileTools) task.profileTools = summary.profileTools;
   delete task.pendingBill;
   return settled;
 }
@@ -861,7 +862,7 @@ async function executeExperiment(exp, runner) {
     const shuffled = dispatchOrder(roundObj.tasks, roundObj.dispatchSeed).filter(task => task.status === "queued");
     // A half-done agent resumes before fresh launches take the slots; each group keeps the seeded order.
     const queued = [...shuffled.filter(task => task.retryPending), ...shuffled.filter(task => !task.retryPending)];
-    const pairOf = task => `${task.cli} / ${task.model}`;
+    const pairOf = task => `${task.cli}${task.harnessProfile ? ` [${task.harnessProfile}]` : ""} / ${task.model}`;
     const unavailable = new Set();
     const blocked = task => unavailable.has(pairOf(task));
     // Only new launches of this harness and model stop; running sandboxes and other pairs carry on.
@@ -889,7 +890,9 @@ async function executeExperiment(exp, runner) {
       const pair = pairOf(task);
       for (;;) {
         if (terminal || halted()) return false;
-        if (runner.clis.includes(task.cli) && runner.modelClis[task.model]?.includes(task.cli)) {
+        const profileReady = !task.harnessProfile || (runner.piCatalog?.imageId === exp.piCatalog.imageId &&
+          runner.piCatalog.profiles.includes(task.harnessProfile));
+        if (profileReady && runner.clis.includes(task.cli) && runner.modelClis[task.model]?.includes(task.cli)) {
           runner.health.ok(pair);
           return true;
         }
@@ -1239,6 +1242,7 @@ async function executeExperiment(exp, runner) {
             model: task.model,
             allowedModels: [task.model],
             reasoningEffort: task.reasoningEffort,
+            ...(task.harnessProfile && { harnessProfile: task.harnessProfile, profileImageId: exp.piCatalog.imageId }),
             allowAll: true,
             network: "llm-only",
             seatSocketPath: api.socketPath,
@@ -1262,13 +1266,18 @@ async function executeExperiment(exp, runner) {
                 throw Object.assign(new Error(`Refused to launch ${pairOf(task)}: Auto Eval needs an llm-only sandbox, ` +
                   `and this one reported ${JSON.stringify(launch ?? null)}.`), { code: "SANDBOX_NETWORK_OPEN" });
               }
+              if (task.harnessProfile && (launch.harnessProfile !== task.harnessProfile ||
+                  launch.profileImageId !== exp.piCatalog.imageId)) {
+                throw Object.assign(new Error(`Refused to launch ${pairOf(task)} with a different Pi profile or image.`),
+                  { code: "SANDBOX_PROFILE_UNAVAILABLE" });
+              }
               return !terminal && !halted() && !blocked(task) && !budget.exhausted();
             }
           }));
         } catch (err) {
           if (err?.code === "SANDBOX_NETWORK_OPEN") {
             refused = err;
-          } else if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
+          } else if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "SANDBOX_PROFILE_UNAVAILABLE", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
             declined = err.code;
           } else {
             thrown = err instanceof Error ? err.message : String(err);
@@ -1296,6 +1305,10 @@ async function executeExperiment(exp, runner) {
           unlaunch();
           if (terminal) return;
           if (declined === "SANDBOX_LAUNCH_DECLINED") return requeue();
+          if (declined === "SANDBOX_PROFILE_UNAVAILABLE") {
+            pauseProvider(task);
+            return requeue();
+          }
           // A harness or model missing at launch is one failed probe: retry before parking the pair.
           if (declined === "SANDBOX_IMAGE_MISSING") runner.clis = runner.clis.filter(cli => cli !== task.cli);
           if (runner.health.miss(`launch:${pairOf(task)}`)) {
@@ -1612,7 +1625,7 @@ function validateLocalClaim(exp, id, runnerId) {
     if (round.round !== i + 1 || round.tasks.length !== exp.competitors.length || round.tasks.some((task, j) => {
       const seat = exp.competitors[j];
       return task.competitorKey !== seat.key || task.round !== round.round || task.cli !== seat.cli ||
-        task.model !== seat.model || /[*,]/.test(task.model);
+        task.model !== seat.model || task.harnessProfile !== seat.harnessProfile || /[*,]/.test(task.model);
     })) throw new Error("Local workspace does not match the assigned competitors.");
   }
 }
@@ -1730,6 +1743,7 @@ export class Runner {
     } else if (this.health.miss("doctor")) {
       this.clis = [];
     }
+    this.piCatalog = doc?.images?.pi?.present ? doc.piCatalog : undefined;
   }
 
   // Bills of experiments that ended while their Runner was away: only this host's journals hold them.
@@ -1780,6 +1794,7 @@ export class Runner {
           hostname: this.target === "local" ? "Local" : os.hostname(),
           models: Object.keys(this.modelClis),
           modelClis: this.modelClis,
+          piCatalog: this.piCatalog,
           catalogAt: this.catalogAt,
           catalogAgeMs: this.catalogAt == null ? undefined : Math.max(0, Date.now() - this.catalogAt),
           clis: this.clis,
@@ -1825,13 +1840,18 @@ export class Runner {
     const { experiment: exp } = await this.apiJson("/api/eval/runner/claim", {
       method: "POST",
       keyed: true,
-      body: JSON.stringify({ runnerId: this.runnerId, experimentId })
+      body: JSON.stringify({ runnerId: this.runnerId, experimentId, piCatalog: this.piCatalog })
     });
     if (!exp || exp.status !== "running") return exp ?? null;
     if ((exp.executionTarget ?? "cloud") !== this.target) {
       throw new Error("Claim does not match this Runner or its local approval.");
     }
     if (this.target === "local") validateLocalClaim(exp, experimentId, this.runnerId);
+    if ((exp.piCatalog && exp.piCatalog.imageId !== this.piCatalog?.imageId) ||
+        exp.rounds.some(round => round.tasks.some(t => t.harnessProfile !== undefined &&
+          (t.cli !== "pi" || !exp.piCatalog?.profiles.includes(t.harnessProfile))))) {
+      throw new Error("Claim requires a different Pi profile or image.");
+    }
 
     this.activeEvalId = exp.id;
     this.claimGeneration = exp.claimGeneration;

@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
-  EvalExperimentRecord, EvalRoundSummary, EvalRunnerMemory, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
+  EvalExperimentRecord, EvalPiCatalog, EvalRoundSummary, EvalRunnerMemory, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
 } from "../src/shared/types";
 import {
   DEFAULT_SANDBOX_MEMORY_GB, evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, sandboxMemoryFit, tournamentGames,
@@ -323,6 +323,36 @@ it("offers a launchable Local matrix from its own catalog even with Cloud offlin
   expect(portal.match(/<option\b[^>]*\bvalue="fixture-/g)).toHaveLength(2);
   expect(portal).not.toMatch(/value="codex"|gemini-4-neon|gpt-6\.3-astra/);
   expect(buttonDisabled(portal, /Launch/)).toBe(false);
+});
+
+it("offers compatible Pi profiles from the selected Runner only, without profiling seats by default", () => {
+  const piCatalog: EvalPiCatalog = {
+    imageId: "cloud-image", piVersion: "0.52.1", magicVersion: "2.1.4",
+    profiles: ["bare-v1", "magic-memory-v1", "magic-astra-v1"]
+  };
+  const cloud = { online: true, runner: {
+    ...desk.runners.local.runner, runnerId: "vm", clis: ["pi", "codex", "copilot", "antigravity"],
+    models: ["gpt-6.3-astra", "gemini-4-neon"], piCatalog,
+    modelClis: { "gpt-6.3-astra": ["pi", "codex"], "gemini-4-neon": ["pi", "copilot", "antigravity"] }
+  } } satisfies Pick<EvalConsoleStatus, "online" | "runner">;
+  const local = { online: true, runner: {
+    ...desk.runners.local.runner, piCatalog: { ...piCatalog, imageId: "desk-image", profiles: ["magic-memory-v1"] }
+  } } satisfies Pick<EvalConsoleStatus, "online" | "runner">;
+  const status = { ...cloud, runners: { cloud, local }, experiments: [] };
+  const profiles = (html: string) => [...html.matchAll(/<select\b[^>]*aria-label="Pi profile[^"]*"[^>]*>(.*?)<\/select>/gs)]
+    .map(([, options]) => {
+      expect(selectedValues(options)).toEqual([""]);
+      return [...options.matchAll(/<option\b[^>]*>(.*?)<\/option>/g)].map(([, label]) => label);
+    });
+  expect(profiles(consoleView(status, "cloud"))).toEqual([
+    ["Default (no profile)", "Bare v1", "Magic Memory v1", "Magic Astra v1"],
+    ["Default (no profile)", "Bare v1", "Magic Memory v1"]
+  ]);
+  expect(profiles(consoleView(status, "local"))).toEqual([["Default (no profile)", "Magic Memory v1"]]);
+  expect(profiles(consoleView(desk, "local"))).toEqual([]);
+  const noModelMap = consoleView({ ...cloud, runner: { ...cloud.runner, modelClis: undefined }, experiments: [] }, "cloud");
+  expect(profiles(noModelMap)).toEqual([]);
+  expect(buttonDisabled(noModelMap, /Launch/)).toBe(false);
 });
 
 it("says before launch when the sandboxes' memory cannot fit the target Runner's host", () => {

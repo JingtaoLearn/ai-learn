@@ -143,6 +143,39 @@ const result = await runSandbox({
 console.log(result.exitCode, result.durationMs, result.proxy);
 ```
 
+## Pi experiment profiles
+
+One Pi image serves multiple competitors. It installs Pi 1.10.0 and
+[`@cortexkit/pi-magic-context`](https://github.com/cortexkit/magic-context/tree/v0.49.153/packages/pi-plugin)
+0.49.153 from the checked-in npm lock. No packages are fetched at session startup.
+Omit `harnessProfile` for the existing Pi defaults, **not** an explicitly bare control.
+
+| `harnessProfile` | Extension tools in addition to `read,bash,edit,write,grep,find,ls` | Compaction |
+| --- | --- | --- |
+| `bare-v1` | None; disable automatic extensions, skills, MCP, templates and context files | Native Pi |
+| `magic-memory-v1` | `ctx_search`, `ctx_memory`, `ctx_note`, `ctx_expand` | Native Pi; Historian off |
+| `magic-astra-v1` | The four above and `ctx_reduce` | Magic Context; Historian uses `litellm/gpt-6.3-astra` at `max`, without fallbacks |
+
+`magic-astra-v1` requires `gpt-6.3-astra` as the primary model. Dreamer, embedding downloads and the optional
+todo tool are off. A helper call shares the seat's model proxy, budget and resource limits. The image controls
+extension paths and arguments; workspace configuration cannot select a different plugin. Explicit profiles
+require a headless prompt, `--allow-all`, `--network llm-only`, one allowed model, no persistent home and
+no extra CLI arguments. They use file-backed Pi sessions even when the session directory is temporary.
+Magic Context data lives in the disposable home, **not** in the mounted transcript directory. Retrying
+can resume a retained Pi conversation but starts a fresh plugin database.
+
+```bash
+# Offline fixture: real Docker and plugins, synthetic model responses, no key needed
+node scripts/verify-pi-profiles.mjs
+```
+
+For a real run use `--cli pi --harness-profile magic-astra-v1 --model gpt-6.3-astra --reasoning-effort max`
+with the required run options above. `runDoctor({ imagesOnly: true })` reports `piCatalog` only for an
+image with a recognized profile contract. Pass its `imageId` as `profileImageId` to `runSandbox()` to pin
+the selection. The host runs the inspected image ID and checks the first model request's declared tools
+before forwarding. `profileTools` records those names, not a claim that the agent used them or that
+the Historian completed a summary.
+
 ## LiteLLM Protocol Compatibility Notes
 
 - **Claude Code** speaks Anthropic `/v1/messages` (all auxiliary haiku/sonnet/opus env vars are mapped to `--model` so background calls stay within `--allowed-models`).

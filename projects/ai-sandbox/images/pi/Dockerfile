@@ -3,12 +3,21 @@ FROM ${BASE_IMAGE}
 
 USER root
 
-ARG PI_VERSION=latest
-RUN npm install -g --ignore-scripts "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+COPY images/pi/package.json images/pi/package-lock.json /opt/sandbox/pi/
+ARG PI_VERSION=1.10.0
+ARG MAGIC_VERSION=0.49.153
+RUN cd /opt/sandbox/pi \
+    && npm ci --ignore-scripts --omit=optional --no-fund --no-audit \
+    && ln -s /opt/sandbox/pi/node_modules/.bin/pi /usr/local/bin/pi \
+    && test "$(pi --version)" = "$PI_VERSION" \
+    && test "$(node -p 'require("./node_modules/@cortexkit/pi-magic-context/package.json").version')" = "$MAGIC_VERSION" \
+    && test -r node_modules/@cortexkit/pi-magic-context/dist/index.js \
     && npm cache clean --force \
-    && pi --version
+    && node -e 'require("node:sqlite")'
 
+COPY src/pi-profiles.mjs images/pi/launch-profile.mjs /opt/sandbox/pi/
 COPY images/pi/adapter.sh /opt/sandbox/adapter.sh
-RUN chmod 0755 /opt/sandbox/adapter.sh
+RUN sed -i 's/\r$//' /opt/sandbox/adapter.sh && chmod 0755 /opt/sandbox/adapter.sh
+LABEL ai-sandbox.pi-profiles="v1:${PI_VERSION}:${MAGIC_VERSION}"
 
 USER sandbox

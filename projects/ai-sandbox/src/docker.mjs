@@ -97,6 +97,7 @@ export function buildDockerRunArgs({
   allowedList = [],
   modelLimits = {},
   harnessEnv = {},
+  harnessProfile,
   wireApi = 'auto',
   reasoningEffort = '',
   extraArgs = [],
@@ -189,6 +190,11 @@ export function buildDockerRunArgs({
   if (historyDir) {
     args.push('-v', `${historyDir}:/session-history:rw`);
     envMap.SANDBOX_HISTORY = resumeHistory ? 'resume' : 'new';
+  }
+  if (harnessProfile) {
+    envMap.SANDBOX_PI_PROFILE = harnessProfile;
+    // The extension also reads project policy, independently of Pi's --no-approve.
+    args.push('--tmpfs', '/workspace/.cortexkit:ro,noexec,nosuid,nodev,size=1m,mode=0555');
   }
 
   for (const [k, v] of Object.entries(envMap)) {

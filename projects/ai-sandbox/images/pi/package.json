@@ -1,0 +1,8 @@
+{
+  "name": "ai-sandbox-pi",
+  "private": true,
+  "dependencies": {
+    "@cortexkit/pi-magic-context": "0.49.153",
+    "@earendil-works/pi-coding-agent": "1.10.0"
+  }
+}

@@ -143,6 +143,38 @@ describe('Reasoning token metering', () => {
   });
 });
 
+it('a Pi session cannot spend with the wrong tools, but its Historian can use the same metered proxy', async (t) => {
+  let forwarded = 0;
+  const base = await fakeLiteLLM(t, (req, res) => {
+    if (req.url === '/model/info') return res.end('{"data":[]}');
+    forwarded++;
+    res.writeHead(200, { 'content-type': 'application/json', 'x-litellm-response-cost': '0.04' });
+    res.end('{}');
+  });
+  const model = 'gpt-6.3-astra';
+  const proxy = await startLlmProxy({
+    cli: 'pi', litellmBaseUrl: base, litellmApiKey: 'fixture', allowedModels: [model],
+    expectedProfileTools: ['read', 'ctx_reduce'],
+  });
+  t.after(() => proxy.close());
+  const request = async (names) => {
+    const res = await fetch(proxy.listenUrl + '/v1/responses', {
+      method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+      body: JSON.stringify({ model, input: 'fixture', tools: names.map(name => ({ type: 'function', name })) }),
+    });
+    await res.text();
+    return res.status;
+  };
+  assert.equal(await request(['read']), 400);
+  assert.equal(await request(['read', 'unexpected']), 400);
+  assert.equal(await request(['read', 'ctx_reduce', 'unexpected']), 400);
+  assert.equal(forwarded, 0);
+  assert.equal(await request(['ctx_reduce', 'read']), 200);
+  assert.equal(await request([]), 200);
+  assert.deepEqual(proxy.getMetrics().profileTools, ['ctx_reduce', 'read']);
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.08);
+});
+
 describe('Reasoning effort per dialect', () => {
   it('forwards the configured effort in every dialect in the field LiteLLM passes upstream', async (t) => {
     const bodies = [];

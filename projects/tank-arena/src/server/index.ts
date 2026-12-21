@@ -8,6 +8,7 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalPiCatalog,
   EvalRunnerMemory,
   EvalSeat,
   EvalTarget,
@@ -29,8 +30,8 @@ import {
 } from "../shared/variants.js";
 import {
   DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE,
-  evalFinalMatches, evalProvidersReady, evalTopUp, feedbackSeedCount, finalEvalSizeIssue, finalSeedsPerPair,
-  isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FEEDBACK_GAMES_PER_STRATEGY,
+  allowedPiProfiles, evalFinalMatches, evalProvidersReady, evalTopUp, feedbackSeedCount, finalEvalSizeIssue, finalSeedsPerPair,
+  isEvalModelCompatible, isEvalPiProfile, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FEEDBACK_GAMES_PER_STRATEGY,
   MAX_FINAL_GAMES_PER_STRATEGY, MIN_FEEDBACK_GAMES_PER_STRATEGY, MIN_FINAL_GAMES_PER_STRATEGY, SANDBOX_CPU_OPTIONS,
   tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
@@ -192,9 +193,21 @@ interface EvalRunnerHeartbeat {
   models: string[];
   clis: string[];
   modelClis?: Record<string, EvalCli[]>;
+  piCatalog?: EvalPiCatalog;
   busy: boolean;
   activeEvalId: string | null;
   lastSeenMs: number;
+}
+
+function reportedPiCatalog(catalog?: EvalPiCatalog): EvalPiCatalog | undefined {
+  const version = /^\d+\.\d+\.\d+$/;
+  if (!catalog || typeof catalog.imageId !== "string" || !/^sha256:[a-f0-9]{64}$/.test(catalog.imageId) ||
+      typeof catalog.piVersion !== "string" || !version.test(catalog.piVersion) ||
+      typeof catalog.magicVersion !== "string" || !version.test(catalog.magicVersion) ||
+      !Array.isArray(catalog.profiles) || !catalog.profiles.every(isEvalPiProfile)) return;
+  const profiles = [...new Set(catalog.profiles)];
+  if (!profiles.length || profiles.length !== catalog.profiles.length) return;
+  return { imageId: catalog.imageId, piVersion: catalog.piVersion, magicVersion: catalog.magicVersion, profiles };
 }
 
 export interface ServerOptions {
@@ -1608,8 +1621,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.code(400).send({ error: `Choose between 1 and ${maxConcurrency} parallel sandboxes.` });
     }
     const live = experimentRunner(exp);
-    if (exp.executionTarget === "local" && !evalProvidersReady(exp.competitors, live, exp.updatedAt)) {
-      return reply.code(409).send({ error: "Reconnect the original Local Runner with a fresh catalog before resuming." });
+    if ((exp.executionTarget === "local" || exp.piCatalog) && !evalProvidersReady(exp.competitors, live, exp.updatedAt, exp.piCatalog)) {
+      return reply.code(409).send({ error: "Reconnect the original Runner with a fresh catalog and matching profiles before resuming." });
     }
     if (exp.status === "paused" || exp.status === "awaiting_provider") {
       if (!("expectedUpdatedAt" in req.body) || req.body.expectedUpdatedAt !== exp.updatedAt || "additionalUsd" in req.body) {
@@ -1640,6 +1653,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       hostname?: string;
       models?: string[];
       modelClis?: Record<string, EvalCli[]>;
+      piCatalog?: EvalPiCatalog;
       clis?: string[];
       busy?: boolean;
       activeEvalId?: string | null;
@@ -1668,6 +1682,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       hostname: target === "local" ? "Local" : (req.body?.hostname || "ailearn").trim(),
       models: Array.isArray(req.body?.models) ? req.body.models : [],
       modelClis: req.body?.modelClis,
+      piCatalog: reportedPiCatalog(req.body?.piCatalog),
       catalogAt,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
       memory: runnerMemory(req.body?.memory),
@@ -1704,7 +1719,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { id: strat.id, code: strat.code };
   });
 
-  app.post<{ Body: { runnerId?: string; experimentId?: string } }>("/api/eval/runner/claim", async (req, reply) => {
+  app.post<{ Body: { runnerId?: string; experimentId?: string; piCatalog?: EvalPiCatalog } }>("/api/eval/runner/claim", async (req, reply) => {
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
     const target = authorizeRunner(req, reply, runnerId);
     if (!target) return;
@@ -1712,7 +1727,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (target === "local" && (typeof localExperiment !== "string" || !/^eval-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(localExperiment))) {
       return reply.code(400).send({ error: "Local claims require one approved experiment ID." });
     }
-    const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req), localExperiment);
+    const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req), localExperiment, reportedPiCatalog(req.body?.piCatalog));
     return { experiment };
   });
 
@@ -1726,13 +1741,24 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!req.body?.experiment) return void reply.code(400).send({ error: "Missing experiment payload." });
     return { target, existing, incoming: req.body.experiment };
   };
+  const sameMatrix = (existing: EvalExperimentRecord, incoming: EvalExperimentRecord) =>
+    JSON.stringify(existing.piCatalog) === JSON.stringify(incoming.piCatalog) &&
+    JSON.stringify(existing.competitors) === JSON.stringify(incoming.competitors) &&
+    existing.rounds.length === incoming.rounds?.length && existing.rounds.every((round, i) => {
+      const tasks = incoming.rounds[i]?.tasks;
+      return round.tasks.length === tasks?.length && round.tasks.every((seat, j) => {
+        const t = tasks[j];
+        return t?.competitorKey === seat.competitorKey && t.round === seat.round && t.cli === seat.cli &&
+          t.model === seat.model && t.reasoningEffort === seat.reasoningEffort && t.harnessProfile === seat.harnessProfile;
+      });
+    });
   const sameClaim = (existing: EvalExperimentRecord, incoming: EvalExperimentRecord) =>
     incoming.id === existing.id && incoming.envId === existing.envId &&
     incoming.executionTarget === existing.executionTarget && incoming.targetRunnerId === existing.targetRunnerId &&
     incoming.gameVariant === existing.gameVariant && incoming.runnerId === existing.runnerId &&
     incoming.claimGeneration === existing.claimGeneration && incoming.concurrency === existing.concurrency &&
     incoming.maxTotalCostUsd === existing.maxTotalCostUsd &&
-    JSON.stringify(incoming.promptVersions) === JSON.stringify(existing.promptVersions);
+    JSON.stringify(incoming.promptVersions) === JSON.stringify(existing.promptVersions) && sameMatrix(existing, incoming);
 
   app.post<ClaimReport>("/api/eval/runner/:id/state", async (req, reply) => {
     const report = claimReport(req, reply);
@@ -1945,6 +1971,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
           (liveRunner && !liveRunner.clis.includes(c.cli))) {
         return reply.code(400).send({ error: `Unavailable harness/model combination: ${c.cli} / ${model}.` });
       }
+      if (c.harnessProfile !== undefined &&
+          (!liveRunner?.modelClis || !liveRunner.models.includes(model) ||
+           !allowedPiProfiles(c.cli, model, liveRunner.piCatalog).includes(c.harnessProfile))) {
+        return reply.code(400).send({ error: "Unsupported Pi profile for this runner, harness or model." });
+      }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
       if (!EVAL_COMPETITOR_KEY_RE.test(baseKey) || baseKey.length > 180) {
@@ -1957,6 +1988,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       competitors.push({
         key,
         cli: c.cli,
+        harnessProfile: c.harnessProfile,
         model,
         reasoningEffort: effort,
         label: c.label?.trim() || `${c.cli} / ${model}`
@@ -1987,6 +2019,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       sandboxMemoryGb,
       timeoutSec,
       maxTotalCostUsd,
+      piCatalog: competitors.some(c => c.harnessProfile) ? liveRunner?.piCatalog : undefined,
       competitors
     });
 
@@ -2029,7 +2062,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       online: Boolean(runner),
       busy: Boolean(runner?.busy),
       providersReady: evalProvidersReady(experiment.competitors, runner,
-        ["paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status) ? experiment.updatedAt : undefined)
+        ["paused", "awaiting_budget", "awaiting_provider"].includes(experiment.status) ? experiment.updatedAt : undefined,
+        experiment.piCatalog)
     };
     const canManage = verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""));
     return { experiment, tournaments, strategies, runnerStatus, canManage };

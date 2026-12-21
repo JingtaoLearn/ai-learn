@@ -101,7 +101,17 @@ if [[ -n "${SANDBOX_REASONING_EFFORT:-}" ]]; then
   ARGS+=(--thinking "${PI_THINKING}")
 fi
 
-if [[ "${SANDBOX_READ_ONLY}" == "true" ]]; then
+if [[ -n "${SANDBOX_PI_PROFILE:-}" ]]; then
+  if [[ "${SANDBOX_ALLOW_ALL}" != true || "${SANDBOX_READ_ONLY}" == true || -z "${SANDBOX_HISTORY:-}" ||
+        -n "${SANDBOX_EXTRA_ARGS:-}" || $# -ne 0 ]]; then
+    echo "Invalid Pi profile launch options." >&2
+    exit 2
+  fi
+  # Capture the exit status before splitting: a failed policy must never fall through to plain Pi.
+  profile_args="$(node /opt/sandbox/pi/launch-profile.mjs)"
+  mapfile -t selected <<< "$profile_args"
+  ARGS+=("${selected[@]}")
+elif [[ "${SANDBOX_READ_ONLY}" == "true" ]]; then
   ARGS+=(--tools read,grep,find,ls)
 elif [[ "${SANDBOX_ALLOW_ALL}" == "true" ]]; then
   ARGS+=(--tools read,bash,edit,write,grep,find,ls)

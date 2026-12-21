@@ -470,6 +470,7 @@ export async function startLlmProxy({
   sseKeepaliveMs = 25_000,
   pricingMap = null,
   onInferenceCost,
+  expectedProfileTools,
   maxInflightRequests = MAX_INFLIGHT_REQUESTS,
   maxBufferedBytes = MAX_BUFFERED_BYTES,
 }) {
@@ -1075,6 +1076,18 @@ export async function startLlmProxy({
     const strippedTools = stripProviderTools(parsedUrl.pathname, parsedBody);
     for (const tool of strippedTools) {
       recordBlocked({ reason: 'tool', method: req.method, path: parsedUrl.pathname, model: requestedModel, param: tool });
+    }
+
+    // The primary request establishes the profile. Compaction and helper calls can use a narrower tool set.
+    if (expectedProfileTools && !metrics.profileTools) {
+      const names = Array.isArray(parsedBody.tools)
+        ? parsedBody.tools.map(tool => tool?.function?.name ?? tool?.name) : [];
+      if (names.length !== expectedProfileTools.length || !expectedProfileTools.every(name => names.includes(name))) {
+        recordBlocked({ reason: 'profile', method: req.method, path: parsedUrl.pathname, model: requestedModel });
+        sendJson(res, 400, { error: { type: 'invalid_request_error', message: 'Pi did not load the selected profile tools.' } });
+        return;
+      }
+      metrics.profileTools = names;
     }
 
     let requestedEffort = extractRequestEffort(parsedBody);

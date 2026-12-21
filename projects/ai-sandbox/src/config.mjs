@@ -3,6 +3,7 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { TRANSCRIPT_MAX_BYTES } from './transcript.mjs';
+import { piProfile } from './pi-profiles.mjs';
 
 export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi', 'antigravity', 'grok']);
 export const MESSAGES_CLIS = Object.freeze(['claude', 'copilot', 'pi']);
@@ -219,6 +220,14 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
   const native = raw.messagesClient !== undefined;
   const wireApi = inferWireApi(cli, model, raw.wireApi || (native ? 'messages' : 'auto'));
   const modelPolicy = resolveAllowedModels(model, raw.allowedModels, cli);
+  if (raw.harnessProfile !== undefined) {
+    piProfile(raw.harnessProfile, model);
+    if (cli !== 'pi' || !allowAll || network !== 'llm-only' || raw.stateDir || raw.interactive || !raw.prompt ||
+        raw.extraArgs?.length || raw.passthroughArgs?.length || modelPolicy.allowAllModels ||
+        modelPolicy.allowedModels.size !== 1 || /[,*]/.test(model) || wireApi === 'gemini') {
+      throw new Error('A Pi profile requires a single-model, headless, llm-only Pi run with --allow-all, an ephemeral home and no extra arguments.');
+    }
+  }
   if (native && (typeof raw.messagesClient !== 'function' || !MESSAGES_CLIS.includes(cli) ||
       wireApi !== 'messages' || raw.litellmBaseUrl || raw.litellmApiKey ||
       modelPolicy.allowAllModels || modelPolicy.allowedModels.size !== 1)) {
@@ -271,6 +280,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
 
   return {
     cli,
+    harnessProfile: raw.harnessProfile,
     image,
     model,
     wireApi,

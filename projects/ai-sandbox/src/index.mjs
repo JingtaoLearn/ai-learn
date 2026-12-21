@@ -17,6 +17,7 @@ import { listModels } from './models.mjs';
 import { resolveModelLimits } from './pricing.mjs';
 import { formatRunTelemetry } from './telemetry.mjs';
 import { collectTranscript } from './transcript.mjs';
+import { piCatalogFromImage, piProfile } from './pi-profiles.mjs';
 import {
   buildDockerRunArgs,
   buildDockerRunEnv,
@@ -35,6 +36,16 @@ export {
   listModels,
   formatRunTelemetry,
 };
+
+function inspectPiCatalog(image) {
+  // `index` tolerates images whose Config has no Labels key at all.
+  const format = '{{.Id}} {{with index .Config "Labels"}}{{index . "ai-sandbox.pi-profiles"}}{{end}}';
+  const result = spawnSync('docker', ['image', 'inspect', '--format', format, image],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  if (result.status !== 0) throw Object.assign(new Error(`Cannot inspect the Pi image "${image}".`),
+    { code: 'SANDBOX_PROFILE_UNAVAILABLE' });
+  return piCatalogFromImage(result.stdout);
+}
 
 /**
  * Run an AI coding CLI inside an isolated Docker sandbox connected to LiteLLM
@@ -65,6 +76,14 @@ export async function runSandbox(rawOptions = {}) {
       `Docker image "${opts.image}" not found locally. Build it first with: ai-sandbox build ${opts.cli}`
     ), { code: 'SANDBOX_IMAGE_MISSING' });
   }
+  const profile = opts.harnessProfile && piProfile(opts.harnessProfile, opts.model);
+  const catalog = profile && inspectPiCatalog(opts.image);
+  if (profile && (!catalog?.profiles.includes(opts.harnessProfile) ||
+      (rawOptions.profileImageId !== undefined && rawOptions.profileImageId !== catalog.imageId))) {
+    throw Object.assign(new Error('Pi profile unavailable on the selected image, or the pinned image changed.'),
+      { code: 'SANDBOX_PROFILE_UNAVAILABLE' });
+  }
+  const identity = profile ? { harnessProfile: opts.harnessProfile, profileImageId: catalog.imageId } : {};
 
   let dockerNetwork = 'bridge';
   let socketDir = '';
@@ -95,6 +114,7 @@ export async function runSandbox(rawOptions = {}) {
         cli: opts.cli,
         tags: opts.tags,
         runId,
+        expectedProfileTools: profile?.tools,
         onInferenceCost: rawOptions.onInferenceCost,
         socketPath,
       });
@@ -127,12 +147,14 @@ export async function runSandbox(rawOptions = {}) {
       }
     }
 
-    if (opts.transcriptOut && !historyDir) {
+    if ((opts.transcriptOut || profile) && !historyDir) {
       scratchHistory = historyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-sandbox-history-'));
     }
 
     const dockerArgs = buildDockerRunArgs({
-      image: opts.image,
+      // Run the inspected ID rather than resolving a mutable tag again at launch.
+      image: catalog?.imageId ?? opts.image,
+      harnessProfile: opts.harnessProfile,
       containerName,
       workspace: opts.workspace,
       stateDir: opts.stateDir,
@@ -165,7 +187,7 @@ export async function runSandbox(rawOptions = {}) {
     });
 
     // Host-side admission gate after async setup (pricing load), right before any model can run.
-    const launch = { network: opts.network, dockerNetwork };
+    const launch = { network: opts.network, dockerNetwork, ...identity };
     if (rawOptions.signal?.aborted || (rawOptions.shouldLaunch && !rawOptions.shouldLaunch(launch))) {
       throw Object.assign(new Error('Sandbox launch declined by shouldLaunch()'), { code: 'SANDBOX_LAUNCH_DECLINED' });
     }
@@ -207,6 +229,8 @@ export async function runSandbox(rawOptions = {}) {
       runId,
       cli: opts.cli,
       image: opts.image,
+      ...identity,
+      ...(profile && { piCatalog: catalog, profileTools: proxyMetrics.profileTools }),
       model: opts.model,
       modelsUsed: proxyMetrics.modelsUsed,
       allowedModels: opts.allowedList,
@@ -338,6 +362,7 @@ export async function runDoctor(options = {}) {
       present: report.docker.ok ? dockerImageExists(image) : false,
     };
   }
+  if (report.images.pi.present) report.piCatalog = inspectPiCatalog(report.images.pi.image);
 
   if (options.imagesOnly) return report;
   try {
