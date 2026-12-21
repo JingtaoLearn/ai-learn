@@ -16,6 +16,7 @@ import {
   CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRoundStandings, EvalRunControls, TaskDuration, TaskResult
 } from "../web/src/components/EvalTab";
 import { LeaderboardTab } from "../web/src/components/LeaderboardTab";
+import { visionPolygon } from "../web/src/components/tacticalRenderer";
 import { isCarried, SCORE_DELTA_HINT } from "../web/src/components/StandingBadges";
 import { formatDurationSec } from "../web/src/format";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
@@ -887,6 +888,23 @@ it("hides superseded Auto Eval submissions until asked and lists unplayed entrie
   expect(registered).toContain("3 total");
   expect(registered).toContain("Show Superseded (1)");
   expect(registered).not.toContain("20261201-000000");
+});
+
+it("draws a tank's vision as the ground in range and in line of sight", () => {
+  const at = (pts: number[]) => Array.from({ length: pts.length / 2 }, (_, i) => [pts[2 * i], pts[2 * i + 1]]);
+  const dist = ([x, y]: number[]) => Math.hypot(x - 300, y - 300);
+  const open = at(visionPolygon(300, 300, 360, [], [], 2));
+  expect(open.length).toBe(180);
+  for (const p of open) expect(dist(p)).toBeCloseTo(360, 6);
+  // A wall 100 px east cuts the ground behind it.
+  const wall = at(visionPolygon(300, 300, 360, [{ x1: 400, y1: 200, x2: 400, y2: 400 }], [], 2));
+  expect(Math.max(...wall.filter(([, y]) => Math.abs(y - 300) < 90).map(([x]) => x))).toBeCloseTo(400, 6);
+  // Smoke stops sight where a line first touches it, and a tank inside it sees nothing (rules revision 2).
+  const smoke = { x: 400, y: 300, radius: 52 };
+  const east = (pts: number[][]) => pts.find(([x, y]) => x > 300 && Math.abs(y - 300) < 1e-6)!;
+  expect(east(at(visionPolygon(300, 300, 360, [], [smoke], 2)))[0]).toBeCloseTo(348, 6);
+  expect(visionPolygon(390, 300, 360, [], [smoke], 2)).toEqual([]);
+  expect(east(at(visionPolygon(300, 300, 360, [], [smoke], 1)))[0]).toBeCloseTo(660, 6);
 });
 
 it("says which games the leaderboard rates and lists provisional entries unranked", () => {

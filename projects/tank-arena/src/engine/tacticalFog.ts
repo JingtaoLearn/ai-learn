@@ -292,6 +292,40 @@ interface InternalPing extends TacticalSoundPing {
   expiresTick: number;
 }
 
+/** No wall crosses the sight line strictly between its ends; `ignoreWallIdx` skips the wall being sighted. */
+export function wallsClearOfSight(
+  walls: readonly WallSegment[], x1: number, y1: number, x2: number, y2: number, ignoreWallIdx = -1
+): boolean {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  if (dx * dx + dy * dy < EPS) return true;
+  for (let i = 0; i < walls.length; i++) {
+    if (i === ignoreWallIdx) continue;
+    const hit = intersectRaySegment(x1, y1, dx, dy, walls[i]);
+    if (hit && hit.t > 0.001 && hit.t < 0.999) return false;
+  }
+  return true;
+}
+
+/** Rev 2: no smoke disk touches the sight line, even with an endpoint inside it (symmetric); rev 1: none crosses it. */
+export function smokeClearOfSight(
+  smokes: ReadonlyArray<Pick<TacticalSmoke, "x" | "y" | "radius">>, rulesRevision: number,
+  x1: number, y1: number, x2: number, y2: number
+): boolean {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  if (dx * dx + dy * dy < EPS) return true;
+  for (const sm of smokes) {
+    if (rulesRevision >= 2) {
+      if (closestPointOnSegment(sm.x, sm.y, x1, y1, x2, y2).distSq <= sm.radius * sm.radius) return false;
+    } else {
+      const hitT = intersectSegmentCircle(x1, y1, dx, dy, sm.x, sm.y, sm.radius);
+      if (hitT !== null && hitT > 0.001 && hitT < 0.999) return false;
+    }
+  }
+  return true;
+}
+
 function closestPointOnSegment(
   px: number,
   py: number,
@@ -437,31 +471,11 @@ export class TacticalFogSimulation {
   }
 
   private wallsClear(x1: number, y1: number, x2: number, y2: number, ignoreWallIdx = -1): boolean {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    if (dx * dx + dy * dy < EPS) return true;
-    for (let i = 0; i < this.arena.walls.length; i++) {
-      if (i === ignoreWallIdx) continue;
-      const hit = intersectRaySegment(x1, y1, dx, dy, this.arena.walls[i]);
-      if (hit && hit.t > 0.001 && hit.t < 0.999) return false;
-    }
-    return true;
+    return wallsClearOfSight(this.arena.walls, x1, y1, x2, y2, ignoreWallIdx);
   }
 
-  // Rev 2: any sight segment touching a smoke disk is blocked, even with an endpoint inside it (symmetric).
   private smokeClear(x1: number, y1: number, x2: number, y2: number): boolean {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    if (dx * dx + dy * dy < EPS) return true;
-    for (const sm of this.smokes) {
-      if (this.rulesRevision >= 2) {
-        if (closestPointOnSegment(sm.x, sm.y, x1, y1, x2, y2).distSq <= sm.radius * sm.radius) return false;
-      } else {
-        const hitT = intersectSegmentCircle(x1, y1, dx, dy, sm.x, sm.y, sm.radius);
-        if (hitT !== null && hitT > 0.001 && hitT < 0.999) return false;
-      }
-    }
-    return true;
+    return smokeClearOfSight(this.smokes, this.rulesRevision, x1, y1, x2, y2);
   }
 
   // Rev 2: a cloud is seen when part of its disk is in vision range and walls don't hide its nearest point or center.
@@ -586,6 +600,16 @@ export class TacticalFogSimulation {
       if (dSq <= rSq && this.hasLineOfSight(a.x, a.y, x, y)) return true;
     }
     return false;
+  }
+
+  /** The enemy tanks `visibleEnemies` gives this team. */
+  private spottedTanks(team: number): number[] {
+    return this.tanks.filter((t) => t.team !== team && this.canTeamSeeEnemy(team, t)).map((t) => t.id);
+  }
+
+  /** The enemy shells `visibleShells` gives this team. */
+  private spottedShells(team: number): number[] {
+    return this.shells.filter((s) => s.ownerTeam !== team && this.canTeamSeePoint(team, s.x, s.y)).map((s) => s.id);
   }
 
   buildStateForTeam(team: number): TacticalStrategyState {
@@ -729,6 +753,8 @@ export class TacticalFogSimulation {
         .map((p) => ({ x: p.x, y: p.y, tick: p.tick, kind: p.kind, targetTeam: p.targetTeam })),
       exploredCells: [Array.from(this.exploredCells[0]), Array.from(this.exploredCells[1])],
       visibleCells: [Array.from(this.visibleCells[0]), Array.from(this.visibleCells[1])],
+      spotted: [this.spottedTanks(0), this.spottedTanks(1)],
+      spottedShells: [this.spottedShells(0), this.spottedShells(1)],
       events
     };
   }

@@ -408,6 +408,10 @@ export interface TacticalReplayFrame {
   soundPings: Array<TacticalSoundPing & { targetTeam: number }>;
   exploredCells: [number[], number[]];
   visibleCells: [number[], number[]];
+  /** Per team: the enemy tanks its strategy sees (`visibleEnemies`); absent in replays stored with frames before it. */
+  spotted?: [number[], number[]];
+  /** Per team: the enemy shells its strategy sees (`visibleShells`); absent like `spotted`. */
+  spottedShells?: [number[], number[]];
   events: TacticalEvent[];
 }
 

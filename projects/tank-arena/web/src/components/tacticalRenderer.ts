@@ -1,4 +1,6 @@
-import type { MatchReplay, TacticalEvent, TacticalReplayFrame } from "../../../src/shared/types";
+import type { MatchReplay, TacticalEvent, TacticalReplayFrame, TacticalSmoke, WallSegment } from "../../../src/shared/types";
+import { intersectRaySegment } from "../../../src/engine/physics";
+import { smokeClearOfSight, wallsClearOfSight } from "../../../src/engine/tacticalFog";
 import { fitCanvasText } from "../format";
 
 export type ViewMode = "god" | "team0" | "team1";
@@ -18,6 +20,101 @@ function lerpAngle(a: number, b: number, t: number): number {
   while (diff > Math.PI) diff -= Math.PI * 2;
   while (diff < -Math.PI) diff += Math.PI * 2;
   return a + diff * t;
+}
+
+/** Evenly spread rays per tank; wall ends and smoke edges get rays of their own, so corners stay sharp. */
+const VISION_RAYS = 180;
+
+type SmokeDisk = Pick<TacticalSmoke, "x" | "y" | "radius">;
+
+function distanceToSegment(px: number, py: number, w: WallSegment): number {
+  const dx = w.x2 - w.x1;
+  const dy = w.y2 - w.y1;
+  const lenSq = dx * dx + dy * dy;
+  const t = lenSq > 0 ? Math.max(0, Math.min(1, ((px - w.x1) * dx + (py - w.y1) * dy) / lenSq)) : 0;
+  return Math.hypot(px - (w.x1 + t * dx), py - (w.y1 + t * dy));
+}
+
+/** Fraction along (dx, dy) where the ray first comes within the disk, or null if it never does. */
+function rayDiskEntry(x: number, y: number, dx: number, dy: number, s: SmokeDisk): number | null {
+  const fx = x - s.x;
+  const fy = y - s.y;
+  const a = dx * dx + dy * dy;
+  const b = 2 * (fx * dx + fy * dy);
+  const c = fx * fx + fy * fy - s.radius * s.radius;
+  const disc = b * b - 4 * a * c;
+  if (disc < 0) return null;
+  const t = (-b - Math.sqrt(disc)) / (2 * a);
+  return t >= 0 && t <= 1 ? t : c <= 0 ? 0 : null;
+}
+
+/**
+ * The ground one tank sees, as a flat [x, y, ...] polygon: rays out to `radius`, stopped by walls and by smoke as
+ * sight lines are (a disk only blocks from rules revision 2 on, and then from inside too). Polygons of one team
+ * share their winding, so filling them in one path with the nonzero rule draws their union.
+ */
+export function visionPolygon(
+  x: number, y: number, radius: number, walls: readonly WallSegment[], smokes: readonly SmokeDisk[], rulesRevision: number
+): number[] {
+  const disks = rulesRevision >= 2 ? smokes.filter((s) => Math.hypot(s.x - x, s.y - y) - s.radius <= radius) : [];
+  if (disks.some((s) => Math.hypot(s.x - x, s.y - y) <= s.radius)) return [];
+  const near = walls.filter((w) => distanceToSegment(x, y, w) <= radius);
+  const angles: number[] = [];
+  for (let k = 0; k < VISION_RAYS; k++) angles.push((k / VISION_RAYS) * Math.PI * 2 - Math.PI);
+  for (const w of near) {
+    for (const [px, py] of [[w.x1, w.y1], [w.x2, w.y2]]) {
+      const a = Math.atan2(py - y, px - x);
+      angles.push(a - 1e-4, a, a + 1e-4);
+    }
+  }
+  for (const s of disks) {
+    const centre = Math.atan2(s.y - y, s.x - x);
+    const half = Math.asin(Math.min(1, s.radius / Math.hypot(s.x - x, s.y - y)));
+    angles.push(centre - half - 1e-4, centre - half, centre + half, centre + half + 1e-4);
+  }
+  const wrap = (a: number) => (a > Math.PI ? a - Math.PI * 2 : a < -Math.PI ? a + Math.PI * 2 : a);
+  const points: number[] = [];
+  for (const a of angles.map(wrap).sort((p, q) => p - q)) {
+    const dx = Math.cos(a) * radius;
+    const dy = Math.sin(a) * radius;
+    let t = 1;
+    for (const w of near) {
+      const hit = intersectRaySegment(x, y, dx, dy, w);
+      if (hit && hit.t > 0.001 && hit.t < t) t = hit.t;
+    }
+    for (const s of disks) {
+      const entry = rayDiskEntry(x, y, dx, dy, s);
+      if (entry !== null && entry < t) t = entry;
+    }
+    points.push(x + dx * t, y + dy * t);
+  }
+  return points;
+}
+
+function traceVision(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, polygons: number[][]): void {
+  ctx.beginPath();
+  for (const p of polygons) {
+    if (p.length < 6) continue;
+    ctx.moveTo(p[0], p[1]);
+    for (let i = 2; i < p.length; i += 2) ctx.lineTo(p[i], p[i + 1]);
+    ctx.closePath();
+  }
+}
+
+let fogLayer: HTMLCanvasElement | OffscreenCanvas | null = null;
+
+/** A reusable layer at least w × h device pixels, for fog that vision is cut out of. */
+function fogCanvas(w: number, h: number): HTMLCanvasElement | OffscreenCanvas | null {
+  if (!fogLayer) {
+    if (typeof OffscreenCanvas !== "undefined") fogLayer = new OffscreenCanvas(w, h);
+    else if (typeof document !== "undefined") fogLayer = document.createElement("canvas");
+    else return null;
+  }
+  if (fogLayer.width !== w || fogLayer.height !== h) {
+    fogLayer.width = w;
+    fogLayer.height = h;
+  }
+  return fogLayer;
 }
 
 /**
@@ -57,6 +154,23 @@ export function renderTacticalFrame(
   const teamView = teamIdx === null ? -1 : teamIdx;
   const exploredSet = teamIdx !== null ? new Set(f0.exploredCells[teamIdx]) : null;
   const visibleSet = teamIdx !== null ? new Set(f0.visibleCells[teamIdx]) : null;
+  const revision = replay.tacticalRulesRevision ?? 1;
+  // Where each team's live tanks see right now, from their interpolated positions.
+  const visionOf = (team: number): number[][] =>
+    f0.tanks.flatMap((t0, ti) => {
+      const t1 = f1.tanks[ti] || t0;
+      if (t0.team !== team || !t0.alive) return [];
+      return [visionPolygon(lerp(t0.x, t1.x, alpha), lerp(t0.y, t1.y, alpha), rules.visionRadius, walls, f0.smokes, revision)];
+    });
+  // What a team saw in a frame: the engine's record when the frame has one, else its visible cells.
+  const seesTank = (f: TacticalReplayFrame, id: number, x: number, y: number) =>
+    teamIdx !== null && f.spotted ? f.spotted[teamIdx].includes(id) : isCellVisible(x, y);
+  const seesShell = (f: TacticalReplayFrame, id: number, x: number, y: number) =>
+    teamIdx !== null && f.spottedShells ? f.spottedShells[teamIdx].includes(id) : isCellVisible(x, y);
+  // A point in sight of a live tank of the viewed team, by the engine's own sight rules.
+  const seesPoint = (x: number, y: number): boolean =>
+    f0.tanks.some((a) => a.team === teamView && a.alive && Math.hypot(x - a.x, y - a.y) <= rules.visionRadius &&
+      wallsClearOfSight(walls, a.x, a.y, x, y) && smokeClearOfSight(f0.smokes, revision, a.x, a.y, x, y));
 
   const isCellExplored = (x: number, y: number): boolean => {
     if (!exploredSet) return true;
@@ -124,30 +238,19 @@ export function renderTacticalFrame(
     }
   }
 
-  // 2. God View optional real-time team vision coverage tint (clearly explained in legend)
+  // 2. God View optional real-time team vision: the ground each team sees, overlapping where both do
   if (teamView === -1 && options.showGodVisionOverlay !== false) {
-    const v0 = new Set(f0.visibleCells[0]);
-    const v1 = new Set(f0.visibleCells[1]);
-    for (let r = 0; r < rows; r++) {
-      for (let c = 0; c < cols; c++) {
-        const cellId = r * cols + c;
-        const s0 = v0.has(cellId);
-        const s1 = v1.has(cellId);
-        if (!s0 && !s1) continue;
-        if (s0 && s1) {
-          ctx.fillStyle = "rgba(196, 148, 255, 0.14)";
-          ctx.strokeStyle = "rgba(196, 148, 255, 0.22)";
-        } else if (s0) {
-          ctx.fillStyle = "rgba(228, 108, 72, 0.11)";
-          ctx.strokeStyle = "rgba(228, 108, 72, 0.16)";
-        } else {
-          ctx.fillStyle = "rgba(64, 168, 224, 0.12)";
-          ctx.strokeStyle = "rgba(64, 168, 224, 0.18)";
-        }
-        ctx.fillRect(c * cellSize + 1, r * cellSize + 1, cellSize - 2, cellSize - 2);
-        ctx.lineWidth = 1;
-        ctx.strokeRect(c * cellSize + 1.5, r * cellSize + 1.5, cellSize - 3, cellSize - 3);
-      }
+    const tints: Array<[string, string]> = [
+      ["rgba(228, 108, 72, 0.13)", "rgba(228, 108, 72, 0.32)"],
+      ["rgba(64, 168, 224, 0.14)", "rgba(64, 168, 224, 0.34)"]
+    ];
+    for (const team of [0, 1]) {
+      traceVision(ctx, visionOf(team));
+      ctx.fillStyle = tints[team][0];
+      ctx.fill("nonzero");
+      ctx.strokeStyle = tints[team][1];
+      ctx.lineWidth = 1;
+      ctx.stroke();
     }
   }
 
@@ -217,7 +320,7 @@ export function renderTacticalFrame(
       const b = tfNext.tanks[ti];
       if (!a || !b || !a.alive || !b.alive) continue;
       if (Math.hypot(b.x - a.x, b.y - a.y) < 0.8) continue;
-      if (teamView >= 0 && a.team !== teamView && !isCellVisible(a.x, a.y)) continue;
+      if (teamView >= 0 && a.team !== teamView && !seesTank(tf, a.id, a.x, a.y)) continue;
       const nx = -Math.sin(a.hullAngle) * 8.5;
       const ny = Math.cos(a.hullAngle) * 8.5;
       ctx.beginPath();
@@ -374,7 +477,7 @@ export function renderTacticalFrame(
     const f = frames[fi];
     if (!f) continue;
     for (const s of f.shells) {
-      if (teamView >= 0 && s.ownerTeam !== teamView && !isCellVisible(s.x, s.y)) continue;
+      if (teamView >= 0 && s.ownerTeam !== teamView && !seesShell(f, s.id, s.x, s.y)) continue;
       if (!trailMap.has(s.id)) trailMap.set(s.id, []);
       trailMap.get(s.id)!.push({ x: s.x, y: s.y, ownerTeam: s.ownerTeam });
     }
@@ -390,7 +493,7 @@ export function renderTacticalFrame(
   });
 
   for (const s of interpShells) {
-    if (teamView >= 0 && s.ownerTeam !== teamView && !isCellVisible(s.x, s.y)) continue;
+    if (teamView >= 0 && s.ownerTeam !== teamView && !seesShell(f0, s.id, s.x, s.y)) continue;
     const pts = trailMap.get(s.id);
     if (pts && pts.length >= 1) {
       const allPts = [...pts, { x: s.x, y: s.y, ownerTeam: s.ownerTeam }];
@@ -432,7 +535,8 @@ export function renderTacticalFrame(
     const hullAngle = lerpAngle(t0.hullAngle, t1.hullAngle, alpha);
     const turretAngle = lerpAngle(t0.turretAngle, t1.turretAngle, alpha);
 
-    if (teamView >= 0 && t0.team !== teamView && !isCellVisible(x, y)) continue;
+    if (teamView >= 0 && t0.team !== teamView && t0.alive && !seesTank(f0, t0.id, x, y)) continue;
+    if (teamView >= 0 && t0.team !== teamView && !t0.alive && !seesPoint(x, y)) continue;
     const r = rules.tankRadius;
 
     // Destroyed tank -> charred metal wreck hull
@@ -630,7 +734,7 @@ export function renderTacticalFrame(
 
   // 11. Glowing Shells
   for (const s of interpShells) {
-    if (teamView >= 0 && s.ownerTeam !== teamView && !isCellVisible(s.x, s.y)) continue;
+    if (teamView >= 0 && s.ownerTeam !== teamView && !seesShell(f0, s.id, s.x, s.y)) continue;
     ctx.save();
     ctx.shadowColor = s.ownerTeam === 0 ? "#ff7e47" : "#4cc8ff";
     ctx.shadowBlur = 10;
@@ -708,31 +812,48 @@ export function renderTacticalFrame(
     if (!f) continue;
     const age = clampedFloat - fi;
     for (const ev of f.events) {
-      drawEventFx(ctx, ev, age, teamView, isCellVisible, options.compact);
+      drawEventFx(ctx, ev, age, teamView, seesPoint, options.compact);
     }
   }
 
   // 14. 3-State Fog of War Shroud Overlay (Red/Blue Squad Perspectives)
   if (exploredSet && visibleSet) {
+    // Map memory is the engine's explored cells; what the team sees right now is cut out of it at its true shape.
+    const scale = Math.max(1, Math.abs(ctx.getTransform().a));
+    const layer = fogCanvas(Math.ceil(width * scale), Math.ceil(height * scale));
+    const fog = layer ? (layer.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null) : null;
+    const target = fog ?? ctx;
+    if (fog) {
+      fog.setTransform(scale, 0, 0, scale, 0, 0);
+      fog.clearRect(0, 0, width, height);
+    }
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const cellId = r * cols + c;
-        if (visibleSet.has(cellId)) continue;
+        if (!fog && visibleSet.has(cellId)) continue;
         const x0 = c * cellSize;
         const y0 = r * cellSize;
         if (exploredSet.has(cellId)) {
           // State 1: Explored permanent memory (cool dimmed veil)
-          ctx.fillStyle = "rgba(10, 15, 22, 0.56)";
-          ctx.fillRect(x0, y0, cellSize, cellSize);
+          target.fillStyle = "rgba(10, 15, 22, 0.56)";
+          target.fillRect(x0, y0, cellSize, cellSize);
         } else {
           // State 0: Unexplored dark fog shroud
-          ctx.fillStyle = "rgba(6, 9, 14, 0.94)";
-          ctx.fillRect(x0, y0, cellSize, cellSize);
-          ctx.strokeStyle = "rgba(80, 102, 128, 0.08)";
-          ctx.lineWidth = 1;
-          ctx.strokeRect(x0 + 0.5, y0 + 0.5, cellSize - 1, cellSize - 1);
+          target.fillStyle = "rgba(6, 9, 14, 0.94)";
+          target.fillRect(x0, y0, cellSize, cellSize);
+          target.strokeStyle = "rgba(80, 102, 128, 0.08)";
+          target.lineWidth = 1;
+          target.strokeRect(x0 + 0.5, y0 + 0.5, cellSize - 1, cellSize - 1);
         }
       }
+    }
+    if (fog && layer) {
+      fog.globalCompositeOperation = "destination-out";
+      traceVision(fog, visionOf(teamView));
+      fog.fillStyle = "#000";
+      fog.fill("nonzero");
+      fog.globalCompositeOperation = "source-over";
+      ctx.drawImage(layer, 0, 0, width, height);
     }
   }
 
@@ -765,11 +886,11 @@ function drawEventFx(
   ev: TacticalEvent,
   age: number,
   teamView: number,
-  isCellVisible: (x: number, y: number) => boolean,
+  sees: (x: number, y: number) => boolean,
   compact?: boolean
 ): void {
   if (ev.type === "bounce" && age <= 7) {
-    if (teamView >= 0 && !isCellVisible(ev.x, ev.y)) return;
+    if (teamView >= 0 && !sees(ev.x, ev.y)) return;
     const a = Math.max(0, 1 - age / 7);
     ctx.strokeStyle = `rgba(255, 224, 112, ${a.toFixed(2)})`;
     ctx.lineWidth = 1.8;
@@ -786,7 +907,7 @@ function drawEventFx(
   }
 
   if (ev.type === "hit" && age <= 16) {
-    if (teamView >= 0 && !isCellVisible(ev.x, ev.y)) return;
+    if (teamView >= 0 && !sees(ev.x, ev.y)) return;
     const a = Math.max(0, 1 - age / 16);
     if (age <= 7) {
       const flashA = 1 - age / 7;
@@ -811,7 +932,7 @@ function drawEventFx(
   }
 
   if (ev.type === "ram" && age <= 16) {
-    if (teamView >= 0 && !isCellVisible(ev.x, ev.y)) return;
+    if (teamView >= 0 && !sees(ev.x, ev.y)) return;
     const a = Math.max(0, 1 - age / 16);
     ctx.strokeStyle = `rgba(88, 232, 255, ${a.toFixed(2)})`;
     ctx.lineWidth = 3;
@@ -828,7 +949,7 @@ function drawEventFx(
   }
 
   if (ev.type === "kill" && age <= 15) {
-    if (teamView >= 0 && !isCellVisible(ev.x, ev.y)) return;
+    if (teamView >= 0 && !sees(ev.x, ev.y)) return;
     const a = Math.max(0, 1 - age / 15);
     const expGrad = ctx.createRadialGradient(ev.x, ev.y, 2, ev.x, ev.y, 18 + age * 3.8);
     expGrad.addColorStop(0, `rgba(255, 248, 210, ${(a * 0.9).toFixed(2)})`);
@@ -848,7 +969,7 @@ function drawEventFx(
   }
 
   if (ev.type === "reload" && age <= 15 && !compact) {
-    if (teamView >= 0 && !isCellVisible(ev.x, ev.y)) return;
+    if (teamView >= 0 && !sees(ev.x, ev.y)) return;
     const a = Math.max(0, 1 - age / 15);
     ctx.fillStyle = `rgba(255, 218, 102, ${a.toFixed(2)})`;
     ctx.font = "700 10.5px JetBrains Mono, monospace";

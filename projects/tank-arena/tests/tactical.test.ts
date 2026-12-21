@@ -255,6 +255,51 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
     }
   });
 
+  describe("what each team sees, recorded per frame", () => {
+    const actions = (tick: number, ids: number[], turn: number) =>
+      Object.fromEntries(ids.map((id) => [String(id), { drive: 1, turn, turretTurn: 0.3, fire: tick % 7 === 0 }]));
+
+    it("records exactly the enemy tanks and shells each team's strategy sees", () => {
+      // The squads start within sight of each other in the middle of the maze, with its walls, bushes and smoke.
+      const sim = new TacticalFogSimulation(4242, TACTICAL_RULES);
+      [[405, 315], [405, 405], [675, 315], [675, 405]].forEach(([x, y], id) => Object.assign(sim.tanks[id], { x, y }));
+      let tanks = 0;
+      let shells = 0;
+      for (let tick = 0; tick < 400 && !sim.done; tick++) {
+        const frame = sim.step([actions(tick, [0, 1], 0.15), actions(tick, [2, 3], -0.15)]);
+        for (const team of [0, 1]) {
+          const st = sim.buildStateForTeam(team);
+          expect(frame.spotted![team]).toEqual(st.visibleEnemies.map((e) => e.id));
+          expect(frame.spottedShells![team]).toEqual(st.visibleShells.filter((s) => s.ownerTeam !== team).map((s) => s.id));
+          tanks += frame.spotted![team].length;
+          shells += frame.spottedShells![team].length;
+        }
+      }
+      expect(tanks).toBeGreaterThan(0);
+      expect(shells).toBeGreaterThan(0);
+    });
+
+    it("differs from the visible cells for an enemy in a bush or one that just fired", () => {
+      const sim = new TacticalFogSimulation(101, TACTICAL_RULES);
+      sim.arena.walls.length = 0;
+      sim.arena.bushes.length = 0;
+      for (const t of sim.tanks) t.alive = t.id === 0 || t.id === 2;
+      Object.assign(sim.tanks[0], { x: 135, y: 315 });
+      const cell = (t: { x: number; y: number }) => Math.floor(t.y / 90) * 12 + Math.floor(t.x / 90);
+      // 270 px away in a bush: its cell is in sight, but a bush hides a tank beyond 180 px.
+      sim.arena.bushes.push({ id: 99, x: 405, y: 315, radius: 34 });
+      Object.assign(sim.tanks[2], { x: 405, y: 315 });
+      let frame = sim.step([null, null]);
+      expect(frame.spotted![0]).toEqual([]);
+      expect(frame.visibleCells[0]).toContain(cell(sim.tanks[2]));
+      // 450 px away, just fired: seen within 540 px for 2 s, though its cell is out of sight.
+      Object.assign(sim.tanks[2], { x: 585, y: 315, muzzleRevealUntilTick: sim.tick + 40 });
+      frame = sim.step([null, null]);
+      expect(frame.spotted![0]).toEqual([2]);
+      expect(frame.visibleCells[0]).not.toContain(cell(sim.tanks[2]));
+    });
+  });
+
   describe("wreck smoke sight (rules revision 2)", () => {
     // Two observers 150px apart in open ground; other tanks dead so only this pair matters.
     const open = (revision?: number) => {
