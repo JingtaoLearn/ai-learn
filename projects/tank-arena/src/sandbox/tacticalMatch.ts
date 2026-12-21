@@ -252,7 +252,7 @@ export function runTacticalMatch(
     name: strategies[team].name
   }));
 
-  const { frames: tacticalFrames, metrics } = runGenericMatch(adapter, compiled, undefined, forfeits);
+  const { frames: tacticalFrames, metrics, stalls } = runGenericMatch(adapter, compiled, undefined, forfeits);
 
   const participants: MatchParticipant[] = [0, 1].map((team) => {
     const teamTanks = sim.tanks.filter((t) => t.team === team);
@@ -288,7 +288,8 @@ export function runTacticalMatch(
     actionTape: {
       variant: "tactical-fog",
       ticks: tapeTicks,
-      faults: tapeFaults
+      faults: tapeFaults,
+      ...(stalls.length > 0 ? { stalls } : {})
     },
     winnerSeat: sim.winnerTeam,
     winnerStrategyId: sim.winnerTeam !== null ? strategies[sim.winnerTeam].id : null,

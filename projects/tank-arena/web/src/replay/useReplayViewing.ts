@@ -1,0 +1,77 @@
+import { useCallback } from "react";
+import type { MatchReplay } from "../../../src/shared/types";
+import { cameraRect, EPILOGUE_S, KILL_CAM_RATE, killCamAt, killCamRate, type KillCamShot, type KillCamState, type KillMoment } from "./killCam";
+import type { KillLine, ReplayCamera } from "./overlay";
+import { replayAudio } from "./replayAudio";
+import { endCue, type SoundCue } from "./soundCues";
+import { useReplayClock, type ReplayClock } from "./useReplayClock";
+import { useViewingPrefs, type ViewingPrefs } from "./viewingPrefs";
+
+/** Match time after the last frame at which the result sound plays, so it does not land on the final explosion. */
+const END_CUE_DELAY_S = 0.4;
+
+export interface ReplayViewing {
+  clock: ReplayClock;
+  prefs: ViewingPrefs;
+  setPrefs: (patch: Partial<ViewingPrefs>) => void;
+  /** The kill cam shot at the current time, when the kill cam is on. */
+  killCam: KillCamState | null;
+  /** Play or pause from a user gesture, which also lets sound start. */
+  togglePlay: () => void;
+}
+
+/** Playback with the display-only viewing aids (sound, kill cam); never changes the replay itself. */
+export function useReplayViewing(
+  replay: MatchReplay | null,
+  args: {
+    frameCount: number;
+    dt: number;
+    worldWidth: number;
+    shots: KillCamShot[];
+    cues: (from: number, to: number) => SoundCue[];
+    /** Silences this player, e.g. an inline replay under a replay modal. */
+    muted?: boolean;
+  }
+): ReplayViewing {
+  const { frameCount, dt, worldWidth, shots, cues, muted } = args;
+  const [prefs, setPrefs] = useViewingPrefs();
+
+  const endCueAt = Math.max(0, frameCount - 1) + Math.round(END_CUE_DELAY_S / dt);
+  const clock = useReplayClock(replay, {
+    frameCount,
+    dt,
+    epilogue: Math.round(EPILOGUE_S / dt),
+    rateAt: (t, speed) => (prefs.killCam ? killCamRate(speed, killCamAt(shots, t, dt)?.weight ?? 0) : speed),
+    onAdvance: (from, to, rate) => {
+      if (!prefs.sound || muted || !replay) return;
+      const list = cues(from, to);
+      if (from < endCueAt && to >= endCueAt) list.push(endCue(replay));
+      replayAudio.play(list, worldWidth, rate);
+    }
+  });
+
+  const { togglePlay: toggle } = clock;
+  const togglePlay = useCallback(() => {
+    if (prefs.sound) replayAudio.unlock();
+    toggle();
+  }, [prefs.sound, toggle]);
+
+  return { clock, prefs, setPrefs, killCam: prefs.killCam ? killCamAt(shots, clock.time, dt) : null, togglePlay };
+}
+
+/** The renderer's camera for a kill cam state. */
+export function cameraFor(
+  world: { width: number; height: number },
+  state: KillCamState | null,
+  speed: number,
+  time: number,
+  lineFor: (kill: KillMoment) => KillLine
+): ReplayCamera | null {
+  if (!state) return null;
+  return {
+    view: cameraRect(world, state),
+    weight: state.weight,
+    rate: Math.min(speed, KILL_CAM_RATE),
+    lines: state.shot.kills.filter((k) => k.frame <= time).map(lineFor)
+  };
+}

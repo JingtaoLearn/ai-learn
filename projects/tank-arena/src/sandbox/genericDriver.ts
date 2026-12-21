@@ -130,6 +130,9 @@ export interface StrategyGameAdapter<TState, TAction, TEvent, TFrame> {
   getCurrentTick(): number;
 }
 
+/** Ticks an actor coasted because its decision was still computing: [actor, first tick, ticks]. */
+export type StallRun = [number, number, number];
+
 export interface ActorRunMetrics {
   avgTickMs: number;
   maxTickMs: number;
@@ -334,7 +337,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   initTimeoutMs = INIT_TIMEOUT_MS,
   /** Reason per actor that forfeits at boot without running its code. */
   forfeits: ReadonlyArray<string | null | undefined> = []
-): { frames: TFrame[]; metrics: ActorRunMetrics[] } {
+): { frames: TFrame[]; metrics: ActorRunMetrics[]; stalls: StallRun[] } {
   const n = adapter.actorCount;
   const cfg = adapter.thinkingConfig;
   const cpuScale = getCpuNormalizationScale();
@@ -348,6 +351,15 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
   const maxCpuMs = new Array<number>(n).fill(0);
   const stalledTicks = new Array<number>(n).fill(0);
   const dqReason = new Array<string | undefined>(n).fill(undefined);
+  // Each stalled tick also extends its actor's run, so replays can show when a tank coasted.
+  const stalls: StallRun[] = [];
+  const lastRun = new Array<StallRun | null>(n).fill(null);
+  const stall = (i: number, tick: number) => {
+    stalledTicks[i]++;
+    const run = lastRun[i];
+    if (run && run[1] + run[2] === tick) run[2]++;
+    else stalls.push((lastRun[i] = [i, tick, 1]));
+  };
 
   // Per-actor thinking latency queue (Option B inertial coasting)
   const stallRemaining = new Array<number>(n).fill(0);
@@ -429,7 +441,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
           lastExecutedAction[i] = act;
         } else {
           // Still thinking -> coast with previous drive/turn and fire=false
-          stalledTicks[i]++;
+          stall(i, tick);
           actions[i] = adapter.coastAction(i, lastExecutedAction[i]);
         }
         continue;
@@ -504,7 +516,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
           // Realistic Thinking Latency: coast for (thinkTicks - 1) ticks, execute when done!
           stallRemaining[i] = thinkTicks - 1;
           pendingAction[i] = parsedAction;
-          stalledTicks[i]++;
+          stall(i, tick);
           actions[i] = adapter.coastAction(i, lastExecutedAction[i]);
         }
       }
@@ -522,5 +534,5 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
     disqualifiedReason: dqReason[i]
   }));
 
-  return { frames, metrics };
+  return { frames, metrics, stalls };
 }

@@ -178,7 +178,7 @@ export function runClassicMatch(
     name: s.name
   }));
 
-  const { frames, metrics } = runGenericMatch(adapter, compiled, undefined, forfeits);
+  const { frames, metrics, stalls } = runGenericMatch(adapter, compiled, undefined, forfeits);
 
   const participants: MatchParticipant[] = sim.tanks.map((t, i) => ({
     seat: i,
@@ -206,7 +206,8 @@ export function runClassicMatch(
     actionTape: {
       variant: "classic",
       ticks: tapeTicks,
-      faults: tapeFaults
+      faults: tapeFaults,
+      ...(stalls.length > 0 ? { stalls } : {})
     },
     winnerSeat: sim.winnerSeat,
     winnerStrategyId: sim.winnerSeat !== null ? strategies[sim.winnerSeat].id : null,
