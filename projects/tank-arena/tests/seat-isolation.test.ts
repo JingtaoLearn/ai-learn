@@ -138,10 +138,14 @@ describe("a process per seat", () => {
     await seatsExit(seats);
   }, 60_000);
 
-  it("keeps gc from the strategy although its seat process collects with it", async () => {
-    const probe = strat("gc-probe", `function decide() { return { drive: typeof gc === "undefined" && !("gc" in globalThis) ? 0.5 : -0.5, turn: 0, fire: false }; }`);
-    const { replay } = await playMatchInSeats([probe, idle], 101, 3);
-    expect(column(replay, 0, 3)).toEqual([[0.5, 0, 0], [0.5, 0, 0], [0.5, 0, 0]]);
+  it("gives strategies neither gc, which their seat process collects with, nor WebAssembly", async () => {
+    const probe = strat("globals-probe", `function decide() {
+      const hidden = typeof gc === "undefined" && !("gc" in globalThis) && typeof WebAssembly === "undefined" && !("WebAssembly" in globalThis);
+      return { drive: hidden ? 0.5 : -0.5, turn: 0, fire: false };
+    }`);
+    const seen = [[0.5, 0, 0], [0.5, 0, 0], [0.5, 0, 0]];
+    expect(column((await playMatchInSeats([probe, idle], 101, 3)).replay, 0, 3)).toEqual(seen);
+    expect(column(executeMatchInProcess([probe, idle], 101, 3).replay, 0, 3)).toEqual(seen);
   }, 60_000);
 
   it("faults a seat whose output exceeds the cap without parsing it, and the match goes on", () => {

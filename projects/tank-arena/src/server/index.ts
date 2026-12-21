@@ -227,7 +227,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
   const highlightBackfill = startHighlightBackfill(db, dbPath);
   db.onHighlightsMissing = highlightBackfill.kick;
   highlightBackfill.kick();
-  const coordinator = new TournamentCoordinator(db, coordinatorOpts);
+  // LOCAL_MATCH_ASSIST=0 keeps the server from lending its idle slots to remote tournaments, as on a low-memory host.
+  const coordinator = new TournamentCoordinator(db, {
+    ...coordinatorOpts,
+    localAssist: coordinatorOpts?.localAssist ?? process.env.LOCAL_MATCH_ASSIST !== "0"
+  });
   coordinator.recoverInterruptedJobs();
   // After recovery resumes interrupted tournaments, so a final evaluation reruns only one that failed.
   const finalEval = createFinalEvaluator(db, coordinator, { ...options.finalEvaluation, dbPath });

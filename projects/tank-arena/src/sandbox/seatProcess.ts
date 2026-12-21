@@ -52,8 +52,11 @@ const HOST_PATH = ["seatHost.js", "seatHost.ts"]
   .map((file) => fileURLToPath(new URL(file, import.meta.url)))
   .find((file) => fs.existsSync(file));
 
-// Off for good once a seat cannot start under the limit, as on a Node that reserves more.
+// Off for good when the first seats cannot start under the limit, as on a Node that reserves more.
 let dataLimit = process.platform === "linux" && fs.existsSync("/bin/sh");
+let seatStarted = false;
+/** How the seat wrapper exits when the shell refuses the data limit. */
+const DATA_LIMIT_REFUSED = 97;
 
 /** A seat lost to the host, not to its strategy: a kill it did not cause, or a process that could not start. */
 export class SeatHostFaultError extends Error {
@@ -112,7 +115,8 @@ export class SeatProcess {
     };
     this.dataLimited = limitData;
     this.child = limitData
-      ? spawn("/bin/sh", ["-c", `ulimit -d ${SEAT_DATA_LIMIT_KB} 2>/dev/null; exec "$0" "$@"`, process.execPath, ...flags, HOST_PATH], options)
+      // No core dump: production hosts pipe them to apport, which would stream up to the whole seat.
+      ? spawn("/bin/sh", ["-c", `ulimit -c 0; ulimit -d ${SEAT_DATA_LIMIT_KB} || exit ${DATA_LIMIT_REFUSED}; exec "$0" "$@"`, process.execPath, ...flags, HOST_PATH], options)
       : fork(HOST_PATH, [], { ...options, execArgv: flags });
     this.child.stderr?.on("data", (chunk: Buffer) => {
       if (this.stderr.length < STDERR_KEPT_CHARS) this.stderr += chunk.toString("utf8").slice(0, STDERR_KEPT_CHARS - this.stderr.length);
@@ -130,14 +134,22 @@ export class SeatProcess {
   static async start(): Promise<SeatProcess> {
     const seat = new SeatProcess(dataLimit);
     const answer = await seat.exchange(undefined, SEAT_START_TIMEOUT_MS);
-    if (answer.ok && isRecord(answer.value) && answer.value.ready === true) return seat;
+    if (answer.ok && isRecord(answer.value) && answer.value.ready === true) {
+      seatStarted = true;
+      return seat;
+    }
     const detail = answer.ok ? "unexpected reply" : seat.child.exitCode !== null || seat.child.signalCode !== null
       ? exitStatus(seat.child.exitCode, seat.child.signalCode)
       : `no answer within ${SEAT_START_TIMEOUT_MS / 1000} s`;
     seat.kill("Seat failed to start.");
-    if (seat.dataLimited && FATAL_ERROR.test(seat.stderr)) {
-      dataLimit = false;
-      console.warn(`[seat] Node ${process.version} cannot start under a ${SEAT_DATA_LIMIT_KB} KB data limit; seats now run without one.`);
+    if (seat.dataLimited && !seatStarted) {
+      // Whatever the cause, a limit no seat has ever started under is dropped rather than failing every match.
+      if (dataLimit) {
+        dataLimit = false;
+        console.warn(seat.child.exitCode === DATA_LIMIT_REFUSED
+          ? `[seat] The shell refused a ${SEAT_DATA_LIMIT_KB} KB data limit; seats now run without one.`
+          : `[seat] No seat started under a ${SEAT_DATA_LIMIT_KB} KB data limit with Node ${process.version} (${detail}); seats now run without one.`);
+      }
       return SeatProcess.start();
     }
     throw new SeatHostFaultError(`A strategy seat process failed to start (${detail}).`);
@@ -276,7 +288,8 @@ function decisionReply(v: unknown): SeatDecision | null {
   if (v.json === undefined) return decision;
   if (typeof v.json !== "string") return null;
   // The seat enforces the cap; this keeps the host from ever parsing more.
-  return v.json.length > MAX_DECISION_OUTPUT_BYTES ? { ...decision, error: OUTPUT_TOO_LARGE } : { ...decision, json: v.json };
+  const oversize = v.json.length > MAX_DECISION_OUTPUT_BYTES || Buffer.byteLength(v.json, "utf8") > MAX_DECISION_OUTPUT_BYTES;
+  return oversize ? { ...decision, error: OUTPUT_TOO_LARGE } : { ...decision, json: v.json };
 }
 
 /**

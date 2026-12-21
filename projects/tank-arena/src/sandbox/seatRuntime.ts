@@ -129,6 +129,8 @@ function realmPrelude(randomSource: string): vm.Script {
        // Blocking without CPU would dodge both thinking latency and the CPU budget.
        delete Atomics.wait;
        delete Atomics.waitAsync;
+       // Its memories escape every memory bound a seat has, and compiling modules is off anyway.
+       delete globalThis.WebAssembly;
        ${randomSource}
        const __mem = Object.create(null);
        let __decideFn = null;

@@ -19,6 +19,7 @@ import type {
 } from "../shared/types.js";
 import { runMatch } from "../sandbox/runner.js";
 import { matchHardTimeoutMs } from "../sandbox/matchPool.js";
+import { SeatHostFaultError } from "../sandbox/seatProcess.js";
 import { hostThreadBudget } from "../sandbox/threadBudget.js";
 import { cpuCalibration, MAX_CPU_SCALE, MIN_CPU_SCALE } from "../sandbox/cpuCalibration.js";
 import type { ArenaDatabase } from "./db.js";
@@ -1003,7 +1004,18 @@ export class TournamentCoordinator {
         lease = null;
       }
     } catch (err) {
-      if (!this.closed) {
+      if (err instanceof SeatHostFaultError && !this.closed) {
+        // As for a lent chunk: the host, not a strategy, lost a seat, so the matches wait instead of failing the tournament.
+        const retryAt = Date.now() + this.workerRetryDelayMs;
+        rt.retryAfter.set(LOCAL_WORKER_ID, retryAt);
+        rt.fallbackAfter = Math.max(rt.fallbackAfter, retryAt);
+        console.error(`[compute] Local run of ${tournamentId} paused after a host fault: ${err.message}`);
+        if (!rt.remote) {
+          setTimeout(() => {
+            if (!this.closed && !rt.ending && this.jobs.get(tournamentId) === rt) this.scheduleLocal(tournamentId);
+          }, this.workerRetryDelayMs).unref();
+        }
+      } else if (!this.closed) {
         this.finish(tournamentId, "failed", err instanceof Error ? err.message : String(err));
       }
     } finally {
