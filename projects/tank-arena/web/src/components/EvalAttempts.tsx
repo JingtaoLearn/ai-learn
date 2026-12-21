@@ -32,6 +32,24 @@ export const TaskAttempts: React.FC<{ task: Pick<EvalCompetitorRoundState, "atte
   );
 };
 
+/** "2 h", "90 min" or "No limit" for a time limit in seconds (0 = none). */
+export function timeLimitLabel(sec: number | undefined): string {
+  if (!sec) return "No limit";
+  return sec % 3600 === 0 ? `${sec / 3600} h` : `${Math.round(sec / 60)} min`;
+}
+
+/** How many strategies the task's seats submitted, with the first and last times on hover. */
+export const TaskSubmissions: React.FC<{
+  task: Pick<EvalCompetitorRoundState, "submissionCount" | "firstSubmittedAt" | "lastSubmittedAt">;
+}> = ({ task }) => {
+  const n = task.submissionCount;
+  if (n === undefined) return null;
+  const times = task.firstSubmittedAt && task.lastSubmittedAt
+    ? `First ${new Date(task.firstSubmittedAt).toLocaleString()}, last ${new Date(task.lastSubmittedAt).toLocaleString()}`
+    : "The agent never submitted";
+  return <div className="eval-submissions" title={times}>{n} submission{n === 1 ? "" : "s"}</div>;
+};
+
 export const AutoResumes: React.FC<{ experiment: Pick<EvalExperimentRecord, "autoResumes"> }> = ({ experiment }) => {
   const count = experiment.autoResumes ?? 0;
   if (!count) return null;

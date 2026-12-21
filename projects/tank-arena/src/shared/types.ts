@@ -565,6 +565,8 @@ export interface EvalTaskAttempt {
   attempt: number;
   /** Saved before the launch, so a launch that never reports back keeps its start. */
   startedAt: string;
+  /** When the attempt's seat expired and its sandbox was due to stop; absent without a time limit. */
+  deadlineAt?: string;
   /** Null while running. For an attempt cut off with its Runner, the last heartbeat or state the server saw. */
   endedAt: string | null;
   activeSec: number | null;
@@ -594,6 +596,12 @@ export interface EvalCompetitorRoundState {
   runningSince?: string;
   /** Seats issued to this task's attempts; only submissions under them count. */
   seatIds?: string[];
+  /** The latest attempt's deadline: its start plus what the time limit had left. */
+  deadlineAt?: string;
+  /** Strategies its seats submitted, with the first and last submission times, as of the final reconcile. */
+  submissionCount?: number;
+  firstSubmittedAt?: string;
+  lastSubmittedAt?: string;
   /** Known spend; with costIncomplete it is only a subtotal. */
   costUsd: number | null;
   /** Some of this task's spend was never reported, so costUsd is a lower bound. */

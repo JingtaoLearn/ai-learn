@@ -247,6 +247,10 @@ const PROBE_STALE_MS = 10 * 60_000;
 const BILL_SWEEP_MS = 5 * 60_000;
 // A live sandbox's memory reading is reused this long.
 const MEMORY_USAGE_TTL_MS = 10_000;
+// Less time left than this does not start an agent: the task ends as timed out.
+const MIN_ATTEMPT_SEC = 60;
+// A launch checkpoint that waited out an outage longer than this relaunches with a fresh deadline.
+const CHECKPOINT_SLACK_MS = 30_000;
 const TRANSIENT_NETWORK = new Set([
   "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EPIPE", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH",
   "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"
@@ -303,13 +307,32 @@ async function loadSandboxModule() {
   return import(pathToFileURL(AI_SANDBOX_INDEX).href);
 }
 
-// The Runner registers ./strategy.js itself when an agent stops without a verified submission.
-function runConditions(timeoutSec, reference, iterate) {
+const utc = iso => iso.replace(/\.\d{3}Z$/, "Z");
+
+// clock: the attempt's { startedAt, deadlineAt, resumed } with ISO times, or null without a limit.
+function timeConditions(timeoutSec, clock, iterate) {
+  if (!(timeoutSec > 0 && clock)) {
+    return [
+      `Time budget: none set. Stop once further changes no longer improve your results.`,
+      `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`
+    ];
+  }
+  const deadline = utc(clock.deadlineAt);
+  const leftMin = Math.floor((Date.parse(clock.deadlineAt) - Date.parse(clock.startedAt)) / 60_000);
   return [
-    timeoutSec > 0
-      ? `Time budget: ${Math.round(timeoutSec / 60)} minutes of wall-clock time for this run; the process is stopped at the limit.`
-      : `Time budget: none set. Stop once further changes no longer improve your results.`,
-    `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`,
+    `Time limit: ${Math.round(timeoutSec / 60)} minutes of wall-clock time for this task. ` + (clock.resumed
+      ? `This session started at ${utc(clock.startedAt)}; time lost to the interruption was not counted. New deadline: ${deadline} (UTC), ${leftMin} minutes from the start of this session.`
+      : `This session started at ${utc(clock.startedAt)}. Deadline: ${deadline} (UTC).`) +
+      " Check the time with `date -u`.",
+    `At the deadline the session is stopped and your seat key stops working. Submit a valid strategy early, then resubmit improvements: only your latest submission before the deadline counts, and edits you have not submitted do not count.`,
+    `If you stop without a verified submission, including at the deadline, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step.`
+  ];
+}
+
+// The Runner registers ./strategy.js itself when an agent stops without a verified submission.
+function runConditions(timeoutSec, reference, iterate, clock) {
+  return [
+    ...timeConditions(timeoutSec, clock, iterate),
     `The sandbox has no internet. The arena API below is local to this seat; the guide lists what it allows.`,
     ...(reference
       ? [`./reference/ (read-only) holds the official engine, match driver, types, limits and scoring code with a local match runner for unlimited local games; start with ./reference/README.md.`]
@@ -328,7 +351,8 @@ export function buildHeadlessPrompt({
   prevTournamentId,
   timeoutSec = 0,
   parentBytes = null,
-  reference = false
+  reference = false,
+  clock = null
 }) {
   const envApi = `${serverUrl}/api/env/${envId}`;
   const iterate = round > 1;
@@ -337,7 +361,7 @@ export function buildHeadlessPrompt({
   return [
     `NON-INTERACTIVE HEADLESS BENCHMARK RUN (${iterate ? "Iteration" : "Initial Development"}).`,
     `Do not ask questions or wait for confirmation; work autonomously.`,
-    ...runConditions(timeoutSec, reference, iterate),
+    ...runConditions(timeoutSec, reference, iterate, clock),
     ``,
     ...(iterate
       ? [
@@ -893,19 +917,24 @@ async function executeExperiment(exp, runner) {
         // The latest submission wins, including a resubmission of an earlier record.
         const own = strategies.filter((s) => s.seatId && task.seatIds?.includes(s.seatId))
           .sort((a, b) => String(b.submittedAt ?? b.createdAt).localeCompare(String(a.submittedAt ?? a.createdAt)));
+        task.submissionCount = own.length;
+        if (own.length) {
+          task.firstSubmittedAt = String(own.at(-1).submittedAt ?? own.at(-1).createdAt);
+          task.lastSubmittedAt = String(own[0].submittedAt ?? own[0].createdAt);
+        }
         const verified = own.filter((s) => !receiptMismatch(s, expected));
         if (verified.length) return { receipt: verified[0] };
         const rejected = own.map((s) => `${s.id} (${receiptMismatch(s, expected)})`);
         if (rejected.length) logger.error(`[eval-runner] Ignoring mismatched submissions: ${rejected.join("; ")}`);
         return { rejected };
       };
-      const openSeat = async (attempt) => {
+      const openSeat = async (attempt, expiresAt) => {
         const res = await apiJson(`/api/eval/runner/${exp.id}/seats`, {
           method: "POST",
           replayable: true,
           body: JSON.stringify({
             runnerId: runner.runnerId, claimGeneration: exp.claimGeneration, round,
-            competitorKey: task.competitorKey, attempt, promptVersion
+            competitorKey: task.competitorKey, attempt, promptVersion, expiresAt
           })
         });
         if (!res.seat) {
@@ -924,11 +953,15 @@ async function executeExperiment(exp, runner) {
       ).catch(err => logger.error(`[eval-runner] Could not revoke seat ${seat.seat.id}:`, err.message));
       // A draft from before seats existed relaunches in its workspace instead of registering without one.
       if (!task.seatIds?.length) delete task.fallbackPending;
+      // Every attempt shares the one time limit; time between attempts is not counted.
+      const limitSec = exp.timeoutSec > 0 ? exp.timeoutSec : 0;
+      const timeLeftSec = () => limitSec - (task.durationSec ?? 0);
+      const timeUp = () => limitSec > 0 && timeLeftSec() < MIN_ATTEMPT_SEC;
       let found = retrying ? await reconcile() : {};
       if (terminal || (!found.receipt && (halted() || blocked(task) ||
-          (!task.fallbackPending && budget.exhausted())))) return;
+          (!task.fallbackPending && !timeUp() && budget.exhausted())))) return;
 
-      const promptText = buildHeadlessPrompt({
+      const promptFor = (clock) => buildHeadlessPrompt({
         serverUrl,
         envId: exp.envId,
         variant: exp.gameVariant,
@@ -941,9 +974,9 @@ async function executeExperiment(exp, runner) {
         rivals: rivalsFromPrev,
         timeoutSec: exp.timeoutSec,
         parentBytes: parentCode == null ? null : Buffer.byteLength(parentCode, "utf8"),
-        reference: Boolean(task.referenceHash)
+        reference: Boolean(task.referenceHash),
+        clock
       });
-      const resumePrompt = `${resumeNotice(Boolean(historyDir))}\n\n${promptText}`;
 
       delete task.runningSince;
       let last = { runResult: null, thrown: null };
@@ -974,6 +1007,11 @@ async function executeExperiment(exp, runner) {
           if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
           return;
         }
+        // Nothing left of the time limit: no launch, and the draft is registered as at the deadline.
+        if (!halted() && timeUp()) {
+          last = { runResult: { timedOut: true }, thrown: null };
+          break;
+        }
         // Recheck at the launch boundary: a peer may have settled a bill during setup or backoff.
         if (halted() || blocked(task) || budget.exhausted()) return requeue();
         // A task waiting here stays queued, so recovery never takes the wait for an interrupted launch.
@@ -1003,9 +1041,12 @@ async function executeExperiment(exp, runner) {
         stampStart();
         task.attempts = attempt;
         const retried = Boolean(task.retryPending);
+        const priorDeadline = task.deadlineAt;
         // Nothing ran: the launch leaves no attempt behind.
         const unlaunch = () => {
           task.attemptLog.pop();
+          if (priorDeadline) task.deadlineAt = priorDeadline;
+          else delete task.deadlineAt;
           if (firstStart) delete task.startedAt;
           if (attempt > 1) task.attempts = attempt - 1;
           else delete task.attempts;
@@ -1015,11 +1056,15 @@ async function executeExperiment(exp, runner) {
           delete task.runningSince;
         };
         let seat = null;
+        // The seat expires at the deadline, so the server refuses the agent's late submissions.
+        const checkpointMs = now();
+        const deadlineMs = limitSec ? Math.floor((checkpointMs + timeLeftSec() * 1000) / 1000) * 1000 : null;
+        if (deadlineMs) record.deadlineAt = task.deadlineAt = timestamp(deadlineMs);
         try {
           // The journal exists before the checkpoint names it, so a kill before the first charge still settles.
           fs.appendFileSync(`${summaryOut}.charges`, "", { mode: 0o600 });
           // Checkpointed with the launch, so a restart still recognizes this attempt's submissions and bill.
-          seat = await openSeat(attempt);
+          seat = await openSeat(attempt, record.deadlineAt);
           await pushState();
         } catch (err) {
           freeMemory();
@@ -1035,9 +1080,16 @@ async function executeExperiment(exp, runner) {
           task.costUsd ??= 0;
           return;
         }
+        if (deadlineMs && now() - checkpointMs > CHECKPOINT_SLACK_MS) {
+          freeMemory();
+          unlaunch();
+          await closeSeat(seat);
+          continue;
+        }
         if (task.retryPending) task.summary = "";
         delete task.retryPending;
         stampStart();
+        const prompt = promptFor(deadlineMs && { startedAt: record.startedAt, deadlineAt: record.deadlineAt, resumed: attempt > 1 });
         const billing = budget.startTask();
         const log = agentLog(fs, logOutPath, logger);
         log.start(record, task);
@@ -1086,10 +1138,11 @@ async function executeExperiment(exp, runner) {
             transcriptOut: path.join(logDir, `${task.competitorKey}.attempt-${attempt}.jsonl`),
             tags: ["tank-arena", `eval:${exp.id}`, `round:${round}`],
             summaryOut,
-            timeoutSec: exp.timeoutSec,
+            // Never 0, which the sandbox reads as no limit.
+            timeoutSec: deadlineMs ? Math.max(1, (deadlineMs - now()) / 1000) : 0,
             captureOutput: true,
             quiet: true,
-            prompt: api.localize(attempt === 1 ? promptText : resumePrompt),
+            prompt: api.localize(attempt === 1 ? prompt : `${resumeNotice(Boolean(historyDir))}\n\n${prompt}`),
             // Final gate after async proxy setup, immediately before the container starts.
             shouldLaunch: () => !terminal && !halted() && !blocked(task) && !budget.exhausted()
           }));

@@ -33,7 +33,9 @@ import {
   MAX_FINAL_GAMES_PER_STRATEGY, MIN_FEEDBACK_GAMES_PER_STRATEGY, MIN_FINAL_GAMES_PER_STRATEGY, SANDBOX_CPU_OPTIONS,
   tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
-import { DEFAULT_EVAL_CLAIM_GRACE_MS, DEFAULT_SANDBOX_MEMORY_GB, SANDBOX_MEMORY_GB_OPTIONS } from "../shared/evaluation.js";
+import {
+  DEFAULT_EVAL_CLAIM_GRACE_MS, DEFAULT_SANDBOX_MEMORY_GB, MAX_EVAL_TIME_LIMIT_SEC, MIN_EVAL_TIME_LIMIT_SEC, SANDBOX_MEMORY_GB_OPTIONS
+} from "../shared/evaluation.js";
 import { DEFAULT_RULES, TACTICAL_RULES } from "../engine/index.js";
 import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
@@ -63,7 +65,7 @@ import {
 import { ServerBusyError } from "./workQueue.js";
 import { computeRatings } from "./rating.js";
 import {
-  denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyStillValid, seatPrincipal, seatSafePrompt,
+  denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyRefusal, seatKeyStillValid, seatPrincipal, seatSafePrompt,
   seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
@@ -1008,7 +1010,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       req: FastifyRequest, envId: string, kind: "sync" | "async"
     ): { input: SparringJobInput } | { status: number; error: string } => {
       // A key revoked while the body was read has had its jobs cancelled already; start none for it.
-      if (req.seat && !seatKeyStillValid(req, db)) return { status: 401, error: "Invalid, expired or revoked seat key." };
+      if (req.seat && !seatKeyStillValid(req, db)) return { status: 401, error: seatKeyRefusal(req, db) };
       const body = (req.body || {}) as {
         gameVariant?: GameVariant;
         code?: string;
@@ -1175,7 +1177,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const seat = req.seat;
       return registerStrategy(req, reply, envId, seat, () =>
-        !seat || seatKeyStillValid(req, db) ? null : { status: 401, error: "Invalid, expired or revoked seat key." });
+        !seat || seatKeyStillValid(req, db) ? null : { status: 401, error: seatKeyRefusal(req, db) });
     });
 
     app.patch(`${prefix}/strategies/:id`, async (req, reply) => {
@@ -1836,7 +1838,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const timeoutSec =
       !Number.isFinite(rawTimeout) || rawTimeout <= 0
         ? 0
-        : Math.min(7200, Math.max(180, Math.floor(rawTimeout)));
+        : Math.min(MAX_EVAL_TIME_LIMIT_SEC, Math.max(MIN_EVAL_TIME_LIMIT_SEC, Math.floor(rawTimeout)));
     const maxTotalCostUsd = body.maxTotalCostUsd === undefined ? 20 : body.maxTotalCostUsd;
     if (!Number.isFinite(maxTotalCostUsd) || maxTotalCostUsd < 1 || maxTotalCostUsd > MAX_EVAL_BUDGET_USD) {
       return reply.code(400).send({ error: `Cost cap must be between $1 and $${MAX_EVAL_BUDGET_USD}.` });

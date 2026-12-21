@@ -283,6 +283,63 @@ describe("Auto Eval seat keys", () => {
     expect((await w.issue(1, "b", 4)).json().experiment.status).toBe("pausing");
   });
 
+  it("expires a seat at the Runner's deadline and then refuses its key on every route, but not the Runner's fallback", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const url = `/api/eval/runner/${w.exp().id}/seats`;
+    const issue = (expiresAt: unknown) => w.runner(url, { ...w.claim(), round: 1, competitorKey: "a", attempt: 1, expiresAt });
+    const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+    // The limit is 600 s, so the latest allowed expiry is 600 s plus the 10-minute grace.
+    for (const bad of [at(-1000), at(1_201_000), "soon", 5]) expect((await issue(bad)).statusCode, String(bad)).toBe(400);
+    const deadline = at(60_000);
+    const res = await issue(deadline);
+    expect(res.statusCode).toBe(200);
+    const { seat, key } = res.json() as { seat: { id: string; expiresAt: string }; key: string };
+    expect(seat.expiresAt).toBe(deadline);
+    const spec = `${w.env}/games/classic/spec`;
+    expect((await w.as(key, "GET", spec)).statusCode).toBe(200);
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      vi.setSystemTime(Date.parse(deadline) + 1);
+      for (const [method, route] of [["GET", spec], ["POST", `${w.env}/strategies`], ["GET", `${w.env}/eval`]] as const) {
+        const denied = await w.as(key, method, route, method === "POST" ? { gameVariant: "classic", code: code(0) } : undefined);
+        expect(denied.statusCode, route).toBe(401);
+        expect(denied.json().error).toBe(
+          `The round's deadline (${deadline}) has passed: this seat key no longer works and submissions are closed.`
+        );
+      }
+      const fallback = await w.runner(`${url}/${seat.id}/strategies`, { ...w.claim(), description: "draft", code: code(0.1) });
+      expect(fallback.statusCode).toBe(201);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels a seat's sparring jobs when its deadline passes", async ({ onTestFinished }) => {
+    const games: Array<AbortSignal | undefined> = [];
+    const w = await world(onTestFinished, {
+      server: {
+        sparring: {
+          localSlots: 1,
+          validate: async () => ({
+            valid: true, codeHash: "h", byteLength: 1, stages: [],
+            metrics: { ticksSimulated: 0, avgTickMs: 0, maxTickMs: 0, fireCount: 0, moveCount: 0, sampleActions: [] }
+          }),
+          playGame: (_candidate, _task, _maxTicks, signal) => new Promise<never>((_resolve, reject) => {
+            games.push(signal);
+            signal?.addEventListener("abort", () => reject(Object.assign(new Error("cancelled"), { name: "AbortError" })));
+          })
+        }
+      }
+    });
+    const res = await w.runner(`/api/eval/runner/${w.exp().id}/seats`, {
+      ...w.claim(), round: 1, competitorKey: "a", attempt: 1, expiresAt: new Date(Date.now() + 500).toISOString()
+    });
+    const job = { gameVariant: "classic", code: code(0.2), seeds: [101], swapSeats: false, maxTicks: 120 };
+    expect((await w.as(res.json().key, "POST", `${w.env}/strategies/sparring/jobs`, job)).statusCode).toBe(202);
+    await vi.waitFor(() => expect(games).toHaveLength(1));
+    await vi.waitFor(() => expect(games[0]?.aborted).toBe(true), { timeout: 5000, interval: 100 });
+  });
+
   it("revokes every seat on cancellation and on a lost claim", async ({ onTestFinished }) => {
     for (const end of ["cancel", "claim"] as const) {
       const w = await world(onTestFinished);
