@@ -2,8 +2,9 @@ import type { MatchReplay } from "../../../src/shared/types";
 import { fitCanvasText, shortStrategyName } from "../format";
 import { applyCamera, drawKillCamOverlay, drawResultBanner, letterbox, type ReplayCamera } from "../replay/overlay";
 import { classicResult } from "../replay/result";
-import { shellsBetween } from "../replay/shellPath";
+import { shellsBetween, shellTrail } from "../replay/shellPath";
 import { drawTank, drawThinking, drawWreck } from "../replay/tankSprite";
+import { drawWalls } from "../replay/wallShape";
 
 export interface ClassicRenderOptions {
   showTrails: boolean;
@@ -131,51 +132,17 @@ export function renderClassicFrame(
   }
 
   // 4. Beveled steel walls (shadow + steel core + highlight)
+  drawWalls(ctx, walls, rules.wallThickness);
   ctx.lineCap = "round";
-  ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
-  ctx.lineWidth = rules.wallThickness + 4;
-  ctx.beginPath();
-  for (const w of walls) {
-    ctx.moveTo(w.x1 + 2.5, w.y1 + 3);
-    ctx.lineTo(w.x2 + 2.5, w.y2 + 3);
-  }
-  ctx.stroke();
 
-  ctx.strokeStyle = "#5b646f";
-  ctx.lineWidth = rules.wallThickness + 1.5;
-  ctx.beginPath();
-  for (const w of walls) {
-    ctx.moveTo(w.x1, w.y1);
-    ctx.lineTo(w.x2, w.y2);
-  }
-  ctx.stroke();
-
-  ctx.strokeStyle = "#cfd7df";
-  ctx.lineWidth = Math.max(2, rules.wallThickness - 2.4);
-  ctx.beginPath();
-  for (const w of walls) {
-    ctx.moveTo(w.x1 - 0.6, w.y1 - 0.6);
-    ctx.lineTo(w.x2 - 0.6, w.y2 - 0.6);
-  }
-  ctx.stroke();
-
-  // 5. Shells between frames, stopped where they ended, and tapered tracer trails
+  // 5. Shells between frames, through their bounces and stopped where they ended, and tapered tracer trails
   const liveTanks = f0.tanks.filter((t) => t.alive);
-  const shells = shellsBetween(f0.shells, f1.shells, alpha, rules.dt, walls, liveTanks, rules.tankRadius + rules.shellRadius);
+  const shells = shellsBetween(f0.shells, f1.shells, alpha, rules.dt, walls, liveTanks, rules.tankRadius + rules.shellRadius,
+    idx1 > idx0 ? f1.events : []);
 
   if (options.showTrails) {
-    const trailStart = Math.max(0, idx0 - 10);
-    const trailMap = new Map<number, Array<{ x: number; y: number }>>();
-    for (let fi = trailStart; fi <= idx0; fi++) {
-      for (const s of frames[fi]?.shells || []) {
-        if (!trailMap.has(s.id)) trailMap.set(s.id, []);
-        trailMap.get(s.id)!.push({ x: s.x, y: s.y });
-      }
-    }
     for (const s of shells) {
-      const pts = trailMap.get(s.id);
-      if (!pts || pts.length < 1) continue;
-      const allPts = [...pts, { x: s.x, y: s.y }];
+      const allPts = shellTrail(frames, idx0 - 10, idx0, s);
       ctx.strokeStyle = replay.participants[s.ownerId]?.color || "#f5c15c";
       for (let i = 1; i < allPts.length; i++) {
         const frac = i / allPts.length;

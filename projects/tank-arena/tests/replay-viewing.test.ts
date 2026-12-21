@@ -7,9 +7,11 @@ import type { MatchReplay, ReplayFrame, StrategyRecord, TacticalReplayFrame } fr
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
 import { cameraRect, KILL_CAM_RATE, killCamAt, killCamRate, planKillCam, tacticalKillMoments, type KillMoment } from "../web/src/replay/killCam";
 import { classicResult, replayIntegrity, tacticalResult } from "../web/src/replay/result";
+import { shellsBetween, shellTrail } from "../web/src/replay/shellPath";
 import { classicCues, tacticalCues } from "../web/src/replay/soundCues";
 import { stallLookup } from "../web/src/replay/stalls";
 import { sightOf, teamKnowsEvent, teamOfTanks, teamSeesPoint, wallDiscoveryFrames } from "../web/src/replay/tacticalSight";
+import { traceWalls, wallJoints } from "../web/src/replay/wallShape";
 
 const WORLD = { width: 900, height: 630 };
 const DT = 0.05;
@@ -135,9 +137,79 @@ it("gives a team's view only the sounds and kills that team knew of", () => {
   expect(tacticalCues(replay, 0, 2, 0, knows).map((c) => c.kind)).toEqual(["heardFire", "kill"]);
   expect(teamSeesPoint(sight, killed, 0, 300, 100)).toBe(false);
   expect(tacticalCues(replay, 0, 2, null, knows).map((c) => c.kind)).toEqual(["fire", "reload", "kill"]);
-  // Red never had the killer in sight, so its kill cam neither names nor frames it; the full map does.
-  expect(tacticalKillMoments(replay, 0, knows)[0]).toMatchObject({ victim: 2, killer: null, killerAt: null, tag: "FRIENDLY FIRE" });
-  expect(tacticalKillMoments(replay, null, knows)[0]).toMatchObject({ killer: 3, killerAt: { x: 1000, y: 650 } });
+  // Red never had the killer in sight, so its kill cam neither names nor frames it nor says how it killed; Blue
+  // and the full map do.
+  expect(tacticalKillMoments(replay, 0, knows)[0]).toMatchObject({ victim: 2, killer: null, killerAt: null, tag: null });
+  const blueKnows = (fi: number, ev: TacticalReplayFrame["events"][number]) => teamKnowsEvent(sight, frames, fi, ev, 1, teamOf);
+  expect(tacticalKillMoments(replay, 1, blueKnows)[0]).toMatchObject({ killer: 3, tag: "FRIENDLY FIRE" });
+  expect(tacticalKillMoments(replay, null, knows)[0]).toMatchObject({ killer: 3, killerAt: { x: 1000, y: 650 }, tag: "FRIENDLY FIRE" });
+});
+
+it("judges replays stored before spotted lists by the cells each team saw", () => {
+  // Blue T2 at (300, 100) is in cell 15 of the 12-column map.
+  const fire = { type: "fire" as const, tick: 0, tankId: 2, team: 1, shellId: 7, x: 320, y: 100 };
+  const stored = (visible: number[]) => [0, 1].map((tick) =>
+    tacticalFrame(tick, { spotted: undefined, spottedShells: undefined, visibleCells: [visible, []], events: tick ? [fire] : [] }));
+  for (const [visible, known] of [[[15], true], [[], false]] as const) {
+    const frames = stored([...visible]);
+    const replay = tacticalReplay(frames);
+    expect(teamKnowsEvent(sightOf(replay), frames, 1, fire, 0, teamOfTanks(replay))).toBe(known);
+  }
+});
+
+it("moves shells through their wall bounces and ends one gone after a bounce where it hit", () => {
+  const wall = { x1: 20, y1: 0, x2: 20, y2: 100 };
+  const shell = (x: number, vx: number) => ({ id: 1, x, y: 50, vx, vy: 0 });
+  const bounce = { type: "bounce", shellId: 1, x: 20, y: 50 };
+  // 13.5 px a step: 10 px to the wall, 3.5 px back. A straight line between the frames would turn 3.5 px short.
+  const at = (alpha: number) => shellsBetween([shell(10, 270)], [shell(16.5, -270)], alpha, DT, [wall], [], 17.5, [bounce])[0];
+  expect(at(10 / 13.5).x).toBeCloseTo(20, 6);
+  expect(at(12 / 13.5)).toMatchObject({ y: 50, via: [{ x: 20, y: 50 }] });
+  expect(at(12 / 13.5).x).toBeCloseTo(18, 6);
+  expect(at(0.5).via).toEqual([]);
+  // Gone in the step without a bounce: it stops at the wall.
+  expect(shellsBetween([shell(10, 270)], [], 1, DT, [wall], [], 17.5)[0].x).toBeCloseTo(20, 6);
+  // Gone after a bounce: back off the wall, 0.25 px off its face, into a tank whose reach ends at x = 13.
+  const [gone] = shellsBetween([shell(14, 270)], [], 1, DT, [wall], [{ x: 11, y: 50 }], 2, [bounce]);
+  expect(gone).toMatchObject({ y: 50, via: [{ x: 20, y: 50 }] });
+  expect(gone.x).toBeCloseTo(13, 6);
+
+  // The tracer bends at the bounce, but only where the team saw the shell on both sides of it.
+  const frames = [
+    { shells: [shell(4, 270)], events: [] },
+    { shells: [shell(17.5, 270)], events: [] },
+    { shells: [shell(11, -270)], events: [bounce] }
+  ];
+  const head = { ...shell(5, -270), via: [] };
+  expect(shellTrail(frames, -3, 2, head)).toEqual([{ x: 4, y: 50 }, { x: 17.5, y: 50 }, { x: 20, y: 50 }, { x: 11, y: 50 }, { x: 5, y: 50 }]);
+  expect(shellTrail(frames, 0, 2, head, (f) => f !== frames[1])).toEqual([{ x: 4, y: 50 }, { x: 11, y: 50 }, { x: 5, y: 50 }]);
+});
+
+it("ends walls flat where shells stop hitting them and rounds them only where walls meet", () => {
+  const walls = [
+    { x1: 0, y1: 0, x2: 90, y2: 0 },
+    { x1: 90, y1: 0, x2: 90, y2: 90 },
+    { x1: 200, y1: 50, x2: 290, y2: 50 }
+  ];
+  expect(wallJoints(walls)).toEqual([{ x: 90, y: 0 }]);
+  const pieces: Array<Array<[number, number]>> = [];
+  const arcs: Array<{ x: number; y: number; r: number; ccw: boolean }> = [];
+  traceWalls({
+    moveTo: (x, y) => void pieces.push([[x, y]]),
+    lineTo: (x, y) => void pieces[pieces.length - 1].push([x, y]),
+    arc: (x, y, r, _a, _b, ccw) => void arcs.push({ x, y, r, ccw: Boolean(ccw) }),
+    closePath: () => undefined
+  }, walls, wallJoints(walls), 3.75);
+  const quads = pieces.filter((p) => p.length === 4);
+  expect(quads).toHaveLength(3);
+  // The free wall covers exactly its segment, 3.75 px either side: nothing past its ends.
+  const xs = quads[2].map(([x]) => x);
+  const ys = quads[2].map(([, y]) => y);
+  expect([Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)]).toEqual([200, 290, 46.25, 53.75]);
+  expect(arcs).toEqual([{ x: 90, y: 0, r: 3.75, ccw: false }]);
+  // Same winding as the clockwise arcs, so one nonzero fill paints the union once.
+  const area = (p: Array<[number, number]>) => p.reduce((s, [x, y], i) => s + x * p[(i + 1) % p.length][1] - p[(i + 1) % p.length][0] * y, 0);
+  for (const q of quads) expect(area(q)).toBeGreaterThan(0);
 });
 
 it("discovers walls by the engine's rule: midpoint in range and in line of sight", () => {
