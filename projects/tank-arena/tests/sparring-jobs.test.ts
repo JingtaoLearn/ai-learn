@@ -472,6 +472,36 @@ describe("sparring job API", () => {
     expect((await app.inject({ method: "DELETE", url: `${jobs}/${job.id}`, headers: from("10.1.0.1") })).json().job.status).toBe("succeeded");
   });
 
+  it("plays two fresh random seeds when a request names none, reports them, and plays the same games when they are named", async () => {
+    const body = { code, opponentIds: ["builtin-target-dummy"], maxTicks: 120 };
+    const spar = (payload: object) => app.inject({ method: "POST", url: "/api/strategies/sparring", headers: from("10.2.0.1"), payload });
+    const games = (report: { matches: SparringMatchDiagnostic[] }) => report.matches.map((m) => [m.seed, m.candidateSeat, m.outcome, m.ticks]);
+
+    const first = (await spar(body)).json().report;
+    expect(first.seeds).toHaveLength(2);
+    expect(new Set(first.seeds).size).toBe(2);
+    for (const seed of first.seeds) expect(Number.isInteger(seed) && seed >= 0 && seed < 2 ** 31, String(seed)).toBe(true);
+    expect(first.seeds).not.toEqual([101, 202]);
+    expect([...new Set(first.matches.map((m: SparringMatchDiagnostic) => m.seed))]).toEqual(first.seeds);
+    expect((await spar(body)).json().report.seeds).not.toEqual(first.seeds);
+    const named = (await spar({ ...body, seeds: first.seeds })).json().report;
+    expect(named.seeds).toEqual(first.seeds);
+    expect(games(named)).toEqual(games(first));
+
+    // A job draws its seeds when it is created, shows them at once and reports them.
+    const created = await app.inject({ method: "POST", url: jobs, headers: from("10.2.0.1"), payload: body });
+    expect(created.statusCode, created.body).toBe(202);
+    let view = created.json().job;
+    expect(view.seeds).toHaveLength(2);
+    expect(view.seeds).not.toEqual(first.seeds);
+    for (let i = 0; i < 20 && view.status !== "succeeded"; i++) {
+      view = (await app.inject({ url: `${jobs}/${view.id}?waitMs=25000`, headers: from("10.2.0.1") })).json().job;
+    }
+    expect(view.status).toBe("succeeded");
+    expect(view.report.seeds).toEqual(view.seeds);
+    expect([...new Set(view.report.matches.map((m: SparringMatchDiagnostic) => m.seed))]).toEqual(view.seeds);
+  });
+
   it("rejects requests beyond the published limits and rival opponents in blind environments", async () => {
     const post = (payload: Record<string, unknown>, url = jobs) => app.inject({ method: "POST", url, payload: { code, ...payload } });
     const blockingRoute = "/api/strategies/sparring";

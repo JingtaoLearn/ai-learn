@@ -398,7 +398,7 @@ export class SparringScheduler {
       swapSeats: job.input.swapSeats,
       maxTicks: job.input.maxTicks,
       opponentIds: job.opponentIds,
-      report: job.report ?? (job.validation ? summarizeSparring(job.validation, job.opponents, job.diags) : null),
+      report: job.report ?? (job.validation ? summarizeSparring(job.validation, job.opponents, job.input.seeds, job.diags) : null),
       error: failure && failureText(failure),
       validation: failure && "validation" in failure ? failure.validation : null,
       createdAt: iso(job.createdAt)!,
@@ -735,7 +735,7 @@ export class SparringScheduler {
     if (job.timer) clearTimeout(job.timer);
     job.detach?.();
     if (job.batches) job.batches.length = 0;
-    job.report = job.validation ? summarizeSparring(job.validation, job.opponents, job.diags, job.stopReason) : null;
+    job.report = job.validation ? summarizeSparring(job.validation, job.opponents, job.input.seeds, job.diags, job.stopReason) : null;
     // The report keeps what a client reads; drop the sources.
     job.input = { ...job.input, code: "", baselineCode: "", opponents: [] };
     job.opponents = [];

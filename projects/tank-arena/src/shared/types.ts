@@ -1052,6 +1052,8 @@ export interface SparringMatchDiagnostic {
 
 export interface SparringReport {
   validation: ValidationReport;
+  /** The seeds the request played, in order: those it named, or fresh random ones. Name them to replay the same maps. */
+  seeds: number[];
   /** Games finished; fewer than requestedGames when the request stopped early (see stopReason). */
   totalGames: number;
   requestedGames: number;
