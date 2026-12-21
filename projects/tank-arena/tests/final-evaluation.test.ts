@@ -19,7 +19,7 @@ import {
 } from "../src/server/rating.js";
 import { scoreFinalEvaluation, type FinalEntrant, type FinalGame } from "../src/server/scoring.js";
 import {
-  createFinalEvaluator, finalEvaluationIssue, finalScoringJob, runScoringWorker, type FinalScorer
+  completedFinalTournaments, createFinalEvaluator, finalEvaluationIssue, finalScoringJob, runScoringWorker, type FinalScorer
 } from "../src/server/finalEvaluation.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
@@ -610,6 +610,19 @@ describe("Final evaluator", () => {
     expect(current()).toMatchObject({ status: "evaluating", finalEvaluation: { status: "running" } });
   });
 
+  it("lets leaderboards rate only completed stages, whose pairs are all fully played", () => {
+    const record = (fe: Record<string, unknown>) =>
+      ({ totalRounds: 2, finalEvaluation: { status: "running", strategyIds: ["a", "b", "c"], ...fe } }) as unknown as EvalExperimentRecord;
+    const stage = (round: number, status: string) => ({ round, tournamentId: `tour-final-${round}`, pairs: 1, status, attempts: 1 });
+    expect(completedFinalTournaments(record({ stages: [stage(1, "completed"), stage(2, "running")] }))).toEqual(["tour-final-1"]);
+    expect(completedFinalTournaments(record({ status: "cancelled", stages: [stage(1, "completed"), stage(2, "cancelled")] })))
+      .toEqual(["tour-final-1"]);
+    // An evaluation from before stages counts once its single tournament completed.
+    expect(completedFinalTournaments(record({ tournamentId: "tour-final-x" }))).toEqual([]);
+    expect(completedFinalTournaments(record({ status: "completed", tournamentId: "tour-final-x" }))).toEqual(["tour-final-x"]);
+    expect(completedFinalTournaments({ totalRounds: 2 } as EvalExperimentRecord)).toEqual([]);
+  });
+
   it("does not start a final with fewer than two strategies", () => {
     const { db, exp, coordinator, evaluator } = fixture({ skip: ["y-R1", "x-R2", "y-R2"] });
     const issue = "The final evaluation needs at least 2 submitted strategies.";
@@ -843,10 +856,10 @@ describe("Final evaluation lifecycle", () => {
     expect(final).toMatchObject({ scope: "final", scopes: ["final", "all"], minRankedGames: 1, totalMatches: 24 });
     const ranked = final.standings.filter((r) => r.rank !== undefined);
     expect(ranked.map((r) => r.strategyId).sort()).toEqual([...submitted].sort());
-    // A balanced design keeps the official order.
-    const official = new Map(results!.strategies.map((s) => [s.strategyId, s.score.value]));
-    const scores = ranked.map((r) => official.get(r.strategyId)!);
-    expect(scores).toEqual([...scores].sort((a, b) => b - a));
+    // Every pair played alike, so Bradley-Terry keeps the official ranks, ties included.
+    const ranks = (rows: Array<{ strategyId: string; rank?: number; tied?: boolean }>) =>
+      rows.map((r) => `${r.strategyId} ${r.rank} ${r.tied ?? false}`).sort();
+    expect(ranks(ranked)).toEqual(ranks(results!.strategies));
     // Every game adds the feedback tournament, where nobody here reaches the games a rank needs.
     const all = await board("?games=all");
     expect(all).toMatchObject({ scope: "all", scopes: ["final", "all"], minRankedGames: 20 });

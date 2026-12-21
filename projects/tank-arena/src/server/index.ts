@@ -70,7 +70,7 @@ import {
   seatSeesTournament
 } from "./seats.js";
 import { createRecoveryGate } from "./recoveryGate.js";
-import { createFinalEvaluator, evalRole, finalEvaluationIssue, finalStages } from "./finalEvaluation.js";
+import { completedFinalTournaments, createFinalEvaluator, evalRole, finalEvaluationIssue, finalStages } from "./finalEvaluation.js";
 
 function parseVariant(raw?: string): GameVariant {
   return parseGameVariant(raw);
@@ -1360,10 +1360,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!envId) return;
       const q = req.query as { promptVersion?: string; round?: string; games?: string };
       const allStrategies = db.listStrategies({ envId, gameVariant: variant });
-      // An Auto Eval final evaluation plays every pair alike, so rated alone its order is the official one.
+      // A final evaluation's completed stages play every pair alike, so rated alone they keep the mean-score order.
       const experiment = db.getEvalExperimentByEnv(envId);
-      const fe = experiment?.gameVariant === variant ? experiment.finalEvaluation : undefined;
-      const finalIds = fe ? fe.stages?.map((st) => st.tournamentId) ?? (fe.tournamentId ? [fe.tournamentId] : []) : [];
+      const finalIds = experiment?.gameVariant === variant ? completedFinalTournaments(experiment) : [];
       const scopes: LeaderboardScope[] = finalIds.length && db.countMatches(variant, envId, finalIds) > 0 ? ["final", "all"] : ["all"];
       const scope: LeaderboardScope = q.games !== "all" && scopes.includes("final") ? "final" : "all";
       const ratedIds = scope === "final" ? finalIds : undefined;

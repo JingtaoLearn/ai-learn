@@ -48,6 +48,11 @@ export function finalStages(exp: Pick<EvalExperimentRecord, "totalRounds" | "fin
   }];
 }
 
+/** The completed stages' tournaments: each covers its pairs fully, so together they stay balanced. */
+export function completedFinalTournaments(exp: Pick<EvalExperimentRecord, "totalRounds" | "finalEvaluation">): string[] {
+  return finalStages(exp).filter((s) => s.status === "completed").map((s) => s.tournamentId);
+}
+
 /** Fresh seeds every pair plays, both seats. */
 export function finalSeedsOf(exp: EvalExperimentRecord): number {
   return exp.finalSeedsPerPair ?? exp.finalSeedCount ?? DEFAULT_FINAL_SEED_COUNT;

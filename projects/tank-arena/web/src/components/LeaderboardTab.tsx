@@ -102,9 +102,9 @@ export const LeaderboardTab: React.FC<Props> = ({
           <p className="leaderboard-scope">
             {scope.scope === "final" ? (
               <>
-                Rates only the final evaluation, where every pair plays the same number of games on fresh seeds, so
-                this order is the official one and no other match moves it. Means by competitor, model and CLI are on
-                the <a href={evalPath} onClick={toEval}>experiment page</a>.
+                Rates only the final evaluation's completed stages, where every pair plays the same number of games on
+                fresh seeds: the order is that of the official mean score, and no other match moves it. Means by
+                competitor, model and CLI are on the <a href={evalPath} onClick={toEval}>experiment page</a>.
               </>
             ) : (
               <>
