@@ -209,8 +209,9 @@ tournaments, the final evaluation and any match someone starts in the Arena. Two
 
 PR #403 "Rate Auto Eval leaderboards on the final evaluation and leave entries with few games unranked" changes this:
 
-- In an Auto Eval environment, the leaderboard rates only the final evaluation by default. There every pair plays the
-  same games on fresh seeds, so the order equals the official one and no other match moves it.
+- In an Auto Eval environment, the leaderboard rates only the final evaluation's completed stages by default. There
+  every pair plays the same games on fresh seeds, so its ranks equal the official ones and no other match moves them.
+  On this run all 18 ranks are identical.
 - A switch shows all recorded games. In that view, as in environments without an experiment, entries with fewer than
   20 games are provisional and unranked.
 - Model and CLI strength still come from the final evaluation's means on the experiment page, not from a leaderboard.
