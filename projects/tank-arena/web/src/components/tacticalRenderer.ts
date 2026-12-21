@@ -1,5 +1,5 @@
 import type { MatchReplay, TacticalEvent, TacticalReplayFrame, TacticalSmoke, WallSegment } from "../../../src/shared/types";
-import { intersectRaySegment } from "../../../src/engine/physics";
+import { intersectRaySegment } from "../../../src/engine/geometry";
 import { smokeClearOfSight, wallsClearOfSight } from "../../../src/engine/tacticalFog";
 import { fitCanvasText } from "../format";
 

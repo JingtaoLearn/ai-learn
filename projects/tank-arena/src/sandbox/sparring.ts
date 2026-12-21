@@ -9,6 +9,7 @@ import type {
   ValidationReport
 } from "../shared/types.js";
 import { runMatch } from "./runner.js";
+import { normalizeSeed } from "./seeds.js";
 import { hashCode, validateStrategyCode, ValidationCancelledError } from "./validator.js";
 import { validateTacticalStrategyCode } from "./tacticalRunner.js";
 
@@ -68,7 +69,7 @@ export function validateSparringCode(
 
 export function normalizeSparringSeeds(seeds: number[] | undefined, max = MAX_SPARRING_SEEDS): number[] {
   return seeds && seeds.length > 0
-    ? seeds.slice(0, max).map((s) => Math.floor(Math.abs(s)) % 1000000)
+    ? seeds.slice(0, max).map(normalizeSeed)
     : [...DEFAULT_SPARRING_SEEDS];
 }
 

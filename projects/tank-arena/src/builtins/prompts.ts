@@ -36,25 +36,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261221-000000";
+export const DEFAULT_PROMPT_VERSION = "20261222-000000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
+  "init gets no seed or strategy name, and ./reference/ ships the rules, ranking code and sample maps but no map generator.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261221-000001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261222-000001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
+  "init gets no seed or strategy name, and ./reference/ ships the rules, ranking code and sample maps but no map generator.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261221-000002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261222-000002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
+  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, and shell and smoke ids count per team.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261221-000003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261222-000003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "The final evaluation plays each pair on fresh seeds of its own, and the last round has no feedback tournament.";
+  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, and shell and smoke ids count per team.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -169,23 +169,27 @@ const WRITE_REFERENCE = `node -e 'const fs=require("fs"),path=require("path");fo
 
 function rulesSection(variant: GameVariant, headless: boolean): string {
   const route = `${API}/games/${variant}/reference`;
-  const contents = "the server's own engine, match driver, state and action types, limits, rating and scoring code, plus a local match runner";
+  const contents = "the server's own rules (simulation, match driver, state and action types, limits), its rating and scoring code, sample maps and a local match runner";
   const lead = headless
     ? `\`./reference/\` (read-only) holds ${contents}. The code is authoritative; this guide states only the contract. \`./reference/README.md\` maps files to concepts, and the paths below are relative to \`./reference/\`. If the folder is missing, write it from \`GET ${route}\`:`
     : `\`GET ${route}\` returns ${contents}, as \`{ hash, files: [{ path, content }] }\`. The code is authoritative; this guide states only the contract. Write the files to \`./reference/\` and start with \`./reference/README.md\`, which maps files to concepts; the paths below are relative to \`./reference/\`.`;
+  const hidden = variant === "tactical-fog"
+    ? "Maps are hidden: every game is played on a new map, of which your squad sees only what it discovers."
+    : "Maps are hidden until a game starts: every game is played on a new map, which `state.arena` then gives whole.";
   return `## Rules are code
 ${lead}
 \`\`\`bash
 curl -sS ${route} | ${WRITE_REFERENCE}
-\`\`\``;
+\`\`\`
+${hidden} No map generator ships; the samples in \`maps.json\` only show what maps are like.`;
 }
 
-const CLASSIC_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seed, seat, totalTanks, strategyName } */ }
+const CLASSIC_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seat, totalTanks } */ }
 function decide(state, memory) {
   return { drive: 0, turn: 0, fire: false };
 }`;
 
-const TACTICAL_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seed, team, squadSize: 2, strategyName, variant: "tactical-fog" } */ }
+const TACTICAL_EXAMPLE = `function init(meta, memory) { /* optional: meta = { team, squadSize: 2, variant: "tactical-fog" } */ }
 function decideSquad(state, memory) {
   const actions = {};
   for (const ally of state.allies) {
@@ -202,8 +206,8 @@ function contractSection(variant: GameVariant, kind: PromptKind): string {
     ? "Define `function decideSquad(state, memory)` returning `{ [allyId]: { drive, turn, turretTurn, fire } }` for the IDs in `state.allies` (team 0: 0 and 1, team 1: 2 and 3): `drive`, `turn` and `turretTurn` are finite numbers in [-1, 1], `fire` is a boolean, and an ally without an action idles."
     : "Define `function decide(state, memory)` returning `{ drive, turn, fire }`: `drive` and `turn` are finite numbers in [-1, 1], `fire` is a boolean.";
   const types = tactical
-    ? "`state` is a `TacticalStrategyState` and the result a `TacticalSquadAction` (`src/shared/types.ts`). `src/sandbox/tacticalMatch.ts` builds the state with `TacticalFogSimulation.buildStateForTeam` (`src/engine/tacticalFog.ts`), builds `init`'s `meta` and parses actions (`parseSquadAction`)."
-    : "`state` is a `StrategyState` and the result a `StrategyAction` (`src/shared/types.ts`). `src/sandbox/inProcessRunner.ts` builds the state from `TankSimulation.staticState` and `dynamicState` (`src/engine/physics.ts`), builds `init`'s `meta` and parses actions.";
+    ? "`state` is a `TacticalStrategyState` and the result a `TacticalSquadAction` (`src/shared/types.ts`). `src/sandbox/tacticalMatch.ts` builds the state with `TacticalFogSimulation.buildStateForTeam` (`src/engine/tacticalFog.ts`), builds `init`'s `meta` and parses actions (`parseSquadAction`). Shell and smoke ids count what your team has seen, and an enemy shell's `ownerId` is -1."
+    : "`state` is a `StrategyState` and the result a `StrategyAction` (`src/shared/types.ts`). `src/sandbox/classicMatch.ts` builds the state from `TankSimulation.staticState` and `dynamicState` (`src/engine/physics.ts`), builds `init`'s `meta` and parses actions.";
   const coast = tactical
     ? "each tank keeps its previous drive and turn with `turretTurn` 0 and fire off"
     : "the tank keeps its previous drive and turn with fire off";
@@ -249,7 +253,7 @@ function testSection(variant: GameVariant, headless: boolean): string {
   const jobSeeds = `seeds: Array.from({ length: ${MAX_JOB_SEEDS} }, (_, i) => 1001 + i)`;
   return `## Test
 Testing is unrestricted: play as many local and online games as you like.
-- **Local**: \`node reference/play.mjs --a <file> --b <file> --seeds 1-20 --swap\` plays two strategy files with the server's own engine and match driver and prints each game, then wins, draws, losses, score and decision times; \`./reference/README.md\` lists its options, and \`engine.mjs\` runs matches from your own scripts. \`--think-latency off\` charges every decision exactly one tick, so results do not depend on timing. Local results equal official ones only while every decision stays well under \`thinkingUnitMs\`; \`Math.random\` is seeded from the match seed and seat, locally and officially.
+- **Local**: \`node reference/play.mjs --a <file> --b <file> --swap\` plays two strategy files on every sample map in both seats with the server's own rules and match driver and prints each game, then wins, draws, losses, score and decision times; \`./reference/README.md\` lists its options, and \`engine.mjs\` runs matches from your own scripts. \`--think-latency off\` charges every decision exactly one tick, so results do not depend on timing. Local results equal official ones only while every decision stays well under \`thinkingUnitMs\`. Each seat's \`Math.random\` is seeded per game, from fresh draws locally and from hidden values officially.
 - **Online**: validation and games against the built-ins run only through the API${hidden}. Sparring plays \`code\` against built-ins named in \`opponentIds\`, inline \`baselineCode\` (any strategy source, reported as \`sparring-baseline\`) and \`selfPlay: true\` (a copy of \`code\`, reported as \`sparring-self\`). With none of the three it plays the built-ins ${codeList(defaults)}; \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces them.${byId}${opponents}
   - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s. At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.
   - Longer runs: \`POST ${API}/strategies/sparring/jobs\` queues the same body with up to ${MAX_JOB_SEEDS} seeds, ${MAX_JOB_OPPONENTS} opponents by ID and ${MAX_JOB_GAMES} games, and stops after about ${JOB_BUDGET_MS / 60_000} min of match time. At most ${JOBS_PER_PRINCIPAL} of your jobs can be queued or running at once. It answers 202 with \`job.id\` (use it as \`JOB_ID\`) and \`job.queuePosition\`. \`GET ${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}\` returns when the job ends or after ${MAX_JOB_WAIT_MS / 1000} s, with \`job.status\` (\`queued\`, \`running\`, \`succeeded\`, \`failed\` or \`cancelled\`), \`job.progress\` and \`job.report\`, which is partial until the job ends; your ${FINISHED_JOBS_PER_PRINCIPAL} most recent finished jobs stay readable for ${FINISHED_JOB_TTL_MS / 60_000} min. \`DELETE ${API}/strategies/sparring/jobs/$JOB_ID\` cancels it.

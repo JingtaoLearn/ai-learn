@@ -5,8 +5,7 @@ import type {
   ValidationReport,
   ValidationStage
 } from "../shared/types.js";
-import { TacticalFogSimulation } from "../engine/index.js";
-import { strategyRandomSeed } from "../engine/prng.js";
+import { createTacticalSimulation } from "../engine/tacticalArena.js";
 import {
   decisionBudgetError,
   forbiddenApis,
@@ -21,9 +20,10 @@ import {
 } from "./validator.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
 import { TACTICAL_THINKING_CONFIG } from "./genericDriver.js";
+import { realmRandomSeed } from "./seeds.js";
 import { parseSquadAction } from "./tacticalMatch.js";
 
-export { executeTacticalMatchInProcess } from "./tacticalMatch.js";
+export { executeTacticalMatchInProcess } from "./inProcessRunner.js";
 
 const MAX_STRIKES = 3;
 const TACTICAL_TICK_TIMEOUT_MS = 30;
@@ -153,15 +153,12 @@ export async function validateTacticalStrategyCode(
 
   try {
     for (const { seed, seat: team } of VALIDATION_RUNS) {
-      const sim = new TacticalFogSimulation(seed);
+      const sim = createTacticalSimulation(seed);
       const where = `seed ${seed}, team ${team}`;
-      const resetRes = await client.reset({
-        seed,
-        team,
-        squadSize: sim.rules.squadSize,
-        strategyName: "ValidationCandidate",
-        variant: "tactical-fog"
-      }, strategyRandomSeed(seed, team));
+      const resetRes = await client.reset(
+        { team, squadSize: sim.rules.squadSize, variant: "tactical-fog" },
+        realmRandomSeed(seed, team)
+      );
       if (!resetRes.ok) {
         smokeErrors.push(`init() failed (${where}): ${resetRes.error || "Unknown error"}`);
         break;

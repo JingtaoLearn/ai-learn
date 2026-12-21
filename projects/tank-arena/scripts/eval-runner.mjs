@@ -293,7 +293,7 @@ function writeReadOnly(fs, file, text) {
 
 const REFERENCE_PATH_RE = /^[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/;
 
-// The official engine, match driver and scoring code with a local match runner, as ./reference/.
+// The official rules, match driver and ranking code, sample maps and a local match runner, as ./reference/.
 async function writeReference(fs, apiJson, envApi, variant, workDir) {
   const { hash, files } = await apiJson(`${envApi}/games/${variant}/reference`);
   if (!Array.isArray(files) || crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex") !== hash) {
@@ -429,7 +429,7 @@ function runConditions(timeoutSec, reference, iterate, clock) {
     ...timeConditions(timeoutSec, clock, iterate),
     `The sandbox has no internet. The arena API below is local to this seat; the guide lists what it allows.`,
     ...(reference
-      ? [`./reference/ (read-only) holds the official engine, match driver, types, limits and scoring code with a local match runner for unlimited local games; start with ./reference/README.md.`]
+      ? [`./reference/ (read-only) holds the official game rules, match driver, types, limits and ranking code, sample maps and a local match runner for unlimited local games; start with ./reference/README.md.`]
       : [])
   ];
 }

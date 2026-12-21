@@ -5,6 +5,7 @@ import type {
   EvalExperimentRecord, EvalFinalEvaluation, EvalFinalResults, EvalFinalStage, StrategyRecord, TournamentPair, TournamentSummary
 } from "../shared/types.js";
 import { DEFAULT_FINAL_SEED_COUNT, finalEvalSizeIssue, tournamentGames } from "../shared/evaluation.js";
+import { freshSeeds } from "../sandbox/seeds.js";
 import type { TournamentCoordinator } from "./compute.js";
 import type { ArenaDatabase } from "./db.js";
 import { scoreFinalEvaluation, type FinalEntrant } from "./scoring.js";
@@ -12,8 +13,6 @@ import { scoreFinalEvaluation, type FinalEntrant } from "./scoring.js";
 /** Runs per stage: a tournament that ends failed reruns under a new ID on the same pairs and seeds. */
 const MAX_FINAL_EVAL_RUNS = 3;
 const FINAL_TOURNAMENT_PREFIX = "tour-final-";
-// Every other tournament seed stays below 1,001,700, so no feedback or manual game ever shows an official map.
-const FINAL_SEED_FLOOR = 2 ** 21;
 /** Experiment statuses before the last round ends, when stages run in the background. */
 const DURING_ROUNDS = new Set<EvalExperimentRecord["status"]>([
   "queued", "running", "pausing", "paused", "awaiting_budget", "awaiting_provider"
@@ -117,19 +116,6 @@ export function finalScoringJob(db: ArenaDatabase, exp: EvalExperimentRecord, db
   return { dbPath, key: tournamentIds.join(","), tournamentIds, entrants, lastRound: exp.totalRounds };
 }
 
-/** `count` distinct crypto-random seeds that no tournament of the environment has used. */
-function freshSeeds(count: number, used: number[]): number[] {
-  const taken = new Set(used);
-  const seeds: number[] = [];
-  while (seeds.length < count) {
-    const seed = crypto.randomInt(FINAL_SEED_FLOOR, 2 ** 31);
-    if (taken.has(seed)) continue;
-    taken.add(seed);
-    seeds.push(seed);
-  }
-  return seeds;
-}
-
 export function runScoringWorker(workerUrl: URL, job: ScoringJob): ReturnType<FinalScorer> {
   return new Promise((resolve, reject) => {
     const worker = new Worker(workerUrl, { workerData: job });
@@ -185,7 +171,7 @@ export function createFinalEvaluator(
 
   const withSeeds = (exp: EvalExperimentRecord, pairs: Array<[string, string]>): TournamentPair[] => {
     const k = finalSeedsOf(exp);
-    const seeds = freshSeeds(pairs.length * k, db.listTournamentSeeds(exp.envId));
+    const seeds = freshSeeds(pairs.length * k, db.listUsedSeeds(exp.envId));
     return pairs.map(([a, b], i) => ({ a, b, seeds: seeds.slice(i * k, (i + 1) * k) }));
   };
 

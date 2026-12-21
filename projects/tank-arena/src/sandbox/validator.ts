@@ -8,11 +8,11 @@ import type {
   ValidationReport,
   ValidationStage
 } from "../shared/types.js";
-import { TankSimulation } from "../engine/index.js";
-import { strategyRandomSeed } from "../engine/prng.js";
+import { createClassicSimulation } from "../engine/maze.js";
 import { getCpuNormalizationScale } from "./cpuCalibration.js";
 import { callTimeoutMs, CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, threadCpuCaps } from "./genericDriver.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
+import { realmRandomSeed } from "./seeds.js";
 import { hostThreadBudget } from "./threadBudget.js";
 import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
 
@@ -611,12 +611,9 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
     for (const { seed, seat } of VALIDATION_RUNS) {
       const candidate = { strategyId: "candidate", name: "Candidate" };
       const dummy = { strategyId: "sparring", name: "SparringDummy" };
-      const sim = new TankSimulation(seed, seat === 0 ? [candidate, dummy] : [dummy, candidate]);
+      const sim = createClassicSimulation(seed, seat === 0 ? [candidate, dummy] : [dummy, candidate]);
       const where = `seed ${seed}, seat ${seat}`;
-      const resetRes = await client.reset(
-        { seed, seat, totalTanks: 2, strategyName: sim.tanks[seat].name },
-        strategyRandomSeed(seed, seat)
-      );
+      const resetRes = await client.reset({ seat, totalTanks: 2 }, realmRandomSeed(seed, seat));
       if (!resetRes.ok) {
         smokeErrors.push(`init() failed (${where}): ${resetRes.error}`);
         break;

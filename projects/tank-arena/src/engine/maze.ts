@@ -1,4 +1,5 @@
-import type { ArenaLayout, WallSegment } from "../shared/types.js";
+import type { ArenaLayout, ArenaRules, WallSegment } from "../shared/types.js";
+import { DEFAULT_RULES, TankSimulation, type SpawnPoint } from "./physics.js";
 import { createPrng } from "./prng.js";
 
 export const ARENA_COLS = 10;
@@ -160,12 +161,6 @@ export function generateArena(seed: number): ArenaLayout {
   };
 }
 
-export interface SpawnPoint {
-  x: number;
-  y: number;
-  angle: number;
-}
-
 export function getSpawnPoints(count: number, seed: number): SpawnPoint[] {
   const rand = createPrng(seed ^ 0x9e3779b9);
   const offset = Math.floor(rand() * 2);
@@ -180,4 +175,13 @@ export function getSpawnPoints(count: number, seed: number): SpawnPoint[] {
   ];
 
   return corners.slice(0, count);
+}
+
+/** A seeded match's simulation: the maze and spawn points `seed` generates. */
+export function createClassicSimulation(
+  seed: number,
+  entries: Array<{ strategyId: string; name: string }>,
+  rules: ArenaRules = DEFAULT_RULES
+): TankSimulation {
+  return new TankSimulation({ arena: generateArena(seed), spawns: getSpawnPoints(entries.length, seed) }, entries, rules);
 }

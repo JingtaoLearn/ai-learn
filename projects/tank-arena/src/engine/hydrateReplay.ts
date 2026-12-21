@@ -5,8 +5,8 @@ import type {
   TacticalEvent,
   TacticalSquadAction
 } from "../shared/types.js";
-import { TankSimulation } from "./physics.js";
-import { TacticalFogSimulation } from "./tacticalFog.js";
+import { createClassicSimulation } from "./maze.js";
+import { createTacticalSimulation } from "./tacticalArena.js";
 
 /**
  * Strips bulky per-tick snapshot arrays when an actionTape is available, shrinking
@@ -41,7 +41,7 @@ export function hydrateMatchReplay(replay: MatchReplay): MatchReplay {
     if (!replay.actionTape || replay.actionTape.variant !== "tactical-fog") return replay;
 
     const tape = replay.actionTape;
-    const sim = new TacticalFogSimulation(replay.seed, replay.tacticalRules, replay.tacticalRulesRevision ?? 1);
+    const sim = createTacticalSimulation(replay.seed, replay.tacticalRules, replay.tacticalRulesRevision ?? 1);
 
     // Group faults by tick (-1 = boot-time init fault)
     const faultsByTick = new Map<number, typeof tape.faults>();
@@ -107,7 +107,7 @@ export function hydrateMatchReplay(replay: MatchReplay): MatchReplay {
   if (!replay.actionTape || replay.actionTape.variant !== "classic") return replay;
 
   const tape = replay.actionTape;
-  const sim = new TankSimulation(
+  const sim = createClassicSimulation(
     replay.seed,
     replay.participants.map((p) => ({ strategyId: p.strategyId, name: p.name })),
     replay.rules
