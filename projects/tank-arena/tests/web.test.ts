@@ -262,6 +262,11 @@ it("marks carried entries, labels the parent delta and ranks each task's own str
   expect(own).toContain("Submitted a-R2");
   expect(own).not.toContain("1040");
   expect(renderToStaticMarkup(createElement(TaskResult, { task: { strategyId: null, error: null, summary: "" }, fallback: "—" }))).toBe("—");
+  // A live tournament has not reached this strategy yet: no prior-only rank or rating.
+  const waiting = standings.map((s) => (s.strategyId === "a-R2" ? { ...s, wins: 0, losses: 0, games: 0, rank: undefined } : s));
+  const unplayed = renderToStaticMarkup(createElement(TaskResult, { task: rounds[1].tasks[0], standings: waiting }));
+  expect(unplayed).toContain("Not played yet");
+  expect(unplayed).not.toContain("BT");
 
   expect(standings.map((s) => isCarried(tour, s))).toEqual([true, false, false, true]);
   expect(standings.map((s) => isCarried({ ...tour, envId: "public" }, s))).toEqual([false, false, false, false]);

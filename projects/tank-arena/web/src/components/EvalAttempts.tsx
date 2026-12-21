@@ -46,7 +46,7 @@ export const TaskSubmissions: React.FC<{
   task: Pick<EvalCompetitorRoundState, "status" | "seatIds" | "submissionCount" | "firstSubmittedAt" | "lastSubmittedAt">;
   strategies?: ReadonlyArray<Pick<StrategyRecord, "seatId" | "submittedAt" | "createdAt">>;
 }> = ({ task, strategies }) => {
-  const live = task.status === "coding" && task.seatIds?.length && strategies
+  const live = task.status === "coding" && task.seatIds?.length && strategies?.length
     ? strategies.filter((s) => s.seatId && task.seatIds!.includes(s.seatId)).map((s) => s.submittedAt ?? s.createdAt).sort()
     : null;
   const n = live ? live.length : task.submissionCount;

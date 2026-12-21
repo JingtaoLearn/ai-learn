@@ -278,6 +278,9 @@ describe("Bradley-Terry ratings", () => {
     ]);
     expect(standings[1].rating).toBeLessThan(standings[2].rating);
     expect(rankLabels(standings)).toEqual(["#1", "#2", "—", "—"]);
+    // Nor do they move the scale: the played entries rate exactly as they would alone.
+    const alone = computeRatings(["A", "C"].map(strategy), [match("A", "C", "A"), match("C", "A", "A")]).standings;
+    expect(standings.slice(0, 2).map((s) => s.rating)).toEqual(alone.map((s) => s.rating));
   });
 });
 

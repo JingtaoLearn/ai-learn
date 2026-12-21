@@ -259,8 +259,12 @@ export const TaskResult: React.FC<{
     <div style={{ fontSize: 12 }}>
       {own && (
         <div className="mono" title={`This task's strategy in the round tournament. ${FEEDBACK_HINT}`}>
-          {rankLabels(standings)[rank]}/{standings.length} · BT {own.rating} · score {meanScore(own)}
-          {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
+          {own.games === 0 ? "Not played yet" : (
+            <>
+              {rankLabels(standings)[rank]}/{standings.length} · BT {own.rating} · score {meanScore(own)}
+              {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
+            </>
+          )}
         </div>
       )}
       {(task.error || task.summary) && (

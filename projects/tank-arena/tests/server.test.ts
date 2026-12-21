@@ -10,7 +10,7 @@ import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js"
 import { compactReplayForStorage } from "../src/engine/hydrateReplay.js";
 import { extractMatchHighlights, sanitizeHighlights } from "../src/engine/matchHighlights.js";
 import { startHighlightBackfill } from "../src/server/highlightBackfill.js";
-import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
+import type { GameVariant, StrategyRecord, TournamentSummary } from "../src/shared/types.js";
 
 const VERSION_REGEX = /^\d{8}-\d{6}$/;
 
@@ -480,6 +480,19 @@ describe("Strategy analysis", () => {
     }).record;
   const analyze = (db: ArenaDatabase, s: StrategyRecord, tournamentId?: string) =>
     buildStrategyAnalysis(db, s, "http://x", "public", tournamentId);
+
+  it("gives a strategy no tournament placement before its first game there", () => {
+    const db = new ArenaDatabase(":memory:");
+    const [a, b] = ["A", "B"].map((name) => register(db, name, `function decide() { return {}; } // ${name}`));
+    const { standings, matrix } = computeRatings([a, b], []);
+    db.saveTournament({
+      id: "tour-queued", envId: "public", gameVariant: "classic", name: "Queued", status: "queued", mode: "1v1",
+      strategyIds: [a.id, b.id], seeds: [1], swapSeats: false, standings, matrix, totalMatches: 2, completedMatches: 0,
+      matchIds: [], computeTarget: "local", createdAt: new Date().toISOString()
+    } as TournamentSummary);
+    expect(analyze(db, a).tournaments).toEqual([]);
+    db.close();
+  });
 
   it("separates Tactical zone and collision deaths from direct fire, per tank", () => {
     const db = new ArenaDatabase(":memory:");
