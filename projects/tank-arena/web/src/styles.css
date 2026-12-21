@@ -1093,6 +1093,12 @@ tr:last-child td {
   min-width: 0;
 }
 
+@media (min-width: 721px) {
+  .eval-comp-profile {
+    grid-column: 1 / -2;
+  }
+}
+
 .eval-comp-sub {
   font-size: 11px;
   font-weight: 700;

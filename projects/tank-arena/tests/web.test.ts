@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
-  EvalExperimentRecord, EvalRoundSummary, EvalRunnerMemory, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
+  EvalExperimentRecord, EvalPiCatalog, EvalRoundSummary, EvalRunnerMemory, MatchReplay, RatingEntry, StrategyRecord, TournamentSummary
 } from "../src/shared/types";
 import {
   DEFAULT_SANDBOX_MEMORY_GB, evalRoundMatches, MAX_TOURNAMENT_STRATEGIES, maxEvalCompetitors, sandboxMemoryFit, tournamentGames,
@@ -325,6 +325,36 @@ it("offers a launchable Local matrix from its own catalog even with Cloud offlin
   expect(buttonDisabled(portal, /Launch/)).toBe(false);
 });
 
+it("offers compatible Pi profiles from the selected Runner only, without profiling seats by default", () => {
+  const piCatalog: EvalPiCatalog = {
+    imageId: "cloud-image", piVersion: "0.52.1", magicVersion: "2.1.4",
+    profiles: ["bare-v1", "magic-memory-v1", "magic-astra-v1"]
+  };
+  const cloud = { online: true, runner: {
+    ...desk.runners.local.runner, runnerId: "vm", clis: ["pi", "codex", "copilot", "antigravity"],
+    models: ["gpt-6.3-astra", "gemini-4-neon"], piCatalog,
+    modelClis: { "gpt-6.3-astra": ["pi", "codex"], "gemini-4-neon": ["pi", "copilot", "antigravity"] }
+  } } satisfies Pick<EvalConsoleStatus, "online" | "runner">;
+  const local = { online: true, runner: {
+    ...desk.runners.local.runner, piCatalog: { ...piCatalog, imageId: "desk-image", profiles: ["magic-memory-v1"] }
+  } } satisfies Pick<EvalConsoleStatus, "online" | "runner">;
+  const status = { ...cloud, runners: { cloud, local }, experiments: [] };
+  const profiles = (html: string) => [...html.matchAll(/<select\b[^>]*aria-label="Pi profile[^"]*"[^>]*>(.*?)<\/select>/gs)]
+    .map(([, options]) => {
+      expect(selectedValues(options)).toEqual([""]);
+      return [...options.matchAll(/<option\b[^>]*\bvalue="([^"]*)"/g)].map(([, id]) => id);
+    });
+  expect(profiles(consoleView(status, "cloud"))).toEqual([
+    ["", "bare-v1", "magic-memory-v1", "magic-astra-v1"],
+    ["", "bare-v1", "magic-memory-v1"]
+  ]);
+  expect(profiles(consoleView(status, "local"))).toEqual([["", "magic-memory-v1"]]);
+  expect(profiles(consoleView(desk, "local"))).toEqual([]);
+  const noModelMap = consoleView({ ...cloud, runner: { ...cloud.runner, modelClis: undefined }, experiments: [] }, "cloud");
+  expect(profiles(noModelMap)).toEqual([]);
+  expect(buttonDisabled(noModelMap, /Launch/)).toBe(false);
+});
+
 it("says before launch when the sandboxes' memory cannot fit the target Runner's host", () => {
   const fit = (memoryGb: number, concurrency: number, memory: EvalRunnerMemory) =>
     sandboxMemoryFit(memoryGb, concurrency, memory);
@@ -547,6 +577,24 @@ it("offers pause and adjustable resume to operators only, never resume while sto
     [`${path}/pause`, "POST", null],
     [`${path}/resume`, "POST", { expectedUpdatedAt: "paused", concurrency: 1 }]
   ]);
+});
+
+it("blocks Cloud pause and budget resumes until the pinned Pi image is ready", () => {
+  const piCatalog: EvalPiCatalog = {
+    imageId: "pinned", piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
+  };
+  for (const providersReady of [false, true]) {
+    const props = { onAction: () => {}, pending: false, providersReady };
+    const pause = renderToStaticMarkup(createElement(EvalRunControls, {
+      ...props, experiment: { executionTarget: "cloud", status: "paused", concurrency: 2, piCatalog }
+    }));
+    const budget = renderToStaticMarkup(createElement(EvalBudget, {
+      ...props, amount: "5", onAmountChange: () => {},
+      experiment: { executionTarget: "cloud", status: "awaiting_budget", maxTotalCostUsd: 5, totalCostUsd: 5, piCatalog }
+    }));
+    expect(buttonDisabled(pause, /resume/i)).toBe(!providersReady);
+    expect(buttonDisabled(budget, /resume/i)).toBe(!providersReady);
+  }
 });
 
 it("requires operator action and available models for a provider resume, without a top-up", async () => {

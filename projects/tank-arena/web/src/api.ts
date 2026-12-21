@@ -5,6 +5,7 @@ import type {
   EvalCli,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalPiCatalog,
   EvalRunnerMemory,
   EvalTarget,
   GameVariant,
@@ -81,6 +82,7 @@ export interface EvalRunnerStatus {
     clis: string[];
     modelClis?: Record<string, EvalCli[]>;
     catalogAt?: number;
+    piCatalog?: EvalPiCatalog;
     /** Console status only. */
     memory?: EvalRunnerMemory;
     busy: boolean;

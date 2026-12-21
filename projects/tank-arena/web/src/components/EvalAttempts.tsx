@@ -15,7 +15,7 @@ function attemptLine(a: EvalTaskAttempt): string {
   const end = a.endedAt
     ? `${ENDINGS[a.reason ?? "interrupted"]}${a.exitCode == null ? "" : ` (exit ${a.exitCode})`}`
     : "running";
-  return `#${a.attempt} · started ${new Date(a.startedAt).toLocaleString()} · ${formatDurationSec(a.activeSec)} · ${cost} · ${end}`;
+  return `#${a.attempt}${a.cliVersion ? ` · CLI ${a.cliVersion}` : ""} · started ${new Date(a.startedAt).toLocaleString()} · ${formatDurationSec(a.activeSec)} · ${cost} · ${end}`;
 }
 
 /** Every sandbox launch of a task, once there is more than one or one was cut off. */

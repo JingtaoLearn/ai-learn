@@ -101,14 +101,18 @@ export function finalScoringJob(db: ArenaDatabase, exp: EvalExperimentRecord, db
   const entrants = exp.competitors.flatMap((c) => exp.rounds.flatMap((r): FinalEntrant[] => {
     const task = r.tasks.find((t) => t.competitorKey === c.key);
     if (!task?.strategyId || !ids.has(task.strategyId)) return [];
+    // The versioned profile belongs to the CLI factor, never to the model or the seat's lineage.
+    const profile = task.harnessProfile ?? c.harnessProfile;
+    const cli = task.cli === "pi" && profile ? `pi [${profile}]` : task.cli;
+    const model = `${task.model} @ ${task.reasoningEffort}`;
     return [{
       id: task.strategyId,
       name: db.getStrategy(task.strategyId, exp.envId)?.name ?? task.strategyName,
       round: r.round,
       lineage: c.key,
-      harness: `${task.cli} / ${task.model} @ ${task.reasoningEffort}`,
-      cli: task.cli,
-      model: `${task.model} @ ${task.reasoningEffort}`,
+      harness: `${cli} / ${model}`,
+      cli,
+      model,
       parentId: task.parentStrategyId
     }];
   }));

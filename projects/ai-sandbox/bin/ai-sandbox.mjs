@@ -30,6 +30,7 @@ RUN OPTIONS (identical across all 4 CLIs):
   --network <mode>          open (default) | llm-only (no internet, LLM proxy only)
   --wire-api <mode>         auto (default) | responses | completions | messages | gemini
   --reasoning-effort <lvl>  Optional reasoning effort (none|minimal|low|medium|high|xhigh|max)
+  --harness-profile <id>    Pi experiment: bare-v1 | magic-memory-v1 | magic-astra-v1 (requires -p, --allow-all, --network llm-only)
   --tag <tags>              Comma-separated LiteLLM spend tags (e.g. tank-arena,round-1)
   --memory <limit>          Container memory limit (default: 2g)
   --cpus <limit>            Container CPU limit (default: 2)
@@ -90,6 +91,7 @@ function parseFlags(argv) {
         val = argv[++i];
       }
       const camel = key.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      if (camel === 'harnessProfile' && (!val || val.startsWith('-'))) throw new Error('Missing --harness-profile value.');
       flags[camel] = val;
     } else {
       positionals.push(arg);
@@ -116,6 +118,7 @@ async function main() {
   if (command === 'run') {
     const result = await runSandbox({
       cli: flags.cli,
+      harnessProfile: flags.harnessProfile,
       model: flags.model,
       allowedModels: flags.allowedModels,
       allowAll: flags.allowAll,
@@ -187,7 +190,7 @@ async function main() {
     );
     console.log('Images:');
     for (const [name, info] of Object.entries(report.images)) {
-      console.log(`  ${name.padEnd(8)} ${info.present ? 'PRESENT' : 'MISSING'}  (${info.image})`);
+      console.log(`  ${name.padEnd(8)} ${info.present ? 'PRESENT' : 'MISSING'}  (${info.image})${info.cliVersion ? ` ${info.cliVersion}` : ''}`);
     }
     if (!report.docker.ok || !report.litellm.ok) {
       process.exitCode = 1;

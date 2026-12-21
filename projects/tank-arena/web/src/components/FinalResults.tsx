@@ -196,6 +196,14 @@ export const EvalFinalResultsView: React.FC<{ experiment: EvalExperimentRecord; 
   ] as const).filter(([, , g]) => g.length > 0);
   return (
     <>
+      {experiment.piCatalog && (
+        <div className="name-wrap">
+          <small>
+            Pinned image: Pi {experiment.piCatalog.piVersion} · Magic {experiment.piCatalog.magicVersion}.
+            {" "}Each Pi profile is a separate CLI. Model averages span all CLIs and profiles.
+          </small>
+        </div>
+      )}
       {results.btConverged === false && (
         <div className="alert alert-err" style={{ marginTop: 10 }}>Some Bradley-Terry fits did not converge; trust the scores, not BT.</div>
       )}

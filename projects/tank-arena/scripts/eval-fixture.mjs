@@ -99,6 +99,7 @@ export async function createFixture() {
   return {
     SUPPORTED_CLIS: [...models.values()],
     runDoctor: () => sandbox.runDoctor({ ...config, imagesOnly: true }),
+    inspectPiCatalog: () => sandbox.inspectPiCatalog(config),
     listModels: async () => (await sandbox.listModels(config)).map(({ id }) => ({ id, clis: [models.get(id)] })),
     runSandbox: options => sandbox.runSandbox({ ...options, ...config, network: "llm-only" }),
     close: () => new Promise(resolve => server.close(resolve))

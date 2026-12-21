@@ -10,7 +10,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { harnessEnv } from '../src/config.mjs';
 import { buildDockerRunArgs } from '../src/docker.mjs';
-import { runSandbox } from '../src/index.mjs';
+import { runDoctor, runSandbox } from '../src/index.mjs';
 import { resolveModelLimits } from '../src/pricing.mjs';
 import { startLlmProxy } from '../src/proxy.mjs';
 import { createResponseTelemetryTap, formatRunTelemetry } from '../src/telemetry.mjs';
@@ -141,6 +141,54 @@ describe('Reasoning token metering', () => {
     assert.equal(mixed.usage.outputTokens, 77);
     assert.match(formatRunTelemetry({ cli: 'claude', exitCode: 0, durationMs: 1, ...mixed }), /reasoning=not reported/);
   });
+});
+
+it('reports an inconclusive Docker inventory instead of withdrawing a previously available Pi image', async t => {
+  let diagnostic = 'Cannot connect to the Docker daemon';
+  t.mock.method(childProcess, 'execFileSync', (_cmd, args) => {
+    if (args[0] === '--version') return 'Docker version 29';
+    if (args.at(-1).includes('ai-sandbox-pi:')) throw Object.assign(new Error('inspect failed'), { stderr: diagnostic });
+    return `sha256:${'b'.repeat(64)}`;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  await assert.rejects(runDoctor({ imagesOnly: true }), { code: 'SANDBOX_IMAGE_PROBE_FAILED' });
+  diagnostic = 'Error response from daemon: No such image: ai-sandbox-pi:latest';
+  const doctor = await runDoctor({ imagesOnly: true });
+  assert.equal(doctor.images.pi.present, false);
+  assert.equal(doctor.images.codex.present, true);
+});
+
+it('a Pi session cannot spend with the wrong tools, but its Historian can use the same metered proxy', async (t) => {
+  let forwarded = 0;
+  const base = await fakeLiteLLM(t, (req, res) => {
+    if (req.url === '/model/info') return res.end('{"data":[]}');
+    forwarded++;
+    res.writeHead(200, { 'content-type': 'application/json', 'x-litellm-response-cost': '0.04' });
+    res.end('{}');
+  });
+  const model = 'gpt-6.3-astra';
+  const proxy = await startLlmProxy({
+    cli: 'pi', litellmBaseUrl: base, litellmApiKey: 'fixture', allowedModels: [model],
+    expectedProfileTools: ['read', 'ctx_reduce'],
+  });
+  t.after(() => proxy.close());
+  const request = async (names) => {
+    const res = await fetch(proxy.listenUrl + '/v1/responses', {
+      method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
+      body: JSON.stringify({ model, input: 'fixture', tools: names.map(name => ({ type: 'function', name })) }),
+    });
+    await res.text();
+    return res.status;
+  };
+  assert.equal(await request(['read']), 400);
+  assert.equal(await request(['read', 'unexpected']), 400);
+  assert.equal(await request(['read', 'ctx_reduce', 'unexpected']), 400);
+  assert.equal(forwarded, 0);
+  assert.equal(await request(['ctx_reduce', 'read']), 200);
+  assert.equal(await request([]), 200);
+  assert.deepEqual(proxy.getMetrics().profileTools, ['ctx_reduce', 'read']);
+  assert.equal(proxy.getMetrics().cost.totalUsd, 0.08);
 });
 
 describe('Reasoning effort per dialect', () => {
@@ -406,13 +454,14 @@ describe('Session transcripts', () => {
   });
 
   it('saves the transcript of a run without a retained history and leaves no session files behind', async (t) => {
+    const imageId = `sha256:${'a'.repeat(64)}`;
     const base = await fakeLiteLLM(t, (req, res) => res.end(JSON.stringify({
       data: [{ model_name: 'gpt-6.3-astra', model_info: { max_input_tokens: 1_050_000, max_output_tokens: 128_000 } }],
     })));
     const launches = [];
     let scratch;
     t.mock.method(childProcess, 'execFileSync', (cmd, args) => {
-      if (args[0] === 'image') return '';
+      if (args[0] === 'image') return `${imageId} 2.1.353`;
       throw new Error('no docker network here');
     });
     t.mock.method(childProcess, 'spawn', (cmd, args, options) => {
@@ -439,6 +488,8 @@ describe('Session transcripts', () => {
     });
 
     const env = dockerEnv(launches[0].args);
+    assert.equal(result.cliVersion, '2.1.353');
+    assert.ok(launches[0].args.includes(imageId), 'run the image whose version was recorded, not a mutable tag');
     assert.equal(env.SANDBOX_HISTORY, 'new');
     assert.deepEqual(
       [env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT],

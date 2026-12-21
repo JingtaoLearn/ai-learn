@@ -33,7 +33,7 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - Omitting `--allow-all` keeps each CLI in workspace-restricted / confirmation mode; `--read-only` additionally mounts `/workspace` read-only (`:ro`).
 - **Container hardening**: non-root UID/GID matching host user, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, CPU/memory/PID limits, a read-only image with ephemeral RAM-backed `/home/sandbox`, `/tmp` and `/var/tmp` tmpfs mounts, and optional `--network llm-only` (`--network none` + Unix domain socket relay). The memory limit has no swap (`--memory-swap` equals `--memory`), and `--oom-score-adj 500` makes the kernel kill a sandbox before the host processes that manage it.
   - The image's own filesystem is read-only (`--read-only`), so nothing lands in the container's writable layer, which no disk check would see. The CLIs write only to the home, `/tmp` and `/var/tmp` (tmpfs, 512 MB each besides the home) and the bind mounts.
-  - Every tmpfs mount is `nosuid,nodev`. None is `noexec`: the CLIs create and load helper binaries in the home, and with `/workspace` executable anyway, a `noexec` `/tmp` would only break agents' scripts there. Docker cannot mount a bind `nosuid` or `nodev`; for `/workspace` and the other binds, `no-new-privileges` disarms setuid files and Docker's device cgroup blocks device nodes.
+  - Every tmpfs mount is `nosuid,nodev`. The home and temporary directories remain executable for helper binaries and scripts. Pi experiment profiles mask `/workspace/.cortexkit` with an empty read-only `noexec` mount to exclude project policy. Docker cannot mount a bind `nosuid` or `nodev`; for `/workspace` and the other binds, `no-new-privileges` disarms setuid files and Docker's device cgroup blocks device nodes.
   - The `llm-only` proxy socket is `0600` in a private `0700` directory: the container runs as the launching user's UID, so only the owner has to connect.
 - **Bounds for unattended runs** (programmatic API):
   - With `captureOutput`, the result keeps the first and last 256 K characters of each stream, with an `[ai-sandbox: N characters omitted]` line in between, so an output flood cannot exhaust the host process. Each stream is decoded as UTF-8 across chunk boundaries, and neither cut splits a character. `onOutput` still receives every chunk; an observer that throws is reported once.
@@ -71,6 +71,14 @@ export S_LITELLM_API_KEY=<your-litellm-virtual-key>
 ```
 
 ### 2. Build Images
+
+Use one current set of images. `latest` is the distribution tag, not a package version.
+The CLI Dockerfiles pin the installed versions and check the binaries at build time:
+Claude Code 2.1.353, Codex 0.179.0, Copilot 1.0.129, Pi 1.10.0 (Magic Context 0.49.153),
+Antigravity 1.6.1 and Grok 1.0.116. Update the corresponding Dockerfile and any
+archive checksums or Pi npm lock together when upgrading. `doctor` reports the installed
+CLI versions; each run uses the inspected image ID and records `cliVersion` in its summary.
+The base records the installed Debian package versions in `/usr/local/share/ai-sandbox-packages.tsv`.
 
 Build all 5 images (base + 4 CLIs) or any individual CLI image:
 
@@ -142,6 +150,41 @@ const result = await runSandbox({
 
 console.log(result.exitCode, result.durationMs, result.proxy);
 ```
+
+## Pi experiment profiles
+
+One Pi image serves multiple competitors. It installs Pi 1.10.0 and
+[`@cortexkit/pi-magic-context`](https://github.com/cortexkit/magic-context/tree/v0.49.153/packages/pi-plugin)
+0.49.153 from the checked-in npm lock. No packages are fetched at session startup.
+Omit `harnessProfile` for the existing Pi defaults, **not** an explicitly bare control.
+
+| `harnessProfile` | Extension tools in addition to `read,bash,edit,write,grep,find,ls` | Compaction |
+| --- | --- | --- |
+| `bare-v1` | None; disable automatic extensions, skills, MCP, templates and context files | Native Pi |
+| `magic-memory-v1` | `ctx_search`, `ctx_memory`, `ctx_note`, `ctx_expand` | Native Pi; Historian off |
+| `magic-astra-v1` | The four above and `ctx_reduce` | Magic Context; Historian uses `litellm/gpt-6.3-astra` at `max`, without fallbacks |
+
+`magic-astra-v1` requires `gpt-6.3-astra` as the primary model. Dreamer, embedding downloads and the optional
+todo tool are off. A helper call shares the seat's model proxy, budget and resource limits. The image controls
+extension paths and arguments; workspace configuration cannot select a different plugin. Explicit profiles
+require a headless prompt, `--allow-all`, `--network llm-only`, one allowed model, no persistent home and
+no extra CLI arguments. They use file-backed Pi sessions even when the session directory is temporary.
+Magic Context data lives in the disposable home, **not** in the mounted transcript directory. Retrying
+can resume a retained Pi conversation but starts a fresh plugin database.
+
+```bash
+# Offline fixture: real Docker and plugins, synthetic model responses, no key needed
+node scripts/verify-pi-profiles.mjs
+# Drive a long synthetic file-reading session. Require a metered Historian summary in the parent.
+node scripts/verify-pi-profiles.mjs --history
+```
+
+For a real run use `--cli pi --harness-profile magic-astra-v1 --model gpt-6.3-astra --reasoning-effort max`
+with the required run options above. `runDoctor({ imagesOnly: true })` reports `piCatalog` only for an
+image with a recognized profile contract. Pass its `imageId` as `profileImageId` to `runSandbox()` to pin
+the selection. The host runs the inspected image ID and checks the first model request's declared tools
+before forwarding. `profileTools` records those names, not a claim that the agent used them or that
+the Historian completed a summary.
 
 ## LiteLLM Protocol Compatibility Notes
 

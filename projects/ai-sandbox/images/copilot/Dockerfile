@@ -3,10 +3,11 @@ FROM ${BASE_IMAGE}
 
 USER root
 
-ARG COPILOT_VERSION=latest
+ARG COPILOT_VERSION=1.0.129
 RUN npm install -g "@github/copilot@${COPILOT_VERSION}" \
     && npm cache clean --force \
-    && copilot --version
+    && test "$(copilot --version | head -1)" = "GitHub Copilot CLI $COPILOT_VERSION."
+LABEL ai-sandbox.cli-version="${COPILOT_VERSION}"
 
 COPY images/copilot/adapter.sh /opt/sandbox/adapter.sh
 RUN chmod 0755 /opt/sandbox/adapter.sh

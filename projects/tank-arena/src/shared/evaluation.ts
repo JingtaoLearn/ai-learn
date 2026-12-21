@@ -1,4 +1,4 @@
-import type { EvalCli, EvalCompetitorSpec, EvalRunnerMemory } from "./types.js";
+import type { EvalCli, EvalCompetitorSpec, EvalPiCatalog, EvalPiProfile, EvalRunnerMemory } from "./types.js";
 import { ENV_ID_PUBLIC } from "./variants.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 48;
@@ -161,12 +161,35 @@ export function isEvalModelCompatible(cli: EvalCli, model: string, modelClis?: R
   return Array.isArray(supported) && supported.includes(cli);
 }
 
+const PI_PROFILES: Record<EvalPiProfile, string> = {
+  "bare-v1": "Bare v1",
+  "magic-memory-v1": "Magic Memory v1",
+  "magic-astra-v1": "Magic Astra v1"
+};
+
+export function piProfileLabel(profile: EvalPiProfile): string {
+  return PI_PROFILES[profile];
+}
+
+export function canonicalPiProfiles(ids: unknown[]): EvalPiProfile[] {
+  return (Object.keys(PI_PROFILES) as EvalPiProfile[]).filter(id => ids.includes(id));
+}
+
+export function allowedPiProfiles(cli: EvalCli, model: string, catalog?: EvalPiCatalog): EvalPiProfile[] {
+  if (cli !== "pi" || !catalog) return [];
+  return catalog.profiles.filter(id => Object.hasOwn(PI_PROFILES, id) &&
+    (id !== "magic-astra-v1" || model === "gpt-6.3-astra"));
+}
+
 export function evalProvidersReady(
   competitors: EvalCompetitorSpec[],
-  runner: { models: string[]; clis: string[]; modelClis?: Record<string, EvalCli[]>; catalogAt?: number } | null,
-  since?: string
+  runner: { models: string[]; clis: string[]; modelClis?: Record<string, EvalCli[]>; catalogAt?: number; piCatalog?: EvalPiCatalog } | null,
+  since?: string,
+  pinned?: EvalPiCatalog
 ): boolean {
-  return !!runner?.modelClis && (!since || (runner.catalogAt ?? 0) >= Date.parse(since)) && competitors.every(({ model, cli }) =>
-    runner.models.includes(model) && runner.clis.includes(cli) && isEvalModelCompatible(cli, model, runner.modelClis)
-  );
+  if (!runner?.modelClis || (since && (runner.catalogAt ?? 0) < Date.parse(since))) return false;
+  if (pinned && JSON.stringify(pinned) !== JSON.stringify(runner.piCatalog)) return false;
+  return competitors.every(({ model, cli, harnessProfile }) =>
+    runner.models.includes(model) && runner.clis.includes(cli) && isEvalModelCompatible(cli, model, runner.modelClis) &&
+    (!harnessProfile || allowedPiProfiles(cli, model, runner.piCatalog).includes(harnessProfile)));
 }

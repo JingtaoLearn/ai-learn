@@ -98,6 +98,78 @@ it("routes whole experiments to independent catalogs and never lets Cloud drain 
   expect((await post("/api/eval/runner/recover", { runnerId: "desk" }, local)).statusCode).toBe(401);
 });
 
+const astra = "gpt-6.3-astra";
+const piCatalog = {
+  imageId: `sha256:${"a".repeat(64)}`, piVersion: "1.10.0", magicVersion: "0.49.153",
+  profiles: ["bare-v1", "magic-memory-v1", "magic-astra-v1"]
+};
+
+it("pins supported Pi profiles to every round, not to the submitted display label or client image", async ({ onTestFinished }) => {
+  const { arena, post } = await fixture();
+  onTestFinished(() => arena.close());
+  const launch = (cli = "pi", model = astra, harnessProfile: unknown = "magic-astra-v1") => post(`${portal}/experiments`, {
+    executionTarget: "local", totalRounds: 2, piCatalog: { ...piCatalog, imageId: "untrusted" },
+    competitors: [{ cli: "pi", model: astra, harnessProfile: "bare-v1", label: "Magic Astra" }, { cli, model, harnessProfile }]
+  });
+  const heartbeat = (catalog?: object) => post("/api/eval/runner/heartbeat", {
+    runnerId: "desk", clis: ["pi", "codex"], models: [astra, "other"],
+    modelClis: { [astra]: ["pi", "codex"], other: ["pi"] }, piCatalog: catalog, catalogAt: Date.now()
+  }, local);
+  await heartbeat();
+  expect((await launch()).statusCode).toBe(400);
+  await heartbeat({ ...piCatalog, profiles: ["bare-v1"] });
+  expect((await launch()).statusCode).toBe(400);
+  await heartbeat(piCatalog);
+  for (const invalid of [launch("codex"), launch("pi", "other"), launch("pi", astra, "../plugin"),
+    launch("pi", astra, ["bare-v1"]), launch("pi", astra, null)]) {
+    expect((await invalid).statusCode).toBe(400);
+  }
+  const created = (await launch()).json().experiment;
+  const stored = (await arena.inject(`/api/env/${created.envId}/eval`)).json().experiment;
+  expect(stored.piCatalog).toEqual(piCatalog);
+  const profiles = [{ harnessProfile: "bare-v1" }, { harnessProfile: "magic-astra-v1" }];
+  expect(stored.competitors).toMatchObject(profiles);
+  expect(stored.rounds).toMatchObject([{ tasks: profiles }, { tasks: profiles }]);
+});
+
+it("fences Pi assignments against outdated runners, changed images and relabeled attempts", async ({ onTestFinished }) => {
+  const { arena, post, claim } = await fixture();
+  onTestFinished(() => arena.close());
+  const changed = { ...piCatalog, imageId: `sha256:${"b".repeat(64)}` };
+  const report = (catalog: typeof piCatalog) => post("/api/eval/runner/heartbeat", {
+    runnerId: "desk", models: [astra], modelClis: { [astra]: ["pi"] }, clis: ["pi"],
+    piCatalog: catalog, catalogAt: Date.now()
+  }, local);
+  await report(piCatalog);
+  const exp = (await post(`${portal}/experiments`, {
+    executionTarget: "local", totalRounds: 1, competitors: ["bare-v1", "magic-astra-v1"]
+      .map(harnessProfile => ({ cli: "pi", model: astra, harnessProfile }))
+  })).json().experiment;
+  const take = (catalog: typeof piCatalog) => post("/api/eval/runner/claim", {
+    runnerId: "desk", experimentId: exp.id, piCatalog: catalog
+  }, local, "claim-profile");
+  expect((await claim(local, "desk", exp.id)).json().experiment).toBeNull();
+  expect((await take(changed)).json().experiment).toBeNull();
+  const active = (await take({ ...piCatalog, profiles: [...piCatalog.profiles].reverse() })).json().experiment;
+  expect(active.status).toBe("running");
+  expect((await take(changed)).json().experiment).toBeNull();
+  const switched = structuredClone(active);
+  switched.rounds[0].tasks[0].harnessProfile = "magic-astra-v1";
+  expect((await post(`/api/eval/runner/${exp.id}/state`, { experiment: switched }, local)).statusCode).toBe(409);
+  expect((await post(`/api/eval/runner/${exp.id}/release`, {
+    experiment: { ...active, piCatalog: changed }
+  }, local)).statusCode).toBe(409);
+  const paused = (await post(`/api/eval/runner/${exp.id}/state`, {
+    experiment: { ...active, status: "paused" }
+  }, local)).json().experiment;
+  const resume = () => post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: paused.updatedAt });
+  await report(changed);
+  expect((await arena.inject(`/api/env/${exp.envId}/eval`)).json().runnerStatus.providersReady).toBe(false);
+  expect((await resume()).statusCode).toBe(409);
+  await report(piCatalog);
+  expect((await resume()).statusCode).toBe(200);
+});
+
 it("rejects wrong assignments and unsafe workspaces before touching local files", async ({ onTestFinished }) => {
   const { arena, create, claim, heartbeat } = await fixture();
   onTestFinished(() => arena.close());
@@ -167,6 +239,49 @@ async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => v
   await runner.start();
   return { arena, post, create, runner, launches, faults };
 }
+
+it("keeps the selected Pi image and tools on independent seats after a Local pause and new approval", async ({ onTestFinished }) => {
+  const { arena, post, runner } = await runnerFixture(onTestFinished);
+  runner.sandbox.listModels = async () => [{ id: astra, clis: ["pi"] }];
+  runner.sandbox.runDoctor = async () => ({ images: { pi: { present: true } }, piCatalog });
+  await runner.refreshCapabilities();
+  await runner.sendHeartbeat();
+  const created = await post(`${portal}/experiments`, {
+    executionTarget: "local", totalRounds: 1, concurrency: 1,
+    competitors: ["bare-v1", "magic-astra-v1"].map(harnessProfile => ({
+      model: astra, cli: "pi", reasoningEffort: "max", harnessProfile
+    }))
+  });
+  expect(created.statusCode).toBe(201);
+  const exp = created.json().experiment;
+  const seen: string[] = [];
+  const launch = runner.sandbox.runSandbox;
+  runner.sandbox.runSandbox = async opts => {
+    expect(opts.profileImageId).toBe(piCatalog.imageId);
+    expect(opts.allowedModels).toEqual([astra]);
+    expect(opts.prompt).not.toContain(opts.harnessProfile);
+    seen.push(opts.harnessProfile);
+    if (seen.length === 1) {
+      await post(`${portal}/env/${exp.envId}/pause`, {});
+      await runner.sendHeartbeat();
+      return { exitCode: 143, interrupted: true, cost: { source: "header", totalUsd: 0.05 } };
+    }
+    const profileTools = opts.harnessProfile === "bare-v1" ? ["read"] : ["read", "ctx_reduce"];
+    return { ...await launch(opts), profileTools };
+  };
+  const paused = await runner.pollOnce(exp.id);
+  expect(paused.status).toBe("paused");
+  const view = (await arena.inject(`/api/env/${exp.envId}/eval`)).json().experiment;
+  await runner.refreshCapabilities();
+  await runner.sendHeartbeat();
+  expect((await post(`${portal}/env/${exp.envId}/resume`, { expectedUpdatedAt: view.updatedAt })).statusCode).toBe(200);
+  const result = await runner.pollOnce(exp.id);
+  expect(seen).toEqual(["bare-v1", "bare-v1", "magic-astra-v1"]);
+  expect(result.rounds[0].tasks).toMatchObject([
+    { status: "submitted", profileTools: ["read"] },
+    { status: "submitted", profileTools: ["read", "ctx_reduce"] }
+  ]);
+});
 
 it("reconciles a seat's direct submission before the receipt was journaled, independent of workstation time", async ({ onTestFinished }) => {
   const { arena, post, runner, launches } = await runnerFixture(onTestFinished);

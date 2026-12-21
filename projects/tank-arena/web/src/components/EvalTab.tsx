@@ -12,10 +12,10 @@ import type {
   TournamentSummary
 } from "../../../src/shared/types";
 import {
-  DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, evalFeedbackGames,
+  allowedPiProfiles, DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, evalFeedbackGames,
   evalFinalMatches, evalFinalStageGames, evalTopUp, FEEDBACK_GAMES_OPTIONS, feedbackEntries, feedbackSeedCount,
   FINAL_GAMES_OPTIONS, finalEvalSizeIssue, finalSeedsPerPair, isEvalModelCompatible, maxEvalCompetitors,
-  MAX_EVAL_BUDGET_USD, SANDBOX_CPU_OPTIONS
+  MAX_EVAL_BUDGET_USD, piProfileLabel, SANDBOX_CPU_OPTIONS
 } from "../../../src/shared/evaluation";
 import { ENV_ID_PUBLIC } from "../../../src/shared/variants";
 import { api, type EvalConsoleStatus, type EvalExperimentRunnerStatus, type EvalLaunchInput } from "../api";
@@ -111,7 +111,8 @@ function parallelOptions(max: number) {
   return Array.from({ length: Math.max(1, max) }, (_, i) => i + 1);
 }
 
-function localResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarget">, providersReady?: boolean) {
+function runnerResumeIssue(experiment: Pick<EvalExperimentRecord, "executionTarget" | "piCatalog">, providersReady?: boolean) {
+  if (experiment.piCatalog && !providersReady) return "Resume requires the pinned Pi image and a fresh Runner catalog.";
   return experiment.executionTarget === "local" && !providersReady
     ? "Resume requires the original Local Runner online with a fresh catalog covering every original harness and model."
     : null;
@@ -132,7 +133,8 @@ function ResumeConcurrency({ value, max, onChange, pending }: {
 
 export const EvalRunControls: React.FC<{
   experiment: Pick<EvalExperimentRecord,
-    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" | "unavailableModels"> &
+    "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" |
+    "unavailableModels" | "unavailableProfiles" | "piCatalog"> &
     Partial<Pick<EvalExperimentRecord, "competitors">>;
   providersReady?: boolean;
   onAction?: (action: EvalAction) => void;
@@ -143,8 +145,8 @@ export const EvalRunControls: React.FC<{
   const [cpus, setCpus] = useState(sandboxCpus);
   const canPause = status === "queued" || status === "running";
   const paused = status === "paused" || status === "awaiting_provider";
-  const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length);
-  const resumeIssue = localResumeIssue(experiment, providersReady);
+  const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length || experiment.unavailableProfiles?.length);
+  const resumeIssue = runnerResumeIssue(experiment, providersReady);
   if (!paused && status !== "pausing" && !(onAction && (canPause || status === "awaiting_budget"))) return null;
 
   return (
@@ -173,8 +175,11 @@ export const EvalRunControls: React.FC<{
         {canPause && "CPU changes keep tasks running. Pausing stops AI tasks and saves their workspaces."}
         {status === "pausing" && "Stopping AI tasks and saving submissions and costs. Wait for Paused before changing resources."}
         {paused && "Progress saved. Only unfinished tasks restart, using their saved workspaces."}
-        {paused && outage && <div>Provider interruption{experiment.unavailableModels?.length ? `: ${experiment.unavailableModels.join(", ")}` : ""}. {providersReady
-          ? "Original models are available. Manual resume required."
+        {paused && outage && <div>
+          {experiment.unavailableProfiles?.length ? `Pi image unavailable: ${experiment.unavailableProfiles.map(piProfileLabel).join(", ")}. ` : ""}
+          {experiment.unavailableModels?.length ? `Provider interruption: ${experiment.unavailableModels.join(", ")}. ` : ""}
+          {providersReady
+          ? "Original configuration is available. Manual resume required."
           : resumeIssue ?? "Waiting for a fresh catalog with all original harnesses and models."}</div>}
         {paused && !outage && resumeIssue && <div>{resumeIssue}</div>}
       </div>
@@ -195,6 +200,22 @@ export const EvalRunControls: React.FC<{
 };
 
 export { CostDisplay };
+
+function TaskHarness({ task }: { task: EvalCompetitorRoundState }) {
+  const profile = task.cli === "pi" ? task.harnessProfile : undefined;
+  return (
+    <>
+      <span className="badge badge-blue">{task.cli}{task.cliVersion && ` ${task.cliVersion}`}{profile && ` · ${piProfileLabel(profile)}`}</span>{" "}
+      <span className="name-wrap">{task.model}</span>
+      {profile && task.profileTools && (
+        <details className="eval-attempts name-wrap">
+          <summary>Observed tools ({task.profileTools.length})</summary>
+          First primary request: {task.profileTools.join(", ") || "none"}
+        </details>
+      )}
+    </>
+  );
+}
 
 // The Runner's clock sets runningSince; clamp so a skewed browser clock never shows a negative time.
 export const TaskDuration: React.FC<{
@@ -327,7 +348,7 @@ function useNowWhile(enabled: boolean): number | undefined {
 }
 
 export const EvalBudget: React.FC<{
-  experiment: Pick<EvalExperimentRecord, "executionTarget" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> &
+  experiment: Pick<EvalExperimentRecord, "executionTarget" | "piCatalog" | "status" | "maxTotalCostUsd" | "totalCostUsd" | "costIncomplete"> &
     Partial<Pick<EvalExperimentRecord, "concurrency" | "competitors">>;
   providersReady?: boolean;
   amount: string;
@@ -343,7 +364,7 @@ export const EvalBudget: React.FC<{
 
   const additionalUsd = Number(amount);
   const { maximum, nextThreshold, issue } = evalTopUp(maxTotalCostUsd, totalCostUsd, additionalUsd);
-  const resumeIssue = localResumeIssue(experiment, providersReady);
+  const resumeIssue = runnerResumeIssue(experiment, providersReady);
 
   return (
     <div className="alert alert-info" style={{ marginTop: 12, marginBottom: 0 }}>
@@ -596,7 +617,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
   const handleAction = async (action: EvalAction) => {
     if (!experiment || !canManage || !rememberedConsoleToken || actionPending || !isCurrent()) return;
     if (typeof action === "object" && "concurrency" in action &&
-        localResumeIssue(experiment, runnerStatus?.online && runnerStatus.providersReady)) return;
+        runnerResumeIssue(experiment, runnerStatus?.online && runnerStatus.providersReady)) return;
     setActionPending(true);
     setRunnerStatus(undefined);
     setActionError(null);
@@ -896,7 +917,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                           )}
                         </td>
                         <td className="mono" style={{ fontSize: 12 }}>
-                          <span className="badge badge-blue">{t.cli}</span> {t.model}
+                          <TaskHarness task={t} />
                         </td>
                         <td className="mono" style={{ fontSize: 12 }}>
                           {t.effortsObserved.length > 0 ? t.effortsObserved.join(",") : t.reasoningEffort}
@@ -966,8 +987,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                       </span>
                     </div>
                     <div className="eval-mobile-task-meta mono">
-                      <span className="badge badge-blue">{t.cli}</span>
-                      <span>{t.model}</span>
+                      <TaskHarness task={t} />
                       <span>· effort: {t.effortsObserved.length > 0 ? t.effortsObserved.join(",") : t.reasoningEffort}</span>
                     </div>
                     <div className="eval-mobile-task-stats mono">
@@ -1098,6 +1118,14 @@ export const EvalConsole: React.FC<{
   const defaults = isLocal ? localDefaults(activeClis, modelsFor) : [];
   const competitors = isLocal ? (localMatrix.length ? localMatrix : defaults) : cloudMatrix;
   const setCompetitors = isLocal ? setLocalMatrix : setCloudMatrix;
+  const piCatalog = runner?.modelClis ? runner.piCatalog : undefined;
+  const matrix = competitors.map(c => {
+    const cliModels = modelsFor(c.cli);
+    const modelAvailable = cliModels.includes(c.model);
+    const profiles = modelAvailable ? allowedPiProfiles(c.cli, c.model, piCatalog) : [];
+    const unavailableProfile = c.harnessProfile && !profiles.includes(c.harnessProfile) ? c.harnessProfile : undefined;
+    return { c, cliModels, modelAvailable, profiles, unavailableProfile };
+  });
   // Every competitor starts at once unless the operator picks fewer.
   const maxParallel = Math.max(1, competitors.length);
   const concurrency = Math.min(concurrencyChoice ?? maxParallel, maxParallel);
@@ -1119,7 +1147,8 @@ export const EvalConsole: React.FC<{
     : !Number.isInteger(timeoutSec) ||
         (timeoutSec !== 0 && (timeoutSec < MIN_EVAL_TIME_LIMIT_SEC || timeoutSec > MAX_EVAL_TIME_LIMIT_SEC))
       ? `Time limit must be none or ${MIN_EVAL_TIME_LIMIT_SEC}–${MAX_EVAL_TIME_LIMIT_SEC} seconds.`
-    : competitors.some((c) => !modelsFor(c.cli).includes(c.model)) ? "Select an available harness and model for each competitor."
+    : matrix.some(row => !row.modelAvailable) ? "Select an available harness and model for each competitor."
+    : matrix.some(row => row.unavailableProfile) ? "A selected Pi profile is unavailable. Change the selection or wait for the Runner."
     : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedsPerPair(finalGames, competitors.length * totalRounds))));
 
   const addCompetitor = () => {
@@ -1139,6 +1168,11 @@ export const EvalConsole: React.FC<{
         if (patch.cli) {
           const models = modelsFor(patch.cli);
           if (!models.includes(next.model)) next.model = models[0] || "";
+        }
+        // Only an explicit change of CLI or model may clear an incompatible selection, never a heartbeat.
+        const pairChanged = next.cli !== c.cli || next.model !== c.model;
+        if (!next.harnessProfile || (pairChanged && !allowedPiProfiles(next.cli, next.model, piCatalog).includes(next.harnessProfile))) {
+          delete next.harnessProfile;
         }
         return next;
       })
@@ -1374,8 +1408,7 @@ export const EvalConsole: React.FC<{
           <small> Round tournaments are feedback for the agents, except after the last round; the final evaluation is the official score.</small>
 
           <div className="eval-comp-list">
-            {competitors.map((c, idx) => {
-              const cliModels = modelsFor(c.cli);
+            {matrix.map(({ c, cliModels, modelAvailable, profiles, unavailableProfile }, idx) => {
               return (
                 <div key={`${c.key}-${idx}`} className="eval-comp-card">
                   <div className="eval-comp-field">
@@ -1399,11 +1432,11 @@ export const EvalConsole: React.FC<{
                       Model {c.cli === "antigravity" ? "(Gemini native bridge)" : ""}
                     </span>
                     <select
-                      value={cliModels.includes(c.model) ? c.model : ""}
+                      value={modelAvailable ? c.model : ""}
                       disabled={!cliModels.length}
                       onChange={(e) => updateCompetitor(idx, { model: e.target.value })}
                     >
-                      {!cliModels.includes(c.model) && <option value="" disabled>{c.model} (unavailable)</option>}
+                      {!modelAvailable && <option value="" disabled>{c.model} (unavailable)</option>}
                       {cliModels.map((m) => (
                         <option key={m} value={m}>
                           {m}
@@ -1425,6 +1458,23 @@ export const EvalConsole: React.FC<{
                       <option value="max">max</option>
                     </select>
                   </div>
+
+                  {(profiles.length > 0 || unavailableProfile) && (
+                    <label className="eval-comp-field eval-comp-profile">
+                      <span className="eval-comp-sub">Pi profile</span>
+                      <select
+                        aria-label={`Pi profile for competitor ${idx + 1}`}
+                        value={c.harnessProfile ?? ""}
+                        onChange={e => updateCompetitor(idx, { harnessProfile: profiles.find(p => p === e.target.value) })}
+                      >
+                        <option value="">Default (no profile)</option>
+                        {unavailableProfile && (
+                          <option value={unavailableProfile} disabled>{piProfileLabel(unavailableProfile)} (unavailable)</option>
+                        )}
+                        {profiles.map(p => <option key={p} value={p}>{piProfileLabel(p)}</option>)}
+                      </select>
+                    </label>
+                  )}
 
                   <div className="eval-comp-remove">
                     <button

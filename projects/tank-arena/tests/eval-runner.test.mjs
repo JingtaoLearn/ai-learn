@@ -538,13 +538,17 @@ test("native history is opt-in, isolated by seat and round, and resumed only on 
     rounds: 2,
     run({ options, name, submit }) {
       launches.push([name, options.historyDir, options.resumeHistory]);
-      if (launches.length === 1) return { exitCode: 1, proxy: { lastStatus: 502 } };
+      if (launches.length === 1) return { exitCode: 1, proxy: { lastStatus: 502 }, cliVersion: "1.10.0" };
       submit(name, name);
       return { exitCode: 0, cost: { totalUsd: 0, source: "header" } };
     }
   });
   host.runner.historyRoot = path.resolve("private-history");
-  assert.equal((await host.runner.pollOnce()).status, "completed");
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "completed");
+  const retried = result.rounds[0].tasks[0];
+  assert.deepEqual(retried.attemptLog.map(a => a.cliVersion), ["1.10.0", undefined]);
+  assert.equal(retried.cliVersion, undefined, "an unlabeled retry is not the previous binary");
   assert.ok(launches[0][1]?.startsWith(host.runner.historyRoot + path.sep));
   assert.equal(launches[0][1], launches[1][1]);
   assert.equal(new Set(launches.map(l => l[1])).size, 4);
@@ -3223,6 +3227,118 @@ test("a sandbox stopped at its disk limit is not retried, registers no draft and
   assert.ok(!host.requests.some((r) => /\/seats\/[^/]+\/strategies$/.test(r.path)));
   const log = files.get(path.join("memory", ".agent-logs", "eval-1", "round-1", "a.log"));
   assert.ok(log.endsWith(`: error, exit 137, stopped: ${stop.reason} ===\n`), log);
+});
+
+test("a Pi retag during a claim returns the accepted lease without spending on other seats", async () => {
+  const original = {
+    imageId: `sha256:${"a".repeat(64)}`, piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
+  };
+  const changed = { ...original, imageId: `sha256:${"b".repeat(64)}` };
+  let catalog = original;
+  const host = runnerHost({
+    sandbox: {
+      runDoctor: async () => ({ images: { pi: { present: true } }, piCatalog: catalog }),
+      inspectPiCatalog: () => catalog,
+    },
+    async respond({ path, body }) {
+      if (path === "/api/eval/runner/claim") {
+        assert.deepEqual(body.piCatalog, catalog);
+        if (catalog !== original) return { experiment: null };
+        catalog = changed;
+        await host.runner.refreshCapabilities();
+        return { experiment: {
+          id: "exp", status: "running", claimGeneration: 2, runnerId: "local-runner", piCatalog: original,
+          rounds: [{ tasks: [{ cli: "codex" }, { cli: "pi", harnessProfile: "bare-v1" }] }]
+        } };
+      }
+      if (path === "/api/eval/runner/exp/release") return { experiment: { ...body.experiment, status: "awaiting_provider" } };
+      return { ok: true };
+    }
+  });
+  await host.runner.start();
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "awaiting_provider");
+  assert.deepEqual(result.unavailableProfiles, ["bare-v1"]);
+  assert.ok(!host.requests.some(r => r.path.endsWith("/seats")));
+  assert.equal(host.runner.activeEvalId, null);
+  catalog = { ...original, imageId: `sha256:${"c".repeat(64)}` };
+  assert.equal(await host.runner.pollOnce(), null);
+});
+
+test("a rejected inline retry checkpoints the paid draft as resumable while waiting for Pi", async () => {
+  let attempts = 0;
+  const host = jobHost({
+    rounds: 2,
+    async run({ name, options, root, files, submit }) {
+      if (name === "a-R2") {
+        attempts++;
+        if (attempts === 1) {
+          files.set(root, "paid draft");
+          return { exitCode: 1, proxy: { lastStatus: 502 }, cost: { source: "header", totalUsd: 0.1 } };
+        }
+        if (attempts === 2) throw Object.assign(new Error("Unavailable"), { code: "SANDBOX_PROFILE_UNAVAILABLE" });
+        assert.equal(files.get(root), "paid draft");
+      }
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 }, cliVersion: "1.10.0" };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  const held = host.states().map(s => s.rounds[1].tasks[0]).find(t => t.status === "queued" && t.attempts === 1);
+  assert.equal(held?.retryPending, true);
+  assert.equal(result.rounds[1].tasks[0].cliVersion, "1.10.0");
+});
+
+test("Cloud keeps a confirmed Pi catalog through one failed probe and rechecks the pinned launch before spending", async () => {
+  const piCatalog = {
+    imageId: `sha256:${"a".repeat(64)}`, piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
+  };
+  for (const persistent of [false, true]) {
+    const started = [];
+    let first = true;
+    const host = jobHost({
+      setup({ experiment }) {
+        experiment.piCatalog = piCatalog;
+        experiment.rounds[0].tasks[0].harnessProfile = "bare-v1";
+      },
+      run({ options, name, submit }) {
+        const profiled = name === "a-R1";
+        if (profiled) assert.equal(options.profileImageId, piCatalog.imageId);
+        const image = profiled && (persistent || first) ? `sha256:${"b".repeat(64)}` : piCatalog.imageId;
+        if (profiled) first = false;
+        if (options.shouldLaunch({
+          network: "llm-only", dockerNetwork: "none", harnessProfile: options.harnessProfile, profileImageId: image
+        })) {
+          started.push(name);
+          submit(name, name);
+          return { exitCode: 0, cost: { source: "header", totalUsd: 0.25 } };
+        }
+        throw new Error("Unexpected launch decline");
+      }
+    });
+    let failure = false;
+    host.runner.sandbox.runDoctor = async () => {
+      if (failure) throw new Error("transient image inspection error");
+      return { images: { pi: { present: true } }, piCatalog };
+    };
+    await host.runner.start();
+    failure = true;
+    await host.runner.refreshCapabilities();
+    await host.runner.sendHeartbeat();
+    assert.deepEqual(host.requests.findLast(r => r.path.endsWith("/heartbeat")).body.piCatalog, piCatalog);
+    failure = false;
+    const result = await host.runner.pollOnce();
+    assert.deepEqual(started, persistent ? ["b-R1"] : ["a-R1", "b-R1"]);
+    assert.equal(result.status, persistent ? "awaiting_provider" : "completed");
+    assert.equal(result.totalCostUsd, persistent ? 0.25 : 0.5);
+    if (persistent) {
+      assert.deepEqual(result.unavailableProfiles, ["bare-v1"]);
+      assert.ok(!result.unavailableModels?.length);
+    }
+    const a = result.rounds[0].tasks[0];
+    assert.equal(a.attemptLog.length, persistent ? 0 : 1);
+    assert.ok(host.waits.some(ms => ms > 0));
+  }
 });
 
 test("the Runner refuses to start a sandbox that does not report an llm-only network", async () => {

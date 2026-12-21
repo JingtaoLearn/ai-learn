@@ -641,6 +641,11 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     });
     expect(recovery.json().recovered).toBe(0);
     await app.inject({ headers: trigger, method: "POST", url: `/api/env/${experiment.envId}/eval/cancel` });
+    const attempt = {
+      attempt: 1, startedAt: running.createdAt, endedAt: new Date().toISOString(), reason: "interrupted",
+      activeSec: 1, costUsd: 0.5, exitCode: 143, cliVersion: "1.10.0"
+    };
+    Object.assign(running.rounds[0].tasks[0], { costUsd: 0.5, cliVersion: attempt.cliVersion, attemptLog: [attempt] });
     const report = await app.inject({
       headers: worker,
       method: "POST", url: `/api/eval/runner/${experiment.id}/state`,
@@ -649,6 +654,7 @@ describe("Environment-First Isolation (public vs 64-hex private) & Auto Eval API
     expect(report.json().experiment).toMatchObject({
       status: "cancelled", totalCostUsd: 0.5, errorMessage: "Cancelled by user."
     });
+    expect(report.json().experiment.rounds[0].tasks[0].cliVersion).toBe(attempt.cliVersion);
   });
 
   it("keeps a paused experiment out of the queue until the operator explicitly ends or funds it", async ({ onTestFinished }) => {

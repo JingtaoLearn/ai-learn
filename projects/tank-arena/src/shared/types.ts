@@ -537,10 +537,20 @@ export interface StrategyTelemetry {
 
 export type EvalCli = "claude" | "codex" | "copilot" | "pi" | "antigravity" | "grok";
 export type EvalTarget = "cloud" | "local";
+export type EvalPiProfile = "bare-v1" | "magic-memory-v1" | "magic-astra-v1";
+
+export interface EvalPiCatalog {
+  imageId: string;
+  piVersion: string;
+  magicVersion: string;
+  profiles: EvalPiProfile[];
+}
 
 export interface EvalCompetitorSpec {
   key: string;
   cli: EvalCli;
+  /** Omission means the CLI's normal behavior, not a verified bare session. */
+  harnessProfile?: EvalPiProfile;
   model: string;
   reasoningEffort?: string;
   label?: string;
@@ -577,6 +587,7 @@ export interface EvalRunnerMemory {
 /** One sandbox launch of a task. */
 export interface EvalTaskAttempt {
   attempt: number;
+  cliVersion?: string;
   /** Saved before the launch, so a launch that never reports back keeps its start. */
   startedAt: string;
   /** When the attempt's seat expired and its sandbox was due to stop; absent without a time limit. */
@@ -595,6 +606,10 @@ export interface EvalCompetitorRoundState {
   round: number;
   competitorKey: string;
   cli: EvalCli;
+  cliVersion?: string;
+  harnessProfile?: EvalPiProfile;
+  /** Names observed on a profiled session's first model request. */
+  profileTools?: string[];
   model: string;
   reasoningEffort: string;
   strategyName: string;
@@ -695,6 +710,8 @@ export interface EvalExperimentRecord {
   timeoutSec: number;
   maxTotalCostUsd: number;
   competitors: EvalCompetitorSpec[];
+  /** One immutable image for all explicitly profiled seats, rounds and retries. */
+  piCatalog?: EvalPiCatalog;
   /** Guides pinned at creation for every round; absent on experiments created before pinning. */
   promptVersions?: { initial: string; iterate: string };
   rounds: EvalRoundSummary[];
@@ -708,6 +725,8 @@ export interface EvalExperimentRecord {
   claimGeneration?: number;
   /** An outage is latched until an operator resumes the original matrix. */
   unavailableModels?: string[];
+  /** A missing pinned image is not an outage of every seat using its model. */
+  unavailableProfiles?: EvalPiProfile[];
   /** Seeds per pair (both seats) in the final evaluation of experiments created before finalSeedsPerPair. */
   finalSeedCount?: number;
   /** The only official score. Round tournaments are feedback for the agents. */

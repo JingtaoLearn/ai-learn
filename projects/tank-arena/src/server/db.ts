@@ -7,6 +7,7 @@ import type {
   EvalCompetitorRoundState,
   EvalCompetitorSpec,
   EvalExperimentRecord,
+  EvalPiCatalog,
   EvalRoundSummary,
   EvalSeat,
   EvalTarget,
@@ -1525,6 +1526,7 @@ export class ArenaDatabase {
     timeoutSec: number;
     maxTotalCostUsd: number;
     competitors: EvalCompetitorSpec[];
+    piCatalog?: EvalPiCatalog;
   }): EvalExperimentRecord {
     const env = this.createEnvironment({ label: input.name, blindMode: true });
     const id = `eval-${crypto.randomUUID()}`;
@@ -1564,6 +1566,7 @@ export class ArenaDatabase {
             round: r,
             competitorKey: c.key,
             cli: c.cli,
+            harnessProfile: c.harnessProfile,
             model: c.model,
             reasoningEffort: effort,
             strategyName: candidateName,
@@ -1607,6 +1610,7 @@ export class ArenaDatabase {
       timeoutSec: input.timeoutSec,
       maxTotalCostUsd: input.maxTotalCostUsd,
       competitors: input.competitors,
+      piCatalog: input.piCatalog,
       promptVersions: {
         initial: this.getActivePrompt("initial", input.gameVariant, env.id).version,
         iterate: this.getActivePrompt("iterate", input.gameVariant, env.id).version
@@ -1643,7 +1647,8 @@ export class ArenaDatabase {
           sandboxMemoryGb: record.sandboxMemoryGb,
           timeoutSec: record.timeoutSec,
           maxTotalCostUsd: record.maxTotalCostUsd,
-          competitors: record.competitors
+          competitors: record.competitors,
+          piCatalog: record.piCatalog
         }),
         JSON.stringify(record),
         now,
@@ -1724,10 +1729,11 @@ export class ArenaDatabase {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
       // Past the cap a silent Cloud claim waits for an operator instead of failing for good.
-      const capped = exp.status === "running" && exp.executionTarget !== "local" && !exp.unavailableModels?.length &&
+      const unavailable = exp.unavailableModels?.length || exp.unavailableProfiles?.length;
+      const capped = exp.status === "running" && exp.executionTarget !== "local" && !unavailable &&
         resumes >= MAX_EVAL_AUTO_RESUMES;
       const park = exp.status === "pausing" || exp.executionTarget === "local" || capped
-        ? "paused" : exp.unavailableModels?.length ? "awaiting_provider" : null;
+        ? "paused" : unavailable ? "awaiting_provider" : null;
       for (const rd of exp.rounds) {
         if (rd.status === "coding") rd.status = park ?? "pending";
         for (const t of rd.tasks) {
@@ -1770,7 +1776,7 @@ export class ArenaDatabase {
   /** A clean stop hands the claim back now, without using an automatic resume. */
   releaseEvalExperiment(existing: EvalExperimentRecord, incoming: EvalExperimentRecord): EvalExperimentRecord {
     const park = existing.executionTarget === "local" || existing.status === "pausing"
-      ? "paused" : incoming.unavailableModels?.length ? "awaiting_provider" : null;
+      ? "paused" : incoming.unavailableModels?.length || incoming.unavailableProfiles?.length ? "awaiting_provider" : null;
     const released: EvalExperimentRecord = {
       ...incoming,
       status: park ?? "queued",
@@ -1797,11 +1803,16 @@ export class ArenaDatabase {
     return released;
   }
 
-  claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string): EvalExperimentRecord | null {
+  claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string, piCatalog?: EvalPiCatalog): EvalExperimentRecord | null {
+    // Match the server-normalized catalog even on a receipt replay. Older runners cannot execute profiles.
+    const catalog = piCatalog ? JSON.stringify(piCatalog) : null;
     const claimKey = key ? JSON.stringify(approvedId ? ["local", runnerId, approvedId, key] : [runnerId, key]) : null;
     if (claimKey) {
       const prior = this.db.prepare("SELECT id, status FROM eval_experiments WHERE claim_key = ?").get(claimKey);
-      if (prior) return prior.status === "running" ? this.getEvalExperiment(String(prior.id)) : null;
+      if (prior) {
+        const exp = prior.status === "running" ? this.getEvalExperiment(String(prior.id)) : null;
+        return exp?.piCatalog && JSON.stringify(exp.piCatalog) !== catalog ? null : exp;
+      }
     }
     // The receipt and the state transition must survive a dropped HTTP response together.
     const now = new Date().toISOString();
@@ -1809,7 +1820,8 @@ export class ArenaDatabase {
       UPDATE eval_experiments SET status = 'running', claim_key = ?, updated_at = ?,
         state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?, '$.cpuStatus', 'applied',
           '$.claimGeneration', coalesce(json_extract(state_json, '$.claimGeneration'), -1) + 1)
-      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued' AND (
+      WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued'
+      AND (json_extract(state_json, '$.piCatalog') IS NULL OR json_extract(state_json, '$.piCatalog') = ?) AND (
         (? IS NULL AND coalesce(json_extract(state_json, '$.executionTarget'), 'cloud') = 'cloud') OR
         (id = ? AND json_extract(state_json, '$.executionTarget') = 'local'
           AND json_extract(state_json, '$.targetRunnerId') = ?
@@ -1820,7 +1832,7 @@ export class ArenaDatabase {
           ))
       ) ORDER BY created_at, rowid LIMIT 1)
       RETURNING state_json
-    `).get(claimKey, now, runnerId, now, approvedId ?? null, approvedId ?? null, runnerId, runnerId);
+    `).get(claimKey, now, runnerId, now, catalog, approvedId ?? null, approvedId ?? null, runnerId, runnerId);
     return row ? JSON.parse(String(row.state_json)) : null;
   }
 
@@ -1852,6 +1864,7 @@ export class ArenaDatabase {
       rounds: exp.rounds.map(round => round.status === exp.status ? { ...round, status: "pending" } : round)
     };
     delete resumed.unavailableModels;
+    delete resumed.unavailableProfiles;
     // An old tab or a retried click cannot add the same money twice.
     const result = this.db.prepare(`
       UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,
@@ -1948,6 +1961,8 @@ export class ArenaDatabase {
         // The Runner's own end of an attempt replaces the estimate made when the experiment ended.
         if (peer.attemptLog && peer.attemptLog.length >= (task.attemptLog?.length ?? 0)) {
           task.attemptLog = peer.attemptLog;
+          task.cliVersion = peer.attemptLog.at(-1)?.cliVersion;
+          task.profileTools = peer.profileTools;
           task.durationSec = peer.durationSec;
         }
       }
