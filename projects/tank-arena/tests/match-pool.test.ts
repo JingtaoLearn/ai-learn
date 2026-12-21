@@ -12,6 +12,7 @@ import type { MatchWorkerPool as Pool } from "../src/sandbox/matchPool.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { renderFullReplay } from "../src/server/replayRender.js";
 import type { StrategyRecord } from "../src/shared/types.js";
+import { busySeat, killBusiestSeat, seatProcessCpuMs, seatsExit } from "./seatProcesses.js";
 
 // Source imports under Vitest use the in-process fallback, so these run the compiled worker-thread pool.
 const outDir = `dist/pool-hardening-${crypto.randomUUID()}`;
@@ -42,7 +43,7 @@ describe("compiled match worker pool", () => {
     execFileSync(process.execPath, [tsc, "-p", "tsconfig.json", "--noCheck", "--outDir", outDir]);
     const url = new URL(`../${outDir}/sandbox/matchPool.js`, import.meta.url);
     const { MatchWorkerPool } = await import(/* @vite-ignore */ url.href);
-    pool = new MatchWorkerPool(1);
+    pool = new MatchWorkerPool(2);
   }, 60_000);
 
   afterAll(async () => {
@@ -82,14 +83,60 @@ describe("compiled match worker pool", () => {
     expect(replay.participants[0].disqualifiedReason).toMatch(/not a function/);
   }, 90_000);
 
-  it("forfeits the seat whose strategy exhausts the worker heap and still records the match", async () => {
-    const hog = hostile("heap-hog", "(memory.hog ||= []).push(new Array(4e6).fill(1.5));");
-    const { replay } = await pool.runMatch([idle, hog], 101, 60);
-    expect(replay.participants[1].disqualifiedReason).toMatch(/memory/);
-    expect(replay.participants[0].disqualifiedReason).toBeUndefined();
+  const spin = "const until = Date.now() + 150; while (Date.now() < until) {}";
+  // On Linux, V8's last collections near the limit and a piped crash dump can outlast the kill deadline.
+  const orKilled = process.platform === "linux" ? String.raw`|No answer from the strategy's process within \d+ ms: .*` : "";
+
+  it.each([
+    ["exhausts its heap", "const hog = memory.hog ||= []; for (;;) hog.push(new Array(1e6).fill(1.5));", new RegExp(String.raw`^(Strategy exhausted its 128 MB heap\.` + orKilled + ")$")],
+    ["makes one allocation larger than its heap", "memory.huge = new Array(3e7).fill(1.5);", new RegExp(String.raw`^(Strategy exhausted its 128 MB heap\.` + orKilled + ")$")],
+    ["crashes", spin, new RegExp(String.raw`^(Strategy's process crashed \(signal SIGSEGV\)\.` + orKilled + ")$")]
+  ])("disqualifies only a seat whose process %s, and that match and a concurrent one finish", async (label, body, reason) => {
+    const crashes = label === "crashes";
+    // Windows has no SIGSEGV to send.
+    if (crashes && process.platform !== "linux") return;
+    const [{ replay }, concurrent] = await Promise.all([
+      pool.runMatch([idle, hostile(`seat-${label}`, body)], 101, crashes ? 2400 : 60),
+      pool.runMatch([idle2, idle], 202, 60),
+      crashes ? killBusiestSeat("SIGSEGV") : null
+    ]);
+    expect(replay.participants[1].disqualifiedReason).toMatch(reason);
+    expect(replay.actionTape!.faults).toEqual([expect.objectContaining({ seat: 1, disqualified: true })]);
+    expect(replay.participants[0]).toMatchObject({ faults: 0, disqualifiedReason: undefined });
     expect(replay.winnerSeat).toBe(0);
-    const next = await pool.runMatch([idle, idle2], 202, 60);
-    expect(next.replay.totalTicks).toBe(60);
+    expect(concurrent.replay.totalTicks).toBe(60);
+    expect((await pool.runMatch([idle, idle2], 303, 60)).replay.totalTicks).toBe(60);
+  }, 90_000);
+
+  it("fails a match whose seat the host kills, as a host fault, and a concurrent one finishes", async () => {
+    const [killed, concurrent] = await Promise.allSettled([
+      pool.runMatch([idle, hostile("host-killed", spin)], 101, 2400),
+      pool.runMatch([idle2, idle], 202, 60),
+      killBusiestSeat("SIGKILL")
+    ]);
+    expect(killed).toMatchObject({
+      status: "rejected",
+      reason: { name: "SeatHostFaultError", message: expect.stringMatching(/^The host ended the strategy's process \((signal SIGKILL|exit code \d+)\)\.$/) }
+    });
+    expect(concurrent).toMatchObject({ status: "fulfilled", value: { replay: { totalTicks: 60 } } });
+  }, 90_000);
+
+  it("ends its seat processes when it closes, idle ones and those of a match thread it terminates mid-match", async () => {
+    const url = new URL(`../${outDir}/sandbox/matchPool.js`, import.meta.url);
+    const { MatchWorkerPool } = await import(/* @vite-ignore */ url.href);
+    const closing: Pool = new MatchWorkerPool(2);
+    const before = await seatProcessCpuMs();
+    // Two match threads, each left with two idle seats; then one of them plays a long match on its own.
+    await Promise.all([closing.runMatch([idle, idle2], 101, 30), closing.runMatch([idle2, idle], 202, 30)]);
+    const running = closing.runMatch([idle, hostile("closed-mid-match", spin)], 303, 2400);
+    running.catch(() => {});
+    const busy = await busySeat();
+    const seats = [...(await seatProcessCpuMs()).keys()].filter((pid) => !before.has(pid));
+    expect(seats).toContain(busy);
+    expect(seats.length).toBeGreaterThanOrEqual(4);
+    await closing.close();
+    await expect(running).rejects.toThrow(/closed/i);
+    await seatsExit(seats);
   }, 90_000);
 
   it("seeds Math.random in match threads as the in-process runner does", async () => {

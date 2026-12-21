@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 import vm from "node:vm";
-import { Worker } from "node:worker_threads";
 import type {
   StrategyAction,
   StrategyState,
@@ -9,12 +8,15 @@ import type {
   ValidationStage
 } from "../shared/types.js";
 import { createClassicSimulation } from "../engine/maze.js";
+import { REALM_RANDOM_SOURCE } from "../engine/prng.js";
+import { parseClassicAction } from "./classicMatch.js";
 import { getCpuNormalizationScale } from "./cpuCalibration.js";
-import { callTimeoutMs, CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, threadCpuCaps } from "./genericDriver.js";
+import { CLASSIC_THINKING_CONFIG, INIT_TIMEOUT_MS, threadCpuCaps } from "./genericDriver.js";
 import { latencyStage, profileValidationLatency } from "./latencyProfile.js";
+import { SeatProcess } from "./seatProcess.js";
+import type { SeatBootResult, SeatBootSpec } from "./seatRuntime.js";
 import { realmRandomSeed } from "./seeds.js";
 import { hostThreadBudget } from "./threadBudget.js";
-import { STRATEGY_WORKER_SOURCE } from "./workerSource.js";
 
 export const MAX_STRATEGY_BYTES = 64 * 1024;
 export const TICK_TIMEOUT_MS = 25;
@@ -29,10 +31,6 @@ export const VALIDATION_RUNS = [
   { seed: 202, seat: 1 }
 ] as const;
 export const VALIDATION_TICKS_PER_RUN = 30;
-
-// The worker's own caps decide, as in matches; these only catch a hung or slow-spawning worker.
-const WORKER_SLACK_MS = 500;
-const TICK_SLACK_MS = 100;
 
 /** Wall-clock the smoke test's decisions may take in total, bounding the CPU one validation uses. */
 export const VALIDATION_DECISION_BUDGET_MS = 15_000;
@@ -255,23 +253,24 @@ export function forbiddenApis(source: string): string[] {
   return FORBIDDEN_RULES.filter((rule) => rule.pattern.test(text)).map((rule) => rule.label);
 }
 
+type SeatSpec = Omit<SeatBootSpec, "randomSeed" | "metaJson">;
+
+/** The candidate in a process of its own, with the caps, heap and output limit a match seat has. */
 export class StrategyWorkerClient {
-  private worker: Worker;
-  private nextId = 1;
   private disposed = false;
 
   private constructor(
-    worker: Worker,
+    private readonly seat: SeatProcess,
+    private readonly spec: SeatSpec,
     private readonly releaseSlot: () => void,
-    /** What the worker's decision timings measure, as its hard caps do. */
-    readonly measure: ValidationLatencyProfile["measure"],
-    private readonly tickWallMs: number,
-    private readonly initWallMs: number
-  ) {
-    this.worker = worker;
-  }
+    /** What the seat's decision timings measure, as its hard caps do. */
+    readonly measure: ValidationLatencyProfile["measure"]
+  ) {}
 
-  /** Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, then a host thread; both are held until dispose(). */
+  /**
+   * Waits for one of the MAX_CONCURRENT_VALIDATIONS slots, then a host thread; both are held until dispose(). Like
+   * reset() and decide(), throws `SeatHostFaultError` (503) when the host, not the candidate, loses its process.
+   */
   static async create(
     code: string,
     tickTimeoutMs = TICK_TIMEOUT_MS,
@@ -295,79 +294,50 @@ export class StrategyWorkerClient {
       releaseThread();
       releaseSlot();
     };
-    const onCpu = threadCpuCaps();
-    const tickWallMs = callTimeoutMs(tickTimeoutMs);
-    const initWallMs = callTimeoutMs(INIT_TIMEOUT_MS);
-    const created = await new Promise<{ client: StrategyWorkerClient | null; error?: string; hasInit?: boolean }>((resolve) => {
-      const worker = new Worker(STRATEGY_WORKER_SOURCE, {
-        eval: true,
-        workerData: {
-          code,
-          mode,
-          tickTimeoutMs,
-          initTimeoutMs: INIT_TIMEOUT_MS,
-          threadCpu: onCpu,
-          cpuScale: onCpu ? getCpuNormalizationScale() : 1,
-          tickWallMs,
-          initWallMs
-        },
-        resourceLimits: {
-          maxOldGenerationSizeMb: 48,
-          maxYoungGenerationSizeMb: 16
-        }
-      });
-
-      const timer = setTimeout(() => {
-        worker.terminate().catch(() => {});
-        resolve({ client: null, error: "Strategy worker did not start in time." });
-      }, WORKER_SLACK_MS + initWallMs);
-
-      worker.once("message", (msg: { type?: string; ok?: boolean; error?: string; hasInit?: boolean }) => {
-        clearTimeout(timer);
-        if (msg.type === "ready" && msg.ok) {
-          const measure = onCpu ? "thread-cpu" : "wall-clock";
-          resolve({ client: new StrategyWorkerClient(worker, release, measure, tickWallMs, initWallMs), hasInit: msg.hasInit });
-        } else {
-          worker.terminate().catch(() => {});
-          resolve({ client: null, error: msg.error || "Failed to load strategy." });
-        }
-      });
-
-      worker.once("error", (err) => {
-        clearTimeout(timer);
-        worker.terminate().catch(() => {});
-        resolve({ client: null, error: err.message || String(err) });
-      });
-    }).catch((err: unknown) => {
-      // The worker could not be created at all, e.g. out of threads: give the slot back.
+    let seat: SeatProcess;
+    try {
+      seat = await SeatProcess.start();
+    } catch (err) {
+      // The process could not start, e.g. the host is out of processes: give the slot back.
       release();
       throw err;
-    });
-    if (!created.client) release();
-    return created;
+    }
+    const onCpu = threadCpuCaps();
+    const spec: SeatSpec = {
+      code,
+      key: hashCode(code),
+      variant: mode,
+      randomSource: REALM_RANDOM_SOURCE,
+      staticJson: "{}",
+      initCapMs: INIT_TIMEOUT_MS,
+      decideCapMs: tickTimeoutMs,
+      cpuScale: onCpu ? getCpuNormalizationScale() : 1,
+      threadCpu: onCpu
+    };
+    // Loads without init(), which each run's reset() calls with that run's meta.
+    let boot: SeatBootResult;
+    try {
+      boot = await seat.boot({ ...spec, randomSeed: 0, metaJson: null });
+    } catch (err) {
+      seat.kill();
+      release();
+      throw err;
+    }
+    if (!boot.ok) {
+      seat.kill();
+      release();
+      return { client: null, error: boot.missingEntry ? missingEntry(mode) : boot.error };
+    }
+    return { client: new StrategyWorkerClient(seat, spec, release, onCpu ? "thread-cpu" : "wall-clock"), hasInit: boot.hasInit };
   }
 
   /** A fresh realm for the next run; its Math.random draws what a match with that seed draws for that seat. */
   async reset(meta: Record<string, unknown>, randomSeed: number): Promise<{ ok: boolean; error?: string }> {
     if (this.disposed) return { ok: false, error: "Worker already terminated." };
-    const id = this.nextId++;
-    return new Promise((resolve) => {
-      // Loading and init() may each run to their wall-clock limit.
-      const timer = setTimeout(() => {
-        this.dispose();
-        resolve({ ok: false, error: "init(meta, memory) timed out." });
-      }, WORKER_SLACK_MS + 2 * this.initWallMs);
-
-      const onMsg = (msg: { type?: string; id?: number; ok?: boolean; error?: string }) => {
-        if (msg.type === "reset_done" && msg.id === id) {
-          clearTimeout(timer);
-          this.worker.off("message", onMsg);
-          resolve({ ok: Boolean(msg.ok), error: msg.error });
-        }
-      };
-      this.worker.on("message", onMsg);
-      this.worker.postMessage({ type: "reset", id, meta, randomSeed });
-    });
+    const boot = await this.seat.boot({ ...this.spec, randomSeed, metaJson: JSON.stringify(meta) });
+    if (boot.ok) return { ok: true };
+    if (boot.lost) this.dispose();
+    return { ok: false, error: boot.missingEntry ? missingEntry(this.spec.variant) : boot.error };
   }
 
   async decide(state: StrategyState): Promise<{
@@ -379,53 +349,13 @@ export class StrategyWorkerClient {
     error?: string;
     timedOut?: boolean;
   }> {
-    const guardMs = this.tickWallMs + TICK_SLACK_MS;
-    if (this.disposed) {
-      return { ok: false, elapsedMs: guardMs, cpuMs: guardMs, error: "Worker terminated." };
-    }
-    const id = this.nextId++;
-    const started = performance.now();
-
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.dispose();
-        const elapsedMs = Number((performance.now() - started).toFixed(2));
-        resolve({
-          ok: false,
-          elapsedMs,
-          cpuMs: elapsedMs,
-          error: `Strategy exceeded hard tick limit (${guardMs}ms) and was terminated.`,
-          timedOut: true
-        });
-      }, guardMs);
-
-      const onMsg = (msg: {
-        type?: string;
-        id?: number;
-        ok?: boolean;
-        action?: StrategyAction;
-        elapsedMs?: number;
-        cpuMs?: number;
-        error?: string;
-      }) => {
-        if (msg.type === "action" && msg.id === id) {
-          clearTimeout(timer);
-          this.worker.off("message", onMsg);
-          const elapsedMs = Number((msg.elapsedMs ?? performance.now() - started).toFixed(3));
-          resolve({
-            ok: Boolean(msg.ok),
-            action: msg.action,
-            elapsedMs,
-            cpuMs: Number((msg.cpuMs ?? elapsedMs).toFixed(3)),
-            error: msg.error
-          });
-        }
-      };
-      this.worker.on("message", onMsg);
-      this.worker.postMessage({ type: "tick", id, state });
-    });
+    const { raw, ...res } = await this.tickRaw(state);
+    if (!res.ok) return res;
+    const parsed = parseClassicAction(raw);
+    return parsed.ok ? { ...res, action: parsed.action } : { ...res, ok: false, error: parsed.error };
   }
 
+  /** One decision as the match driver makes it: output capped in the seat, then parsed here. */
   async tickRaw(state: unknown): Promise<{
     ok: boolean;
     raw?: unknown;
@@ -435,54 +365,40 @@ export class StrategyWorkerClient {
     timedOut?: boolean;
     error?: string;
   }> {
-    if (this.disposed) return { ok: false, elapsedMs: 0, cpuMs: 0, error: "Worker disposed" };
-    const guardMs = this.tickWallMs + TICK_SLACK_MS;
-    const id = this.nextId++;
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.dispose();
-        resolve({
-          ok: false,
-          elapsedMs: guardMs,
-          cpuMs: guardMs,
-          timedOut: true,
-          error: `Strategy hard-timed out (> ${guardMs}ms).`
-        });
-      }, guardMs);
-
-      const onMsg = (msg: {
-        id?: number;
-        ok?: boolean;
-        raw?: unknown;
-        elapsedMs?: number;
-        cpuMs?: number;
-        timedOut?: boolean;
-        error?: string;
-      }) => {
-        if (msg.id !== id) return;
-        clearTimeout(timer);
-        this.worker.off("message", onMsg);
-        resolve({
-          ok: Boolean(msg.ok),
-          raw: msg.raw,
-          elapsedMs: Number(msg.elapsedMs || 0),
-          cpuMs: Number(msg.cpuMs ?? msg.elapsedMs ?? 0),
-          timedOut: msg.timedOut,
-          error: msg.error
-        });
-      };
-
-      this.worker.on("message", onMsg);
-      this.worker.postMessage({ id, type: "tick", state });
-    });
+    if (this.disposed) return { ok: false, elapsedMs: 0, cpuMs: 0, error: "Worker terminated." };
+    const started = performance.now();
+    const res = await this.seat.decide(JSON.stringify(state));
+    if (res.lost !== undefined) {
+      this.dispose();
+      const elapsedMs = Number((performance.now() - started).toFixed(3));
+      return { ok: false, elapsedMs, cpuMs: elapsedMs, error: res.lost };
+    }
+    const elapsedMs = Number(res.wallMs.toFixed(3));
+    const cpuMs = Number(res.cpuMs.toFixed(3));
+    if (res.error !== undefined) return { ok: false, elapsedMs, cpuMs, timedOut: res.timedOut, error: res.error };
+    let raw: unknown;
+    if (res.json !== undefined) {
+      try {
+        raw = JSON.parse(res.json);
+      } catch {
+        return { ok: false, elapsedMs, cpuMs, error: "Strategy output is not valid JSON." };
+      }
+    }
+    return { ok: true, raw, elapsedMs, cpuMs };
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.worker.terminate().catch(() => {});
+    this.seat.kill();
     this.releaseSlot();
   }
+}
+
+function missingEntry(mode: string): string {
+  return mode === "tactical-fog"
+    ? "Tactical strategy must define decideSquad(state, memory) or decide(state, memory)."
+    : "Strategy must define a function named decide(state, memory) or export { decide }.";
 }
 
 /**
@@ -561,7 +477,7 @@ export async function validateStrategyCode(code: string, options: ValidationOpti
     message: `Syntax clean, ${byteLength} bytes, no restricted APIs detected.`
   });
 
-  // Stage 2: Load in isolated worker & check unified interface
+  // Stage 2: Load in a seat process & check unified interface
   const created = await StrategyWorkerClient.create(code, CLASSIC_THINKING_CONFIG.hardTimeoutMs, "classic", signal, principal);
   if (!created.client) {
     stages.push({

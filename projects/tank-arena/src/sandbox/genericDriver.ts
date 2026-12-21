@@ -1,7 +1,19 @@
-import { types } from "node:util";
-import vm from "node:vm";
+import type vm from "node:vm";
 import { REALM_RANDOM_SOURCE } from "../engine/prng.js";
 import { getCpuNormalizationScale, readThreadCpuUs } from "./cpuCalibration.js";
+import {
+  createRealm,
+  cappedCall,
+  StrategySeat,
+  wallLimitMs,
+  type CappedCall,
+  type SeatBootResult,
+  type SeatDecision,
+  type SeatReply,
+  type SeatRequest
+} from "./seatRuntime.js";
+
+export { describeThrown, MAX_DECISION_OUTPUT_BYTES, wallLimitMs, type CappedCall } from "./seatRuntime.js";
 
 /**
  * Fair thread-CPU measurement for the Generic Strategy Match Driver: `process.threadCpuUsage()` (Linux thread CPU
@@ -21,16 +33,6 @@ export function threadCpuCaps(): boolean {
 /** Test hook: judge the hard caps on thread CPU (true) or the wall clock (false); null restores the platform's choice. */
 export function setThreadCpuCapsForTest(on: boolean | null): void {
   threadCpuCapsForTest = on;
-}
-
-/** Wall-clock time a call judged on CPU may run before it is stopped: far beyond any call under its cap, even when starved. */
-export function wallLimitMs(capMs: number): number {
-  return Math.max(5 * capMs, 2_000);
-}
-
-/** The vm timeout a call under `capMs` gets. */
-export function callTimeoutMs(capMs: number): number {
-  return threadCpuCaps() ? wallLimitMs(capMs) : capMs;
 }
 
 export interface ThinkingLatencyConfig {
@@ -58,9 +60,6 @@ export const TACTICAL_THINKING_CONFIG: ThinkingLatencyConfig = {
   maxConsecutiveFaults: 3
 };
 
-/** Cap for the sandbox's own setup scripts: a guard against hangs, not a strategy budget, so it must survive a saturated host. */
-const HARNESS_TIMEOUT_MS = 1_000;
-
 /** Hard cap (ms), measured like a decision's, on loading a strategy and on its optional init(), each. */
 export const INIT_TIMEOUT_MS = 150;
 
@@ -82,11 +81,6 @@ let thinkingLatencyOn = true;
 /** Off makes every decision take one tick with telemetry.lastCpuMs 0, so outcomes do not depend on timing. Local runs and tests only. */
 export function setThinkingLatency(on: boolean): void {
   thinkingLatencyOn = on;
-}
-
-export interface CompiledActorRuntime {
-  ctx: vm.Context;
-  hasInit: boolean;
 }
 
 export interface ActorTickTelemetry {
@@ -141,209 +135,83 @@ export interface ActorRunMetrics {
   disqualifiedReason?: string;
 }
 
-const INVOKE_INIT_SCRIPT = new vm.Script("__invokeInit(__argJson)", { filename: "driver-init.js" });
-const INVOKE_DECIDE_SCRIPT = new vm.Script("__invokeDecide(__argJson)", { filename: "driver-tick.js" });
-const SETUP_SCRIPT = new vm.Script("__setup(__argJson)", { filename: "driver-setup.js" });
-
-const MAX_REASON_CHARS = 500;
-
-let actorProbe: Int32Array | null = null;
-
-/** Lets a pool learn which actor was inside realm code when its worker died. */
-export function setActorProbe(probe: Int32Array | null): void {
-  actorProbe = probe;
+export interface MatchRun<TFrame> {
+  frames: TFrame[];
+  metrics: ActorRunMetrics[];
+  stalls: StallRun[];
 }
 
-function markActor(actor: number): void {
-  if (actorProbe) Atomics.store(actorProbe, 0, actor);
+/** A request for one seat; the requests the driver yields together are answered in order. */
+export interface SeatCall {
+  seat: number;
+  request: SeatRequest;
 }
 
-function ownString(o: object, key: string): string | undefined {
-  const d = Object.getOwnPropertyDescriptor(o, key);
-  return d && "value" in d && typeof d.value === "string" ? d.value : undefined;
+/** A match as the driver plays it: it yields batches of seat calls and resumes with their replies. */
+export type MatchSteps<TFrame> = Generator<SeatCall[], MatchRun<TFrame>, SeatReply[]>;
+
+/** One match: the driver's steps, then what their run produces. */
+export interface MatchPlan<TFrame, TResult> {
+  steps: MatchSteps<TFrame>;
+  finish(run: MatchRun<TFrame>): TResult;
 }
 
-/** Describes a value thrown out of a realm without running realm code: no toString, getters or proxy traps. */
-export function describeThrown(err: unknown): { message: string; timedOut: boolean } {
-  let text: string;
-  let timedOut = false;
-  if (err === null || (typeof err !== "object" && typeof err !== "function")) {
-    text = String(err);
-  } else if (types.isProxy(err) || !types.isNativeError(err)) {
-    text = "Strategy threw a non-Error value.";
-  } else {
-    const message = ownString(err, "message") ?? "";
-    let name: string | undefined;
-    let hostError = false;
-    for (let o: object | null = err, depth = 0; o && depth < 8 && !types.isProxy(o); depth++) {
-      if (o === Error.prototype) hostError = true;
-      name ??= ownString(o, "name");
-      o = Object.getPrototypeOf(o);
-    }
-    name ??= "Error";
-    // Host errors read as their message; realm errors as Error.prototype.toString formats them.
-    text = hostError || !name ? message : !message ? name : `${name}: ${message}`;
-    timedOut = ownString(err, "code") === "ERR_SCRIPT_EXECUTION_TIMEOUT";
+/** Plays a match in this thread, each seat in a sandbox of its own, as play.mjs and tests do; the server gives each seat a process. */
+export function playInThread<TFrame, TResult>(plan: MatchPlan<TFrame, TResult>): TResult {
+  const seats: StrategySeat[] = [];
+  let step = plan.steps.next();
+  while (!step.done) {
+    step = plan.steps.next(step.value.map(({ seat, request }) => (seats[seat] ??= new StrategySeat(readThreadCpuUs)).handle(request)));
   }
-  return { message: (text || "Strategy threw an empty error.").slice(0, MAX_REASON_CHARS), timedOut };
+  return plan.finish(step.value);
 }
 
-/** `__argJson` is a locked data property, so this assignment never runs strategy code. */
-function setArg(ctx: vm.Context, json: string): void {
-  ctx.__argJson = json;
-}
-
-/**
- * Creates a strictly isolated VM Realm with ZERO host-realm object references
- * and pre-injected static arena/rules merged inside the sandbox on each tick
- * (eliminating redundant per-tick serialization of static walls/bushes/rules).
- * Its `Math.random` draws the stream `randomSeed` fixes.
- */
+/** A strategy sandbox as matches build it, in this thread; its `Math.random` draws the stream `randomSeed` fixes. */
 export function createDriverRealm(staticPayload: Record<string, unknown>, randomSeed = 0): vm.Context {
-  // afterEvaluate drains promise jobs inside each timed call, not later on the host's queue.
-  const ctx = vm.createContext(Object.create(null), {
-    codeGeneration: { strings: false, wasm: false },
-    microtaskMode: "afterEvaluate"
-  });
-  // Non-configurable, so strategy code cannot redefine it as an accessor.
-  Object.defineProperty(ctx, "__argJson", { value: "", writable: true });
-  vm.runInContext(
-    `"use strict";
-     // Its callbacks would run on the host event loop, outside any timed call.
-     delete globalThis.FinalizationRegistry;
-     // Blocking without CPU would dodge both thinking latency and the CPU budget.
-     delete Atomics.wait;
-     delete Atomics.waitAsync;
-     ${REALM_RANDOM_SOURCE}
-     const __mem = Object.create(null);
-     let __decideFn = null;
-     let __initFn = null;
-     let __staticData = Object.create(null);
-     function __setup(setupJson) {
-       const setup = JSON.parse(setupJson);
-       __staticData = setup.staticData;
-       __seedRandom(setup.randomSeed);
-     }
-     function __invokeInit(metaJson) {
-       if (typeof __initFn === "function") {
-         __initFn(JSON.parse(metaJson), __mem);
-       }
-     }
-     function __invokeDecide(dynJson) {
-       const state = JSON.parse(dynJson);
-       for (const k in __staticData) {
-         if (!(k in state)) state[k] = __staticData[k];
-       }
-       const res = __decideFn(state, __mem);
-       return JSON.stringify(res);
-     }`,
-    ctx,
-    { timeout: HARNESS_TIMEOUT_MS }
-  );
-  setArg(ctx, JSON.stringify({ staticData: staticPayload, randomSeed }));
-  try {
-    SETUP_SCRIPT.runInContext(ctx, { timeout: HARNESS_TIMEOUT_MS });
-  } finally {
-    setArg(ctx, "");
-  }
-  return ctx;
+  return createRealm(REALM_RANDOM_SOURCE, JSON.stringify(staticPayload), randomSeed);
 }
 
-export interface CappedCall {
-  value?: unknown;
-  /** Normalized thread CPU, or wall-clock where the platform has no thread clock. */
-  cpuMs: number;
-  error?: string;
-  timedOut?: boolean;
-}
-
-/**
- * Runs one strategy call under `capMs`. With thread-CPU caps the call may run on until the wall-clock limit and then
- * faults only if its normalized CPU exceeded the cap, so preemption on a busy host does not count. Otherwise the cap
- * is the call's wall-clock vm timeout.
- */
+/** `cappedCall` in this thread, with the platform's (or a test's) cap rule and CPU clock. */
 export function runCappedCall(run: (timeoutMs: number) => unknown, capMs: number, cpuScale: number, label: string): CappedCall {
-  const onCpu = threadCpuCaps();
-  const timeoutMs = onCpu ? wallLimitMs(capMs) : capMs;
-  const cpuStartUs = readThreadCpuUs();
-  const wallStart = performance.now();
-  let value: unknown;
-  let error: string | undefined;
-  let timedOut = false;
-  try {
-    value = run(timeoutMs);
-  } catch (err) {
-    ({ message: error, timedOut } = describeThrown(err));
-  }
-  const cpuEndUs = readThreadCpuUs();
-  const rawMs =
-    cpuStartUs !== null && cpuEndUs !== null
-      ? Math.max(0, (cpuEndUs - cpuStartUs) / 1000)
-      : Math.max(0, performance.now() - wallStart);
-  const cpuMs = rawMs * cpuScale;
-  if (onCpu && (timedOut || cpuMs > capMs)) {
-    const why = timedOut
-      ? `still running after ${timeoutMs} ms of wall-clock time`
-      : `${Math.round(cpuMs)} ms of normalized CPU is over the ${capMs} ms hard cap`;
-    return { cpuMs, error: `${label} timed out: ${why}.`, timedOut: true };
-  }
-  return { value, cpuMs, error, timedOut };
+  return cappedCall(run, capMs, cpuScale, label, threadCpuCaps(), readThreadCpuUs);
 }
 
-/**
- * Executes a single decision call inside an isolated Realm and measures fair thread-CPU time.
- * Only a returned string primitive is read back; anything else the realm returns or throws is untrusted.
- */
-function measureDecideCall(
-  ctx: vm.Context,
-  actor: number,
-  dynStateJson: string,
-  hardTimeoutMs: number,
-  cpuScale: number
-): { raw?: unknown; cpuMs: number; error?: string; timedOut?: boolean } {
-  setArg(ctx, dynStateJson);
-  let call: CappedCall;
-  markActor(actor);
-  try {
-    call = runCappedCall((timeout) => INVOKE_DECIDE_SCRIPT.runInContext(ctx, { timeout }), hardTimeoutMs, cpuScale, "Decision");
-  } finally {
-    markActor(-1);
-    setArg(ctx, "");
-  }
-
-  const { value: rawJson, cpuMs, error, timedOut } = call;
-  if (error !== undefined) return { cpuMs, error, timedOut };
-  if (typeof rawJson !== "string") return { raw: undefined, cpuMs };
-  try {
-    return { raw: JSON.parse(rawJson), cpuMs };
-  } catch {
-    return { cpuMs, error: "Strategy output is not valid JSON." };
-  }
+/** The code a seat runs and its compile cache key. */
+export interface SeatedStrategy {
+  code: string;
+  key: string;
 }
 
 /**
  * Generic Strategy Match Driver shared across ALL game variants (Classic, Tactical Fog, and future games).
+ * Each strategy runs in a seat that the driver reaches only through JSON strings (see `MatchSteps`).
  *
  * Implements realistic Thinking Latency (Option B):
  * - No artificial 25ms instant-death disqualification.
  * - Each decision consumes `thinkTicks = max(1, ceil(normCpuMs / unitCpuMs))` game ticks.
  * - While thinking (ticks 1 .. thinkTicks - 1), the chassis coasts with its last drive/turn and fire=false.
  * - On tick `thinkTicks`, the computed action executes.
- * - Only decisions over hardTimeoutMs (`runCappedCall`) or 3 consecutive runtime crashes trigger reboot/DQ.
+ * - Only decisions over hardTimeoutMs (`cappedCall`) or 3 consecutive runtime crashes trigger reboot/DQ.
+ * - A seat that is lost (its process ran out of memory, crashed or stopped answering) is disqualified at the end of
+ *   that tick; the match plays on.
+ *
+ * The seats of one tick decide at once and their results are applied in seat order, which equals deciding one after
+ * another because only a disqualification changes what a later seat sees; a seat that may be disqualified this tick
+ * is settled before any later seat's state is built.
  */
-export function runGenericMatch<TState, TAction, TEvent, TFrame>(
+export function* runGenericMatch<TState, TAction, TEvent, TFrame>(
   adapter: StrategyGameAdapter<TState, TAction, TEvent, TFrame>,
-  compiledScripts: Array<{ script: vm.Script; name: string }>,
-  initTimeoutMs = INIT_TIMEOUT_MS,
-  /** Reason per actor that forfeits at boot without running its code. */
-  forfeits: ReadonlyArray<string | null | undefined> = []
-): { frames: TFrame[]; metrics: ActorRunMetrics[]; stalls: StallRun[] } {
+  strategies: readonly SeatedStrategy[],
+  initTimeoutMs = INIT_TIMEOUT_MS
+): MatchSteps<TFrame> {
   const n = adapter.actorCount;
   const cfg = adapter.thinkingConfig;
   const cpuScale = getCpuNormalizationScale();
+  const threadCpu = threadCpuCaps();
   const cpuBudgetMs = actorDecisionBudgetMs(adapter.maxTicks, cfg);
+  const staticJson = JSON.stringify(adapter.staticPayload);
 
-  const contexts: Array<vm.Context | null> = new Array(n).fill(null);
+  const active = new Array<boolean>(n).fill(false);
   const consecutiveFaults = new Array<number>(n).fill(0);
   const totalFaults = new Array<number>(n).fill(0);
   const totalCpuMs = new Array<number>(n).fill(0);
@@ -371,93 +239,65 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
 
   const bootEvents: TEvent[] = [];
 
-  // 1. Boot each actor in its own isolated Realm with pre-injected static arena/rules
-  for (let i = 0; i < n; i++) {
-    let reason = forfeits[i] || null;
-    if (!reason) {
-      markActor(i);
-      try {
-        const ctx = createDriverRealm(adapter.staticPayload, adapter.randomSeeds[i]);
-        const load = runCappedCall(
-          (timeout) => compiledScripts[i].script.runInContext(ctx, { timeout }), initTimeoutMs, cpuScale, "Loading the strategy"
-        );
-        if (load.error !== undefined) throw new Error(load.error);
-        const loaded =
-          typeof load.value === "string"
-            ? (JSON.parse(load.value) as { hasDecide: boolean; hasInit: boolean })
-            : null;
-
-        if (!loaded || !loaded.hasDecide) {
-          throw new Error(`Strategy must define ${adapter.entryNames.join(" or ")}.`);
-        }
-
-        if (loaded.hasInit) {
-          setArg(ctx, JSON.stringify(adapter.buildInitMeta(i)));
-          let init: CappedCall;
-          try {
-            init = runCappedCall((timeout) => INVOKE_INIT_SCRIPT.runInContext(ctx, { timeout }), initTimeoutMs, cpuScale, "init()");
-          } finally {
-            setArg(ctx, "");
-          }
-          if (init.error !== undefined) throw new Error(init.error);
-        }
-
-        contexts[i] = ctx;
-      } catch (err) {
-        reason = describeThrown(err).message;
-      } finally {
-        markActor(-1);
+  // 1. Boot every seat: a fresh sandbox with the static arena and rules, its strategy loaded and init() run
+  const boots = (yield strategies.map((s, i): SeatCall => ({
+    seat: i,
+    request: {
+      op: "boot",
+      spec: {
+        code: s.code,
+        key: s.key,
+        variant: adapter.variant,
+        randomSource: REALM_RANDOM_SOURCE,
+        staticJson,
+        randomSeed: adapter.randomSeeds[i],
+        metaJson: JSON.stringify(adapter.buildInitMeta(i)),
+        initCapMs: initTimeoutMs,
+        decideCapMs: cfg.hardTimeoutMs,
+        cpuScale,
+        threadCpu
       }
     }
-    if (reason) {
-      dqReason[i] = reason;
-      totalFaults[i]++;
-      adapter.disqualifyActor(i, reason, bootEvents);
-      adapter.recordFault(-1, i, reason, true);
+  }))) as SeatBootResult[];
+  for (let i = 0; i < n; i++) {
+    const boot = boots[i];
+    if (boot.ok) {
+      active[i] = true;
+      continue;
     }
+    const reason = boot.missingEntry ? `Strategy must define ${adapter.entryNames.join(" or ")}.` : boot.error;
+    dqReason[i] = reason;
+    totalFaults[i]++;
+    adapter.disqualifyActor(i, reason, bootEvents);
+    adapter.recordFault(-1, i, reason, true);
   }
 
   const frames: TFrame[] = [adapter.captureInitialFrame(bootEvents)];
+
+  // Upper bound on what one decision can add to the CPU budget: its wall-clock limit, normalized, with margin.
+  const maxChargeMs = 2 * wallLimitMs(cfg.hardTimeoutMs) * cpuScale;
+  // Only a disqualification changes what a later seat sees on the same tick.
+  const mayDisqualify = (i: number) =>
+    consecutiveFaults[i] + 1 >= cfg.maxConsecutiveFaults || totalCpuMs[i] + maxChargeMs > cpuBudgetMs;
 
   // 2. Main simulation loop with realistic thinking latency
   while (!adapter.isDone()) {
     const tick = adapter.getCurrentTick();
     const preEvents: TEvent[] = [];
     const actions: Array<TAction | null> = new Array(n).fill(null);
+    // Decisions asked of seats and not applied yet; each is applied in seat order, as if they had run one by one.
+    const asked: SeatCall[] = [];
+    const lost: number[] = [];
 
-    for (let i = 0; i < n; i++) {
-      if (!adapter.isActorActive(i)) continue;
-      const ctx = contexts[i];
-      if (!ctx) continue;
-
-      // Case A: Actor is still thinking from an earlier heavy tick -> Option B inertial coasting!
-      if (stallRemaining[i] > 0) {
-        stallRemaining[i]--;
-        if (stallRemaining[i] === 0 && pendingAction[i] !== null) {
-          // Thinking finished on this tick -> execute the delayed action!
-          const act = pendingAction[i]!;
-          pendingAction[i] = null;
-          actions[i] = act;
-          lastExecutedAction[i] = act;
-        } else {
-          // Still thinking -> coast with previous drive/turn and fire=false
-          stall(i, tick);
-          actions[i] = adapter.coastAction(i, lastExecutedAction[i]);
-        }
-        continue;
+    const apply = (i: number, res: SeatDecision) => {
+      if (res.lost !== undefined) {
+        totalFaults[i]++;
+        dqReason[i] = res.lost;
+        active[i] = false;
+        lost.push(i);
+        return;
       }
 
-      // Case B: Actor is ready to think on current tick
-      const telemetry: ActorTickTelemetry = {
-        lastCpuMs: Number(lastCpuMs[i].toFixed(3)),
-        lastThinkTicks: lastThinkTicks[i],
-        totalStalledTicks: stalledTicks[i],
-        unitCpuMs: cfg.unitCpuMs
-      };
-      const dynState = adapter.buildDynamicState(i, telemetry);
-      const dynJson = JSON.stringify(dynState);
-
-      const res = measureDecideCall(ctx, i, dynJson, cfg.hardTimeoutMs, cpuScale);
       const isColdTick = !warmedUp[i];
       warmedUp[i] = true;
 
@@ -470,12 +310,20 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
       lastCpuMs[i] = latencyCpuMs;
 
       let errMsg: string | null = res.error ?? null;
+      let raw: unknown;
+      if (!errMsg && res.json !== undefined) {
+        try {
+          raw = JSON.parse(res.json);
+        } catch {
+          errMsg = "Strategy output is not valid JSON.";
+        }
+      }
       let parsedAction: TAction | null = null;
       const overBudget = totalCpuMs[i] > cpuBudgetMs;
       if (overBudget) errMsg = `Exceeded the match CPU budget (${cpuBudgetMs} ms of normalized thinking CPU).`;
 
       if (!errMsg) {
-        const parsed = adapter.parseAction(i, res.raw);
+        const parsed = adapter.parseAction(i, raw);
         if (parsed.ok) {
           parsedAction = parsed.action;
         } else {
@@ -489,7 +337,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
 
         if (overBudget || consecutiveFaults[i] >= cfg.maxConsecutiveFaults) {
           dqReason[i] = errMsg;
-          contexts[i] = null;
+          active[i] = false;
           adapter.disqualifyActor(i, errMsg, preEvents);
           adapter.recordFault(tick, i, errMsg, true);
         } else {
@@ -520,6 +368,47 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
           actions[i] = adapter.coastAction(i, lastExecutedAction[i]);
         }
       }
+    };
+
+    for (let i = 0; i <= n; i++) {
+      if (asked.length > 0 && (i === n || asked.some((call) => mayDisqualify(call.seat)))) {
+        const batch = asked.splice(0);
+        const replies = (yield batch) as SeatDecision[];
+        batch.forEach((call, k) => apply(call.seat, replies[k]));
+      }
+      if (i === n || !adapter.isActorActive(i) || !active[i]) continue;
+
+      // Case A: Actor is still thinking from an earlier heavy tick -> Option B inertial coasting!
+      if (stallRemaining[i] > 0) {
+        stallRemaining[i]--;
+        if (stallRemaining[i] === 0 && pendingAction[i] !== null) {
+          // Thinking finished on this tick -> execute the delayed action!
+          const act = pendingAction[i]!;
+          pendingAction[i] = null;
+          actions[i] = act;
+          lastExecutedAction[i] = act;
+        } else {
+          // Still thinking -> coast with previous drive/turn and fire=false
+          stall(i, tick);
+          actions[i] = adapter.coastAction(i, lastExecutedAction[i]);
+        }
+        continue;
+      }
+
+      // Case B: Actor is ready to think on current tick
+      const telemetry: ActorTickTelemetry = {
+        lastCpuMs: Number(lastCpuMs[i].toFixed(3)),
+        lastThinkTicks: lastThinkTicks[i],
+        totalStalledTicks: stalledTicks[i],
+        unitCpuMs: cfg.unitCpuMs
+      };
+      asked.push({ seat: i, request: { op: "decide", json: JSON.stringify(adapter.buildDynamicState(i, telemetry)) } });
+    }
+
+    // A lost seat leaves after the tick's decisions, whichever order they ran in.
+    for (const i of lost) {
+      adapter.disqualifyActor(i, dqReason[i]!, preEvents);
+      adapter.recordFault(tick, i, dqReason[i]!, true);
     }
 
     adapter.recordTick(actions);
@@ -534,5 +423,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
     disqualifiedReason: dqReason[i]
   }));
 
+  // In the order seats deciding in turn start them: by first tick, then by actor.
+  stalls.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
   return { frames, metrics, stalls };
 }

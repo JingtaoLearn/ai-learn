@@ -1,4 +1,3 @@
-import vm from "node:vm";
 import type {
   MatchParticipant,
   MatchReplay,
@@ -11,55 +10,12 @@ import type {
 import { TEAM_COLORS, type TacticalFogSimulation } from "../engine/tacticalFog.js";
 import {
   runGenericMatch,
+  playInThread,
   TACTICAL_THINKING_CONFIG,
   type ActorTickTelemetry,
+  type MatchPlan,
   type StrategyGameAdapter
 } from "./genericDriver.js";
-
-const MAX_SCRIPT_CACHE = 64;
-
-function getOrCompileTacticalScript(
-  codeHash: string,
-  code: string,
-  cache: Map<string, vm.Script>
-): vm.Script {
-  const key = `tac:${codeHash}`;
-  const cached = cache.get(key);
-  if (cached) {
-    cache.delete(key);
-    cache.set(key, cached);
-    return cached;
-  }
-
-  const wrapper = `
-    "use strict";
-    (() => {
-      const exports = {};
-      const module = { exports };
-      ${code}
-      if (typeof decideSquad === "function") __decideFn = decideSquad;
-      else if (typeof decide === "function") __decideFn = decide;
-      else if (typeof module.exports === "function") __decideFn = module.exports;
-      else if (module.exports && typeof module.exports.decideSquad === "function") __decideFn = module.exports.decideSquad;
-      else if (module.exports && typeof module.exports.decide === "function") __decideFn = module.exports.decide;
-      else if (typeof exports.decideSquad === "function") __decideFn = exports.decideSquad;
-      else if (typeof exports.decide === "function") __decideFn = exports.decide;
-
-      if (typeof init === "function") __initFn = init;
-      else if (module.exports && typeof module.exports.init === "function") __initFn = module.exports.init;
-      else if (typeof exports.init === "function") __initFn = exports.init;
-    })();
-    JSON.stringify({ hasDecide: typeof __decideFn === "function", hasInit: typeof __initFn === "function" });
-  `;
-
-  const script = new vm.Script(wrapper, { filename: `tactical-${codeHash.slice(0, 8)}.js` });
-  cache.set(key, script);
-  if (cache.size > MAX_SCRIPT_CACHE) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  return script;
-}
 
 export function parseSquadAction(
   raw: unknown,
@@ -118,8 +74,6 @@ export function parseSquadAction(
   return { ok: true, action: out };
 }
 
-const defaultTacticalCache = new Map<string, vm.Script>();
-
 // MatchReplay's Classic fields; nothing reads them in a Tactical Fog replay, which keeps its map in tacticalArena.
 const classicPlaceholders = (): Pick<MatchReplay, "arena" | "rules"> => ({
   arena: { seed: 0, width: 0, height: 0, cols: 0, rows: 0, cellSize: 0, walls: [] },
@@ -129,24 +83,19 @@ const classicPlaceholders = (): Pick<MatchReplay, "arena" | "rules"> => ({
   }
 });
 
+type PlayedMatch = { replay: Omit<MatchReplay, "seed">; durationMs: number };
+
 export interface TacticalMatchOptions {
   /** Per team: the seed of its realm's `Math.random`. */
   randomSeeds: readonly number[];
-  /** Compiled strategies by code hash, reused across matches. */
-  scriptCache?: Map<string, vm.Script>;
-  /** Per team: why it forfeits at boot without running its code. */
-  forfeits?: ReadonlyArray<string | null | undefined>;
 }
 
-/**
- * Plays one deterministic 2v2 Tactical Fog match on `sim` between 2 competing squad strategies, team 0 first.
- * The replay has no `seed`: the simulation's map need not come from one.
- */
-export function runTacticalMatch(
+/** One 2v2 Tactical Fog match on `sim` between 2 competing squad strategies, team 0 first, as the driver plays it. */
+export function tacticalMatchPlan(
   strategies: StrategyRecord[],
   sim: TacticalFogSimulation,
-  { randomSeeds, scriptCache = defaultTacticalCache, forfeits = [] }: TacticalMatchOptions
-): { replay: Omit<MatchReplay, "seed">; durationMs: number } {
+  { randomSeeds }: TacticalMatchOptions
+): MatchPlan<TacticalReplayFrame, PlayedMatch> {
   if (strategies.length !== 2) {
     throw new Error(`Tactical Fog 2v2 requires exactly 2 squad strategies, got ${strategies.length}`);
   }
@@ -247,55 +196,61 @@ export function runTacticalMatch(
     }
   };
 
-  const compiled = [0, 1].map((team) => ({
-    script: getOrCompileTacticalScript(strategies[team].codeHash || strategies[team].id, strategies[team].code, scriptCache),
-    name: strategies[team].name
-  }));
+  return {
+    steps: runGenericMatch(adapter, strategies.map((s) => ({ code: s.code, key: s.codeHash || s.id }))),
+    finish({ frames: tacticalFrames, metrics, stalls }) {
+      const participants: MatchParticipant[] = [0, 1].map((team) => {
+        const teamTanks = sim.tanks.filter((t) => t.team === team);
+        const alive = teamTanks.some((t) => t.alive);
+        const kills = teamTanks.reduce((acc, t) => acc + t.kills, 0);
+        return {
+          seat: team,
+          strategyId: strategies[team].id,
+          name: strategies[team].name,
+          version: strategies[team].version,
+          model: strategies[team].model,
+          promptVersion: strategies[team].promptVersion,
+          color: TEAM_COLORS[team],
+          alive,
+          kills,
+          faults: metrics[team].faults,
+          avgTickMs: metrics[team].avgTickMs,
+          maxTickMs: metrics[team].maxTickMs,
+          stalledTicks: metrics[team].stalledTicks,
+          disqualifiedReason: metrics[team].disqualifiedReason
+        };
+      });
 
-  const { frames: tacticalFrames, metrics, stalls } = runGenericMatch(adapter, compiled, undefined, forfeits);
+      const replay: Omit<MatchReplay, "seed"> = {
+        variant: "tactical-fog",
+        ...classicPlaceholders(),
+        participants,
+        frames: [],
+        tacticalArena: sim.arena,
+        tacticalRules: sim.rules,
+        tacticalRulesRevision: sim.rulesRevision,
+        tacticalFrames,
+        actionTape: {
+          variant: "tactical-fog",
+          ticks: tapeTicks,
+          faults: tapeFaults,
+          ...(stalls.length > 0 ? { stalls } : {})
+        },
+        winnerSeat: sim.winnerTeam,
+        winnerStrategyId: sim.winnerTeam !== null ? strategies[sim.winnerTeam].id : null,
+        outcome: sim.outcome,
+        totalTicks: sim.tick
+      };
 
-  const participants: MatchParticipant[] = [0, 1].map((team) => {
-    const teamTanks = sim.tanks.filter((t) => t.team === team);
-    const alive = teamTanks.some((t) => t.alive);
-    const kills = teamTanks.reduce((acc, t) => acc + t.kills, 0);
-    return {
-      seat: team,
-      strategyId: strategies[team].id,
-      name: strategies[team].name,
-      version: strategies[team].version,
-      model: strategies[team].model,
-      promptVersion: strategies[team].promptVersion,
-      color: TEAM_COLORS[team],
-      alive,
-      kills,
-      faults: metrics[team].faults,
-      avgTickMs: metrics[team].avgTickMs,
-      maxTickMs: metrics[team].maxTickMs,
-      stalledTicks: metrics[team].stalledTicks,
-      disqualifiedReason: metrics[team].disqualifiedReason
-    };
-  });
-
-  const replay: Omit<MatchReplay, "seed"> = {
-    variant: "tactical-fog",
-    ...classicPlaceholders(),
-    participants,
-    frames: [],
-    tacticalArena: sim.arena,
-    tacticalRules: sim.rules,
-    tacticalRulesRevision: sim.rulesRevision,
-    tacticalFrames,
-    actionTape: {
-      variant: "tactical-fog",
-      ticks: tapeTicks,
-      faults: tapeFaults,
-      ...(stalls.length > 0 ? { stalls } : {})
-    },
-    winnerSeat: sim.winnerTeam,
-    winnerStrategyId: sim.winnerTeam !== null ? strategies[sim.winnerTeam].id : null,
-    outcome: sim.outcome,
-    totalTicks: sim.tick
+      return { replay, durationMs: Math.round(performance.now() - started) };
+    }
   };
+}
 
-  return { replay, durationMs: Math.round(performance.now() - started) };
+/**
+ * Plays one deterministic 2v2 Tactical Fog match on `sim`, every seat in this thread. The replay has no `seed`: the
+ * simulation's map need not come from one.
+ */
+export function runTacticalMatch(strategies: StrategyRecord[], sim: TacticalFogSimulation, options: TacticalMatchOptions): PlayedMatch {
+  return playInThread(tacticalMatchPlan(strategies, sim, options));
 }

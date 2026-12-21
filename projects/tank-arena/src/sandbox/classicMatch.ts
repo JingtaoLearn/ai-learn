@@ -1,4 +1,3 @@
-import vm from "node:vm";
 import type {
   ClassicActionTape,
   MatchEvent,
@@ -12,68 +11,53 @@ import type { TankSimulation } from "../engine/physics.js";
 import {
   CLASSIC_THINKING_CONFIG,
   runGenericMatch,
+  playInThread,
   type ActorTickTelemetry,
+  type MatchPlan,
   type StrategyGameAdapter
 } from "./genericDriver.js";
 
-const MAX_SCRIPT_CACHE = 64;
-
-function getOrCompileScript(codeHash: string, code: string, cache: Map<string, vm.Script>): vm.Script {
-  const cached = cache.get(codeHash);
-  if (cached) {
-    cache.delete(codeHash);
-    cache.set(codeHash, cached);
-    return cached;
+/** Checks and normalizes what decide(state, memory) returned, as matches and validation read it. */
+export function parseClassicAction(raw: unknown): { ok: true; action: StrategyAction } | { ok: false; error: string } {
+  if (!raw || typeof raw !== "object") {
+    return { ok: false, error: "decide(state, memory) must return an object { drive, turn, fire }." };
   }
-
-  const wrapper = `
-    "use strict";
-    (() => {
-      const exports = {};
-      const module = { exports };
-      ${code}
-      if (typeof decide === "function") __decideFn = decide;
-      else if (typeof module.exports === "function") __decideFn = module.exports;
-      else if (module.exports && typeof module.exports.decide === "function") __decideFn = module.exports.decide;
-      else if (typeof exports.decide === "function") __decideFn = exports.decide;
-
-      if (typeof init === "function") __initFn = init;
-      else if (module.exports && typeof module.exports.init === "function") __initFn = module.exports.init;
-      else if (typeof exports.init === "function") __initFn = exports.init;
-    })();
-    JSON.stringify({ hasDecide: typeof __decideFn === "function", hasInit: typeof __initFn === "function" });
-  `;
-
-  const script = new vm.Script(wrapper, { filename: `strategy-${codeHash.slice(0, 8)}.js` });
-  cache.set(codeHash, script);
-  if (cache.size > MAX_SCRIPT_CACHE) {
-    const oldestKey = cache.keys().next().value;
-    if (oldestKey !== undefined) cache.delete(oldestKey);
+  const obj = raw as Record<string, unknown>;
+  const drive = obj.drive;
+  const turn = obj.turn;
+  const fire = obj.fire;
+  if (typeof drive !== "number" || !Number.isFinite(drive)) {
+    return { ok: false, error: "Action field 'drive' must be a finite number in [-1, 1]." };
   }
-  return script;
+  if (typeof turn !== "number" || !Number.isFinite(turn)) {
+    return { ok: false, error: "Action field 'turn' must be a finite number in [-1, 1]." };
+  }
+  if (typeof fire !== "boolean") {
+    return { ok: false, error: "Action field 'fire' must be a boolean." };
+  }
+  return {
+    ok: true,
+    action: {
+      drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
+      turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,
+      fire
+    }
+  };
 }
-
-const defaultScriptCache = new Map<string, vm.Script>();
 
 export interface ClassicMatchOptions {
   /** Per seat: the seed of its realm's `Math.random`. */
   randomSeeds: readonly number[];
-  /** Compiled strategies by code hash, reused across matches. */
-  scriptCache?: Map<string, vm.Script>;
-  /** Per seat: why it forfeits at boot without running its code. */
-  forfeits?: ReadonlyArray<string | null | undefined>;
 }
 
-/**
- * Plays one deterministic Classic Ricochet match on `sim`, whose tanks are `strategies` in seat order, via the shared
- * GenericMatchDriver with fair thread-CPU metering, Option B inertial coasting thinking latency, and pre-injected
- * static arena/rules. The replay has no `seed`: the simulation's map need not come from one.
- */
-export function runClassicMatch(
+type PlayedMatch = { replay: Omit<MatchReplay, "seed">; durationMs: number };
+
+/** One Classic Ricochet match on `sim`, whose tanks are `strategies` in seat order, as the driver plays it. */
+export function classicMatchPlan(
   strategies: StrategyRecord[],
   sim: TankSimulation,
-  { randomSeeds, scriptCache = defaultScriptCache, forfeits = [] }: ClassicMatchOptions
-): { replay: Omit<MatchReplay, "seed">; durationMs: number } {
+  { randomSeeds }: ClassicMatchOptions
+): MatchPlan<ReplayFrame, PlayedMatch> {
   if (sim.tanks.length !== strategies.length) {
     throw new Error(`The simulation seats ${sim.tanks.length} tanks for ${strategies.length} strategies.`);
   }
@@ -107,30 +91,7 @@ export function runClassicMatch(
     },
 
     parseAction(_seat, raw) {
-      if (!raw || typeof raw !== "object") {
-        return { ok: false, error: "decide(state, memory) must return an object { drive, turn, fire }." };
-      }
-      const obj = raw as Record<string, unknown>;
-      const drive = obj.drive;
-      const turn = obj.turn;
-      const fire = obj.fire;
-      if (typeof drive !== "number" || !Number.isFinite(drive)) {
-        return { ok: false, error: "Action field 'drive' must be a finite number in [-1, 1]." };
-      }
-      if (typeof turn !== "number" || !Number.isFinite(turn)) {
-        return { ok: false, error: "Action field 'turn' must be a finite number in [-1, 1]." };
-      }
-      if (typeof fire !== "boolean") {
-        return { ok: false, error: "Action field 'fire' must be a boolean." };
-      }
-      return {
-        ok: true,
-        action: {
-          drive: Math.round(Math.max(-1, Math.min(1, drive)) * 10000) / 10000,
-          turn: Math.round(Math.max(-1, Math.min(1, turn)) * 10000) / 10000,
-          fire
-        }
-      };
+      return parseClassicAction(raw);
     },
 
     coastAction(_seat, last) {
@@ -173,47 +134,54 @@ export function runClassicMatch(
     }
   };
 
-  const compiled = strategies.map((s) => ({
-    script: getOrCompileScript(s.codeHash || s.id, s.code, scriptCache),
-    name: s.name
-  }));
+  return {
+    steps: runGenericMatch(adapter, strategies.map((s) => ({ code: s.code, key: s.codeHash || s.id }))),
+    finish({ frames, metrics, stalls }) {
+      const participants: MatchParticipant[] = sim.tanks.map((t, i) => ({
+        seat: i,
+        strategyId: strategies[i].id,
+        name: strategies[i].name,
+        version: strategies[i].version,
+        model: strategies[i].model,
+        promptVersion: strategies[i].promptVersion,
+        color: t.color,
+        alive: t.alive,
+        kills: t.kills,
+        faults: metrics[i].faults,
+        avgTickMs: metrics[i].avgTickMs,
+        maxTickMs: metrics[i].maxTickMs,
+        stalledTicks: metrics[i].stalledTicks,
+        disqualifiedReason: metrics[i].disqualifiedReason
+      }));
 
-  const { frames, metrics, stalls } = runGenericMatch(adapter, compiled, undefined, forfeits);
+      const replay: Omit<MatchReplay, "seed"> = {
+        variant: "classic",
+        arena: sim.arena,
+        rules: sim.rules,
+        participants,
+        frames,
+        actionTape: {
+          variant: "classic",
+          ticks: tapeTicks,
+          faults: tapeFaults,
+          ...(stalls.length > 0 ? { stalls } : {})
+        },
+        winnerSeat: sim.winnerSeat,
+        winnerStrategyId: sim.winnerSeat !== null ? strategies[sim.winnerSeat].id : null,
+        outcome: sim.outcome,
+        totalTicks: sim.tick
+      };
 
-  const participants: MatchParticipant[] = sim.tanks.map((t, i) => ({
-    seat: i,
-    strategyId: strategies[i].id,
-    name: strategies[i].name,
-    version: strategies[i].version,
-    model: strategies[i].model,
-    promptVersion: strategies[i].promptVersion,
-    color: t.color,
-    alive: t.alive,
-    kills: t.kills,
-    faults: metrics[i].faults,
-    avgTickMs: metrics[i].avgTickMs,
-    maxTickMs: metrics[i].maxTickMs,
-    stalledTicks: metrics[i].stalledTicks,
-    disqualifiedReason: metrics[i].disqualifiedReason
-  }));
-
-  const replay: Omit<MatchReplay, "seed"> = {
-    variant: "classic",
-    arena: sim.arena,
-    rules: sim.rules,
-    participants,
-    frames,
-    actionTape: {
-      variant: "classic",
-      ticks: tapeTicks,
-      faults: tapeFaults,
-      ...(stalls.length > 0 ? { stalls } : {})
-    },
-    winnerSeat: sim.winnerSeat,
-    winnerStrategyId: sim.winnerSeat !== null ? strategies[sim.winnerSeat].id : null,
-    outcome: sim.outcome,
-    totalTicks: sim.tick
+      return { replay, durationMs: Math.round(performance.now() - started) };
+    }
   };
+}
 
-  return { replay, durationMs: Math.round(performance.now() - started) };
+/**
+ * Plays one deterministic Classic Ricochet match on `sim`, whose tanks are `strategies` in seat order, via the shared
+ * GenericMatchDriver with fair thread-CPU metering, Option B inertial coasting thinking latency, and pre-injected
+ * static arena/rules, every seat in this thread. The replay has no `seed`: the simulation's map need not come from one.
+ */
+export function runClassicMatch(strategies: StrategyRecord[], sim: TankSimulation, options: ClassicMatchOptions): PlayedMatch {
+  return playInThread(classicMatchPlan(strategies, sim, options));
 }
