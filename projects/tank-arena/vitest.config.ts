@@ -7,7 +7,8 @@ const WALL_CLOCK_FILES = [
   "tests/contracts.test.ts",
   "tests/validation-limits.test.ts",
   "tests/sandbox-hardening.test.ts",
-  "tests/cpu-caps.test.ts"
+  "tests/cpu-caps.test.ts",
+  "tests/seat-isolation.test.ts"
 ];
 
 export default defineConfig({

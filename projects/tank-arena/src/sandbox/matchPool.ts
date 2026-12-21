@@ -13,8 +13,8 @@ import {
   TACTICAL_THINKING_CONFIG,
   wallLimitMs
 } from "./genericDriver.js";
-import { executeMatchInProcess } from "./inProcessRunner.js";
-import { executeTacticalMatchInProcess } from "./tacticalRunner.js";
+import { playMatchInSeats } from "./inProcessRunner.js";
+import { SEAT_KILL_SLACK_MS, SEAT_START_TIMEOUT_MS, SeatProcessPool } from "./seatProcess.js";
 import { hostThreadBudget } from "./threadBudget.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -25,8 +25,9 @@ const MAX_MATCH_ACTORS = 4;
 const ENGINE_MS_PER_TICK = 10;
 
 /**
- * Exceeds all seats' CPU budgets in raw CPU on the slowest normalized host, plus one last call and the boot at their
- * wall-clock limits, so it only fires for a hung worker (or contention beyond that headroom on a faster host).
+ * Exceeds all seats' CPU budgets in raw CPU on the slowest normalized host, plus starting the seats' processes and one
+ * last call and the boot at the limits that kill a seat, so it only fires for a hung match thread (or contention beyond
+ * that headroom).
  */
 export function matchHardTimeoutMs(
   maxTicks = DEFAULT_RULES.maxTicks,
@@ -35,11 +36,11 @@ export function matchHardTimeoutMs(
 ): number {
   const cfg = variant === "tactical-fog" ? TACTICAL_THINKING_CONFIG : CLASSIC_THINKING_CONFIG;
   const perActorMs = actorDecisionBudgetMs(maxTicks, cfg) / MIN_CPU_SCALE + wallLimitMs(cfg.hardTimeoutMs) +
-    2 * wallLimitMs(INIT_TIMEOUT_MS);
-  return Math.max(30_000, actorCount * perActorMs + maxTicks * ENGINE_MS_PER_TICK);
+    2 * wallLimitMs(INIT_TIMEOUT_MS) + 2 * SEAT_KILL_SLACK_MS;
+  return Math.max(30_000, SEAT_START_TIMEOUT_MS + actorCount * perActorMs + maxTicks * ENGINE_MS_PER_TICK);
 }
 
-/** `cpuMs` is the worker thread's CPU time for the match, when the platform reports it. */
+/** `cpuMs` is the CPU time of the match thread and of its seats' processes, when the platform reports it. */
 export interface MatchResult {
   replay: MatchReplay;
   durationMs: number;
@@ -59,8 +60,6 @@ interface QueuedTask {
   reject: (err: Error) => void;
   signal?: AbortSignal;
   onAbort?: () => void;
-  /** Per seat: why it forfeits a rerun after its strategy brought the worker down. */
-  forfeits: Array<string | null>;
 }
 
 interface WorkerSlot {
@@ -68,20 +67,18 @@ interface WorkerSlot {
   busy: boolean;
   currentTask: QueuedTask | null;
   timer: NodeJS.Timeout | null;
-  /** Seat whose strategy code the worker is running, or -1. */
-  actorProbe: Int32Array;
 }
 
 /**
- * Persistent warm Match-Worker pool.
- * Keeps compiled `vm.Script` caches and V8 TurboFan JIT warm across matches,
- * eliminating per-match thread spawn overhead and per-tick cross-thread IPC.
+ * Persistent warm Match-Worker pool. Each match thread steps the simulation and runs every strategy in a seat process
+ * of its own (`playMatchInSeats`), kept for its later matches; it never runs strategy code itself.
  */
 export class MatchWorkerPool {
   readonly maxWorkers: number;
   private readonly useWorkerThreads: boolean;
   private slots: WorkerSlot[] = [];
   private queue: QueuedTask[] = [];
+  private localSeats: SeatProcessPool | null = null;
   private nextId = 1;
   private closed = false;
 
@@ -102,26 +99,10 @@ export class MatchWorkerPool {
     }
     if (signal?.aborted) return Promise.reject(matchAbortedError());
 
-    // Fallback for uncompiled Vitest `.ts` runs (identical deterministic VM sandbox)
+    // Uncompiled Vitest `.ts` runs step the match on this thread, still with a process per strategy.
     if (!this.useWorkerThreads) {
-      return new Promise((resolve, reject) => {
-        setImmediate(() => {
-          if (signal?.aborted) {
-            reject(matchAbortedError());
-            return;
-          }
-          try {
-            const isTactical = strategies[0]?.gameVariant === "tactical-fog";
-            resolve(
-              isTactical
-                ? executeTacticalMatchInProcess(strategies, seed, maxTicks)
-                : executeMatchInProcess(strategies, seed, maxTicks)
-            );
-          } catch (err) {
-            reject(err instanceof Error ? err : new Error(String(err)));
-          }
-        });
-      });
+      this.localSeats ??= new SeatProcessPool();
+      return playMatchInSeats(strategies, seed, maxTicks, this.localSeats).then(({ replay, durationMs }) => ({ replay, durationMs }));
     }
 
     return new Promise((resolve, reject) => {
@@ -132,8 +113,7 @@ export class MatchWorkerPool {
         maxTicks,
         resolve,
         reject,
-        signal,
-        forfeits: strategies.map(() => null)
+        signal
       };
       if (signal) {
         task.onAbort = () => {
@@ -166,47 +146,30 @@ export class MatchWorkerPool {
 
     const hardTimeoutMs = matchHardTimeoutMs(task.maxTicks, task.strategies.length, task.strategies[0]?.gameVariant);
     slot.timer = setTimeout(() => {
-      this.failSlot(
-        slot!,
-        new Error(`Match worker exceeded hard timeout (${hardTimeoutMs}ms).`),
-        // Under heavy load the seat mid-call at the deadline need not be the culprit.
-        null
-      );
+      this.failSlot(slot!, new Error(`Match worker exceeded hard timeout (${hardTimeoutMs}ms).`));
     }, hardTimeoutMs);
 
-    Atomics.store(slot.actorProbe, 0, -1);
     slot.worker.postMessage({
       id: task.id,
       strategies: task.strategies,
       seed: task.seed,
       maxTicks: task.maxTicks,
-      forfeits: task.forfeits,
       // Measured here once, so no match thread calibrates while others run.
       cpuScale: getCpuNormalizationScale()
     });
   }
 
-  /**
-   * Recycles a dead or hung worker. If it died inside one seat's strategy code, that seat forfeits
-   * and the match reruns, so a hostile strategy cannot fail the tournament; otherwise the match fails.
-   */
-  private failSlot(slot: WorkerSlot, err: Error, forfeitReason: string | null): void {
+  /** Recycles a dead or hung match thread and fails its match: strategies run in processes of their own, so the fault is not theirs. */
+  private failSlot(slot: WorkerSlot, err: Error): void {
     const task = slot.currentTask;
-    const seat = Atomics.load(slot.actorProbe, 0);
     this.recycleSlot(slot);
-    if (task && forfeitReason && seat >= 0 && seat < task.forfeits.length && !task.forfeits[seat] && !this.closed) {
-      task.forfeits[seat] = forfeitReason;
-      this.queue.unshift(task);
-    } else {
-      task?.reject(err);
-    }
+    task?.reject(err);
     this.dispatch();
   }
 
   private spawnSlot(): WorkerSlot {
-    const actorProbe = new SharedArrayBuffer(4);
+    // Holds the simulation and replay frames; each seat's process has a heap of its own.
     const worker = new Worker(WORKER_JS_PATH, {
-      workerData: { actorProbe },
       resourceLimits: {
         maxOldGenerationSizeMb: 128,
         maxYoungGenerationSizeMb: 32
@@ -217,8 +180,7 @@ export class MatchWorkerPool {
       worker,
       busy: false,
       currentTask: null,
-      timer: null,
-      actorProbe: new Int32Array(actorProbe)
+      timer: null
     };
 
     worker.on(
@@ -243,23 +205,12 @@ export class MatchWorkerPool {
     );
 
     worker.on("error", (err) => {
-      const outOfMemory = (err as { code?: string }).code === "ERR_WORKER_OUT_OF_MEMORY";
-      this.failSlot(
-        slot,
-        err instanceof Error ? err : new Error(String(err)),
-        outOfMemory
-          ? "Strategy exhausted the match worker's memory and forfeited."
-          : "Strategy crashed the match worker and forfeited."
-      );
+      this.failSlot(slot, err instanceof Error ? err : new Error(String(err)));
     });
 
     worker.on("exit", (code) => {
       if (slot.currentTask && !this.closed) {
-        this.failSlot(
-          slot,
-          new Error(`Match worker exited unexpectedly with code ${code}.`),
-          "Strategy crashed the match worker and forfeited."
-        );
+        this.failSlot(slot, new Error(`Match worker exited unexpectedly with code ${code}.`));
       }
     });
 
@@ -279,6 +230,7 @@ export class MatchWorkerPool {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.localSeats?.close();
     const pending = this.queue.splice(0, this.queue.length);
     for (const t of pending) {
       t.reject(new Error("MatchWorkerPool closed."));

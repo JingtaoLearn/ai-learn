@@ -87,6 +87,7 @@ describe("engine reference bundle", () => {
     const tactical = variant === "tactical-fog";
     const verbatim = [
       "src/engine/geometry.ts", "src/engine/prng.ts", "src/sandbox/cpuCalibration.ts", "src/sandbox/genericDriver.ts",
+      "src/sandbox/seatRuntime.ts",
       "src/server/rating.ts", "src/server/scoring.ts",
       ...(tactical ? ["src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"] : ["src/engine/physics.ts", "src/sandbox/classicMatch.ts"])
     ];
@@ -123,9 +124,9 @@ describe("engine reference bundle", () => {
     expect(byPath.get("README.md")).toMatch(/Official score: the final evaluation's mean score[^|]*\| `src\/server\/scoring\.ts` \(`scoreFinalEvaluation`\)/);
     expect(byPath.get("README.md")).toMatch(/Bradley-Terry ratings: a companion scale/);
 
-    // 32 sample maps are 37 KiB of Classic's 216 KiB and 106 KiB of Tactical Fog's 329 KiB.
+    // 32 sample maps are 37 KiB of Classic's 233 KiB and 105 KiB of Tactical Fog's 344 KiB.
     const kib = files.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0) / 1024;
-    expect(kib).toBeLessThan(tactical ? 333 : 219);
+    expect(kib).toBeLessThan(tactical ? 348 : 235);
   });
 
   it.each(VARIANTS)("%s ships nothing on the build's hidden list", (variant) => {

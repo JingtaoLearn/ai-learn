@@ -101,7 +101,7 @@ export async function validateTacticalStrategyCode(
     message: `Syntax clean, ${byteLength} bytes, no restricted APIs detected.`
   });
 
-  // Stage 2: Load & check decideSquad / decide inside an isolated Worker thread (memory-capped!)
+  // Stage 2: Load & check decideSquad / decide in a seat process of its own (memory-capped)
   const { client, error: initErr, hasInit } = await StrategyWorkerClient.create(
     code,
     TACTICAL_THINKING_CONFIG.hardTimeoutMs,
@@ -114,7 +114,7 @@ export async function validateTacticalStrategyCode(
       stage: "interface_contract",
       label: "Tactical Squad Contract",
       passed: false,
-      message: initErr || "Failed to load tactical strategy in isolated worker."
+      message: initErr || "Failed to load tactical strategy in its seat process."
     });
     stages.push({
       stage: "smoke_simulation",
@@ -140,7 +140,7 @@ export async function validateTacticalStrategyCode(
       : "Found required decideSquad(state, memory) function."
   });
 
-  // Stage 3: 120-tick Tactical Fog smoke simulation, 2 seeds x both teams, inside the isolated Worker
+  // Stage 3: 120-tick Tactical Fog smoke simulation, 2 seeds x both teams, in that seat process
   const smokeErrors: string[] = [];
   const runTimings: number[][] = [];
   let totalMs = 0;

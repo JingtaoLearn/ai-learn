@@ -21,6 +21,7 @@ const COMMON = [
   "src/engine/prng.ts",
   "src/sandbox/cpuCalibration.ts",
   "src/sandbox/genericDriver.ts",
+  "src/sandbox/seatRuntime.ts",
   "src/server/rating.ts",
   "src/server/scoring.ts"
 ];

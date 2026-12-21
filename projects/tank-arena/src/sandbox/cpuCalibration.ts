@@ -1,4 +1,5 @@
 import type { CpuCalibrationInfo } from "../shared/types.js";
+import { threadCpuUs } from "./seatRuntime.js";
 
 /**
  * CPU-speed normalization (`normalizedMs = rawThreadCpuMs * scale`), measured once per process and shared by its match
@@ -24,9 +25,6 @@ const TRIAL_QUANTILE = 0.03;
  */
 const REFERENCE_TRIAL_MS = 1.617;
 
-type CpuUsage = () => { user: number; system: number };
-const proc = process as unknown as { threadCpuUsage?: CpuUsage };
-
 let threadCpuClockForTest: (() => number) | null = null;
 let cached: CpuCalibrationInfo | null = null;
 // Keeps the benchmark's result alive, so it cannot be optimized away.
@@ -34,13 +32,7 @@ let benchmarkSink = 0;
 
 /** This thread's CPU time in µs, or null where Node has no `process.threadCpuUsage`. */
 export function readThreadCpuUs(): number | null {
-  if (threadCpuClockForTest) return threadCpuClockForTest();
-  const read = proc.threadCpuUsage;
-  if (typeof read !== "function") return null;
-  // Linux adds a running thread's CPU time only at scheduler ticks (4 ms at HZ=250); a process-wide read adds it now.
-  process.cpuUsage();
-  const u = read();
-  return u.user + u.system;
+  return threadCpuClockForTest ? threadCpuClockForTest() : threadCpuUs();
 }
 
 /** Test hook: read this thread's CPU time (µs) from `clock`; null restores the OS clock. */

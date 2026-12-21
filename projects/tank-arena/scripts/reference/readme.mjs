@@ -38,6 +38,7 @@ export function readme(variant) {
     ["Geometry helpers", "`src/engine/geometry.ts`"],
     ["Sample maps", "`maps.json`"],
     ["How a match runs your code: `init` meta, `memory`, state JSON, action parsing, thinking latency, faults, CPU budget", `\`src/sandbox/genericDriver.ts\` (\`runGenericMatch\`), \`${g.run}\``],
+    ["Your code's sandbox, its hard caps and the output limit (`MAX_DECISION_OUTPUT_BYTES`)", "`src/sandbox/seatRuntime.ts` (`StrategySeat`)"],
     ["Normalizing measured CPU time to a reference CPU (`cpuScale`)", "`src/sandbox/cpuCalibration.ts`"],
     ["`Math.random`, a seeded stream per seat", "`src/engine/prng.ts` (`createPrng`, `REALM_RANDOM_SOURCE`)"],
     ["Limits (the spec's `limits`)", "`limits.json`"],
@@ -84,7 +85,7 @@ Each game prints its map, winner, ticks and kills. The summary gives A's wins, d
 
 A game equals what the server's match driver plays on the same map with the same random draws only while every decision stays well under the thinking unit (\`thinkingUnitMs\` in \`limits.json\`): a slower decision stalls the tank for its measured CPU time, and that differs between machines. Official matches run on Linux workers, which count \`decisionHardCapMs\` and \`initTimeoutMs\` in normalized thread CPU, as play.mjs does on Linux; elsewhere play.mjs applies them to wall-clock time. With \`--think-latency off\`, results are timing-independent. Each seat's \`Math.random\` is its own seeded stream; official matches seed it from values no strategy sees, and play.mjs from fresh draws, so code must not count on particular numbers.
 
-Each seat runs in its own \`node:vm\` realm, as on the server, so strategy code has no \`console\`, timers or \`require\` here either. The server also runs each match in a memory-capped worker; play.mjs does not.
+Each seat runs in its own \`node:vm\` realm, as on the server, so strategy code has no \`console\`, timers or \`require\` here either. On the server each seat also runs in a process of its own with a 128 MB heap, where running out of memory or crashing disqualifies only that seat; play.mjs runs every seat in one thread, so there such code can stop the whole run.
 
 ## Use the engine in your own scripts
 

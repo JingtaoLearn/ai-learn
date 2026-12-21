@@ -12,6 +12,7 @@ import type { MatchWorkerPool as Pool } from "../src/sandbox/matchPool.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { renderFullReplay } from "../src/server/replayRender.js";
 import type { StrategyRecord } from "../src/shared/types.js";
+import { crashBusiestSeat } from "./seatProcesses.js";
 
 // Source imports under Vitest use the in-process fallback, so these run the compiled worker-thread pool.
 const outDir = `dist/pool-hardening-${crypto.randomUUID()}`;
@@ -42,7 +43,7 @@ describe("compiled match worker pool", () => {
     execFileSync(process.execPath, [tsc, "-p", "tsconfig.json", "--noCheck", "--outDir", outDir]);
     const url = new URL(`../${outDir}/sandbox/matchPool.js`, import.meta.url);
     const { MatchWorkerPool } = await import(/* @vite-ignore */ url.href);
-    pool = new MatchWorkerPool(1);
+    pool = new MatchWorkerPool(2);
   }, 60_000);
 
   afterAll(async () => {
@@ -82,14 +83,23 @@ describe("compiled match worker pool", () => {
     expect(replay.participants[0].disqualifiedReason).toMatch(/not a function/);
   }, 90_000);
 
-  it("forfeits the seat whose strategy exhausts the worker heap and still records the match", async () => {
-    const hog = hostile("heap-hog", "(memory.hog ||= []).push(new Array(4e6).fill(1.5));");
-    const { replay } = await pool.runMatch([idle, hog], 101, 60);
-    expect(replay.participants[1].disqualifiedReason).toMatch(/memory/);
-    expect(replay.participants[0].disqualifiedReason).toBeUndefined();
+  it.each([
+    ["exhausts its heap", "const hog = memory.hog ||= []; for (;;) hog.push(new Array(1e6).fill(1.5));", /^Strategy exhausted its 128 MB heap\.$/],
+    ["makes one allocation larger than its heap", "memory.huge = new Array(3e7).fill(1.5);", /^Strategy exhausted its 128 MB heap\.$/],
+    ["crashes", "const until = Date.now() + 150; while (Date.now() < until) {}", /^Strategy's process crashed \((signal SIGSEGV|exit code \d+)\)\.$/]
+  ])("disqualifies only a seat whose process %s, and that match and a concurrent one finish", async (label, body, reason) => {
+    const crashes = label === "crashes";
+    const [{ replay }, concurrent] = await Promise.all([
+      pool.runMatch([idle, hostile(`seat-${label}`, body)], 101, crashes ? 600 : 60),
+      pool.runMatch([idle2, idle], 202, 60),
+      crashes ? crashBusiestSeat() : null
+    ]);
+    expect(replay.participants[1].disqualifiedReason).toMatch(reason);
+    expect(replay.actionTape!.faults).toEqual([expect.objectContaining({ seat: 1, disqualified: true })]);
+    expect(replay.participants[0]).toMatchObject({ faults: 0, disqualifiedReason: undefined });
     expect(replay.winnerSeat).toBe(0);
-    const next = await pool.runMatch([idle, idle2], 202, 60);
-    expect(next.replay.totalTicks).toBe(60);
+    expect(concurrent.replay.totalTicks).toBe(60);
+    expect((await pool.runMatch([idle, idle2], 303, 60)).replay.totalTicks).toBe(60);
   }, 90_000);
 
   it("seeds Math.random in match threads as the in-process runner does", async () => {
