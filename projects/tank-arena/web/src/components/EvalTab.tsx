@@ -24,7 +24,7 @@ import { envGamePath, experimentEvalPath, navigateTo } from "../router";
 import { EvalFinalSection, finalEvaluationProgress, finalEvaluationSize } from "./FinalEvaluation";
 import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import {
-  FEEDBACK_HINT, meanScore, PARENT_DELTA_HINT, ParentDelta, rankLabels, RoundBadge, signedDelta
+  FEEDBACK_HINT, meanScore, PARENT_DELTA_HINT, ParentDelta, rankLabels, RatingValue, RoundBadge, signedDelta
 } from "./StandingBadges";
 import {
   clearRememberedConsoleToken,
@@ -259,8 +259,12 @@ export const TaskResult: React.FC<{
     <div style={{ fontSize: 12 }}>
       {own && (
         <div className="mono" title={`This task's strategy in the round tournament. ${FEEDBACK_HINT}`}>
-          {rankLabels(standings)[rank]}/{standings.length} · BT {own.rating} · score {meanScore(own)}
-          {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
+          {own.games === 0 ? "Not played yet" : (
+            <>
+              {rankLabels(standings)[rank]}/{standings.length} · BT {own.rating} · score {meanScore(own)}
+              {own.ratingDelta !== null && <span title={PARENT_DELTA_HINT}> · {signedDelta(own.ratingDelta)} vs parent</span>}
+            </>
+          )}
         </div>
       )}
       {(task.error || task.summary) && (
@@ -313,7 +317,7 @@ export const EvalRoundStandings: React.FC<{
                     <strong>{s.name}</strong> <RoundBadge round={fromRound(s)} carried={fromRound(s) < round} />
                   </td>
                   <td className="mono">
-                    <strong>{s.rating}</strong>
+                    <RatingValue entry={s} />
                   </td>
                   <td className="mono">{s.ratingDelta === null ? "—" : <ParentDelta delta={s.ratingDelta} bare />}</td>
                   <td className="mono">
@@ -943,7 +947,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                         </td>
                         <td className="mono">
                           <TaskDuration task={t} nowMs={liveNowMs} limitSec={experiment.timeoutSec} />
-                          <TaskSubmissions task={t} /><TaskAttempts task={t} />
+                          <TaskSubmissions task={t} strategies={strategies} /><TaskAttempts task={t} />
                         </td>
                         <td className="mono" style={{ fontSize: 11.5 }}>
                           {t.inputTokens !== null
@@ -997,7 +1001,7 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
                     </div>
                     <div className="eval-mobile-task-stats mono">
                       <span>⏱ <TaskDuration task={t} nowMs={liveNowMs} limitSec={experiment.timeoutSec} /></span>
-                      <TaskSubmissions task={t} />
+                      <TaskSubmissions task={t} strategies={strategies} />
                       <TaskAttempts task={t} />
                       <span>
                         💰{" "}

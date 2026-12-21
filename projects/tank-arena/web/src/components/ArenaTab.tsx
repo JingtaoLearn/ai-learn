@@ -36,7 +36,7 @@ interface Props {
 export const ArenaTab: React.FC<Props> = ({
   isCurrent,
   variant,
-  strategies,
+  strategies: listed,
   matches,
   activeMatchId,
   activeReplay,
@@ -47,6 +47,8 @@ export const ArenaTab: React.FC<Props> = ({
   onMatchCreated,
   onLoadOlder
 }) => {
+  // Seats offer only submissions that count; the Tournament tab can still show superseded ones.
+  const strategies = listed.filter((s) => !s.supersededBy);
   const meta = getGameVariantMeta(variant);
   const isTactical = variant === "tactical-fog";
   const [seatCount, setSeatCount] = useState<2 | 3 | 4>(2);

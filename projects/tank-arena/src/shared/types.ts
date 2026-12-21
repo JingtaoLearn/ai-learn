@@ -880,6 +880,8 @@ export interface StrategyRecord {
   seatId?: string | null;
   /** Latest submission of this record; resubmitting the same code under the same identity refreshes it. */
   submittedAt?: string;
+  /** In strategy lists: the submission of the same Auto Eval task that counts instead of this one. */
+  supersededBy?: string;
   createdAt: string;
 }
 
@@ -1109,7 +1111,10 @@ export interface RatingEntry {
   ratingDelta: number | null;
   isBuiltin: boolean;
   rating: number;
-  /** Standing by unrounded rating, then head-to-head; tied entries share it. Absent on standings stored before ranks. */
+  /**
+   * Standing by unrounded rating, then head-to-head; tied entries share it. Absent on entries without games,
+   * which come last, and on standings stored before ranks.
+   */
   rank?: number;
   tied?: boolean;
   wins: number;
@@ -1121,6 +1126,8 @@ export interface RatingEntry {
   winRate: number;
   kills: number;
   faults: number;
+  /** In leaderboards: the submission of the same Auto Eval task that counts instead of this one. */
+  supersededBy?: string;
 }
 
 export interface HeadToHeadCell {

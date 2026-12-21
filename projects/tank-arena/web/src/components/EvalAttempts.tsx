@@ -1,5 +1,5 @@
 import React from "react";
-import type { EvalCompetitorRoundState, EvalExperimentRecord, EvalTaskAttempt } from "../../../src/shared/types";
+import type { EvalCompetitorRoundState, EvalExperimentRecord, EvalTaskAttempt, StrategyRecord } from "../../../src/shared/types";
 import { MAX_EVAL_AUTO_RESUMES } from "../../../src/shared/evaluation";
 import { formatDurationSec } from "../format";
 
@@ -38,16 +38,25 @@ export function timeLimitLabel(sec: number | undefined): string {
   return sec % 3600 === 0 ? `${sec / 3600} h` : `${Math.round(sec / 60)} min`;
 }
 
-/** How many strategies the task's seats submitted, with the first and last times on hover. */
+/**
+ * How many strategies the task's seats submitted, with the first and last times on hover: counted live from
+ * `strategies` while it codes, then as the final reconcile recorded it.
+ */
 export const TaskSubmissions: React.FC<{
-  task: Pick<EvalCompetitorRoundState, "submissionCount" | "firstSubmittedAt" | "lastSubmittedAt">;
-}> = ({ task }) => {
-  const n = task.submissionCount;
+  task: Pick<EvalCompetitorRoundState, "status" | "seatIds" | "submissionCount" | "firstSubmittedAt" | "lastSubmittedAt">;
+  strategies?: ReadonlyArray<Pick<StrategyRecord, "seatId" | "submittedAt" | "createdAt">>;
+}> = ({ task, strategies }) => {
+  const live = task.status === "coding" && task.seatIds?.length && strategies?.length
+    ? strategies.filter((s) => s.seatId && task.seatIds!.includes(s.seatId)).map((s) => s.submittedAt ?? s.createdAt).sort()
+    : null;
+  const n = live ? live.length : task.submissionCount;
   if (n === undefined) return null;
-  const times = task.firstSubmittedAt && task.lastSubmittedAt
-    ? `First ${new Date(task.firstSubmittedAt).toLocaleString()}, last ${new Date(task.lastSubmittedAt).toLocaleString()}`
+  const [first, last] = live ? [live[0], live.at(-1)] : [task.firstSubmittedAt, task.lastSubmittedAt];
+  const times = first && last
+    ? `First ${new Date(first).toLocaleString()}, last ${new Date(last).toLocaleString()}`
     : "The agent never submitted";
-  return <div className="eval-submissions" title={times}>{n} submission{n === 1 ? "" : "s"}</div>;
+  const label = `${n} submission${n === 1 ? "" : "s"}${live ? " so far" : ""}`;
+  return <div className="eval-submissions" title={times}>{label}</div>;
 };
 
 export const AutoResumes: React.FC<{ experiment: Pick<EvalExperimentRecord, "autoResumes"> }> = ({ experiment }) => {

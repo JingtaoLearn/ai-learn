@@ -894,7 +894,41 @@ export class ArenaDatabase {
          ORDER BY is_builtin DESC, created_at DESC`
       )
       .all(...params) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapStrategy(r));
+    const strategies = rows.map((r) => this.mapStrategy(r));
+    const replaced = strategies.some((s) => s.seatId) ? this.supersededStrategies(cleanEnv) : null;
+    if (!replaced?.size) return strategies;
+    return strategies.map((s) => (replaced.has(s.id) ? { ...s, supersededBy: replaced.get(s.id) } : s));
+  }
+
+  /**
+   * Seat submissions another submission of the same task replaced, mapped to the one that counts: the task's own
+   * pick once it submitted, before that its latest submission, as the Runner's reconcile picks.
+   */
+  private supersededStrategies(envId: string): Map<string, string> {
+    const rows = this.db.prepare(
+      `SELECT s.id, e.experiment_id, e.round, e.competitor_key FROM strategies s JOIN eval_seats e ON e.id = s.seat_id
+       WHERE s.env_id = ? ORDER BY coalesce(s.submitted_at, s.created_at), s.id`
+    ).all(envId) as Array<{ id: string; experiment_id: string; round: number; competitor_key: string }>;
+    const byTask = new Map<string, { experimentId: string; round: number; competitorKey: string; ids: string[] }>();
+    for (const r of rows) {
+      const key = `${r.experiment_id}\n${r.round}\n${r.competitor_key}`;
+      const group = byTask.get(key) ?? { experimentId: r.experiment_id, round: Number(r.round), competitorKey: r.competitor_key, ids: [] };
+      group.ids.push(r.id);
+      byTask.set(key, group);
+    }
+    const experiments = new Map<string, EvalExperimentRecord | null>();
+    const out = new Map<string, string>();
+    for (const { experimentId, round, competitorKey, ids } of byTask.values()) {
+      if (ids.length < 2) continue;
+      if (!experiments.has(experimentId)) experiments.set(experimentId, this.getEvalExperiment(experimentId));
+      const task = experiments.get(experimentId)?.rounds.find((r) => r.round === round)?.tasks
+        .find((t) => t.competitorKey === competitorKey);
+      const counted = task?.status === "submitted" && task.strategyId && ids.includes(task.strategyId)
+        ? task.strategyId
+        : ids[ids.length - 1];
+      for (const id of ids) if (id !== counted) out.set(id, counted);
+    }
+    return out;
   }
 
   getStrategy(id: string, envId?: string): StrategyRecord | null {

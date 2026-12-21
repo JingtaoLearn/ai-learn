@@ -178,7 +178,7 @@ export const PromptsTab: React.FC<Props> = ({
                 {customStrategies.length === 0 && <option value="">No custom strategies yet</option>}
                 {customStrategies.map((s) => (
                   <option key={s.id} value={s.id}>
-                    {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}
+                    {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}{s.supersededBy ? " · superseded" : ""}
                   </option>
                 ))}
               </select>

@@ -269,6 +269,19 @@ describe("Bradley-Terry ratings", () => {
     // A filtered list keeps a tie only between entries it still shows.
     expect(rankLabels([level[1], level[2]])).toEqual(["#1", "#2"]);
   });
+
+  it("lists entries without games last and unranked instead of at their prior's rating", () => {
+    // C lost every game, so N and M, rated by the prior alone, would rank above it.
+    const standings = computeRatings(["N", "A", "M", "C"].map(strategy), [match("A", "C", "A"), match("C", "A", "A")]).standings;
+    expect(standings.map((s) => [s.strategyId, s.rank, s.games])).toEqual([
+      ["A", 1, 2], ["C", 2, 2], ["N", undefined, 0], ["M", undefined, 0]
+    ]);
+    expect(standings[1].rating).toBeLessThan(standings[2].rating);
+    expect(rankLabels(standings)).toEqual(["#1", "#2", "—", "—"]);
+    // Nor do they move the scale: the played entries rate exactly as they would alone.
+    const alone = computeRatings(["A", "C"].map(strategy), [match("A", "C", "A"), match("C", "A", "A")]).standings;
+    expect(standings.slice(0, 2).map((s) => s.rating)).toEqual(alone.map((s) => s.rating));
+  });
 });
 
 const CODES = [

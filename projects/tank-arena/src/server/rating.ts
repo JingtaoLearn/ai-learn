@@ -54,7 +54,7 @@ const logAddExp = (a: number, b: number) => Math.max(a, b) + Math.log1p(Math.exp
  * where W_i is entry i's total score, g_ij the games of a pair and p = BT_PRIOR_GAMES: every entry also
  * plays p virtual games against an anchor at θ = 0 and wins half of them. Newton steps with backtracking
  * stop once no θ moves by more than the tolerance. Without a start, each entry begins at the log-odds of
- * its smoothed score. `strength` is e^θ scaled to geometric mean 1.
+ * its smoothed score. `strength` is e^θ scaled to geometric mean 1 over the entries with games.
  */
 export function fitBradleyTerry(
   data: BradleyTerryData,
@@ -148,8 +148,18 @@ export function fitBradleyTerry(
     theta.set(next);
     converged = size < tolerance;
   }
-  let mean = 0;
-  for (let i = 0; i < n; i++) mean += theta[i] / Math.max(1, n);
+  // An entry without games sits at the anchor; centering on it would shift everyone else's rating.
+  const played = new Uint8Array(n);
+  for (let e = 0; e < pairI.length; e++) if (pairGames[e] > 0) played[pairI[e]] = played[pairJ[e]] = 1;
+  let sum = 0;
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    if (played[i]) {
+      sum += theta[i];
+      count++;
+    }
+  }
+  const mean = count ? sum / count : 0;
   return { logStrength: theta, strength: theta.map((t) => Math.exp(t - mean)), iterations, converged };
 }
 
@@ -303,11 +313,19 @@ export class RatingAccumulator {
     const ratingById = new Map(ids.map((id, k) => [id, Math.round(btRating(strength[k]))]));
 
     // Equal records give equal strengths only up to the solver's tolerance, which a warm start can leave behind.
-    const standings: RatingEntry[] = rankEntries(
-      strength.map(Math.log),
-      (a, b) => cellScore(matrix[ids[a]][ids[b]]),
-      1e-6
-    ).map(({ index: k, rank, tied }) => {
+    // An entry without games has nothing to rank by, so it follows every ranked entry, unranked.
+    const all = ids.map((_, k) => k);
+    const hasGames = (k: number) => stats.get(ids[k])!.games > 0;
+    const played = all.filter(hasGames);
+    const order: Array<{ k: number; rank?: number; tied: boolean }> = [
+      ...rankEntries(
+        played.map((k) => Math.log(strength[k])),
+        (a, b) => cellScore(matrix[ids[played[a]]][ids[played[b]]]),
+        1e-6
+      ).map(({ index, rank, tied }) => ({ k: played[index], rank, tied })),
+      ...all.filter((k) => !hasGames(k)).map((k) => ({ k, tied: false }))
+    ];
+    const standings: RatingEntry[] = order.map(({ k, rank, tied }) => {
       const id = ids[k];
       const rec = byId.get(id)!;
       const st = stats.get(id)!;
@@ -332,7 +350,7 @@ export class RatingAccumulator {
         ratingDelta,
         isBuiltin: rec.isBuiltin,
         rating,
-        rank,
+        ...(rank === undefined ? {} : { rank }),
         ...(tied ? { tied } : {}),
         wins: st.wins,
         draws: st.draws,

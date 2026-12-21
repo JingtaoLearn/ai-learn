@@ -324,7 +324,8 @@ export function buildStrategyAnalysis(
   const tourEntries = [];
   for (const t of allTournaments) {
     const idx = t.standings.findIndex((r) => r.strategyId === strategy.id);
-    if (idx !== -1) {
+    // No placement before the strategy's first game there.
+    if (idx !== -1 && t.standings[idx].games > 0) {
       const r = t.standings[idx];
       tourEntries.push({
         id: t.id,

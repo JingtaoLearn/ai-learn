@@ -11,15 +11,40 @@ export function signedDelta(delta: number): string {
   return delta >= 0 ? `+${delta}` : String(delta);
 }
 
-/** "#n" by position in the shown list, or "=n" for entries tied on the server's rank. */
-export function rankLabels(entries: ReadonlyArray<{ rank?: number }>): string[] {
+/** "#n" by position among the shown entries with games, "=n" for entries tied on the server's rank, "—" without games. */
+export function rankLabels(entries: ReadonlyArray<{ rank?: number; games?: number }>): string[] {
   const same = (i: number, j: number) => entries[i]?.rank !== undefined && entries[i].rank === entries[j]?.rank;
-  return entries.map((_, i) => {
+  let played = 0;
+  const position = entries.map((e) => (e.games === 0 ? 0 : ++played));
+  return entries.map((e, i) => {
+    if (e.games === 0) return "—";
     let first = i;
     while (first > 0 && same(first - 1, i)) first--;
-    return `${same(i - 1, i) || same(i, i + 1) ? "=" : "#"}${first + 1}`;
+    return `${same(i - 1, i) || same(i, i + 1) ? "=" : "#"}${position[first]}`;
   });
 }
+
+/** A dash before the entry's first game, when only the prior would set its rating. */
+export const RatingValue: React.FC<{ entry: Pick<RatingEntry, "rating" | "games"> }> = ({ entry }) => entry.games > 0
+  ? <strong>{entry.rating}</strong>
+  : <span style={{ color: "var(--ink-subtle)" }} title="No games yet">—</span>;
+
+export const SUPERSEDED_HINT = "Another submission of the same Auto Eval task replaced this one and counts instead.";
+
+/** `version` names the submission that counts. */
+export const SupersededBadge: React.FC<{ version?: string }> = ({ version }) => (
+  <span className="badge badge-neutral" title={version ? `Replaced by version ${version}. ${SUPERSEDED_HINT}` : SUPERSEDED_HINT}>
+    Superseded
+  </span>
+);
+
+/** Hidden by default wherever strategies are listed; absent when nothing was superseded. */
+export const SupersededToggle: React.FC<{ count: number; shown: boolean; onToggle: () => void }> = ({ count, shown, onToggle }) =>
+  count > 0 ? (
+    <button className="btn btn-sm" type="button" title={SUPERSEDED_HINT} onClick={onToggle}>
+      {shown ? "Hide" : "Show"} Superseded ({count})
+    </button>
+  ) : null;
 
 /** Mean score from 0 to 1; standings stored before it carry only the percentage. */
 export function meanScore(entry: Pick<RatingEntry, "score" | "winRate">): string {

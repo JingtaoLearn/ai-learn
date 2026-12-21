@@ -2,7 +2,7 @@ import React from "react";
 import type { GameVariant, HeadToHeadCell, RatingEntry, StrategyRecord } from "../../../src/shared/types";
 import { gamePath, navigateTo } from "../router";
 import { shortStrategyName } from "../format";
-import { COMPACT_MATRIX_ENTRIES, rankLabels } from "./StandingBadges";
+import { COMPACT_MATRIX_ENTRIES, rankLabels, RatingValue, SupersededBadge, SupersededToggle } from "./StandingBadges";
 
 interface Props {
   variant: GameVariant;
@@ -29,7 +29,12 @@ export const LeaderboardTab: React.FC<Props> = ({
   onChangeFilter,
   onRefresh
 }) => {
-  const labels = rankLabels(standings);
+  const [showSuperseded, setShowSuperseded] = React.useState(false);
+  const superseded = standings.filter((r) => r.supersededBy).length;
+  const shown = showSuperseded ? standings : standings.filter((r) => !r.supersededBy);
+  const labels = rankLabels(shown);
+  const played = shown.filter((r) => r.games > 0);
+  const versionOf = (id: string) => standings.find((r) => r.strategyId === id)?.version;
   return (
     <div>
       <div className="card">
@@ -64,6 +69,7 @@ export const LeaderboardTab: React.FC<Props> = ({
               </select>
             </div>
             <span className="badge badge-blue">{totalMatches} matches</span>
+            <SupersededToggle count={superseded} shown={showSuperseded} onToggle={() => setShowSuperseded(!showSuperseded)} />
             <button className="btn btn-sm" onClick={onRefresh}>
               Refresh
             </button>
@@ -105,8 +111,8 @@ export const LeaderboardTab: React.FC<Props> = ({
               </tr>
             </thead>
             <tbody>
-              {standings.map((r, idx) => (
-                <tr key={r.strategyId}>
+              {shown.map((r, idx) => (
+                <tr key={r.strategyId} className={r.supersededBy ? "superseded" : undefined}>
                   <td className="mono">
                     <strong>{labels[idx]}</strong>
                   </td>
@@ -119,6 +125,7 @@ export const LeaderboardTab: React.FC<Props> = ({
                     )}{" "}
                     <span className="badge badge-neutral mono">{r.version}</span>{" "}
                     {r.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                    {r.supersededBy && <SupersededBadge version={versionOf(r.supersededBy)} />}
                     {r.parentStrategyId && (() => {
                       const parent = strategies.find((s) => s.id === r.parentStrategyId);
                       return (
@@ -144,7 +151,7 @@ export const LeaderboardTab: React.FC<Props> = ({
                     <span className="badge badge-neutral">{r.promptVersion}</span>
                   </td>
                   <td className="mono">
-                    <strong>{r.rating}</strong>
+                    <RatingValue entry={r} />
                   </td>
                   <td className="mono">
                     {r.ratingDelta === null ? (
@@ -158,7 +165,7 @@ export const LeaderboardTab: React.FC<Props> = ({
                   <td className="mono">
                     {r.wins}-{r.draws}-{r.losses}
                   </td>
-                  <td className="mono">{r.winRate}%</td>
+                  <td className="mono">{r.games > 0 ? `${r.winRate}%` : "—"}</td>
                   <td className="mono">{r.kills}</td>
                 </tr>
               ))}
@@ -167,17 +174,17 @@ export const LeaderboardTab: React.FC<Props> = ({
         </div>
       </div>
 
-      {standings.length >= 2 && totalMatches > 0 && (
+      {played.length >= 2 && (
         <div className="card">
           <div className="card-title">
             <span>Global Head-to-Head Matrix</span>
           </div>
           <div className="table-wrap matrix-wrap">
-            <table className={`matrix-table${standings.length > COMPACT_MATRIX_ENTRIES ? " matrix-compact" : ""}`}>
+            <table className={`matrix-table${played.length > COMPACT_MATRIX_ENTRIES ? " matrix-compact" : ""}`}>
               <thead>
                 <tr>
                   <th className="matrix-row-head">Strategy</th>
-                  {standings.map((c) => (
+                  {played.map((c) => (
                     <th
                       key={c.strategyId}
                       className="matrix-col-head"
@@ -190,8 +197,8 @@ export const LeaderboardTab: React.FC<Props> = ({
                 </tr>
               </thead>
               <tbody>
-                {standings.map((row) => (
-                  <tr key={row.strategyId}>
+                {played.map((row) => (
+                  <tr key={row.strategyId} className={row.supersededBy ? "superseded" : undefined}>
                     <td className="matrix-row-head" title={row.name}>
                       <strong>{row.name}</strong>
                       {!row.isBuiltin && (
@@ -200,7 +207,7 @@ export const LeaderboardTab: React.FC<Props> = ({
                         </span>
                       )}
                     </td>
-                    {standings.map((col) => {
+                    {played.map((col) => {
                       if (row.strategyId === col.strategyId) {
                         return (
                           <td key={col.strategyId} className="matrix-cell" style={{ color: "var(--ink-subtle)" }}>
