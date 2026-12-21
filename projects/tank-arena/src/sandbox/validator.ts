@@ -39,7 +39,7 @@ export const VALIDATION_DECISION_BUDGET_MS = 15_000;
 /** Validation workers alive at once; each can keep a core busy. */
 export const MAX_CONCURRENT_VALIDATIONS = 2;
 
-/** Validations one caller may have waiting for a slot; a guard on memory, far above what any honest client queues. */
+/** Validations one caller may have waiting, a guard on memory; internal callers name no principal and bound themselves. */
 export const MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL = 32;
 
 export interface ValidationOptions {
@@ -106,7 +106,7 @@ async function acquireValidationSlot(signal?: AbortSignal, principal = ""): Prom
     validationSlotsInUse++;
   } else {
     const queue = validationWaiters.get(principal) ?? [];
-    if (queue.length >= MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL) throw new ValidationQueueFullError();
+    if (principal && queue.length >= MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL) throw new ValidationQueueFullError();
     await new Promise<void>((resolve, reject) => {
       const onAbort = () => {
         const waiting = validationWaiters.get(principal);
@@ -166,25 +166,42 @@ export function hashCode(code: string): string {
   return crypto.createHash("sha256").update(code, "utf8").digest("hex");
 }
 
+const UNICODE_ESCAPE = /\\u(?:\{([0-9a-fA-F]{1,6})\}|([0-9a-fA-F]{4}))/y;
+// After one of these, `/` starts a regex literal rather than dividing.
+const BEFORE_REGEX = "(,=:[!&|?{};+-*%<>~^";
+const KEYWORD_BEFORE_REGEX = /(?:^|[^\w$])(?:return|typeof|instanceof|in|of|new|delete|void|throw|case|do|else|yield|await)$/;
+
 /**
- * The source as the scan reads it: `\u` escapes decoded, comments blanked, string text kept. Advisory only; the realm
- * has no host globals and no code generation from strings.
+ * The source as the scan reads it: `\u` escapes decoded, comments blanked, string and regex text kept. Advisory only;
+ * the realm has no host globals and no code generation from strings.
  */
-export function scanText(source: string): string {
-  const text = source.replace(/\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})/g, (_, wide?: string, short?: string) => {
-    const cp = parseInt(wide ?? short ?? "", 16);
-    return cp <= 0x10ffff ? String.fromCodePoint(cp) : "";
-  });
+export function scanText(text: string): string {
   let out = "";
   let quote = "";
+  let last = -1; // the last code character, which tells a regex literal from division
+  let plain = -1; // a regex literal that found no end on its line ends the search for one until the next line
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
     if (ch === "\\") {
-      out += ch + (text[i + 1] ?? "");
-      i++;
+      UNICODE_ESCAPE.lastIndex = i;
+      const escape = UNICODE_ESCAPE.exec(text);
+      if (escape) {
+        // Decoded in place, so an escaped quote stays string text.
+        const cp = parseInt(escape[1] ?? escape[2], 16);
+        if (cp <= 0x10ffff) out += String.fromCodePoint(cp);
+        i += escape[0].length - 1;
+      } else {
+        out += ch + (text[i + 1] ?? "");
+        i++;
+      }
+      if (!quote) last = i;
     } else if (quote) {
       out += ch;
-      if (ch === quote) quote = "";
+      // Only a template literal spans lines, so a misread quote costs at most the rest of its line.
+      if (ch === quote || (ch === "\n" && quote !== "`")) {
+        quote = "";
+        last = i;
+      }
     } else if (ch === "'" || ch === '"' || ch === "`") {
       quote = ch;
       out += ch;
@@ -195,11 +212,41 @@ export function scanText(source: string): string {
       const end = text.indexOf("*/", i + 2);
       i = end < 0 ? text.length : end + 1;
       out += " ";
+    } else if (ch === "/" && i > plain && regexMayStart(text, last)) {
+      const end = regexEnd(text, i);
+      if (end < 0) {
+        const eol = text.indexOf("\n", i);
+        plain = eol < 0 ? text.length : eol;
+        out += ch;
+        last = i;
+      } else {
+        out += text.slice(i, end + 1);
+        i = last = end;
+      }
     } else {
       out += ch;
+      if (ch.trim()) last = i;
     }
   }
   return out;
+}
+
+function regexMayStart(text: string, last: number): boolean {
+  return last < 0 || BEFORE_REGEX.includes(text[last]) || KEYWORD_BEFORE_REGEX.test(text.slice(Math.max(0, last - 10), last + 1));
+}
+
+/** The index of the `/` closing a regex literal opened at `start`, or -1: a literal ends on its own line. */
+function regexEnd(text: string, start: number): number {
+  let inClass = false;
+  for (let i = start + 1; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\n" || ch === "\r") return -1;
+    if (ch === "\\" && text[i + 1] !== "\n" && text[i + 1] !== "\r") i++;
+    else if (ch === "[") inClass = true;
+    else if (ch === "]") inClass = false;
+    else if (ch === "/" && !inClass) return i;
+  }
+  return -1;
 }
 
 /** Labels of the restricted APIs the source names outside comments. */
@@ -291,6 +338,10 @@ export class StrategyWorkerClient {
         worker.terminate().catch(() => {});
         resolve({ client: null, error: err.message || String(err) });
       });
+    }).catch((err: unknown) => {
+      // The worker could not be created at all, e.g. out of threads: give the slot back.
+      release();
+      throw err;
     });
     if (!created.client) release();
     return created;

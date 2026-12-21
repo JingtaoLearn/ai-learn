@@ -43,10 +43,19 @@ describe("fault text shown to other competitors", () => {
   it("covers Classic tapes and frames by seat and tank", () => {
     const replay = {
       variant: "classic",
-      participants: [participant(0, "mine"), participant(1, "rival", injection)],
-      frames: [{ events: [{ type: "fault", tick: 1, tankId: 1, reason: injection, disqualified: true }] }],
-      actionTape: { variant: "classic", ticks: [], faults: [{ tick: 1, seat: 1, reason: injection, disqualified: true }] }
+      participants: [participant(0, "mine", "TypeError: x"), participant(1, "rival", injection)],
+      frames: [{ events: [
+        { type: "fault", tick: 1, tankId: 0, reason: "TypeError: x", disqualified: false },
+        { type: "fault", tick: 1, tankId: 1, reason: injection, disqualified: true }
+      ] }],
+      actionTape: { variant: "classic", ticks: [], faults: [
+        { tick: 1, seat: 0, reason: "TypeError: x", disqualified: false },
+        { tick: 1, seat: 1, reason: injection, disqualified: true }
+      ] }
     } as unknown as MatchReplay;
-    expect(JSON.stringify(redactReplay(replay, keep))).not.toContain("SYSTEM:");
+    const shown = redactReplay(replay, keep);
+    expect(JSON.stringify(shown)).not.toContain("SYSTEM:");
+    expect((shown.frames[0].events as Array<{ reason?: string }>).map((e) => e.reason)).toEqual(["TypeError: x", REDACTED_FAULT]);
+    expect(shown.actionTape!.faults.map((f) => f.reason)).toEqual(["TypeError: x", REDACTED_FAULT]);
   });
 });
