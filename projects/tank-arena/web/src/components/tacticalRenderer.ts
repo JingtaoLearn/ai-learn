@@ -49,15 +49,16 @@ function rayDiskEntry(x: number, y: number, dx: number, dy: number, s: SmokeDisk
 }
 
 /**
- * The ground one tank sees, as a flat [x, y, ...] polygon: rays out to `radius`, stopped by walls and by smoke as
- * sight lines are (a disk only blocks from rules revision 2 on, and then from inside too). Polygons of one team
- * share their winding, so filling them in one path with the nonzero rule draws their union.
+ * The ground one tank sees, as a flat [x, y, ...] polygon: rays out to `radius`, stopped by walls and where a sight
+ * line first touches smoke. From inside a cloud a tank sees nothing under rules revision 2, and under revision 1
+ * that cloud does not block it. Polygons of one team share their winding, so one nonzero fill draws their union.
  */
 export function visionPolygon(
   x: number, y: number, radius: number, walls: readonly WallSegment[], smokes: readonly SmokeDisk[], rulesRevision: number
 ): number[] {
-  const disks = rulesRevision >= 2 ? smokes.filter((s) => Math.hypot(s.x - x, s.y - y) - s.radius <= radius) : [];
-  if (disks.some((s) => Math.hypot(s.x - x, s.y - y) <= s.radius)) return [];
+  const inside = (s: SmokeDisk) => Math.hypot(s.x - x, s.y - y) <= s.radius;
+  if (rulesRevision >= 2 && smokes.some(inside)) return [];
+  const disks = smokes.filter((s) => !inside(s) && Math.hypot(s.x - x, s.y - y) - s.radius <= radius);
   const near = walls.filter((w) => distanceToSegment(x, y, w) <= radius);
   const angles: number[] = [];
   for (let k = 0; k < VISION_RAYS; k++) angles.push((k / VISION_RAYS) * Math.PI * 2 - Math.PI);
@@ -240,17 +241,11 @@ export function renderTacticalFrame(
 
   // 2. God View optional real-time team vision: the ground each team sees, overlapping where both do
   if (teamView === -1 && options.showGodVisionOverlay !== false) {
-    const tints: Array<[string, string]> = [
-      ["rgba(228, 108, 72, 0.13)", "rgba(228, 108, 72, 0.32)"],
-      ["rgba(64, 168, 224, 0.14)", "rgba(64, 168, 224, 0.34)"]
-    ];
+    const tints = ["rgba(228, 108, 72, 0.15)", "rgba(64, 168, 224, 0.16)"];
     for (const team of [0, 1]) {
       traceVision(ctx, visionOf(team));
-      ctx.fillStyle = tints[team][0];
+      ctx.fillStyle = tints[team];
       ctx.fill("nonzero");
-      ctx.strokeStyle = tints[team][1];
-      ctx.lineWidth = 1;
-      ctx.stroke();
     }
   }
 
@@ -819,7 +814,8 @@ export function renderTacticalFrame(
   // 14. 3-State Fog of War Shroud Overlay (Red/Blue Squad Perspectives)
   if (exploredSet && visibleSet) {
     // Map memory is the engine's explored cells; what the team sees right now is cut out of it at its true shape.
-    const scale = Math.max(1, Math.abs(ctx.getTransform().a));
+    const m = ctx.getTransform();
+    const scale = Math.max(1, Math.hypot(m.a, m.b));
     const layer = fogCanvas(Math.ceil(width * scale), Math.ceil(height * scale));
     const fog = layer ? (layer.getContext("2d") as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null) : null;
     const target = fog ?? ctx;

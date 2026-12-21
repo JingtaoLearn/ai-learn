@@ -904,7 +904,9 @@ it("draws a tank's vision as the ground in range and in line of sight", () => {
   const east = (pts: number[][]) => pts.find(([x, y]) => x > 300 && Math.abs(y - 300) < 1e-6)!;
   expect(east(at(visionPolygon(300, 300, 360, [], [smoke], 2)))[0]).toBeCloseTo(348, 6);
   expect(visionPolygon(390, 300, 360, [], [smoke], 2)).toEqual([]);
-  expect(east(at(visionPolygon(300, 300, 360, [], [smoke], 1)))[0]).toBeCloseTo(660, 6);
+  // Revision 1 replays keep their sight: smoke blocks from outside, not the cloud a tank sits in.
+  expect(east(at(visionPolygon(300, 300, 360, [], [smoke], 1)))[0]).toBeCloseTo(348, 6);
+  expect(east(at(visionPolygon(390, 300, 360, [], [smoke], 1)))[0]).toBeCloseTo(750, 6);
 });
 
 it("says which games the leaderboard rates and lists provisional entries unranked", () => {
