@@ -6,14 +6,26 @@ export interface TeamSight {
   walls: readonly WallSegment[];
   visionRadius: number;
   revision: number;
+  /** Map cell of a point (-1 without a map). */
+  cellOf: (x: number, y: number) => number;
 }
 
 export function sightOf(replay: MatchReplay): TeamSight {
+  const a = replay.tacticalArena;
   return {
-    walls: replay.tacticalArena?.walls ?? [],
+    walls: a?.walls ?? [],
     visionRadius: replay.tacticalRules?.visionRadius ?? 360,
-    revision: replay.tacticalRulesRevision ?? 1
+    revision: replay.tacticalRulesRevision ?? 1,
+    cellOf: (x, y) => !a ? -1 : Math.max(0, Math.min(a.rows - 1, Math.floor(y / a.cellSize))) * a.cols +
+      Math.max(0, Math.min(a.cols - 1, Math.floor(x / a.cellSize)))
   };
+}
+
+/** The team had enemy tank `id` in sight: its `spotted` list, or a visible cell in frames stored before that list. */
+export function teamSpots(s: TeamSight, f: TacticalReplayFrame, team: number, id: number): boolean {
+  if (f.spotted) return f.spotted[team].includes(id);
+  const t = f.tanks.find((k) => k.id === id);
+  return t !== undefined && t.alive && f.visibleCells[team].includes(s.cellOf(t.x, t.y));
 }
 
 /** A live tank of `team` sees the point (engine `canTeamSeePoint`). */
@@ -87,11 +99,11 @@ export function teamKnowsEvent(
 ): boolean {
   const own = (id: number | null | undefined) => id !== null && id !== undefined && teamOf.get(id) === team;
   const before = frames[Math.max(0, fi - 1)];
-  const spotted = (id: number) => Boolean(before.spotted?.[team]?.includes(id));
+  const spotted = (id: number) => teamSpots(s, before, team, id);
   switch (ev.type) {
     case "fire":
       // The engine pings a team exactly when it cannot see the shooter, so a seen shot is one not heard.
-      return ev.team === team || Boolean(frames[fi].spotted?.[team]?.includes(ev.tankId));
+      return ev.team === team || teamSpots(s, frames[fi], team, ev.tankId);
     case "bounce":
       return own(ev.ownerId) || teamSeesPoint(s, before, team, ev.x, ev.y);
     case "hit":

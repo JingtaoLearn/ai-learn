@@ -2,9 +2,10 @@ import type { MatchReplay, TacticalEvent, TacticalReplayFrame, TacticalSmoke, Wa
 import { intersectRaySegment } from "../../../src/engine/geometry";
 import { applyCamera, drawKillCamOverlay, drawResultBanner, letterbox, type ReplayCamera } from "../replay/overlay";
 import { tacticalResult } from "../replay/result";
-import { shellsBetween } from "../replay/shellPath";
+import { shellsBetween, shellTrail } from "../replay/shellPath";
 import { drawTank, drawThinking, drawWreck, type TankLook } from "../replay/tankSprite";
 import { sightOf, teamKnowsEvent, teamOfTanks, teamSeesPoint, teamSeesSmoke, wallDiscoveryFrames } from "../replay/tacticalSight";
+import { drawWalls } from "../replay/wallShape";
 
 export type ViewMode = "god" | "team0" | "team1";
 
@@ -349,31 +350,8 @@ export function renderTacticalFrame(
   // 5. Beveled steel walls; a team's view has the walls it discovered
   const found = team !== null ? wallDiscoveryFrames(replay)[team] : null;
   const shownWalls = found ? walls.filter((_, wi) => found[wi] <= idx0) : walls;
+  drawWalls(ctx, shownWalls, rules.wallThickness);
   ctx.lineCap = "round";
-  ctx.strokeStyle = "rgba(0, 0, 0, 0.55)";
-  ctx.lineWidth = rules.wallThickness + 4;
-  ctx.beginPath();
-  for (const w of shownWalls) {
-    ctx.moveTo(w.x1 + 2.5, w.y1 + 3);
-    ctx.lineTo(w.x2 + 2.5, w.y2 + 3);
-  }
-  ctx.stroke();
-  ctx.strokeStyle = "#5b646f";
-  ctx.lineWidth = rules.wallThickness + 1.5;
-  ctx.beginPath();
-  for (const w of shownWalls) {
-    ctx.moveTo(w.x1, w.y1);
-    ctx.lineTo(w.x2, w.y2);
-  }
-  ctx.stroke();
-  ctx.strokeStyle = "#cfd7df";
-  ctx.lineWidth = Math.max(2, rules.wallThickness - 2.4);
-  ctx.beginPath();
-  for (const w of shownWalls) {
-    ctx.moveTo(w.x1 - 0.6, w.y1 - 0.6);
-    ctx.lineTo(w.x2 - 0.6, w.y2 - 0.6);
-  }
-  ctx.stroke();
 
   // 6. Team view fog over the map it remembers: dim where explored, dark where not; what it sees now is cut out
   if (team !== null && exploredSet) {
@@ -445,22 +423,12 @@ export function renderTacticalFrame(
     }
   }
 
-  // 9. Shells between frames, stopped where they ended, with tracer trails
+  // 9. Shells between frames, through their bounces and stopped where they ended, with tracer trails
   const liveTanks = f0.tanks.filter((t) => t.alive);
-  const shells = shellsBetween(f0.shells, f1.shells, alpha, rules.dt, walls, liveTanks, rules.tankRadius + rules.shellRadius)
-    .filter((s) => seesShell(f0, s));
-  const trailMap = new Map<number, Array<{ x: number; y: number }>>();
-  for (let fi = Math.max(0, idx0 - 8); fi <= idx0; fi++) {
-    for (const s of frames[fi]?.shells || []) {
-      if (!seesShell(frames[fi], s)) continue;
-      if (!trailMap.has(s.id)) trailMap.set(s.id, []);
-      trailMap.get(s.id)!.push({ x: s.x, y: s.y });
-    }
-  }
+  const shells = shellsBetween(f0.shells, f1.shells, alpha, rules.dt, walls, liveTanks, rules.tankRadius + rules.shellRadius,
+    idx1 > idx0 ? f1.events : []).filter((s) => seesShell(f0, s));
   for (const s of shells) {
-    const pts = trailMap.get(s.id);
-    if (!pts) continue;
-    const allPts = [...pts, { x: s.x, y: s.y }];
+    const allPts = shellTrail(frames, idx0 - 8, idx0, s, seesShell);
     for (let i = 1; i < allPts.length; i++) {
       const frac = i / allPts.length;
       ctx.strokeStyle = s.ownerTeam === 0
