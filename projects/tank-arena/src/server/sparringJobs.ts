@@ -19,7 +19,7 @@ import {
   type SparringTask
 } from "../sandbox/sparring.js";
 import { matchHardTimeoutMs } from "../sandbox/matchPool.js";
-import { MAX_CONCURRENT_VALIDATIONS, ValidationCancelledError } from "../sandbox/validator.js";
+import { MAX_CONCURRENT_VALIDATIONS, ValidationCancelledError, ValidationQueueFullError } from "../sandbox/validator.js";
 import type { RemoteResult, SparringRelay } from "./sparringRelay.js";
 
 export const MAX_JOB_SEEDS = 20;
@@ -48,6 +48,8 @@ export interface SparringJobInput {
   envId: string;
   /** Sessions are served round-robin, each session's jobs in order. */
   principal: string;
+  /** Whose turn its validations take in the shared validation queue; the session when absent. */
+  validationPrincipal?: string;
   code: string;
   variant: GameVariant;
   /** Opponents chosen by ID; inline ones are added once validated. */
@@ -62,6 +64,7 @@ export interface SparringJobInput {
 export type SparringJobFailure =
   | { kind: "baseline" | "candidate"; validation: ValidationReport }
   | { kind: "validation_cancelled" }
+  | { kind: "validation_queue_full"; message: string; retryAfterSec: number }
   | { kind: "error"; message: string };
 
 export type JobMode = { kind: "async" } | { kind: "sync"; deadlineMs: number; signal: AbortSignal };
@@ -142,6 +145,7 @@ function failureText(failure: SparringJobFailure): string {
     case "baseline": return "baselineCode failed validation before sparring.";
     case "candidate": return "Strategy failed validation before sparring.";
     case "validation_cancelled": return "Validation was cancelled before it finished.";
+    case "validation_queue_full": return failure.message;
     case "error": return failure.message;
   }
 }
@@ -571,11 +575,11 @@ export class SparringScheduler {
     try {
       const inline: StrategyRecord[] = [];
       if (baselineCode) {
-        const report = await this.validate(baselineCode, variant, job.stop.signal);
+        const report = await this.validate(baselineCode, variant, job.stop.signal, job.input.validationPrincipal ?? job.principal);
         if (!report.valid) return this.fail(job, { kind: "baseline", validation: report });
         inline.push(sparringRecord("baseline", baselineCode, report, variant, envId));
       }
-      const report = await this.validate(code, variant, job.stop.signal);
+      const report = await this.validate(code, variant, job.stop.signal, job.input.validationPrincipal ?? job.principal);
       if (!report.valid) return this.fail(job, { kind: "candidate", validation: report });
       if (isFinished(job)) return;
       if (selfPlay) inline.push(sparringRecord("self", code, report, variant, envId));
@@ -590,7 +594,9 @@ export class SparringScheduler {
         : batchesFor(job.input.seeds.length, job.input.swapSeats ? 2 : 1, job.opponents.length);
     } catch (err) {
       if (isFinished(job)) return;
-      this.fail(job, err instanceof ValidationCancelledError ? { kind: "validation_cancelled" } : { kind: "error", message: errorText(err) });
+      this.fail(job, err instanceof ValidationCancelledError ? { kind: "validation_cancelled" }
+        : err instanceof ValidationQueueFullError ? { kind: "validation_queue_full", message: err.message, retryAfterSec: err.retryAfterSec }
+        : { kind: "error", message: errorText(err) });
     } finally {
       this.validating--;
       if (lane === "async") this.validatingAsync--;

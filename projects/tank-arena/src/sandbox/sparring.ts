@@ -58,10 +58,12 @@ export function sparringValidationSignal(signal?: AbortSignal, deadlineMs?: numb
   return AbortSignal.any(signals);
 }
 
-export function validateSparringCode(code: string, variant: GameVariant, signal?: AbortSignal): Promise<ValidationReport> {
+export function validateSparringCode(
+  code: string, variant: GameVariant, signal?: AbortSignal, principal?: string
+): Promise<ValidationReport> {
   return variant === "tactical-fog"
-    ? validateTacticalStrategyCode(code, { signal })
-    : validateStrategyCode(code, { signal });
+    ? validateTacticalStrategyCode(code, { signal, principal })
+    : validateStrategyCode(code, { signal, principal });
 }
 
 export function normalizeSparringSeeds(seeds: number[] | undefined, max = MAX_SPARRING_SEEDS): number[] {
