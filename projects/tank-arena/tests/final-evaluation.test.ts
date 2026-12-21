@@ -313,6 +313,21 @@ describe("Bradley-Terry ratings", () => {
     const alone = computeRatings(["A", "C"].map(strategy), [match("A", "C", "A"), match("C", "A", "A")]).standings;
     expect(standings.slice(0, 2).map((s) => s.rating)).toEqual(alone.map((s) => s.rating));
   });
+
+  it("leaves entries with fewer games than a leaderboard ranks from provisional, after the ranked ones", () => {
+    // P's one loss, to the strongest entry, leaves its rating near the prior and above C's.
+    const games = [...Array(10)].flatMap(() => [match("A", "C", "A"), match("C", "A", "A")]);
+    const input = [...games, match("A", "P", "A")];
+    const board = computeRatings(["P", "A", "C"].map(strategy), input, { minRankedGames: 20 }).standings;
+    expect(board.map((s) => [s.strategyId, s.rank, s.provisional ?? false, s.games])).toEqual([
+      ["A", 1, false, 21], ["C", 2, false, 20], ["P", undefined, true, 1]
+    ]);
+    expect(board[2].rating).toBeGreaterThan(board[1].rating);
+    expect(rankLabels(board)).toEqual(["#1", "#2", "—"]);
+    // A tournament ranks every entry that played.
+    expect(computeRatings(["P", "A", "C"].map(strategy), input).standings.map((s) => [s.strategyId, s.rank]))
+      .toEqual([["A", 1], ["P", 2], ["C", 3]]);
+  });
 });
 
 const CODES = [
@@ -819,6 +834,24 @@ describe("Final evaluation lifecycle", () => {
     // Only an operator may ask again, and this experiment already has its score.
     expect((await startFinal(arena, envId, {})).statusCode).toBe(403);
     expect((await startFinal(arena, envId)).json()).toMatchObject({ error: "This experiment already has its official final evaluation." });
+
+    // The leaderboard rates the final evaluation alone by default and, like a tournament, ranks all who played it.
+    const board = async (query = "") => (await arena.inject(`/api/env/${envId}/games/classic/leaderboard${query}`)).json() as {
+      scope: string; scopes: string[]; minRankedGames: number; totalMatches: number; standings: RatingEntry[];
+    };
+    const final = await board();
+    expect(final).toMatchObject({ scope: "final", scopes: ["final", "all"], minRankedGames: 1, totalMatches: 24 });
+    const ranked = final.standings.filter((r) => r.rank !== undefined);
+    expect(ranked.map((r) => r.strategyId).sort()).toEqual([...submitted].sort());
+    // A balanced design keeps the official order.
+    const official = new Map(results!.strategies.map((s) => [s.strategyId, s.score.value]));
+    const scores = ranked.map((r) => official.get(r.strategyId)!);
+    expect(scores).toEqual([...scores].sort((a, b) => b - a));
+    // Every game adds the feedback tournament, where nobody here reaches the games a rank needs.
+    const all = await board("?games=all");
+    expect(all).toMatchObject({ scope: "all", scopes: ["final", "all"], minRankedGames: 20 });
+    expect(all.totalMatches).toBeGreaterThan(24);
+    expect(all.standings.filter((r) => r.games > 0).every((r) => r.provisional && r.rank === undefined)).toBe(true);
   });
 
   it("keeps the official evaluation out of Runner and seat hands", async () => {

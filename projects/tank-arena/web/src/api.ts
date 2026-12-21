@@ -9,6 +9,7 @@ import type {
   EvalTarget,
   GameVariant,
   HeadToHeadCell,
+  LeaderboardScope,
   MatchReplay,
   MatchSummary,
   PromptKind,
@@ -345,17 +346,22 @@ export const api = {
     promptVersion?: string,
     round?: "all" | "initial" | "iterated",
     signal?: AbortSignal,
-    envId?: string
+    envId?: string,
+    games?: LeaderboardScope
   ) => {
     const q = new URLSearchParams();
     if (promptVersion) q.set("promptVersion", promptVersion);
     if (round && round !== "all") q.set("round", round);
+    if (games) q.set("games", games);
     const qs = q.toString();
     return request<{
       envId: string;
       standings: RatingEntry[];
       matrix: Record<string, Record<string, HeadToHeadCell>>;
       totalMatches: number;
+      scope: LeaderboardScope;
+      scopes: LeaderboardScope[];
+      minRankedGames: number;
       promptVersion: string | null;
       round: string;
       availablePromptVersions: string[];

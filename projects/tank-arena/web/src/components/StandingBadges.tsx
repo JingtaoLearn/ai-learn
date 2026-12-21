@@ -11,23 +11,32 @@ export function signedDelta(delta: number): string {
   return delta >= 0 ? `+${delta}` : String(delta);
 }
 
-/** "#n" by position among the shown entries with games, "=n" for entries tied on the server's rank, "—" without games. */
-export function rankLabels(entries: ReadonlyArray<{ rank?: number; games?: number }>): string[] {
+/**
+ * "#n" by position among the shown ranked entries, "=n" for entries tied on the server's rank, "—" without games
+ * or while provisional.
+ */
+export function rankLabels(entries: ReadonlyArray<{ rank?: number; games?: number; provisional?: boolean }>): string[] {
   const same = (i: number, j: number) => entries[i]?.rank !== undefined && entries[i].rank === entries[j]?.rank;
+  const unranked = (e: { games?: number; provisional?: boolean }) => e.games === 0 || Boolean(e.provisional);
   let played = 0;
-  const position = entries.map((e) => (e.games === 0 ? 0 : ++played));
+  const position = entries.map((e) => (unranked(e) ? 0 : ++played));
   return entries.map((e, i) => {
-    if (e.games === 0) return "—";
+    if (unranked(e)) return "—";
     let first = i;
     while (first > 0 && same(first - 1, i)) first--;
     return `${same(i - 1, i) || same(i, i + 1) ? "=" : "#"}${position[first]}`;
   });
 }
 
-/** A dash before the entry's first game, when only the prior would set its rating. */
-export const RatingValue: React.FC<{ entry: Pick<RatingEntry, "rating" | "games"> }> = ({ entry }) => entry.games > 0
-  ? <strong>{entry.rating}</strong>
-  : <span style={{ color: "var(--ink-subtle)" }} title="No games yet">—</span>;
+/** A dash before the entry's first game, when only the prior would set its rating; muted while provisional. */
+export const RatingValue: React.FC<{ entry: Pick<RatingEntry, "rating" | "games" | "provisional"> }> = ({ entry }) => {
+  if (entry.games === 0) return <span style={{ color: "var(--ink-subtle)" }} title="No games yet">—</span>;
+  if (entry.provisional) {
+    const games = `${entry.games} game${entry.games === 1 ? "" : "s"}`;
+    return <span style={{ color: "var(--ink-subtle)" }} title={`Provisional: ${games}, too few to rank`}>{entry.rating}</span>;
+  }
+  return <strong>{entry.rating}</strong>;
+};
 
 export const SUPERSEDED_HINT = "Another submission of the same Auto Eval task replaced this one and counts instead.";
 
