@@ -67,15 +67,18 @@ export interface ClassicMatchOptions {
 /**
  * Plays one deterministic Classic Ricochet match on `sim`, whose tanks are `strategies` in seat order, via the shared
  * GenericMatchDriver with fair thread-CPU metering, Option B inertial coasting thinking latency, and pre-injected
- * static arena/rules.
+ * static arena/rules. The replay has no `seed`: the simulation's map need not come from one.
  */
 export function runClassicMatch(
   strategies: StrategyRecord[],
   sim: TankSimulation,
   { randomSeeds, scriptCache = defaultScriptCache, forfeits = [] }: ClassicMatchOptions
-): { replay: MatchReplay; durationMs: number } {
+): { replay: Omit<MatchReplay, "seed">; durationMs: number } {
   if (sim.tanks.length !== strategies.length) {
     throw new Error(`The simulation seats ${sim.tanks.length} tanks for ${strategies.length} strategies.`);
+  }
+  if (randomSeeds.length !== strategies.length || !randomSeeds.every(Number.isInteger)) {
+    throw new Error(`Expected an integer Math.random seed for each of the ${strategies.length} seats, got [${randomSeeds.join(", ")}].`);
   }
   const started = performance.now();
 
@@ -194,9 +197,8 @@ export function runClassicMatch(
     disqualifiedReason: metrics[i].disqualifiedReason
   }));
 
-  const replay: MatchReplay = {
+  const replay: Omit<MatchReplay, "seed"> = {
     variant: "classic",
-    seed: sim.arena.seed,
     arena: sim.arena,
     rules: sim.rules,
     participants,

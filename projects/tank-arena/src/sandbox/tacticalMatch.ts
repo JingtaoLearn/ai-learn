@@ -140,14 +140,18 @@ export interface TacticalMatchOptions {
 
 /**
  * Plays one deterministic 2v2 Tactical Fog match on `sim` between 2 competing squad strategies, team 0 first.
+ * The replay has no `seed`: the simulation's map need not come from one.
  */
 export function runTacticalMatch(
   strategies: StrategyRecord[],
   sim: TacticalFogSimulation,
   { randomSeeds, scriptCache = defaultTacticalCache, forfeits = [] }: TacticalMatchOptions
-): { replay: MatchReplay; durationMs: number } {
+): { replay: Omit<MatchReplay, "seed">; durationMs: number } {
   if (strategies.length !== 2) {
     throw new Error(`Tactical Fog 2v2 requires exactly 2 squad strategies, got ${strategies.length}`);
+  }
+  if (randomSeeds.length !== 2 || !randomSeeds.every(Number.isInteger)) {
+    throw new Error(`Expected an integer Math.random seed for each of the 2 teams, got [${randomSeeds.join(", ")}].`);
   }
 
   const started = performance.now();
@@ -272,9 +276,8 @@ export function runTacticalMatch(
     };
   });
 
-  const replay: MatchReplay = {
+  const replay: Omit<MatchReplay, "seed"> = {
     variant: "tactical-fog",
-    seed: sim.arena.seed,
     ...classicPlaceholders(),
     participants,
     frames: [],

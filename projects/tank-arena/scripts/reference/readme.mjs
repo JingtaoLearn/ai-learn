@@ -8,7 +8,7 @@ const GAMES = {
       ["Movement, collisions, firing, shells and bounces, kills, safe zone, end of match", "`src/engine/physics.ts` (`TankSimulation.step`)"],
       ["The state you receive, the action you return, events, replays", "`src/shared/types.ts` (`StrategyState`, `StrategyAction`, `MatchEvent`, `MatchReplay`)"]
     ],
-    maps: "Each is a `ClassicLayout` (`src/engine/physics.ts`): the maze and four spawn points, of which a match of n tanks uses the first n.",
+    maps: "Each is a `ClassicLayout` (`src/engine/physics.ts`): the arena and four spawn points, of which a match of n tanks uses the first n.",
     seen: "your strategy gets it whole in `state.arena`",
     simulation: "new TankSimulation(maps[0], seats.map((s) => ({ strategyId: s.id, name: s.name })));",
     imports: "runMatch, TankSimulation"
@@ -75,7 +75,7 @@ node reference/play.mjs --a ./strategy.js --b ./prev-strategy.js --swap
 - \`--max-ticks N\`: shorter matches (default: the full match).
 - \`--think-latency off\`: every decision takes exactly one tick and \`telemetry.lastCpuMs\` reads 0, so results do not depend on timing (default \`on\`, as on the server).
 - \`--random-seed N\`: draw the maps \`random:N\` picks and each map's \`Math.random\` seeds${tactical ? " and sound-ping jitter" : ""} from N, so a run repeats exactly (default: fresh draws).
-- \`--replays DIR\`: write each game as \`{ summary, replay }\`, the shape \`GET .../matches/<id>\` returns.
+- \`--replays DIR\`: write each game as \`{ summary, replay }\`, the shape \`GET .../matches/<id>\` returns, without a seed.
 - \`--json\`: print one JSON report instead of text; each game lists its \`randomSeeds\`${tactical ? " and `pingSeed`" : ""}.
 
 Each game prints its map, winner, ticks and kills. The summary gives A's wins, draws and losses, its score (a draw counts half), kills, and each side's decision times with warnings for stalls, faults and disqualifications.

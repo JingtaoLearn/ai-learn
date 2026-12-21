@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { FastifyInstance } from "fastify";
 import ts from "typescript";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { hiddenTermIn, SAMPLE_MAPS, sampleSeed } from "../scripts/reference/build.mjs";
 import { buildDefaultPromptContent, strategyLimits } from "../src/builtins/prompts.js";
 import { BUILTIN_STRATEGIES } from "../src/builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../src/builtins/tacticalStrategies.js";
@@ -19,7 +20,7 @@ import { runClassicMatch } from "../src/sandbox/classicMatch.js";
 import { setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.js";
 import { runTacticalMatch } from "../src/sandbox/tacticalMatch.js";
 import { createServer } from "../src/server/index.js";
-import type { GameVariant, MatchReplay, StrategyRecord, TacticalArenaLayout } from "../src/shared/types.js";
+import type { GameVariant, StrategyRecord, TacticalArenaLayout } from "../src/shared/types.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const VARIANTS: GameVariant[] = ["classic", "tactical-fog"];
@@ -127,30 +128,42 @@ describe("engine reference bundle", () => {
     expect(kib).toBeLessThan(tactical ? 333 : 219);
   });
 
-  it.each(VARIANTS)("%s ships no map generator, simulation factory, realm-seed derivation or map and ping RNG constant", (variant) => {
-    const hidden = [
-      "generateTacticalArena", "generateArena", "getSpawnPoints", "createTacticalSimulation", "createClassicSimulation",
-      "realmRandomSeed", "strategyRandomSeed", "0x51a7c311", "0x2f6e2b1", "0x9e3779b9",
-      // esbuild prints them in decimal.
-      String(0x51a7c311), String(0x2f6e2b1), String(0x9e3779b9)
-    ];
-    for (const { path: rel, content } of manifest(variant).files) {
-      for (const term of hidden) expect(content.includes(term), `${variant}/${rel} contains ${term}`).toBe(false);
-    }
+  it.each(VARIANTS)("%s ships nothing on the build's hidden list", (variant) => {
+    for (const { path: rel, content } of manifest(variant).files) expect(hiddenTermIn(content), `${variant}/${rel}`).toBeUndefined();
   });
 
-  it.each(VARIANTS)("%s samples 32 deterministic maps from seeds no real game uses", (variant) => {
+  it("hides map generation and its modules, the seeded entry points, the realm-seed derivation, RNG constants and sample seeds", () => {
+    const shown = [
+      "generateTacticalArena", "generateArena", "getSpawnPoints", "createTacticalSimulation", "createClassicSimulation",
+      "src/engine/maze.ts", "the maze", "./engine/tacticalArena.js", "src/engine/tacticalArena.ts", "inProcessRunner",
+      "realmRandomSeed", "`realm:${seed}:${seat}`",
+      // esbuild prints the RNG constants in decimal.
+      "0x51a7c311", String(0x51a7c311), "0x2f6e2b1", String(0x2f6e2b1), "0x9e3779b9", String(0x9e3779b9),
+      ...Array.from({ length: SAMPLE_MAPS }, (_, i) => `{"seed":${sampleSeed(i)}}`)
+    ];
+    for (const text of shown) {
+      expect(hiddenTermIn(text), text).toBeDefined();
+      expect(hiddenTermIn(text.toUpperCase()), text).toBeDefined();
+    }
+    // The replay field, the layout type and the realm source keep their names.
+    expect(hiddenTermIn("tacticalArena?: TacticalArenaLayout; a realm, REALM_RANDOM_SOURCE")).toBeUndefined();
+  });
+
+  it.each(VARIANTS)("%s samples deterministic maps from seeds no real game uses, without the seeds", (variant) => {
     const maps = sampleMaps(variant);
-    expect(maps).toHaveLength(32);
+    expect(maps).toHaveLength(SAMPLE_MAPS);
+    const unseeded = <T extends { seed?: number }>({ seed: _seed, ...layout }: T) => layout;
     maps.forEach((map, i) => {
-      const seed = 2 ** 31 + i;
+      const seed = sampleSeed(i);
+      expect(seed).toBeGreaterThanOrEqual(2 ** 31);
       expect(map).toEqual(variant === "tactical-fog"
-        ? generateTacticalArena(seed)
-        : { arena: generateArena(seed), spawns: getSpawnPoints(4, seed) });
+        ? unseeded(generateTacticalArena(seed))
+        : { arena: unseeded(generateArena(seed)), spawns: getSpawnPoints(4, seed) });
     });
-    // One compact layout per line.
     const text = manifest(variant).files.find((f) => f.path === "maps.json")!.content;
-    expect(text.split("\n")).toHaveLength(32 + 3);
+    expect(text).not.toContain('"seed"');
+    // One compact layout per line.
+    expect(text.split("\n")).toHaveLength(SAMPLE_MAPS + 3);
     expect(text).not.toMatch(/": /);
   });
 
@@ -266,7 +279,8 @@ describe("play.mjs fidelity", () => {
           // Through JSON as served replays are, so an in-memory -0 reads as 0 on both sides.
           const local = JSON.parse(fs.readFileSync(path.join(replays, `map-${game.map}-a${game.aSeat}.json`), "utf8"));
           expect(local.replay.actionTape, where).toEqual(JSON.parse(JSON.stringify(replay.actionTape)));
-          expect(local.replay.seed, where).toBe(2 ** 31 + game.map);
+          expect(local.replay, where).not.toHaveProperty("seed");
+          expect(local.summary, where).not.toHaveProperty("seed");
         }
       }
     } finally {
@@ -301,7 +315,7 @@ describe("play.mjs fidelity", () => {
       const sim = new TankSimulation(sampleMaps("classic")[first.map] as ClassicLayout, [{ strategyId: "A", name: "A" }, { strategyId: "B", name: "B" }], {
         ...DEFAULT_RULES, maxTicks: 120
       });
-      const official: MatchReplay = runClassicMatch([seat("A"), seat("B")], sim, { randomSeeds: first.randomSeeds }).replay;
+      const official = runClassicMatch([seat("A"), seat("B")], sim, { randomSeeds: first.randomSeeds }).replay;
       expect(first.tape).toEqual(JSON.parse(JSON.stringify(official.actionTape)));
     } finally {
       clock.mockRestore();

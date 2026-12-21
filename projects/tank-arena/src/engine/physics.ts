@@ -36,7 +36,7 @@ export interface SpawnPoint {
   angle: number;
 }
 
-/** A match's maze and each seat's spawn point, in seat order. */
+/** A match's arena and each seat's spawn point, in seat order. */
 export interface ClassicLayout {
   arena: ArenaLayout;
   spawns: SpawnPoint[];

@@ -1,5 +1,6 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import crypto from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -23,6 +24,7 @@ import {
 } from "../src/server/finalEvaluation.js";
 import { ArenaDatabase } from "../src/server/db.js";
 import { createServer } from "../src/server/index.js";
+import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { hashCode } from "../src/sandbox/validator.js";
 import { EvalConsole, EvalRoundStandings } from "../web/src/components/EvalTab";
 import { EvalFinalSection } from "../web/src/components/FinalEvaluation";
@@ -429,18 +431,32 @@ describe("Final evaluator", () => {
 
   it("reruns a failed stage on its pairs and seeds at most three times, and a manual run starts over", async () => {
     const { db, exp, coordinator, evaluator, setTournament, current, stages } = fixture();
-    const used = vi.spyOn(db, "listUsedSeeds");
-    const started = evaluator.finalize(exp);
+    // The environment used seeds 11 and 12 in a feedback tournament and 13 in a manual match.
+    const now = new Date().toISOString();
+    db.saveTournament({
+      id: "tour-feedback", envId: exp.envId, gameVariant: "classic", name: "Feedback", mode: "1v1", strategyIds: [], seeds: [11, 12],
+      swapSeats: true, status: "completed", totalMatches: 0, completedMatches: 0, errorMessage: null, standings: [], matrix: {},
+      matchIds: [], createdAt: now, updatedAt: now
+    } as unknown as TournamentSummary);
+    const idle = ["a", "b"].map((id) => ({ id, name: id, code: "function decide(){return {drive:0,turn:0,fire:false}}", codeHash: "idle" }) as StrategyRecord);
+    db.saveMatch({ envId: exp.envId, gameVariant: "classic", mode: "1v1", replay: executeMatchInProcess(idle, 13, 2).replay, durationMs: 1 });
+    // The draw offers those seeds first, so drawing one again would show.
+    const offered = [11, 12, 13, ...Array.from({ length: 12 }, (_, i) => 100 + i)];
+    const draw = vi.spyOn(crypto, "randomInt").mockImplementation((() => offered.shift()) as typeof crypto.randomInt);
+    let started: EvalExperimentRecord;
+    try {
+      started = evaluator.finalize(exp);
+    } finally {
+      draw.mockRestore();
+    }
     expect(started).toMatchObject({
       status: "evaluating", finalEvaluation: { status: "running", trigger: "auto", stages: [{ round: 2, pairs: 6, attempts: 1 }] }
     });
     const [{ pairs }] = coordinator.enqueued;
     const seeds = pairs.flatMap((pair) => pair.seeds);
-    // Two fresh seeds of its own per pair, drawn like every server seed: below 2^31 and new to the environment.
+    // Two fresh seeds of its own per pair, none of them a seed the environment already used.
     expect(pairs.map((pair) => pair.seeds.length)).toEqual(Array(6).fill(2));
-    expect(new Set(seeds).size).toBe(12);
-    expect(seeds.every((seed) => Number.isInteger(seed) && seed >= 0 && seed < 2 ** 31)).toBe(true);
-    expect(used).toHaveBeenCalledWith(exp.envId);
+    expect(seeds).toEqual(Array.from({ length: 12 }, (_, i) => 100 + i));
     for (const attempt of [2, 3]) {
       setTournament(stages()[0].tournamentId, "failed", "Worker lost");
       expect(evaluator.advance(current()).finalEvaluation!.stages).toMatchObject([{ status: "running", attempts: attempt }]);

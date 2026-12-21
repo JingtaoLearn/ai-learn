@@ -13,6 +13,9 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const TSCONFIG = path.join(ROOT, "tsconfig.json");
 
+// A sample never names its seed: with createPrng shipped, (seed, map) pairs would help rebuild the generator.
+const withoutSeed = ({ seed: _seed, ...layout }) => layout;
+
 // Rules and ranking only: map generation and the seeding of official games stay on the server.
 const COMMON = [
   "src/engine/geometry.ts",
@@ -28,13 +31,13 @@ export const VARIANTS = {
     sources: [...COMMON, "src/engine/physics.ts", "src/sandbox/classicMatch.ts"],
     runner: ["./sandbox/classicMatch.js", "runClassicMatch"],
     rules: ["./engine/physics.js", "DEFAULT_RULES"],
-    sampleMap: (gen, seed) => ({ arena: gen.generateArena(seed), spawns: gen.getSpawnPoints(4, seed) })
+    sampleMap: (gen, seed) => ({ arena: withoutSeed(gen.generateArena(seed)), spawns: gen.getSpawnPoints(4, seed) })
   },
   "tactical-fog": {
     sources: [...COMMON, "src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"],
     runner: ["./sandbox/tacticalMatch.js", "runTacticalMatch"],
     rules: ["./engine/tacticalFog.js", "TACTICAL_RULES"],
-    sampleMap: (gen, seed) => gen.generateTacticalArena(seed)
+    sampleMap: (gen, seed) => withoutSeed(gen.generateTacticalArena(seed))
   }
 };
 
@@ -42,11 +45,22 @@ export const SAMPLE_MAPS = 32;
 // No real game's seed reaches 2^31, so no sample is the map of a real game.
 export const sampleSeed = (i) => 2 ** 31 + i;
 
-// The build fails rather than ship any of these; esbuild prints the map and ping RNG constants in decimal.
-const HIDDEN = [
+/**
+ * What no shipped file may contain, in any letter case: map generation and its modules, the seeded match entry points,
+ * the realm-seed derivation, the map and ping RNG constants (esbuild prints them in decimal) and the samples' seeds.
+ */
+export const HIDDEN = [
   "generateArena", "getSpawnPoints", "generateTacticalArena", "createClassicSimulation", "createTacticalSimulation",
-  "realmRandomSeed", "0x51a7c311", "1369948945", "0x2f6e2b1", "49734321", "0x9e3779b9", "2654435769"
+  "maze", /tacticalArena\.[jt]s/i, "inProcessRunner", "realmRandomSeed", "realm:",
+  "0x51a7c311", "1369948945", "0x2f6e2b1", "49734321", "0x9e3779b9", "2654435769",
+  ...Array.from({ length: SAMPLE_MAPS }, (_, i) => String(sampleSeed(i)))
 ];
+
+/** The first HIDDEN term in `text`, or undefined. */
+export function hiddenTermIn(text) {
+  const lower = text.toLowerCase();
+  return HIDDEN.find((term) => (typeof term === "string" ? lower.includes(term.toLowerCase()) : term.test(text)));
+}
 
 // LF everywhere so a Windows checkout builds the same bundle and hash as Linux.
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -181,7 +195,7 @@ async function buildVariant(variant, outDir, server) {
 
   const manifest = manifestOf(variant, dir);
   for (const { path: rel, content } of manifest.files) {
-    const term = HIDDEN.find((t) => content.includes(t));
+    const term = hiddenTermIn(content);
     if (term) throw new Error(`${variant}/${rel} would ship ${term}.`);
   }
   fs.writeFileSync(path.join(outDir, `${variant}.json`), JSON.stringify(manifest));

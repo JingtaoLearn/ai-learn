@@ -153,7 +153,7 @@ for (const map of maps) {
     games.push(game);
     if (opt.replays) {
       const summary = {
-        id: `local-map${map}-a${aSeat}`, gameVariant: arena.VARIANT, seed: replay.seed, mode: "1v1", participants: replay.participants,
+        id: `local-map${map}-a${aSeat}`, gameVariant: arena.VARIANT, map, mode: "1v1", participants: replay.participants,
         winnerStrategyId: replay.winnerStrategyId, winnerName: winner ? sides[winner].name : null,
         outcome: replay.outcome, totalTicks: replay.totalTicks, durationMs
       };

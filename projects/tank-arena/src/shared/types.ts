@@ -26,7 +26,8 @@ export interface ArenaRules {
 }
 
 export interface ArenaLayout {
-  seed: number;
+  /** The generator seed of a map the server played. */
+  seed?: number;
   width: number;
   height: number;
   cols: number;
@@ -263,7 +264,8 @@ export interface TacticalRules {
 }
 
 export interface TacticalArenaLayout {
-  seed: number;
+  /** The generator seed of a map the server played. */
+  seed?: number;
   width: number;
   height: number;
   cols: number;

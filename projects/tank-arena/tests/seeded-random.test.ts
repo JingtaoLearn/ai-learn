@@ -1,11 +1,16 @@
 import crypto from "node:crypto";
 import vm from "node:vm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createClassicSimulation } from "../src/engine/maze.js";
+import { DEFAULT_RULES } from "../src/engine/physics.js";
 import { createPrng } from "../src/engine/prng.js";
+import { createTacticalSimulation } from "../src/engine/tacticalArena.js";
+import { runClassicMatch } from "../src/sandbox/classicMatch.js";
 import { setCpuNormalizationScaleForTest, setThreadCpuClockForTest } from "../src/sandbox/cpuCalibration.js";
 import { createDriverRealm } from "../src/sandbox/genericDriver.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { freshSeeds, normalizeSeed, realmRandomSeed, SEED_LIMIT } from "../src/sandbox/seeds.js";
+import { runTacticalMatch } from "../src/sandbox/tacticalMatch.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
 import type { ClassicActionTape, GameVariant, StrategyRecord } from "../src/shared/types.js";
@@ -77,6 +82,20 @@ describe("seeded Math.random", () => {
     const first = executeTacticalMatchInProcess(squads, 101, 120).replay.actionTape;
     expect(executeTacticalMatchInProcess(squads, 101, 120).replay.actionTape).toEqual(first);
     expect(executeTacticalMatchInProcess(squads, 202, 120).replay.actionTape).not.toEqual(first);
+  });
+
+  it("refuses a match without one integer Math.random seed per seat or team", () => {
+    const seats = (n: number) => Array.from({ length: n }, (_, i) => strat(`s${i}`, RANDOM_CLASSIC));
+    const classic = (n: number) => createClassicSimulation(101, seats(n).map((s) => ({ strategyId: s.id, name: s.name })), {
+      ...DEFAULT_RULES, maxTicks: 3
+    });
+    const squads = [strat("a", RANDOM_TACTICAL, "tactical-fog"), strat("b", RANDOM_TACTICAL, "tactical-fog")];
+    for (const randomSeeds of [[], [1], [1, 2, 3], [1, Number.NaN], [1, 2.5]]) {
+      expect(() => runClassicMatch(seats(2), classic(2), { randomSeeds }), `classic ${randomSeeds}`).toThrow(/Math\.random seed/);
+      expect(() => runTacticalMatch(squads, createTacticalSimulation(101), { randomSeeds }), `tactical ${randomSeeds}`).toThrow(/Math\.random seed/);
+    }
+    expect(() => runClassicMatch(seats(3), classic(3), { randomSeeds: [1, 2] })).toThrow(/3 seats/);
+    expect(runClassicMatch(seats(3), classic(3), { randomSeeds: [1, 2, 3] }).replay.totalTicks).toBe(3);
   });
 
   it("validation draws what a match with its seed draws for the same seat", async () => {
