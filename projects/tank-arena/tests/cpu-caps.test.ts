@@ -1,8 +1,10 @@
 import vm from "node:vm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { createPrng } from "../src/engine/prng.js";
 import { setCpuNormalizationScaleForTest, setThreadCpuClockForTest } from "../src/sandbox/cpuCalibration.js";
 import { runCappedCall, setThreadCpuCapsForTest } from "../src/sandbox/genericDriver.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
+import { realmRandomSeed } from "../src/sandbox/seeds.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
 import type { StrategyRecord } from "../src/shared/types.js";
@@ -39,6 +41,8 @@ function strat(id: string, code: string): StrategyRecord {
 
 const idle = strat("idle", "function decide() { return { drive: 0, turn: 0, fire: false }; }");
 const WAIT = "const wait = (ms) => { const end = Date.now() + ms; while (Date.now() < end) {} };";
+// Validation's first run (seed 101, seat 0) is the one whose realm draws this first.
+const FIRST_RUN_DRAW = createPrng(realmRandomSeed(101, 0))();
 
 afterEach(() => {
   setThreadCpuCapsForTest(null);
@@ -122,11 +126,11 @@ describe("hard caps judged on normalized thread CPU", () => {
   });
 
   it("validates init() and decisions on normalized CPU and stops a runaway decision", async () => {
-    // Slow only in the first run (seed 101, seat 0), so validation stays short.
+    // Slow only in the first run, so validation stays short.
     const code = (initWait: number, slowDecision: string) => `${WAIT}
       let calls = 0;
       let first = false;
-      function init(meta) { first = meta.seed === 101 && meta.seat === 0; if (first) wait(${initWait}); }
+      function init() { first = Math.random() === ${FIRST_RUN_DRAW}; if (first) wait(${initWait}); }
       function decide() {
         if (first && ++calls === 3) { ${slowDecision} }
         return { drive: 0, turn: 0, fire: false };
@@ -154,7 +158,7 @@ describe("hard caps judged on normalized thread CPU", () => {
     const squad = `${WAIT}
       let calls = 0;
       let first = false;
-      function init(meta) { first = meta.seed === 101 && meta.team === 0; }
+      function init() { first = Math.random() === ${FIRST_RUN_DRAW}; }
       function decideSquad() {
         if (first && ++calls === 3) wait(600);
         return {};

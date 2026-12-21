@@ -1,5 +1,5 @@
 import type { WallSegment } from "../../../src/shared/types";
-import { intersectRaySegment } from "../../../src/engine/physics";
+import { intersectRaySegment } from "../../../src/engine/geometry";
 
 interface Shell {
   id: number;

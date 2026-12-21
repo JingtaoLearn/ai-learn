@@ -1,5 +1,6 @@
 import zlib from "node:zlib";
 import { describe, expect, it, vi } from "vitest";
+import { createTacticalSimulation } from "../src/engine/tacticalArena.js";
 import { TACTICAL_RULES, TacticalFogSimulation, classifyArmorArc } from "../src/engine/tacticalFog.js";
 import { compactReplayForStorage, hydrateMatchReplay } from "../src/engine/hydrateReplay.js";
 import {
@@ -11,7 +12,7 @@ import { createServer } from "../src/server/index.js";
 
 describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
   it("hides full map at tick 0 and permanently shares explored cells across squad", () => {
-    const sim = new TacticalFogSimulation(42);
+    const sim = createTacticalSimulation(42);
     const s0 = sim.buildStateForTeam(0);
 
     // At tick 0, team 0 must NOT know all 96 cells or all walls!
@@ -42,7 +43,7 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
   });
 
   it("enforces independent per-tank ammo and stationary-only depot reload (moving cancels reload)", () => {
-    const sim = new TacticalFogSimulation(77);
+    const sim = createTacticalSimulation(77);
     const depot0 = sim.arena.depots[0];
     const t0 = sim.tanks[0];
     const t1 = sim.tanks[1];
@@ -79,7 +80,7 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
     expect(classifyArmorArc(0, Math.PI / 2)).toBe("side");
     expect(classifyArmorArc(0, Math.PI)).toBe("rear");
 
-    const sim = new TacticalFogSimulation(99);
+    const sim = createTacticalSimulation(99);
     // Position tank 0 facing east (hullAngle = 0) charging directly into tank 2's SIDE (hullAngle = PI/2)!
     const a = sim.tanks[0];
     const b = sim.tanks[2];
@@ -259,18 +260,22 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
     const actions = (tick: number, ids: number[], turn: number) =>
       Object.fromEntries(ids.map((id) => [String(id), { drive: 1, turn, turretTurn: 0.3, fire: tick % 7 === 0 }]));
 
-    it("records exactly the enemy tanks and shells each team's strategy sees", () => {
+    it("records exactly the enemy tanks and shells each team's strategy sees, by their real ids", () => {
       // The squads start within sight of each other in the middle of the maze, with its walls, bushes and smoke.
-      const sim = new TacticalFogSimulation(4242, TACTICAL_RULES);
+      const sim = createTacticalSimulation(4242, TACTICAL_RULES);
       [[405, 315], [405, 405], [675, 315], [675, 405]].forEach(([x, y], id) => Object.assign(sim.tanks[id], { x, y }));
       let tanks = 0;
       let shells = 0;
       for (let tick = 0; tick < 400 && !sim.done; tick++) {
         const frame = sim.step([actions(tick, [0, 1], 0.15), actions(tick, [2, 3], -0.15)]);
+        // A state numbers shells per team, so match each recorded shell by its position.
+        const shellAt = new Map(frame.shells.map((s) => [s.id, [s.x, s.y]]));
         for (const team of [0, 1]) {
           const st = sim.buildStateForTeam(team);
           expect(frame.spotted![team]).toEqual(st.visibleEnemies.map((e) => e.id));
-          expect(frame.spottedShells![team]).toEqual(st.visibleShells.filter((s) => s.ownerTeam !== team).map((s) => s.id));
+          expect(frame.spottedShells![team].map((id) => shellAt.get(id))).toEqual(
+            st.visibleShells.filter((s) => s.ownerTeam !== team).map((s) => [Number(s.x.toFixed(1)), Number(s.y.toFixed(1))])
+          );
           tanks += frame.spotted![team].length;
           shells += frame.spottedShells![team].length;
         }
@@ -280,7 +285,7 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
     });
 
     it("differs from the visible cells for an enemy in a bush or one that just fired", () => {
-      const sim = new TacticalFogSimulation(101, TACTICAL_RULES);
+      const sim = createTacticalSimulation(101, TACTICAL_RULES);
       sim.arena.walls.length = 0;
       sim.arena.bushes.length = 0;
       for (const t of sim.tanks) t.alive = t.id === 0 || t.id === 2;
@@ -303,7 +308,7 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
   describe("wreck smoke sight (rules revision 2)", () => {
     // Two observers 150px apart in open ground; other tanks dead so only this pair matters.
     const open = (revision?: number) => {
-      const sim = new TacticalFogSimulation(101, TACTICAL_RULES, revision);
+      const sim = createTacticalSimulation(101, TACTICAL_RULES, revision);
       sim.arena.walls.length = 0;
       sim.arena.bushes.length = 0;
       for (const t of sim.tanks) {
@@ -340,12 +345,34 @@ describe("Tactical Fog 2v2 Realistic Physics Engine", () => {
       const sim = open();
       const reach = TACTICAL_RULES.visionRadius + TACTICAL_RULES.wreckSmokeRadius;
       sim.smokes = [smoke(1, 300 - reach + 1, 300), smoke(2, 300, 300 - reach - 1)];
-      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => s.id)).toEqual([1]);
+      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => [s.x, s.y])).toEqual([[300 - reach + 1, 300]]);
 
       sim.arena.walls.push({ x1: 200, y1: 400, x2: 400, y2: 400 });
       sim.smokes = [smoke(3, 300, 500), smoke(4, 300, 420)];
-      // Cloud 3 is fully behind the wall; cloud 4 spills over it toward the observer.
-      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => s.id)).toEqual([4]);
+      // The cloud at y 500 is fully behind the wall; the one at y 420 spills over it toward the observer.
+      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => [s.x, s.y])).toEqual([[300, 420]]);
+    });
+
+    it("numbers shells and clouds per team as it first sees them, hides who fired an enemy shell and keeps real ids in frames", () => {
+      const sim = open();
+      const shell = (id: number, ownerId: number, x: number, y: number) =>
+        ({ id, ownerId, ownerTeam: ownerId < 2 ? 0 : 1, x, y, vx: 0, vy: 0, bouncesLeft: 3, bouncesUsed: 0, ttl: 5, age: 1 });
+      const ids = (team: number) => sim.buildStateForTeam(team).visibleShells.map((s) => [s.id, s.ownerId, s.ownerTeam]);
+      // Team 1 fired shells 1 and 2 far from team 0, then team 0 fired shell 3 beside its tank.
+      sim.shells = [shell(1, 2, 1000, 650), shell(2, 2, 1000, 600), shell(3, 0, 320, 300)];
+      expect(ids(0)).toEqual([[1, 0, 0]]);
+      sim.shells[1].x = 340;
+      expect(ids(0)).toEqual([[2, -1, 1], [1, 0, 0]]);
+      expect(ids(1)).toEqual([[1, 2, 1], [2, 2, 1], [3, -1, 0]]);
+      expect(ids(0)).toEqual([[2, -1, 1], [1, 0, 0]]);
+      const frame = sim.captureFrame();
+      expect(frame.shells.map((s) => s.id)).toEqual([1, 2, 3]);
+      expect(frame.spottedShells).toEqual([[2], [3]]);
+
+      // A kill out of team 0's sight left cloud 7 before cloud 8.
+      sim.smokes = [smoke(7, 1000, 650), smoke(8, 375, 300)];
+      expect(sim.buildStateForTeam(0).visibleSmokes.map((s) => s.id)).toEqual([1]);
+      expect(sim.captureFrame().smokes.map((s) => s.id)).toEqual([7, 8]);
     });
 
     it("keeps revision 1 sight for replays recorded before symmetric smoke", () => {

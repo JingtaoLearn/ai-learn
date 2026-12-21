@@ -47,6 +47,35 @@ describe("validation limits", () => {
     expect(hostThreadBudget().status().inUse).toBe(0);
   }, 60_000);
 
+  it("gives waiting callers turns, so one caller's burst delays only itself", async () => {
+    const order: string[] = [];
+    const run = (who: string, n: number) =>
+      validator.validateStrategyCode(busy(5), { principal: who }).then((r) => (order.push(`${who}${n}`), r));
+    const burst = [1, 2, 3, 4].map((n) => run("a", n));
+    // a1 and a2 hold both slots, a3 and a4 wait; b1 arrives last but gets the next turn after a3.
+    await new Promise((r) => setTimeout(r, 30));
+    const late = run("b", 1);
+    expect((await Promise.all([...burst, late])).every((r) => r.valid)).toBe(true);
+    expect(order.indexOf("b1")).toBeLessThan(order.indexOf("a4"));
+  }, 60_000);
+
+  it("bounds one caller's waiting validations and drops a waiter whose caller leaves", async () => {
+    const hold = new AbortController();
+    const holders = [1, 2].map(() =>
+      validator.validateStrategyCode(busy(5), { principal: "holder", signal: hold.signal }).catch(() => null));
+    await new Promise((r) => setTimeout(r, 30));
+    const flood = new AbortController();
+    const queued = Array.from({ length: validator.MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL }, () =>
+      validator.validateStrategyCode(idle, { principal: "flood", signal: flood.signal }).catch((err: unknown) => err));
+    await expect(validator.validateStrategyCode(idle, { principal: "flood" })).rejects.toBeInstanceOf(validator.ValidationQueueFullError);
+    expect(validator.validationsQueued()).toBe(validator.MAX_QUEUED_VALIDATIONS_PER_PRINCIPAL);
+    flood.abort();
+    expect((await Promise.all(queued)).every((err) => (err as { statusCode?: number }).statusCode === 503)).toBe(true);
+    expect(validator.validationsQueued()).toBe(0);
+    hold.abort();
+    await Promise.all(holders);
+  }, 60_000);
+
   it("fails a smoke test whose decisions exceed the total decision budget", async () => {
     const report = await validator.validateStrategyCode(busy(20), { decisionBudgetMs: 300 });
     expect(report.valid).toBe(false);

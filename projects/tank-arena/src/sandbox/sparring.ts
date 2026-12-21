@@ -9,6 +9,7 @@ import type {
   ValidationReport
 } from "../shared/types.js";
 import { runMatch } from "./runner.js";
+import { normalizeSeed } from "./seeds.js";
 import { hashCode, validateStrategyCode, ValidationCancelledError } from "./validator.js";
 import { validateTacticalStrategyCode } from "./tacticalRunner.js";
 
@@ -58,15 +59,17 @@ export function sparringValidationSignal(signal?: AbortSignal, deadlineMs?: numb
   return AbortSignal.any(signals);
 }
 
-export function validateSparringCode(code: string, variant: GameVariant, signal?: AbortSignal): Promise<ValidationReport> {
+export function validateSparringCode(
+  code: string, variant: GameVariant, signal?: AbortSignal, principal?: string
+): Promise<ValidationReport> {
   return variant === "tactical-fog"
-    ? validateTacticalStrategyCode(code, { signal })
-    : validateStrategyCode(code, { signal });
+    ? validateTacticalStrategyCode(code, { signal, principal })
+    : validateStrategyCode(code, { signal, principal });
 }
 
 export function normalizeSparringSeeds(seeds: number[] | undefined, max = MAX_SPARRING_SEEDS): number[] {
   return seeds && seeds.length > 0
-    ? seeds.slice(0, max).map((s) => Math.floor(Math.abs(s)) % 1000000)
+    ? seeds.slice(0, max).map(normalizeSeed)
     : [...DEFAULT_SPARRING_SEEDS];
 }
 

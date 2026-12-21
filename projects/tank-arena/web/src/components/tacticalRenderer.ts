@@ -1,5 +1,5 @@
 import type { MatchReplay, TacticalEvent, TacticalReplayFrame, TacticalSmoke, WallSegment } from "../../../src/shared/types";
-import { intersectRaySegment } from "../../../src/engine/physics";
+import { intersectRaySegment } from "../../../src/engine/geometry";
 import { applyCamera, drawKillCamOverlay, drawResultBanner, letterbox, type ReplayCamera } from "../replay/overlay";
 import { tacticalResult } from "../replay/result";
 import { shellsBetween } from "../replay/shellPath";

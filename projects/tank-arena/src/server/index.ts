@@ -42,10 +42,11 @@ import { STARTER_TEMPLATE_CODE } from "../builtins/strategies.js";
 import { TACTICAL_STARTER_TEMPLATE_CODE } from "../builtins/tacticalStrategies.js";
 import { buildBootstrapInstruction, buildIterateBootstrapInstruction } from "../builtins/bootstrap.js";
 import { renderPromptContent, strategyLimits } from "../builtins/prompts.js";
-import { MAX_STRATEGY_BYTES, validateStrategyCode } from "../sandbox/validator.js";
+import { MAX_STRATEGY_BYTES, validateStrategyCode, ValidationQueueFullError } from "../sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { freshSeeds, normalizeSeed, SEED_LIMIT } from "../sandbox/seeds.js";
 import { hostThreadBudget } from "../sandbox/threadBudget.js";
 import { cpuCalibration } from "../sandbox/cpuCalibration.js";
 import {
@@ -64,6 +65,7 @@ import {
   type SparringJobInput, type SparringSchedulerOptions
 } from "./sparringJobs.js";
 import { ServerBusyError } from "./workQueue.js";
+import { redactReplay, redactSummary } from "./redact.js";
 import { computeRatings, LEADERBOARD_MIN_GAMES } from "./rating.js";
 import {
   denySeat, registerSeatAuth, registerSeatRoutes, requestPrincipal, seatKeyRefusal, seatKeyStillValid, seatPrincipal, seatSafePrompt,
@@ -103,7 +105,7 @@ async function sendJsonCompressed(req: FastifyRequest, reply: FastifyReply, payl
   return sendRenderedJson(reply, await renderJsonText(JSON.stringify(payload), acceptsGzip(req)));
 }
 
-function sendBusy(reply: FastifyReply, err: ServerBusyError) {
+function sendBusy(reply: FastifyReply, err: ServerBusyError | ValidationQueueFullError) {
   return reply.code(err.statusCode).header("Retry-After", String(err.retryAfterSec)).send({ error: err.message, retryAfterSec: err.retryAfterSec });
 }
 
@@ -114,6 +116,13 @@ function clientGone(reply: FastifyReply): AbortSignal {
     if (!reply.raw.writableFinished) gone.abort();
   });
   return gone.signal;
+}
+
+/** Fairness key for validations: an Auto Eval competitor across its seats, otherwise one client address in one environment. */
+function validationPrincipal(req: FastifyRequest): string {
+  if (req.seat) return `competitor:${req.seat.experimentId}:${req.seat.competitorKey}`;
+  const envId = (req.params as { envId?: unknown } | undefined)?.envId;
+  return `anon:${typeof envId === "string" ? envId.toLowerCase() : ENV_ID_PUBLIC}:${req.ip}`;
 }
 
 /** Fairness key for sparring, replays and analyses: the request's seat, otherwise one client address in one environment. */
@@ -272,6 +281,11 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (timingSafeEq(supplied, evalTriggerPasscode)) return true;
     }
     return false;
+  };
+  /** The seat's own competitor's strategies, whose fault text it may read whole. */
+  const ownStrategies = (seat: EvalSeat) => {
+    const mine = db.competitorStrategyIds(seat.experimentId, seat.competitorKey);
+    return (strategyId: string) => mine.has(strategyId);
   };
   const canManageEnvironment = (req: FastifyRequest, envId: string) =>
     db.getEvalExperimentByEnv(envId)?.executionTarget === "local"
@@ -492,19 +506,20 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const seedCount = feedbackGames !== undefined
       ? feedbackSeedCount(feedbackGames, rawIds.length)
       : Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
-    const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
-      ? Math.floor(Math.abs(body.baseSeed)) % 1000000
-      : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
+    const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed) ? normalizeSeed(body.baseSeed) : null;
+    const seeds = baseSeed !== null
+      ? Array.from({ length: seedCount }, (_, k) => (baseSeed + k * 17) % SEED_LIMIT)
+      : previous?.seeds ?? freshSeeds(seedCount, db.listUsedSeeds(envId));
     const swapSeats = body.swapSeats !== false;
     const games = tournamentGames(rawIds.length, seedCount, swapSeats, mode);
     if (maxGames !== null && games > maxGames) {
       return reply.code(400).send({ error: `${scope} allow at most ${maxGames} games; this one would play ${games}.` });
     }
     const cupName = (variant: GameVariant) =>
-      body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`;
+      body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${seeds[0]}`;
     if (previous) {
       if (previous.name !== cupName(previous.gameVariant) || previous.seeds.length !== seedCount ||
-          previous.seeds[0] !== baseSeed || previous.swapSeats !== swapSeats ||
+          previous.seeds[0] !== seeds[0] || previous.swapSeats !== swapSeats ||
           previous.mode !== (previous.gameVariant === "tactical-fog" ? "1v1" : mode) ||
           JSON.stringify(previous.strategyIds) !== JSON.stringify(rawIds)) {
         return reply.code(409).send({ error: "Idempotency key already used for a different tournament." });
@@ -531,11 +546,6 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
     }
     const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
-
-    const seeds: number[] = [];
-    for (let k = 0; k < seedCount; k++) {
-      seeds.push(baseSeed + k * 17);
-    }
 
     const summary = coordinator.enqueueTournament({
       id: tournamentId,
@@ -624,10 +634,17 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
     }
 
-    const report =
-      gameVariant === "tactical-fog"
-        ? await validateTacticalStrategyCode(code)
-        : await validateStrategyCode(code);
+    // A submission is a write the caller meant to make, so a disconnect does not cancel it.
+    const options = { principal: validationPrincipal(req) };
+    let report;
+    try {
+      report = gameVariant === "tactical-fog"
+        ? await validateTacticalStrategyCode(code, options)
+        : await validateStrategyCode(code, options);
+    } catch (err) {
+      if (err instanceof ValidationQueueFullError) return sendBusy(reply, err);
+      throw err;
+    }
     if (!report.valid) {
       return reply.code(422).send({
         error: "Strategy failed unified interface validation.",
@@ -1007,11 +1024,16 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const body = (req.body || {}) as { code?: string; gameVariant?: GameVariant };
       const code = typeof body.code === "string" ? body.code : "";
       const variant = parseVariant(body.gameVariant);
-      const report =
-        variant === "tactical-fog"
-          ? await validateTacticalStrategyCode(code)
-          : await validateStrategyCode(code);
-      return reply.code(200).send({ report });
+      const options = { principal: validationPrincipal(req), signal: clientGone(reply) };
+      try {
+        const report = variant === "tactical-fog"
+          ? await validateTacticalStrategyCode(code, options)
+          : await validateStrategyCode(code, options);
+        return reply.code(200).send({ report });
+      } catch (err) {
+        if (err instanceof ValidationQueueFullError) return sendBusy(reply, err);
+        throw err;
+      }
     });
 
     /** Validation of inline sources and of the candidate happens in the job; everything else is checked here. */
@@ -1088,6 +1110,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         input: {
           envId,
           principal: sparringPrincipal(req),
+          validationPrincipal: validationPrincipal(req),
           code,
           variant,
           opponents,
@@ -1131,6 +1154,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       }
       if (failure?.kind === "candidate") {
         return reply.code(422).send({ error: "Strategy failed validation before sparring.", report: failure.validation });
+      }
+      if (failure?.kind === "validation_queue_full") {
+        return reply.code(429).header("Retry-After", String(failure.retryAfterSec)).send({ error: failure.message, retryAfterSec: failure.retryAfterSec });
       }
       if (failure?.kind === "error") throw new Error(failure.message);
       if (failure?.kind === "validation_cancelled") {
@@ -1256,10 +1282,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         return reply.code(400).send({ error: "Tactical Fog 2v2 matches require exactly 2 squad strategies." });
       }
 
-      const seed =
-        typeof body.seed === "number" && Number.isFinite(body.seed)
-          ? Math.floor(Math.abs(body.seed)) % 1000000
-          : Math.floor(Math.random() * 900000) + 1000;
+      const seed = typeof body.seed === "number" && Number.isFinite(body.seed)
+        ? normalizeSeed(body.seed)
+        : freshSeeds(1, db.listUsedSeeds(envId))[0];
       const maxTicks =
         typeof body.maxTicks === "number" && body.maxTicks >= 100 && body.maxTicks <= 4800
           ? Math.floor(body.maxTicks)
@@ -1300,17 +1325,27 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const q = req.query as { compact?: string };
       // For legacy /api/matches/:id (fixedEnvId === 'public'), allow loading public matches only;
       // private env matches MUST be fetched via /api/env/:envId/matches/:id!
-      const summary = db.getMatchSummary(id, envId);
-      if (!summary) return reply.code(404).send({ error: "Match not found." });
-      if (req.seat && !seatSeesTournament(req.seat, summary.tournamentId)) return denySeat(reply);
+      const stored = db.getMatchSummary(id, envId);
+      if (!stored) return reply.code(404).send({ error: "Match not found." });
+      if (req.seat && !seatSeesTournament(req.seat, stored.tournamentId)) return denySeat(reply);
+      // A seat reads other competitors' fault text redacted; its own competitor's stays whole.
+      const keep = req.seat ? ownStrategies(req.seat) : null;
+      const summary = keep ? redactSummary(stored, keep) : stored;
+      const loadReplay = keep
+        ? () => {
+          const json = db.getMatchReplayJson(id);
+          return json === null ? null : JSON.stringify(redactReplay(JSON.parse(json) as MatchReplay, keep));
+        }
+        : () => db.getMatchReplayJson(id);
+      const view = keep ? `kept:${stored.participants.filter((p) => keep(p.strategyId)).map((p) => p.seat).join(",")}` : "";
       if (q.compact === "1" || q.compact === "true") {
-        const replayJson = db.getMatchReplayJson(id);
+        const replayJson = loadReplay();
         if (replayJson === null) return reply.code(404).send({ error: "Match not found." });
         // The stored text is already the compact replay's JSON; splice it in rather than parse it here.
         return sendRenderedJson(reply, await renderJsonText(`{"summary":${JSON.stringify(summary)},"replay":${replayJson}}`, acceptsGzip(req)));
       }
       try {
-        return sendRenderedJson(reply, await renderFullReplay(summary, () => db.getMatchReplayJson(id), acceptsGzip(req), sparringPrincipal(req), clientGone(reply)));
+        return sendRenderedJson(reply, await renderFullReplay(summary, loadReplay, acceptsGzip(req), sparringPrincipal(req), clientGone(reply), view));
       } catch (err) {
         if (err instanceof ServerBusyError) return sendBusy(reply, err);
         throw err;
@@ -1351,7 +1386,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       // Pollers skip match data that grows with entries squared.
       if ((req.query as { matches?: string }).matches === "0") return { tournament: { ...t, matchIds: undefined } };
       const matches = db.listMatchesByTournament(t.id, envId);
-      return { tournament: t, matches };
+      const keep = req.seat ? ownStrategies(req.seat) : null;
+      return { tournament: t, matches: keep ? matches.map((m) => redactSummary(m, keep)) : matches };
     });
 
     // Leaderboard
@@ -2332,6 +2368,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  // Strategies read Date; one time zone on every host keeps it from telling them where they run.
+  process.env.TZ = "UTC";
   // Measured before the server takes any work; every match it runs uses this value.
   const cal = cpuCalibration();
   console.log(`CPU calibration: scale ${cal.scale} (${cal.source}${cal.spreadPct !== undefined ? `, ${cal.trials} trials, spread ${cal.spreadPct}%` : ""})`);

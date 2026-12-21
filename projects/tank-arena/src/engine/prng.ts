@@ -1,6 +1,4 @@
-/**
- * Deterministic Mulberry32 PRNG for reproducible maps and spawns.
- */
+/** Deterministic Mulberry32 PRNG. */
 export function createPrng(seed: number): () => number {
   let state = seed >>> 0;
   return () => {
@@ -10,15 +8,6 @@ export function createPrng(seed: number): () => number {
     t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
-}
-
-// Keeps strategies' Math.random streams apart from the engine's createPrng(matchSeed) map stream.
-const STRATEGY_RANDOM_SALT = 0x5eed7a4c;
-
-/** Seed of `Math.random` for the strategy in `seat` of a match: the same code, seed and seat draw the same numbers. */
-export function strategyRandomSeed(matchSeed: number, seat: number): number {
-  const next = createPrng((matchSeed ^ STRATEGY_RANDOM_SALT) + Math.imul(seat + 1, 0x9e3779b9));
-  return Math.floor(next() * 4294967296) >>> 0;
 }
 
 /**
