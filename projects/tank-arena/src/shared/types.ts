@@ -446,6 +446,8 @@ export type MatchActionTape = ClassicActionTape | TacticalActionTape;
 export interface MatchReplay {
   variant?: GameVariant;
   seed: number;
+  /** How the seed became the map: 1 point-symmetric, 2 random without symmetry. Absent = 1 (recorded before 2). */
+  mapRevision?: number;
   arena: ArenaLayout;
   rules: ArenaRules;
   participants: MatchParticipant[];

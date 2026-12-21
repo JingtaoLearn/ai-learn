@@ -14,7 +14,7 @@ import {
 import type { MatchReplay, TacticalReplayFrame } from "../src/shared/types.js";
 
 describe("2D Ricochet Engine", () => {
-  it("generates deterministic symmetric mazes for the same seed", () => {
+  it("generates deterministic mazes for the same seed", () => {
     const a1 = generateArena(42);
     const a2 = generateArena(42);
     const b = generateArena(99);
@@ -73,7 +73,8 @@ describe("2D Ricochet Engine", () => {
 });
 
 describe("seeded maps and matches", () => {
-  // Recorded before map generation moved out of the rule files: a seed must keep its maze, spawns, ping jitter and frames.
+  // Recorded before map generation moved out of the rule files: a seed must keep its revision-1 maze, spawns, ping jitter
+  // and frames, and a replay that records no map revision re-simulates on them.
   const GOLDEN: Record<number, Record<string, string>> = {
     101: {
       classicMap: "01eb0f941a03d2c40c278ca92bf867c31eb5763806b2eb894716d1cf0927f2de",
@@ -110,8 +111,8 @@ describe("seeded maps and matches", () => {
   }
 
   it.each([101, 202])("seed %i gives the maps, spawns, ping jitter and frames it always gave", (seed) => {
-    expect(sha256([generateArena(seed), getSpawnPoints(4, seed)])).toBe(GOLDEN[seed].classicMap);
-    expect(sha256(generateTacticalArena(seed))).toBe(GOLDEN[seed].tacticalMap);
+    expect(sha256([generateArena(seed, 1), getSpawnPoints(4, seed)])).toBe(GOLDEN[seed].classicMap);
+    expect(sha256(generateTacticalArena(seed, 1))).toBe(GOLDEN[seed].tacticalMap);
     expect(sha256(hydrated(false, seed))).toBe(GOLDEN[seed].classicFrames);
     const frames = hydrated(true, seed) as TacticalReplayFrame[];
     expect(frames.some((f) => f.soundPings.length > 0)).toBe(true);

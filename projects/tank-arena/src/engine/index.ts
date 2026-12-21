@@ -7,9 +7,11 @@ export {
   ARENA_WIDTH,
   ARENA_HEIGHT,
   createClassicSimulation,
+  drawArenaWalls,
   generateArena,
   getSpawnPoints
 } from "./maze.js";
+export { MAP_REVISION, recordedMapRevision, type MapRevision } from "./mapRevision.js";
 export { DEFAULT_RULES, TANK_COLORS, TankSimulation, type ClassicLayout, type SpawnPoint } from "./physics.js";
 export {
   TACTICAL_COLS,
@@ -23,5 +25,5 @@ export {
   classifyArmorArc,
   TacticalFogSimulation
 } from "./tacticalFog.js";
-export { createTacticalSimulation, generateTacticalArena } from "./tacticalArena.js";
+export { createTacticalSimulation, drawTacticalLayout, generateTacticalArena } from "./tacticalArena.js";
 export { compactReplayForStorage, hydrateMatchReplay } from "./hydrateReplay.js";

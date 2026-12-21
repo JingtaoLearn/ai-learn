@@ -149,7 +149,7 @@ describe("engine reference bundle", () => {
     expect(hiddenTermIn("tacticalArena?: TacticalArenaLayout; a realm, REALM_RANDOM_SOURCE")).toBeUndefined();
   });
 
-  it.each(VARIANTS)("%s samples deterministic maps from seeds no real game uses, without the seeds", (variant) => {
+  it.each(VARIANTS)("%s samples deterministic revision 2 maps from seeds no real game uses, without the seeds", (variant) => {
     const maps = sampleMaps(variant);
     expect(maps).toHaveLength(SAMPLE_MAPS);
     const unseeded = <T extends { seed?: number }>({ seed: _seed, ...layout }: T) => layout;
@@ -157,8 +157,8 @@ describe("engine reference bundle", () => {
       const seed = sampleSeed(i);
       expect(seed).toBeGreaterThanOrEqual(2 ** 31);
       expect(map).toEqual(variant === "tactical-fog"
-        ? unseeded(generateTacticalArena(seed))
-        : { arena: unseeded(generateArena(seed)), spawns: getSpawnPoints(4, seed) });
+        ? unseeded(generateTacticalArena(seed, 2))
+        : { arena: unseeded(generateArena(seed, 2)), spawns: getSpawnPoints(4, seed) });
     });
     const text = manifest(variant).files.find((f) => f.path === "maps.json")!.content;
     expect(text).not.toContain('"seed"');

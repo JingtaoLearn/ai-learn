@@ -1,4 +1,5 @@
 import type { TacticalArenaLayout, TacticalBush, TacticalDepot, TacticalRules, WallSegment } from "../shared/types.js";
+import { MAP_REVISION, type MapRevision } from "./mapRevision.js";
 import { createPrng } from "./prng.js";
 import {
   TACTICAL_CELL_SIZE,
@@ -21,12 +22,21 @@ function edgeKey(e: InternalEdge): string {
   return `${e.kind}:${e.c}:${e.r}`;
 }
 
+/** The edge half a turn away about the arena centre. */
 function mirrorEdge(e: InternalEdge): InternalEdge {
   if (e.kind === "v") {
     return { kind: "v", c: TACTICAL_COLS - 2 - e.c, r: TACTICAL_ROWS - 1 - e.r };
   }
   return { kind: "h", c: TACTICAL_COLS - 1 - e.c, r: TACTICAL_ROWS - 2 - e.r };
 }
+
+function edgeOfKey(key: string): InternalEdge {
+  const [kind, c, r] = key.split(":");
+  return { kind: kind as InternalEdge["kind"], c: Number(c), r: Number(r) };
+}
+
+/** The cell half a turn away about the arena centre. */
+const mirrorCell = ([c, r]: [number, number]): [number, number] => [TACTICAL_COLS - 1 - c, TACTICAL_ROWS - 1 - r];
 
 function isConnected(blocked: Set<string>): boolean {
   const visited = new Uint8Array(TACTICAL_COLS * TACTICAL_ROWS);
@@ -73,10 +83,15 @@ function hasDeadEnd(blocked: Set<string>): boolean {
 }
 
 /**
- * Generates a deterministic 12x8 point-symmetric tactical arena with steel ricochet walls,
- * concealment bushes, and resupply depots.
+ * The interior edges `seed` walls off under `revision` (`kind:c:r` keys), its bush cells in bush order, and whether
+ * revision 2's coin turned both half a turn. Revision 1 adds walls and bushes in point-symmetric pairs; revision 2 adds
+ * them one at a time. Both keep the same wall budget and rules (the grid stays connected and every cell keeps at least
+ * two exits) and the same bush rules (6 bushes in distinct interior cells, off the home depots).
  */
-export function generateTacticalArena(seed: number): TacticalArenaLayout {
+export function drawTacticalLayout(
+  seed: number,
+  revision: MapRevision
+): { blocked: Set<string>; bushCells: Array<[number, number]>; turned: boolean } {
   const rand = createPrng(seed ^ 0x51a7c311);
   const candidates: InternalEdge[] = [];
   for (let r = 0; r < TACTICAL_ROWS; r++) {
@@ -96,15 +111,43 @@ export function generateTacticalArena(seed: number): TacticalArenaLayout {
     if (blocked.size >= targetWalls) break;
     const k1 = edgeKey(e);
     if (blocked.has(k1)) continue;
-    const m = mirrorEdge(e);
-    const k2 = edgeKey(m);
-    blocked.add(k1);
-    blocked.add(k2);
+    const added = revision === 1 ? [k1, edgeKey(mirrorEdge(e))] : [k1];
+    for (const key of added) blocked.add(key);
     if (!isConnected(blocked) || hasDeadEnd(blocked)) {
-      blocked.delete(k1);
-      blocked.delete(k2);
+      for (const key of added) blocked.delete(key);
     }
   }
+
+  const bushCells: Array<[number, number]> = [];
+  const usedCells = new Set<string>(["0:0", "0:1", "11:7", "11:6", "1:1", "10:6"]);
+  for (let tries = 0; tries < 60 && bushCells.length < 6; tries++) {
+    const c = 1 + Math.floor(rand() * (TACTICAL_COLS - 2));
+    const r = 1 + Math.floor(rand() * (TACTICAL_ROWS - 2));
+    const cells: Array<[number, number]> = revision === 1 ? [[c, r], mirrorCell([c, r])] : [[c, r]];
+    const keys = cells.map(([cc, rr]) => `${cc}:${rr}`);
+    if (keys[0] === keys[1] || keys.some((key) => usedCells.has(key))) continue;
+    for (const key of keys) usedCells.add(key);
+    bushCells.push(...cells);
+  }
+
+  // The last draw: a layout and its half-turned twin are equally likely, so neither team's spawn is favoured. Depots
+  // and spawns sit at half-turn twins of each other, so they need not move.
+  const turned = revision === 2 && rand() < 0.5;
+  return turned
+    ? {
+        blocked: new Set([...blocked].map((key) => edgeKey(mirrorEdge(edgeOfKey(key))))),
+        bushCells: bushCells.map(mirrorCell),
+        turned
+      }
+    : { blocked, bushCells, turned };
+}
+
+/**
+ * Generates a deterministic 12x8 tactical arena (`drawTacticalLayout`) with steel ricochet walls, concealment bushes,
+ * and resupply depots.
+ */
+export function generateTacticalArena(seed: number, revision: MapRevision = MAP_REVISION): TacticalArenaLayout {
+  const { blocked, bushCells } = drawTacticalLayout(seed, revision);
 
   // Keep per-cell wall segments (not long merged segments) so fog-of-war wall discovery
   // reveals only the portions of walls actually seen by scouts!
@@ -144,33 +187,13 @@ export function generateTacticalArena(seed: number): TacticalArenaLayout {
     }
   }
 
-  // Place 3 symmetric pairs of concealment bushes (6 bushes total) in interior cells
-  const bushes: TacticalBush[] = [];
-  const usedCells = new Set<string>(["0:0", "0:1", "11:7", "11:6", "1:1", "10:6"]);
-  let bushId = 1;
-  for (let tries = 0; tries < 60 && bushes.length < 6; tries++) {
-    const c = 1 + Math.floor(rand() * (TACTICAL_COLS - 2));
-    const r = 1 + Math.floor(rand() * (TACTICAL_ROWS - 2));
-    const mc = TACTICAL_COLS - 1 - c;
-    const mr = TACTICAL_ROWS - 1 - r;
-    const k1 = `${c}:${r}`;
-    const k2 = `${mc}:${mr}`;
-    if (k1 === k2 || usedCells.has(k1) || usedCells.has(k2)) continue;
-    usedCells.add(k1);
-    usedCells.add(k2);
-    bushes.push({
-      id: bushId++,
-      x: (c + 0.5) * TACTICAL_CELL_SIZE,
-      y: (r + 0.5) * TACTICAL_CELL_SIZE,
-      radius: 34
-    });
-    bushes.push({
-      id: bushId++,
-      x: (mc + 0.5) * TACTICAL_CELL_SIZE,
-      y: (mr + 0.5) * TACTICAL_CELL_SIZE,
-      radius: 34
-    });
-  }
+  // Concealment bushes at the centres of their cells
+  const bushes: TacticalBush[] = bushCells.map(([c, r], i) => ({
+    id: i + 1,
+    x: (c + 0.5) * TACTICAL_CELL_SIZE,
+    y: (r + 0.5) * TACTICAL_CELL_SIZE,
+    radius: 34
+  }));
 
   // Place 4 point-symmetric depots strictly at cell centers (guaranteed zero wall intersection):
   // 2 home-sector depots + 2 contested mid-map depots
@@ -200,11 +223,14 @@ export function generateTacticalArena(seed: number): TacticalArenaLayout {
   };
 }
 
-/** A seeded match's simulation: the map `seed` generates and its sound-ping jitter. */
+/** A seeded match's simulation: the map `seed` generates under `mapRevision`, and its sound-ping jitter. */
 export function createTacticalSimulation(
   seed: number,
   rules: TacticalRules = TACTICAL_RULES,
-  rulesRevision: number = TACTICAL_RULES_REVISION
+  rulesRevision: number = TACTICAL_RULES_REVISION,
+  mapRevision: MapRevision = MAP_REVISION
 ): TacticalFogSimulation {
-  return new TacticalFogSimulation(generateTacticalArena(seed), createPrng(seed ^ 0x2f6e2b1), rules, rulesRevision);
+  return new TacticalFogSimulation(
+    generateTacticalArena(seed, mapRevision), createPrng(seed ^ 0x2f6e2b1), rules, rulesRevision
+  );
 }
