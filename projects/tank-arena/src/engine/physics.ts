@@ -6,10 +6,9 @@ import type {
   ShellSnapshot,
   StrategyAction,
   StrategyState,
-  TankSnapshot,
-  WallSegment
+  TankSnapshot
 } from "../shared/types.js";
-import { generateArena, getSpawnPoints } from "./maze.js";
+import { clamp, closestPointOnSegment, EPS, intersectRaySegment, intersectSegmentCircle, normalizeAngle } from "./geometry.js";
 
 export const DEFAULT_RULES: ArenaRules = {
   dt: 0.05,
@@ -31,103 +30,16 @@ export const DEFAULT_RULES: ArenaRules = {
 
 export const TANK_COLORS = ["#c96442", "#2f6b8a", "#3f7d4d", "#8d58a3"];
 
-const EPS = 1e-6;
-
-export function clamp(v: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, v));
+export interface SpawnPoint {
+  x: number;
+  y: number;
+  angle: number;
 }
 
-export function normalizeAngle(a: number): number {
-  let r = a % (Math.PI * 2);
-  if (r > Math.PI) r -= Math.PI * 2;
-  if (r < -Math.PI) r += Math.PI * 2;
-  return r;
-}
-
-function closestPointOnSegment(
-  px: number,
-  py: number,
-  x1: number,
-  y1: number,
-  x2: number,
-  y2: number
-): { x: number; y: number; distSq: number } {
-  const dx = x2 - x1;
-  const dy = y2 - y1;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < EPS) {
-    const ex = px - x1;
-    const ey = py - y1;
-    return { x: x1, y: y1, distSq: ex * ex + ey * ey };
-  }
-  const t = clamp(((px - x1) * dx + (py - y1) * dy) / lenSq, 0, 1);
-  const cx = x1 + t * dx;
-  const cy = y1 + t * dy;
-  const ex = px - cx;
-  const ey = py - cy;
-  return { x: cx, y: cy, distSq: ex * ex + ey * ey };
-}
-
-/**
- * Exact 2D ray-segment intersection for segment P -> P + D against wall segment AB.
- * Returns normalized parameter t in [0, 1] along D and unit normal pointing toward P.
- */
-export function intersectRaySegment(
-  px: number,
-  py: number,
-  dx: number,
-  dy: number,
-  wall: WallSegment
-): { t: number; nx: number; ny: number; hx: number; hy: number } | null {
-  const wx = wall.x2 - wall.x1;
-  const wy = wall.y2 - wall.y1;
-  const denom = dx * wy - dy * wx;
-  if (Math.abs(denom) < EPS) return null;
-
-  const qpx = wall.x1 - px;
-  const qpy = wall.y1 - py;
-  const t = (qpx * wy - qpy * wx) / denom;
-  const u = (qpx * dy - qpy * dx) / denom;
-
-  if (t < 0 || t > 1 || u < -EPS || u > 1 + EPS) return null;
-
-  const wLen = Math.hypot(wx, wy);
-  if (wLen < EPS) return null;
-  let nx = -wy / wLen;
-  let ny = wx / wLen;
-  if (nx * dx + ny * dy > 0) {
-    nx = -nx;
-    ny = -ny;
-  }
-  return { t, nx, ny, hx: px + dx * t, hy: py + dy * t };
-}
-
-function intersectSegmentCircle(
-  px: number,
-  py: number,
-  dx: number,
-  dy: number,
-  cx: number,
-  cy: number,
-  r: number
-): number | null {
-  const fx = px - cx;
-  const fy = py - cy;
-  const a = dx * dx + dy * dy;
-  if (a < EPS) {
-    return fx * fx + fy * fy <= r * r ? 0 : null;
-  }
-  const b = 2 * (fx * dx + fy * dy);
-  const c = fx * fx + fy * fy - r * r;
-  if (c <= 0) return 0;
-  const disc = b * b - 4 * a * c;
-  if (disc < 0) return null;
-  const sqrtDisc = Math.sqrt(disc);
-  const t1 = (-b - sqrtDisc) / (2 * a);
-  if (t1 >= 0 && t1 <= 1) return t1;
-  const t2 = (-b + sqrtDisc) / (2 * a);
-  if (t2 >= 0 && t2 <= 1) return t2;
-  return null;
+/** A match's maze and each seat's spawn point, in seat order. */
+export interface ClassicLayout {
+  arena: ArenaLayout;
+  spawns: SpawnPoint[];
 }
 
 export class TankSimulation {
@@ -143,17 +55,20 @@ export class TankSimulation {
   safeZone: { minX: number; minY: number; maxX: number; maxY: number };
 
   constructor(
-    seed: number,
+    layout: ClassicLayout,
     entries: Array<{ strategyId: string; name: string }>,
     rules: ArenaRules = DEFAULT_RULES
   ) {
     if (entries.length < 2 || entries.length > 4) {
       throw new Error(`Expected 2 to 4 participants, received ${entries.length}`);
     }
-    this.arena = generateArena(seed);
+    if (layout.spawns.length < entries.length) {
+      throw new Error(`Expected a spawn point per participant, received ${layout.spawns.length}`);
+    }
+    this.arena = layout.arena;
     this.rules = { ...rules };
     this.safeZone = { minX: 0, minY: 0, maxX: this.arena.width, maxY: this.arena.height };
-    const spawns = getSpawnPoints(entries.length, seed);
+    const spawns = layout.spawns;
 
     this.tanks = entries.map((entry, idx) => ({
       id: idx,

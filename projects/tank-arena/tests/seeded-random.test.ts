@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import vm from "node:vm";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { createPrng, strategyRandomSeed } from "../src/engine/prng.js";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { createPrng } from "../src/engine/prng.js";
 import { setCpuNormalizationScaleForTest, setThreadCpuClockForTest } from "../src/sandbox/cpuCalibration.js";
 import { createDriverRealm } from "../src/sandbox/genericDriver.js";
 import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
+import { freshSeeds, normalizeSeed, realmRandomSeed, SEED_LIMIT } from "../src/sandbox/seeds.js";
 import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalRunner.js";
 import { validateStrategyCode } from "../src/sandbox/validator.js";
 import type { ClassicActionTape, GameVariant, StrategyRecord } from "../src/shared/types.js";
@@ -42,20 +44,21 @@ describe("seeded Math.random", () => {
   });
 
   it("gives a realm createPrng's stream for its seed", () => {
-    for (const seed of [0, 1, strategyRandomSeed(101, 0), 0xffffffff]) {
+    for (const seed of [0, 1, realmRandomSeed(101, 0), 0xffffffff]) {
       const next = createPrng(seed);
       expect(draws(createDriverRealm({}, seed), 50)).toEqual(Array.from({ length: 50 }, next));
     }
   });
 
-  it("derives a different seed for every match seed and seat, and the same one every time", () => {
+  it("derives a different seed for every match seed and seat, the same one every time, by a one-way hash", () => {
     const seeds = new Set<number>();
     for (let matchSeed = 1; matchSeed <= 250; matchSeed++) {
-      for (let seat = 0; seat < 4; seat++) seeds.add(strategyRandomSeed(matchSeed, seat));
+      for (let seat = 0; seat < 4; seat++) seeds.add(realmRandomSeed(matchSeed, seat));
     }
     expect(seeds.size).toBe(1000);
-    expect(strategyRandomSeed(101, 1)).toBe(strategyRandomSeed(101, 1));
-    expect(draws(createDriverRealm({}, strategyRandomSeed(101, 0)), 5)).not.toEqual(draws(createDriverRealm({}, strategyRandomSeed(101, 1)), 5));
+    expect(realmRandomSeed(101, 1)).toBe(realmRandomSeed(101, 1));
+    expect(realmRandomSeed(101, 1)).toBe(crypto.createHash("sha256").update("realm:101:1").digest().readUInt32BE(0));
+    expect(draws(createDriverRealm({}, realmRandomSeed(101, 0)), 5)).not.toEqual(draws(createDriverRealm({}, realmRandomSeed(101, 1)), 5));
   });
 
   it("replays a Classic match exactly, and draws differently by seed and by seat", () => {
@@ -84,5 +87,25 @@ describe("seeded Math.random", () => {
     const ticks = (match.replay.actionTape as ClassicActionTape).ticks;
     const official = ticks.map((row) => ({ drive: row[0]![0], turn: row[0]![1], fire: row[0]![2] === 1 }));
     expect(report.metrics.sampleActions).toEqual(official);
+  });
+});
+
+describe("server seeds", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("folds a seed a caller names into [0, 2^31)", () => {
+    expect([0, 101, 101.9, -101, SEED_LIMIT - 1, SEED_LIMIT + 5, 2 ** 40 + 7].map(normalizeSeed))
+      .toEqual([0, 101, 101, 101, SEED_LIMIT - 1, 5, 7]);
+  });
+
+  it("draws distinct crypto-random seeds in [0, 2^31) that skip every used one", () => {
+    const queued = [5, 9, 5, 0, 9, SEED_LIMIT - 1];
+    const draw = vi.spyOn(crypto, "randomInt").mockImplementation((() => queued.shift()) as typeof crypto.randomInt);
+    expect(freshSeeds(3, [9, 7])).toEqual([5, 0, SEED_LIMIT - 1]);
+    expect(draw).toHaveBeenCalledWith(0, SEED_LIMIT);
+    draw.mockRestore();
+    const seeds = freshSeeds(200, []);
+    expect(new Set(seeds).size).toBe(200);
+    expect(seeds.every((seed) => Number.isInteger(seed) && seed >= 0 && seed < SEED_LIMIT)).toBe(true);
   });
 });

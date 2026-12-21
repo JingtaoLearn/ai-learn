@@ -8,9 +8,7 @@ import type {
   TacticalReplayFrame,
   TacticalSquadAction
 } from "../shared/types.js";
-import { generateArena } from "../engine/maze.js";
-import { DEFAULT_RULES } from "../engine/physics.js";
-import { TACTICAL_RULES, TEAM_COLORS, TacticalFogSimulation } from "../engine/tacticalFog.js";
+import { TEAM_COLORS, type TacticalFogSimulation } from "../engine/tacticalFog.js";
 import {
   runGenericMatch,
   TACTICAL_THINKING_CONFIG,
@@ -122,22 +120,37 @@ export function parseSquadAction(
 
 const defaultTacticalCache = new Map<string, vm.Script>();
 
+// MatchReplay's Classic fields; nothing reads them in a Tactical Fog replay, which keeps its map in tacticalArena.
+const classicPlaceholders = (): Pick<MatchReplay, "arena" | "rules"> => ({
+  arena: { seed: 0, width: 0, height: 0, cols: 0, rows: 0, cellSize: 0, walls: [] },
+  rules: {
+    dt: 0, maxTicks: 0, tankRadius: 0, tankSpeed: 0, reverseScale: 0, turnSpeed: 0, shellRadius: 0, shellSpeed: 0,
+    maxBounces: 0, shellTtl: 0, fireCooldown: 0, maxActiveShells: 0, selfDamageGrace: 0, wallThickness: 0
+  }
+});
+
+export interface TacticalMatchOptions {
+  /** Per team: the seed of its realm's `Math.random`. */
+  randomSeeds: readonly number[];
+  /** Compiled strategies by code hash, reused across matches. */
+  scriptCache?: Map<string, vm.Script>;
+  /** Per team: why it forfeits at boot without running its code. */
+  forfeits?: ReadonlyArray<string | null | undefined>;
+}
+
 /**
- * Executes a deterministic 2v2 Tactical Fog match between 2 competing squad strategies.
+ * Plays one deterministic 2v2 Tactical Fog match on `sim` between 2 competing squad strategies, team 0 first.
  */
-export function executeTacticalMatchInProcess(
+export function runTacticalMatch(
   strategies: StrategyRecord[],
-  seed: number,
-  maxTicks = TACTICAL_RULES.maxTicks,
-  scriptCache: Map<string, vm.Script> = defaultTacticalCache,
-  forfeits: ReadonlyArray<string | null | undefined> = []
+  sim: TacticalFogSimulation,
+  { randomSeeds, scriptCache = defaultTacticalCache, forfeits = [] }: TacticalMatchOptions
 ): { replay: MatchReplay; durationMs: number } {
   if (strategies.length !== 2) {
     throw new Error(`Tactical Fog 2v2 requires exactly 2 squad strategies, got ${strategies.length}`);
   }
 
   const started = performance.now();
-  const sim = new TacticalFogSimulation(seed, { ...TACTICAL_RULES, maxTicks });
 
   const tapeTicks: TacticalActionTape["ticks"] = [];
   const tapeFaults: TacticalActionTape["faults"] = [];
@@ -149,7 +162,7 @@ export function executeTacticalMatchInProcess(
     TacticalReplayFrame
   > = {
     variant: "tactical-fog",
-    seed,
+    randomSeeds,
     actorCount: 2,
     maxTicks: sim.rules.maxTicks,
     thinkingConfig: TACTICAL_THINKING_CONFIG,
@@ -157,13 +170,7 @@ export function executeTacticalMatchInProcess(
     entryNames: ["decideSquad(state, memory)", "decide(state, memory)"],
 
     buildInitMeta(team) {
-      return {
-        seed,
-        team,
-        squadSize: sim.rules.squadSize,
-        strategyName: strategies[team].name,
-        variant: "tactical-fog"
-      };
+      return { team, squadSize: sim.rules.squadSize, variant: "tactical-fog" };
     },
 
     isActorActive(team) {
@@ -267,10 +274,8 @@ export function executeTacticalMatchInProcess(
 
   const replay: MatchReplay = {
     variant: "tactical-fog",
-    seed,
-    // Keep placeholder classic fields so shared MatchReplay type invariants always hold
-    arena: generateArena(seed),
-    rules: DEFAULT_RULES,
+    seed: sim.arena.seed,
+    ...classicPlaceholders(),
     participants,
     frames: [],
     tacticalArena: sim.arena,

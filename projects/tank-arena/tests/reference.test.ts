@@ -10,11 +10,16 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildDefaultPromptContent, strategyLimits } from "../src/builtins/prompts.js";
 import { BUILTIN_STRATEGIES } from "../src/builtins/strategies.js";
 import { BUILTIN_TACTICAL_STRATEGIES } from "../src/builtins/tacticalStrategies.js";
+import { generateArena, getSpawnPoints } from "../src/engine/maze.js";
+import { DEFAULT_RULES, TankSimulation, type ClassicLayout } from "../src/engine/physics.js";
+import { createPrng } from "../src/engine/prng.js";
+import { generateTacticalArena } from "../src/engine/tacticalArena.js";
+import { TacticalFogSimulation } from "../src/engine/tacticalFog.js";
+import { runClassicMatch } from "../src/sandbox/classicMatch.js";
 import { setCpuNormalizationScaleForTest } from "../src/sandbox/cpuCalibration.js";
-import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
-import { executeTacticalMatchInProcess } from "../src/sandbox/tacticalMatch.js";
+import { runTacticalMatch } from "../src/sandbox/tacticalMatch.js";
 import { createServer } from "../src/server/index.js";
-import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
+import type { GameVariant, MatchReplay, StrategyRecord, TacticalArenaLayout } from "../src/shared/types.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const VARIANTS: GameVariant[] = ["classic", "tactical-fog"];
@@ -26,7 +31,7 @@ const CITED: Record<GameVariant, Record<string, string[]>> = {
   classic: {
     "src/shared/types.ts": ["StrategyState", "StrategyAction", "MatchReplay"],
     "src/engine/physics.ts": ["TankSimulation", "staticState", "dynamicState"],
-    "src/sandbox/inProcessRunner.ts": [],
+    "src/sandbox/classicMatch.ts": [],
     "src/sandbox/genericDriver.ts": ["runGenericMatch", "ActorTickTelemetry"],
     "src/server/rating.ts": [],
     "src/server/scoring.ts": ["scoreFinalEvaluation"]
@@ -50,6 +55,19 @@ interface Manifest {
 let out = "";
 const manifest = (variant: GameVariant): Manifest =>
   JSON.parse(fs.readFileSync(path.join(out, `${variant}.json`), "utf8"));
+const sampleMaps = (variant: GameVariant): unknown[] =>
+  JSON.parse(manifest(variant).files.find((f) => f.path === "maps.json")!.content);
+
+/** A match of the server's own driver on sample map `map`, seeded as play.mjs reports. */
+function officialGame(variant: GameVariant, seated: StrategyRecord[], map: number, game: { randomSeeds: number[]; pingSeed?: number }) {
+  const layout = sampleMaps(variant)[map];
+  if (variant === "tactical-fog") {
+    const sim = new TacticalFogSimulation(layout as TacticalArenaLayout, createPrng(game.pingSeed!));
+    return runTacticalMatch(seated, sim, { randomSeeds: game.randomSeeds }).replay;
+  }
+  const entries = seated.map((s) => ({ strategyId: s.id, name: s.name }));
+  return runClassicMatch(seated, new TankSimulation(layout as ClassicLayout, entries), { randomSeeds: game.randomSeeds }).replay;
+}
 
 beforeAll(() => {
   out = fs.mkdtempSync(path.join(os.tmpdir(), "tank-reference-"));
@@ -61,17 +79,19 @@ afterAll(() => {
 });
 
 describe("engine reference bundle", () => {
-  it.each(VARIANTS)("%s ships the server's sources verbatim, its limits and nothing from validation, the pool or built-ins", (variant) => {
+  it.each(VARIANTS)("%s ships the server's rule and ranking sources verbatim, its limits and nothing from validation, the pool or built-ins", (variant) => {
     const { hash, files } = manifest(variant);
     expect(sha256(JSON.stringify(files))).toBe(hash);
     const byPath = new Map(files.map((f) => [f.path, f.content]));
     const tactical = variant === "tactical-fog";
     const verbatim = [
-      "src/engine/prng.ts", "src/engine/maze.ts", "src/engine/physics.ts", "src/sandbox/cpuCalibration.ts", "src/sandbox/genericDriver.ts",
+      "src/engine/geometry.ts", "src/engine/prng.ts", "src/sandbox/cpuCalibration.ts", "src/sandbox/genericDriver.ts",
       "src/server/rating.ts", "src/server/scoring.ts",
-      ...(tactical ? ["src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"] : ["src/sandbox/inProcessRunner.ts"])
+      ...(tactical ? ["src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"] : ["src/engine/physics.ts", "src/sandbox/classicMatch.ts"])
     ];
-    const generated = ["README.md", "engine.mjs", "limits.json", "play.mjs", "src/index.ts", "src/server/tournamentPlan.ts", "src/shared/types.ts"];
+    const generated = [
+      "README.md", "engine.mjs", "limits.json", "maps.json", "play.mjs", "src/index.ts", "src/server/tournamentPlan.ts", "src/shared/types.ts"
+    ];
     expect([...byPath.keys()]).toEqual([...verbatim, ...generated].sort());
     for (const rel of verbatim) expect(byPath.get(rel), rel).toBe(read(rel));
     expect(byPath.get("play.mjs")).toBe(read("scripts/reference/play.mjs"));
@@ -102,9 +122,36 @@ describe("engine reference bundle", () => {
     expect(byPath.get("README.md")).toMatch(/Official score: the final evaluation's mean score[^|]*\| `src\/server\/scoring\.ts` \(`scoreFinalEvaluation`\)/);
     expect(byPath.get("README.md")).toMatch(/Bradley-Terry ratings: a companion scale/);
 
-    // The scoring module, with its model and CLI means, adds about 27 KiB, source and compiled; per-frame sightings 1 KiB.
+    // 32 sample maps are 37 KiB of Classic's 216 KiB and 106 KiB of Tactical Fog's 329 KiB.
     const kib = files.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0) / 1024;
-    expect(kib).toBeLessThan(tactical ? 274 : 188);
+    expect(kib).toBeLessThan(tactical ? 333 : 219);
+  });
+
+  it.each(VARIANTS)("%s ships no map generator, simulation factory, realm-seed derivation or map and ping RNG constant", (variant) => {
+    const hidden = [
+      "generateTacticalArena", "generateArena", "getSpawnPoints", "createTacticalSimulation", "createClassicSimulation",
+      "realmRandomSeed", "strategyRandomSeed", "0x51a7c311", "0x2f6e2b1", "0x9e3779b9",
+      // esbuild prints them in decimal.
+      String(0x51a7c311), String(0x2f6e2b1), String(0x9e3779b9)
+    ];
+    for (const { path: rel, content } of manifest(variant).files) {
+      for (const term of hidden) expect(content.includes(term), `${variant}/${rel} contains ${term}`).toBe(false);
+    }
+  });
+
+  it.each(VARIANTS)("%s samples 32 deterministic maps from seeds no real game uses", (variant) => {
+    const maps = sampleMaps(variant);
+    expect(maps).toHaveLength(32);
+    maps.forEach((map, i) => {
+      const seed = 2 ** 31 + i;
+      expect(map).toEqual(variant === "tactical-fog"
+        ? generateTacticalArena(seed)
+        : { arena: generateArena(seed), spawns: getSpawnPoints(4, seed) });
+    });
+    // One compact layout per line.
+    const text = manifest(variant).files.find((f) => f.path === "maps.json")!.content;
+    expect(text.split("\n")).toHaveLength(32 + 3);
+    expect(text).not.toMatch(/": /);
   });
 
   it("type-checks the shipped sources on their own", () => {
@@ -122,7 +169,7 @@ describe("engine reference bundle", () => {
   it.each(VARIANTS)("%s guides cite only files and symbols the bundle ships", (variant) => {
     const byPath = new Map(manifest(variant).files.map((f) => [f.path, f.content]));
     const guides = (["initial", "iterate"] as const).flatMap((kind) => [false, true].map((headless) => buildDefaultPromptContent(variant, kind, headless)));
-    for (const rel of ["README.md", "limits.json", "engine.mjs", "play.mjs"]) expect(byPath.has(rel), rel).toBe(true);
+    for (const rel of ["README.md", "limits.json", "maps.json", "engine.mjs", "play.mjs"]) expect(byPath.has(rel), rel).toBe(true);
     for (const text of guides) {
       for (const [, rel] of text.matchAll(/`(?:\.\/reference\/)?(src\/[\w/]+\.ts)`/g)) expect(Object.keys(CITED[variant])).toContain(rel);
     }
@@ -180,7 +227,7 @@ describe("play.mjs fidelity", () => {
     classic: [["builtin-chaser-bot", "builtin-ricochet-sniper"], ["builtin-target-dummy", "builtin-phantom-dodger"]],
     "tactical-fog": [["builtin-tac-iron-vanguard", "builtin-tac-shadow-pincer"], ["builtin-tac-frontier-recruits", "builtin-tac-iron-vanguard"]]
   };
-  const SEEDS = [101, 118, 135];
+  const MAPS = [0, 13, 31];
 
   function builtin(id: string, variant: GameVariant): StrategyRecord {
     const spec = [...BUILTIN_STRATEGIES, ...BUILTIN_TACTICAL_STRATEGIES].find((s) => s.id === id)!;
@@ -191,7 +238,7 @@ describe("play.mjs fidelity", () => {
   }
 
   // Timing-free on both sides: a fixed CPU clock in the official driver, --think-latency off locally.
-  it.each(VARIANTS)("%s: local games equal the official driver's for built-ins, seat by seat and tick by tick", (variant) => {
+  it.each(VARIANTS)("%s: local games equal the official driver's on the same map and draws, seat by seat and tick by tick", (variant) => {
     const clock = vi.spyOn(process, "threadCpuUsage").mockReturnValue({ user: 0, system: 0 });
     setCpuNormalizationScaleForTest(1);
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tank-fidelity-"));
@@ -203,24 +250,23 @@ describe("play.mjs fidelity", () => {
         const replays = path.join(dir, `replays-${a.id}`);
         const report = JSON.parse(execFileSync(process.execPath, [
           path.join(out, variant, "play.mjs"), "--a", files[0], "--b", files[1], "--name-a", a.name, "--name-b", b.name,
-          "--seeds", SEEDS.join(","), "--swap", "--think-latency", "off", "--json", "--replays", replays
+          "--maps", MAPS.join(","), "--swap", "--think-latency", "off", "--json", "--replays", replays
         ], { encoding: "utf8" }));
-        expect(report.games).toHaveLength(SEEDS.length * 2);
+        expect(report.games).toHaveLength(MAPS.length * 2);
         for (const game of report.games) {
           const seated = game.aSeat === 0 ? [a, b] : [b, a];
-          const { replay } = variant === "tactical-fog"
-            ? executeTacticalMatchInProcess(seated, game.seed)
-            : executeMatchInProcess(seated, game.seed);
+          const replay = officialGame(variant, seated, game.map, game);
           const official = {
             winner: replay.outcome === "win" ? (replay.winnerStrategyId === a.id ? "A" : "B") : null,
             ticks: replay.totalTicks,
             kills: { A: replay.participants[game.aSeat].kills, B: replay.participants[1 - game.aSeat].kills }
           };
-          const where = `${a.id} vs ${b.id}, seed ${game.seed}, A in seat ${game.aSeat}`;
+          const where = `${a.id} vs ${b.id}, map ${game.map}, A in seat ${game.aSeat}`;
           expect({ winner: game.winner, ticks: game.ticks, kills: game.kills }, where).toEqual(official);
           // Through JSON as served replays are, so an in-memory -0 reads as 0 on both sides.
-          const local = JSON.parse(fs.readFileSync(path.join(replays, `seed-${game.seed}-a${game.aSeat}.json`), "utf8"));
+          const local = JSON.parse(fs.readFileSync(path.join(replays, `map-${game.map}-a${game.aSeat}.json`), "utf8"));
           expect(local.replay.actionTape, where).toEqual(JSON.parse(JSON.stringify(replay.actionTape)));
+          expect(local.replay.seed, where).toBe(2 ** 31 + game.map);
         }
       }
     } finally {
@@ -230,7 +276,7 @@ describe("play.mjs fidelity", () => {
     }
   }, 300_000);
 
-  it("seeds Math.random as official matches do, so repeat runs and the official driver agree", () => {
+  it("draws each map's Math.random seeds at random, repeats them under --random-seed, and the official driver draws the same with them", () => {
     const code = "function decide() { return { drive: Math.random() * 2 - 1, turn: Math.random() * 2 - 1, fire: Math.random() < 0.1 }; }";
     const clock = vi.spyOn(process, "threadCpuUsage").mockReturnValue({ user: 0, system: 0 });
     setCpuNormalizationScaleForTest(1);
@@ -238,18 +284,25 @@ describe("play.mjs fidelity", () => {
     try {
       const file = path.join(dir, "random.js");
       fs.writeFileSync(file, code);
-      const tapes = [1, 2].map((run) => {
+      const play = (run: string, ...extra: string[]) => {
         const replays = path.join(dir, `replays-${run}`);
-        execFileSync(process.execPath, [
-          path.join(out, "classic", "play.mjs"), "--a", file, "--b", file, "--seeds", "101", "--max-ticks", "120",
-          "--think-latency", "off", "--json", "--replays", replays
-        ], { encoding: "utf8" });
-        return JSON.parse(fs.readFileSync(path.join(replays, "seed-101-a0.json"), "utf8")).replay.actionTape;
-      });
-      expect(tapes[1]).toEqual(tapes[0]);
+        const report = JSON.parse(execFileSync(process.execPath, [
+          path.join(out, "classic", "play.mjs"), "--a", file, "--b", file, "--maps", "random:2", "--max-ticks", "120",
+          "--think-latency", "off", "--json", "--replays", replays, ...extra
+        ], { encoding: "utf8" }));
+        const { map, randomSeeds } = report.games[0];
+        return { map, randomSeeds, tape: JSON.parse(fs.readFileSync(path.join(replays, `map-${map}-a0.json`), "utf8")).replay.actionTape };
+      };
+      const [first, again, other] = [play("1", "--random-seed", "7"), play("2", "--random-seed", "7"), play("3")];
+      expect(again).toEqual(first);
+      expect(other.randomSeeds).not.toEqual(first.randomSeeds);
+      expect(first.randomSeeds[0]).not.toBe(first.randomSeeds[1]);
       const seat = (id: string) => ({ id, name: id, code, codeHash: sha256(code), gameVariant: "classic" } as StrategyRecord);
-      const { replay } = executeMatchInProcess([seat("A"), seat("B")], 101, 120);
-      expect(tapes[0]).toEqual(JSON.parse(JSON.stringify(replay.actionTape)));
+      const sim = new TankSimulation(sampleMaps("classic")[first.map] as ClassicLayout, [{ strategyId: "A", name: "A" }, { strategyId: "B", name: "B" }], {
+        ...DEFAULT_RULES, maxTicks: 120
+      });
+      const official: MatchReplay = runClassicMatch([seat("A"), seat("B")], sim, { randomSeeds: first.randomSeeds }).replay;
+      expect(first.tape).toEqual(JSON.parse(JSON.stringify(official.actionTape)));
     } finally {
       clock.mockRestore();
       setCpuNormalizationScaleForTest(null);

@@ -428,17 +428,19 @@ describe("Final evaluator", () => {
   }
 
   it("reruns a failed stage on its pairs and seeds at most three times, and a manual run starts over", async () => {
-    const { exp, coordinator, evaluator, setTournament, current, stages } = fixture();
+    const { db, exp, coordinator, evaluator, setTournament, current, stages } = fixture();
+    const used = vi.spyOn(db, "listUsedSeeds");
     const started = evaluator.finalize(exp);
     expect(started).toMatchObject({
       status: "evaluating", finalEvaluation: { status: "running", trigger: "auto", stages: [{ round: 2, pairs: 6, attempts: 1 }] }
     });
     const [{ pairs }] = coordinator.enqueued;
     const seeds = pairs.flatMap((pair) => pair.seeds);
-    // Two fresh seeds of its own per pair, above every seed a feedback or manual tournament can use.
+    // Two fresh seeds of its own per pair, drawn like every server seed: below 2^31 and new to the environment.
     expect(pairs.map((pair) => pair.seeds.length)).toEqual(Array(6).fill(2));
     expect(new Set(seeds).size).toBe(12);
-    expect(seeds.every((seed) => seed >= 2 ** 21)).toBe(true);
+    expect(seeds.every((seed) => Number.isInteger(seed) && seed >= 0 && seed < 2 ** 31)).toBe(true);
+    expect(used).toHaveBeenCalledWith(exp.envId);
     for (const attempt of [2, 3]) {
       setTournament(stages()[0].tournamentId, "failed", "Worker lost");
       expect(evaluator.advance(current()).finalEvaluation!.stages).toMatchObject([{ status: "running", attempts: attempt }]);

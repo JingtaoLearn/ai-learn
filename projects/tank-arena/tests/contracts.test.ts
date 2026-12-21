@@ -16,7 +16,7 @@ import {
   validateStrategyCode
 } from "../src/sandbox/validator.js";
 import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
-import { executeMatchInProcess } from "../src/sandbox/inProcessRunner.js";
+import { executeMatchInProcess, executeTacticalMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, runSparring } from "../src/sandbox/sparring.js";
 import { createServer } from "../src/server/index.js";
 import {
@@ -34,21 +34,34 @@ import type { GameVariant, StrategyRecord } from "../src/shared/types.js";
 import { GAME_VARIANTS } from "../src/shared/variants.js";
 import { profileValidationLatency } from "../src/sandbox/latencyProfile.js";
 
-it("accepts the documented init, safe zone and telemetry fields in both smoke simulations", async () => {
-  const classic = await validateStrategyCode(`
-    function init(meta, memory) { memory.name = meta.strategyName.trim(); }
+it("gives init exactly the documented meta, without the seed or a name, and the documented state fields", async () => {
+  const classicCode = `
+    function init(meta, memory) { memory.meta = JSON.stringify(meta); }
     function decide(state, memory) {
-      if (!memory.name || state.safeZone.maxX !== state.arena.width || state.telemetry.unitCpuMs !== 8)
-        throw Error("Invalid initial state");
+      if (memory.meta !== JSON.stringify({ seat: state.me.id, totalTanks: state.enemies.length + 1 })) throw Error(memory.meta);
+      if (state.safeZone.maxX !== state.arena.width || state.telemetry.unitCpuMs !== 8) throw Error("Invalid initial state");
       return { drive: 0, turn: 0, fire: false };
-    }`);
-  expect(classic.valid, JSON.stringify(classic.stages)).toBe(true);
-  const tactical = await validateTacticalStrategyCode(`
-    function decideSquad(state) {
+    }`;
+  const tacticalCode = `
+    function init(meta, memory) { memory.meta = JSON.stringify(meta); }
+    function decideSquad(state, memory) {
+      if (memory.meta !== JSON.stringify({ team: state.team, squadSize: 2, variant: "tactical-fog" })) throw Error(memory.meta);
       if (state.telemetry.unitCpuMs !== 12) throw Error("Missing squad telemetry");
       return state.allies.map(() => ({ drive: 0, turn: 0, turretTurn: 0, fire: false }));
-    }`);
+    }`;
+  const classic = await validateStrategyCode(classicCode);
+  expect(classic.valid, JSON.stringify(classic.stages)).toBe(true);
+  const tactical = await validateTacticalStrategyCode(tacticalCode);
   expect(tactical.valid, JSON.stringify(tactical.stages)).toBe(true);
+
+  const bots = (code: string, n: number) => Array.from({ length: n }, (_, i) => ({ id: `m${i}`, name: `m${i}`, codeHash: code, code }) as StrategyRecord);
+  for (const { replay } of [
+    executeMatchInProcess(bots(classicCode, 2), 101, 3),
+    executeMatchInProcess(bots(classicCode, 3), 101, 3),
+    executeTacticalMatchInProcess(bots(tacticalCode, 2), 101, 3)
+  ]) {
+    expect(replay.actionTape!.faults).toEqual([]);
+  }
 });
 
 it("does not silently convert a Classic action into a stationary squad", async () => {

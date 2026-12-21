@@ -1,6 +1,6 @@
 import { types } from "node:util";
 import vm from "node:vm";
-import { REALM_RANDOM_SOURCE, strategyRandomSeed } from "../engine/prng.js";
+import { REALM_RANDOM_SOURCE } from "../engine/prng.js";
 import { getCpuNormalizationScale, readThreadCpuUs } from "./cpuCalibration.js";
 
 /**
@@ -98,8 +98,8 @@ export interface ActorTickTelemetry {
 
 export interface StrategyGameAdapter<TState, TAction, TEvent, TFrame> {
   readonly variant: string;
-  /** The match seed; with the actor index it seeds each realm's `Math.random`. */
-  readonly seed: number;
+  /** Per actor: the seed of its realm's `Math.random`. */
+  readonly randomSeeds: readonly number[];
   readonly actorCount: number;
   readonly maxTicks: number;
   readonly thinkingConfig: ThinkingLatencyConfig;
@@ -194,7 +194,7 @@ function setArg(ctx: vm.Context, json: string): void {
  * Creates a strictly isolated VM Realm with ZERO host-realm object references
  * and pre-injected static arena/rules merged inside the sandbox on each tick
  * (eliminating redundant per-tick serialization of static walls/bushes/rules).
- * Its `Math.random` draws the stream `randomSeed` fixes (see `strategyRandomSeed`).
+ * Its `Math.random` draws the stream `randomSeed` fixes.
  */
 export function createDriverRealm(staticPayload: Record<string, unknown>, randomSeed = 0): vm.Context {
   // afterEvaluate drains promise jobs inside each timed call, not later on the host's queue.
@@ -365,7 +365,7 @@ export function runGenericMatch<TState, TAction, TEvent, TFrame>(
     if (!reason) {
       markActor(i);
       try {
-        const ctx = createDriverRealm(adapter.staticPayload, strategyRandomSeed(adapter.seed, i));
+        const ctx = createDriverRealm(adapter.staticPayload, adapter.randomSeeds[i]);
         const load = runCappedCall(
           (timeout) => compiledScripts[i].script.runInContext(ctx, { timeout }), initTimeoutMs, cpuScale, "Loading the strategy"
         );
