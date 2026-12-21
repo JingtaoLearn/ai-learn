@@ -30,13 +30,16 @@ export const VARIANTS = {
     sources: [...COMMON, "src/engine/physics.ts", "src/sandbox/classicMatch.ts"],
     runner: ["./sandbox/classicMatch.js", "runClassicMatch"],
     rules: ["./engine/physics.js", "DEFAULT_RULES"],
-    sampleMap: (gen, seed) => ({ arena: withoutSeed(gen.generateArena(seed)), spawns: gen.getSpawnPoints(4, seed) })
+    sampleMap: (gen, seed) => ({
+      arena: withoutSeed(gen.generateArena(seed, gen.MAP_REVISION)),
+      spawns: gen.getSpawnPoints(4, seed)
+    })
   },
   "tactical-fog": {
     sources: [...COMMON, "src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"],
     runner: ["./sandbox/tacticalMatch.js", "runTacticalMatch"],
     rules: ["./engine/tacticalFog.js", "TACTICAL_RULES"],
-    sampleMap: (gen, seed) => withoutSeed(gen.generateTacticalArena(seed))
+    sampleMap: (gen, seed) => withoutSeed(gen.generateTacticalArena(seed, gen.MAP_REVISION))
   }
 };
 
@@ -50,6 +53,7 @@ export const sampleSeed = (i) => 2 ** 31 + i;
  */
 export const HIDDEN = [
   "generateArena", "getSpawnPoints", "generateTacticalArena", "createClassicSimulation", "createTacticalSimulation",
+  "drawArenaWalls", "drawTacticalLayout", "MAP_REVISION",
   "maze", /tacticalArena\.[jt]s/i, "inProcessRunner", "realmRandomSeed", "realm:",
   "0x51a7c311", "1369948945", "0x2f6e2b1", "49734321", "0x9e3779b9", "2654435769",
   ...Array.from({ length: SAMPLE_MAPS }, (_, i) => String(sampleSeed(i)))
@@ -115,12 +119,13 @@ function tournamentPlan({ decls }) {
     `import type { ${types.join(", ")} } from "../shared/types.js";\n\n${fn.getFullText(sf).replace(/^\n+/, "")}\n`;
 }
 
-/** The server code the build itself runs: the limits and the map generators, which no bundle ships. */
+/** The server code the build itself runs: the limits and the map generators at the current revision, which no bundle ships. */
 async function loadServer() {
   const contents = [
     `export { strategyLimits } from "./src/builtins/prompts.ts";`,
     `export { generateArena, getSpawnPoints } from "./src/engine/maze.ts";`,
-    `export { generateTacticalArena } from "./src/engine/tacticalArena.ts";`
+    `export { generateTacticalArena } from "./src/engine/tacticalArena.ts";`,
+    `export { MAP_REVISION } from "./src/engine/mapRevision.ts";`
   ].join("\n");
   const { outputFiles } = await esbuild.build({
     stdin: { contents, resolveDir: ROOT, loader: "ts" },

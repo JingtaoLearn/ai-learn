@@ -9,7 +9,7 @@ import type {
   ValidationReport
 } from "../shared/types.js";
 import { runMatch } from "./runner.js";
-import { normalizeSeed } from "./seeds.js";
+import { freshSeeds, normalizeSeed } from "./seeds.js";
 import { hashCode, validateStrategyCode, ValidationCancelledError } from "./validator.js";
 import { validateTacticalStrategyCode } from "./tacticalRunner.js";
 
@@ -18,7 +18,8 @@ export const SPARRING_TIME_BUDGET_MS = 35_000;
 export const MAX_SPARRING_SEEDS = 6;
 /** Opponents by ID that one synchronous request plays. */
 export const MAX_SPARRING_OPPONENTS = 4;
-const DEFAULT_SPARRING_SEEDS = [101, 202];
+/** Seeds a request that names none plays, drawn fresh each time so no two requests tune on the same maps. */
+export const DEFAULT_SPARRING_SEED_COUNT = 2;
 
 export interface SparringOptions {
   variant?: GameVariant;
@@ -67,10 +68,11 @@ export function validateSparringCode(
     : validateStrategyCode(code, { signal, principal });
 }
 
+/** The seeds a request names, or fresh crypto-random ones; reports list them so a later request can name them again. */
 export function normalizeSparringSeeds(seeds: number[] | undefined, max = MAX_SPARRING_SEEDS): number[] {
   return seeds && seeds.length > 0
     ? seeds.slice(0, max).map(normalizeSeed)
-    : [...DEFAULT_SPARRING_SEEDS];
+    : freshSeeds(DEFAULT_SPARRING_SEED_COUNT, []);
 }
 
 export function sparringMaxTicks(variant: GameVariant, maxTicks?: unknown): number {
@@ -237,10 +239,11 @@ function diagnose(replay: MatchReplay, opp: StrategyRecord, seed: number, candid
   };
 }
 
-/** `diags` follows the plan; a stopped request leaves unplayed slots empty. */
+/** `diags` follows the plan of `seeds`; a stopped request leaves unplayed slots empty. */
 export function summarizeSparring(
   validation: ValidationReport,
   opponents: StrategyRecord[],
+  seeds: number[],
   diags: ReadonlyArray<SparringMatchDiagnostic | undefined>,
   stopReason?: SparringReport["stopReason"]
 ): SparringReport {
@@ -296,6 +299,7 @@ export function summarizeSparring(
 
   return {
     validation,
+    seeds: [...seeds],
     totalGames,
     requestedGames: diags.length,
     truncated: totalGames < diags.length,
@@ -340,7 +344,8 @@ export async function runSparring(
     return { ok: false, validation };
   }
 
-  const tasks = planSparring(normalizeSparringSeeds(options.seeds), options.swapSeats !== false, opponents);
+  const seeds = normalizeSparringSeeds(options.seeds);
+  const tasks = planSparring(seeds, options.swapSeats !== false, opponents);
   const maxTicks = sparringMaxTicks(variant, options.maxTicks);
   const candidate = sparringRecord("candidate", code, validation, variant, opponents[0]?.envId || "public");
 
@@ -391,5 +396,5 @@ export async function runSparring(
     options.signal?.removeEventListener("abort", onClientClosed);
   }
 
-  return { ok: true, report: summarizeSparring(validation, opponents, matchDiagnostics, stopReason) };
+  return { ok: true, report: summarizeSparring(validation, opponents, seeds, matchDiagnostics, stopReason) };
 }

@@ -6,7 +6,12 @@ import {
   INIT_TIMEOUT_MS,
   TACTICAL_THINKING_CONFIG
 } from "../sandbox/genericDriver.js";
-import { MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
+import {
+  DEFAULT_SPARRING_SEED_COUNT,
+  MAX_SPARRING_OPPONENTS,
+  MAX_SPARRING_SEEDS,
+  SPARRING_TIME_BUDGET_MS
+} from "../sandbox/sparring.js";
 import {
   MAX_STRATEGY_BYTES,
   VALIDATION_DECISION_BUDGET_MS,
@@ -36,25 +41,25 @@ export {
   type IteratePromptTournament
 } from "./bootstrap.js";
 
-export const DEFAULT_PROMPT_VERSION = "20261222-000000";
+export const DEFAULT_PROMPT_VERSION = "20261222-000004";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, and ./reference/ ships the rules, ranking code and sample maps but no map generator.";
+  "Maps are random without symmetry, sparring without seeds plays fresh ones listed in report.seeds, the request caps and sync sparring's 422 and 503 answers are stated, Auto Eval states the sandbox's disk caps, and the scan list adds child_process, worker_threads, import( and constructor.constructor.";
 
-export const DEFAULT_ITERATE_PROMPT_VERSION = "20261222-000001";
+export const DEFAULT_ITERATE_PROMPT_VERSION = "20261222-000005";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, and ./reference/ ships the rules, ranking code and sample maps but no map generator.";
+  "Maps are random without symmetry, sparring without seeds plays fresh ones listed in report.seeds, the request caps and sync sparring's 422 and 503 answers are stated, Auto Eval states the sandbox's disk caps, and the scan list adds child_process, worker_threads, import( and constructor.constructor; the iteration guide also says how to compare a candidate with its parent and, in Auto Eval, where PARENT_ID and TOURNAMENT_ID come from.";
 
-export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261222-000002";
+export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261222-000006";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, and shell and smoke ids count per team.";
+  "Maps are random without symmetry, sparring without seeds plays fresh ones listed in report.seeds, the request caps and sync sparring's 422 and 503 answers are stated, Auto Eval states the sandbox's disk caps, and the scan list adds child_process, worker_threads, import( and constructor.constructor.";
 
-export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261222-000003";
+export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261222-000007";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, and shell and smoke ids count per team.";
+  "Maps are random without symmetry, sparring without seeds plays fresh ones listed in report.seeds, the request caps and sync sparring's 422 and 503 answers are stated, Auto Eval states the sandbox's disk caps, and the scan list adds child_process, worker_threads, import( and constructor.constructor; the iteration guide also says how to compare a candidate with its parent and, in Auto Eval, where PARENT_ID and TOURNAMENT_ID come from.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -153,7 +158,7 @@ function parentSection(variant: GameVariant, headless: boolean): string {
   const standings = `\`GET ${API}/tournaments/$TOURNAMENT_ID\`: \`tournament.standings\` (Bradley-Terry ratings), \`tournament.matrix\` and \`matches\` (\`?matches=0\` omits \`matches\`)`;
   if (headless) {
     return `## Your parent and the feedback
-- \`./strategy.js\` starts as your registered parent and \`./prev-strategy.js\` is a read-only copy. The Runner's prompt gives the parent's ID (\`PARENT_ID\` below) and the latest feedback tournament (\`TOURNAMENT_ID\`), which seated your parent.
+- \`./strategy.js\` starts as your registered parent and \`./prev-strategy.js\` is a read-only copy. Take \`PARENT_ID\` (your parent's strategy ID) and \`TOURNAMENT_ID\` (the latest feedback tournament, which seated your parent) below from the [Iteration Context] of the Runner's prompt.
 - ${standings}.
 - \`GET ${API}/strategies/$PARENT_ID/analysis?tournamentId=$TOURNAMENT_ID\`: ${analysis}.
 ${replays}`;
@@ -174,14 +179,14 @@ function rulesSection(variant: GameVariant, headless: boolean): string {
     ? `\`./reference/\` (read-only) holds ${contents}. The code is authoritative; this guide states only the contract. \`./reference/README.md\` maps files to concepts, and the paths below are relative to \`./reference/\`. If the folder is missing, write it from \`GET ${route}\`:`
     : `\`GET ${route}\` returns ${contents}, as \`{ hash, files: [{ path, content }] }\`. The code is authoritative; this guide states only the contract. Write the files to \`./reference/\` and start with \`./reference/README.md\`, which maps files to concepts; the paths below are relative to \`./reference/\`.`;
   const hidden = variant === "tactical-fog"
-    ? "Maps are hidden: every game is played on a new map, of which your squad sees only what it discovers."
-    : "Maps are hidden until a game starts: every game is played on a new map, which `state.arena` then gives whole.";
+    ? "Maps are hidden: every game is played on a new random map without symmetry, of which your squad sees only what it discovers; the part it has not seen does not mirror the part it has."
+    : "Maps are hidden until a game starts: every game is played on a new random map without symmetry, which `state.arena` then gives whole.";
   return `## Rules are code
 ${lead}
 \`\`\`bash
 curl -sS ${route} | ${WRITE_REFERENCE}
 \`\`\`
-${hidden} No map generator ships; the samples in \`maps.json\` only show what maps are like.`;
+${hidden} The two sides of a map differ, so a single game carries that map's luck; the final evaluation plays every map from both sides, as tournaments do by default. No map generator ships; the samples in \`maps.json\` only show what maps are like.`;
 }
 
 const CLASSIC_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seat, totalTanks } */ }
@@ -219,7 +224,7 @@ function contractSection(variant: GameVariant, kind: PromptKind): string {
 - ${types} Every state also carries \`telemetry\` (\`ActorTickTelemetry\`, \`src/sandbox/genericDriver.ts\`).
 - Limits: \`limits.json\`, also the spec's \`limits\` (\`GET ${API}/games/${variant}/spec\`).
 - Thinking latency: a decision's normalized CPU time \`ms\` occupies \`ceil(ms / thinkingUnitMs)\` ticks (at least 1, at most \`maxThinkingTicks\`; a match's first decision counts ${FIRST_CALL_CPU_WEIGHT} of its time), and \`thinkingUnitMs\` is ${limits.thinkingUnitMs} ms. Until the action executes on the last of these ticks, ${coast}. Faults are exceptions, invalid actions and decisions over \`decisionHardCapMs\` of normalized CPU time. A strategy is disqualified by \`maxConsecutiveFaults\` faults in a row, by normalized CPU beyond \`matchDecisionCpuBudgetMs\` in a full-length match, or by a failed boot (an exception, a missing entry function, or loading or \`init\` over \`initTimeoutMs\` of normalized CPU time). \`runGenericMatch\` (\`src/sandbox/genericDriver.ts\`) is the exact rule.
-- Code: one synchronous, self-contained ES2022 script of at most ${limits.maxCodeBytes} UTF-8 bytes. No imports, require, network (fetch, WebSocket, XMLHttpRequest), process/globalThis, timers, eval, Function or \`__proto__\`: the security scan matches these names anywhere outside comments, including your own identifiers and strings. \`Atomics.wait\`, \`Atomics.waitAsync\` and \`FinalizationRegistry\` do not exist. Code that crashes or exhausts the memory of the server's match process forfeits its seat.${example}`;
+- Code: one synchronous, self-contained ES2022 script of at most ${limits.maxCodeBytes} UTF-8 bytes. No imports (static or dynamic \`import(\`), require, child_process, worker_threads, network (fetch, WebSocket, XMLHttpRequest), process/globalThis, timers, eval, Function, \`constructor.constructor\` or \`__proto__\`: the security scan matches these names anywhere outside comments, including your own identifiers and strings. \`Atomics.wait\`, \`Atomics.waitAsync\` and \`FinalizationRegistry\` do not exist. Code that crashes or exhausts the memory of the server's match process forfeits its seat.${example}`;
 }
 
 function accessSection(variant: GameVariant, kind: PromptKind): string {
@@ -241,7 +246,7 @@ ${allowed.map((item) => `- ${item}`).join(";\n")}.
 Every other route returns HTTP 403, including strategy lists, leaderboards and other strategies' records. Rival strategies' code is never available and rivals cannot be sparred${iterate ? "; you learn about them only from feedback-tournament standings and replays" : ""}.`;
 }
 
-function testSection(variant: GameVariant, headless: boolean): string {
+function testSection(variant: GameVariant, kind: PromptKind, headless: boolean): string {
   const defaults = getGameVariantMeta(variant).defaultSparringOpponents;
   const extra = (variant === "tactical-fog" ? BUILTIN_TACTICAL_STRATEGIES : BUILTIN_STRATEGIES)
     .map((s) => s.id).filter((id) => !defaults.includes(id));
@@ -251,13 +256,23 @@ function testSection(variant: GameVariant, headless: boolean): string {
     : " Pass only your own strategies' IDs in `opponentIds`, never rivals'.";
   const hidden = headless ? ", and the built-ins' code is hidden" : "";
   const jobSeeds = `seeds: Array.from({ length: ${MAX_JOB_SEEDS} }, (_, i) => 1001 + i)`;
+  const parentCode = headless ? "`./prev-strategy.js`" : "your parent's code (`analysis.code`)";
+  const compare = kind === "iterate"
+    ? `
+- **Against your parent**: spar a candidate with ${parentCode} as \`baselineCode\`; the \`sparring-baseline\` row of \`report.byOpponent\` is the head-to-head. To compare both against the built-ins, spar the parent's code too, naming the first report's \`report.seeds\` and the same \`swapSeats\` and \`maxTicks\`, and compare the two \`report.byOpponent\`.`
+    : "";
+  // The Runner's sandbox limits (SANDBOX_DISK_LIMIT and SANDBOX_MAX_FILE_BYTES in scripts/eval-runner.mjs).
+  const disk = headless
+    ? `
+- **Disk**: the workspace and session history must stay under 2 GiB and 50,000 files, with no file over 1 GiB. Past that the sandbox stops and no draft is registered, so keep replay output small.`
+    : "";
   return `## Test
-Testing is unrestricted: play as many local and online games as you like.
+Testing has no game quota: play as many local and online games as you like, but requests are capped per ${headless ? "seat" : "client"} (below).
 - **Local**: \`node reference/play.mjs --a <file> --b <file> --swap\` plays two strategy files on every sample map in both seats with the server's own rules and match driver and prints each game, then wins, draws, losses, score and decision times; \`./reference/README.md\` lists its options, and \`engine.mjs\` runs matches from your own scripts. \`--think-latency off\` charges every decision exactly one tick, so results do not depend on timing. Local results equal official ones only while every decision stays well under \`thinkingUnitMs\`. Each seat's \`Math.random\` is seeded per game, from fresh draws locally and from hidden values officially.
 - **Online**: validation and games against the built-ins run only through the API${hidden}. Sparring plays \`code\` against built-ins named in \`opponentIds\`, inline \`baselineCode\` (any strategy source, reported as \`sparring-baseline\`) and \`selfPlay: true\` (a copy of \`code\`, reported as \`sparring-self\`). With none of the three it plays the built-ins ${codeList(defaults)}; \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces them.${byId}${opponents}
-  - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s. At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.
+  - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s. It answers 422 with the validation \`report\` when \`code\` or \`baselineCode\` fails validation, and 503 when no game finished in time. At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.
   - Longer runs: \`POST ${API}/strategies/sparring/jobs\` queues the same body with up to ${MAX_JOB_SEEDS} seeds, ${MAX_JOB_OPPONENTS} opponents by ID and ${MAX_JOB_GAMES} games, and stops after about ${JOB_BUDGET_MS / 60_000} min of match time. At most ${JOBS_PER_PRINCIPAL} of your jobs can be queued or running at once. It answers 202 with \`job.id\` (use it as \`JOB_ID\`) and \`job.queuePosition\`. \`GET ${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}\` returns when the job ends or after ${MAX_JOB_WAIT_MS / 1000} s, with \`job.status\` (\`queued\`, \`running\`, \`succeeded\`, \`failed\` or \`cancelled\`), \`job.progress\` and \`job.report\`, which is partial until the job ends; your ${FINISHED_JOBS_PER_PRINCIPAL} most recent finished jobs stay readable for ${FINISHED_JOB_TTL_MS / 60_000} min. \`DELETE ${API}/strategies/sparring/jobs/$JOB_ID\` cancels it.
-  - Each seed is one map; \`seeds\` default to \`[101, 202]\`. Games use both seats unless \`swapSeats: false\`, and full-length matches unless \`maxTicks\` (120-2400) is set. \`report.winRate\` is a percentage counting a draw as half a win, \`report.byOpponent\` splits the results and \`report.matches\` lists every game with its faults and decision times. A report with \`truncated: true\` holds fewer games than \`requestedGames\`.
+  - Each seed is one map. Without \`seeds\` a request plays ${DEFAULT_SPARRING_SEED_COUNT} fresh random seeds, so every request sees new maps; \`report.seeds\` lists the seeds played, and naming them plays the same maps again, e.g. to compare two versions. Games use both seats unless \`swapSeats: false\`, which plays one side of each map and keeps its luck, and full-length matches unless \`maxTicks\` (120-2400) is set. \`report.winRate\` is a percentage counting a draw as half a win, \`report.byOpponent\` splits the results and \`report.matches\` lists every game with its faults and decision times. A report with \`truncated: true\` holds fewer games than \`requestedGames\`.${compare}${disk}
 \`\`\`bash
 ${postJson("/strategies/sparring", `gameVariant: "${variant}", ${CODE}, seeds: [101, 202, 303]`)}
 ${postJson("/strategies/sparring/jobs", `gameVariant: "${variant}", ${CODE}, ${jobSeeds}`)}
@@ -304,7 +319,7 @@ export function buildDefaultPromptContent(variant: GameVariant, kind: PromptKind
     rulesSection(variant, headless),
     contractSection(variant, kind),
     ...(headless ? [accessSection(variant, kind)] : []),
-    testSection(variant, headless),
+    testSection(variant, kind, headless),
     submitSection(variant, kind, headless)
   ].join("\n\n") + "\n";
 }

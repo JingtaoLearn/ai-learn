@@ -8,7 +8,7 @@ import os from "node:os";
 import http from "node:http";
 import {
   agentLog, diskFloor, dispatchOrder, lockWorkspace, MAX_STRATEGY_BYTES, memoryNeededGb, readChangedStrategy, readMemInfo,
-  resumeNotice, Runner, writeSafeFile
+  diskCondition, resumeNotice, Runner, writeSafeFile
 } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
@@ -1644,7 +1644,10 @@ test("prompts state the time budget, the deadline fallback and the network scope
     );
     assert.equal(Date.parse(deadline) - Date.parse(start), 300_000, name);
     assert.match(prompt, /At the deadline the session is stopped and your seat key stops working\. Submit a valid strategy early, then resubmit improvements: only your latest submission before the deadline counts, and edits you have not submitted do not count\./);
-    assert.match(prompt, /If you stop without a verified submission, including at the deadline, the Runner registers the current \.\/strategy\.js under your seat, provided it passes validation/);
+    assert.match(prompt, /If you stop without a verified submission, including at the deadline, the Runner registers \.\/strategy\.js under your seat as it was at the deadline, provided it passes validation/);
+    assert.match(prompt, /A file changed after the deadline is not registered, so keep it valid at every step\./);
+    assert.ok(prompt.includes(diskCondition()), name);
+    assert.match(diskCondition(), /under 2 GiB and 50,000 files, with no file over 1 GiB\. Past that the sandbox stops and no draft is registered/);
     assert.equal(prompt.includes("and differs from the parent"), iterate, name);
     assert.match(prompt, /The sandbox has no internet\./);
     assert.match(prompt, iterate ? /RUN \(Iteration\)/ : /RUN \(Initial Development\)/);
@@ -2919,6 +2922,8 @@ test("without a time limit the prompt keeps the open budget, and neither the sea
     assert.equal(timeoutSec, 0);
     assert.match(prompt, /^Time budget: none set\. Stop once further changes no longer improve your results\.$/m);
     assert.match(prompt, /Once you have submitted, only your latest submission counts: later edits count only if you submit again\./);
+    assert.match(prompt, /the Runner registers \.\/strategy\.js under your seat as you leave it, provided it passes validation/);
+    assert.ok(prompt.includes(diskCondition()));
     assert.doesNotMatch(prompt, /deadline|date -u/i);
   }
   const seats = host.requests.filter((r) => r.path === "/api/eval/runner/eval-1/seats");
@@ -3003,8 +3008,9 @@ test("a launch checkpoint that waits out an outage relaunches with a fresh deadl
 });
 
 test("a resumed agent gets a neutral notice and the unchanged task, with or without its session history", () => {
+  // Sent for any resumed attempt, so it names no cause.
   assert.equal(resumeNotice(true),
-    "Your previous session was interrupted by an infrastructure restart. Your workspace and session history are preserved. " +
+    "Your previous session was interrupted. Your workspace and session history are preserved. " +
     "Continue the same task under the same rules.");
   assert.match(resumeNotice(false), /Your workspace is preserved\./);
   for (const notice of [resumeNotice(true), resumeNotice(false)]) {

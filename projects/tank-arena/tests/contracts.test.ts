@@ -19,6 +19,7 @@ import { validateTacticalStrategyCode } from "../src/sandbox/tacticalRunner.js";
 import { executeMatchInProcess, executeTacticalMatchInProcess } from "../src/sandbox/inProcessRunner.js";
 import { MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, runSparring } from "../src/sandbox/sparring.js";
 import { createServer } from "../src/server/index.js";
+import { diskCondition } from "../scripts/eval-runner.mjs";
 import {
   FINISHED_JOB_TTL_MS,
   FINISHED_JOBS_PER_PRINCIPAL,
@@ -226,7 +227,15 @@ describe("published limits and guides", () => {
         expect(text, label).not.toMatch(/no internet|Autonomous Headless/);
       }
       expect(text.includes("prev-strategy.js"), label).toBe(headless && iterate);
-      expect(text, label).toContain("Testing is unrestricted");
+      expect(text, label).toContain(`Testing has no game quota: play as many local and online games as you like, but requests are capped per ${headless ? "seat" : "client"} (below).`);
+      expect(text, label).toContain("It answers 422 with the validation `report` when `code` or `baselineCode` fails validation, and 503 when no game finished in time.");
+      // Every name the scan rejects.
+      for (const name of ["require", "child_process", "worker_threads", "`import(`", "`constructor.constructor`", "`__proto__`"]) expect(text, label).toContain(name);
+      // The sandbox stops at the Runner's disk limits, which only Auto Eval guides state.
+      const disk = diskCondition().match(/under \d+ GiB and [\d,]+ files, with no file over \d+ GiB/)![0];
+      expect(text.includes(`must stay ${disk}. Past that the sandbox stops and no draft is registered`), label).toBe(headless);
+      expect(text.includes("**Against your parent**: spar a candidate with"), label).toBe(iterate);
+      expect(text.includes("from the [Iteration Context] of the Runner's prompt"), label).toBe(headless && iterate);
       expect(text, label).toContain("`--think-latency off` charges every decision exactly one tick");
       expect(text, label).toContain(`{{ENV_API_BASE}}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}`);
       expect(text, label).toContain(

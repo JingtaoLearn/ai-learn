@@ -5,6 +5,7 @@ import type {
   TacticalEvent,
   TacticalSquadAction
 } from "../shared/types.js";
+import { recordedMapRevision } from "./mapRevision.js";
 import { createClassicSimulation } from "./maze.js";
 import { createTacticalSimulation } from "./tacticalArena.js";
 
@@ -30,8 +31,8 @@ export function compactReplayForStorage(replay: MatchReplay): MatchReplay {
 
 /**
  * Deterministically re-hydrates frame arrays from `replay.actionTape` right in the browser
- * (or server-side for post-mortem analysis). Legacy snapshot replays without an actionTape
- * or already-hydrated replays are returned untouched.
+ * (or server-side for post-mortem analysis), on the map its seed gave under its recorded map revision.
+ * Legacy snapshot replays without an actionTape or already-hydrated replays are returned untouched.
  */
 export function hydrateMatchReplay(replay: MatchReplay): MatchReplay {
   const isTactical = replay.variant === "tactical-fog" || replay.actionTape?.variant === "tactical-fog";
@@ -41,7 +42,9 @@ export function hydrateMatchReplay(replay: MatchReplay): MatchReplay {
     if (!replay.actionTape || replay.actionTape.variant !== "tactical-fog") return replay;
 
     const tape = replay.actionTape;
-    const sim = createTacticalSimulation(replay.seed, replay.tacticalRules, replay.tacticalRulesRevision ?? 1);
+    const sim = createTacticalSimulation(
+      replay.seed, replay.tacticalRules, replay.tacticalRulesRevision ?? 1, recordedMapRevision(replay.mapRevision)
+    );
 
     // Group faults by tick (-1 = boot-time init fault)
     const faultsByTick = new Map<number, typeof tape.faults>();
@@ -110,7 +113,8 @@ export function hydrateMatchReplay(replay: MatchReplay): MatchReplay {
   const sim = createClassicSimulation(
     replay.seed,
     replay.participants.map((p) => ({ strategyId: p.strategyId, name: p.name })),
-    replay.rules
+    replay.rules,
+    recordedMapRevision(replay.mapRevision)
   );
 
   const faultsByTick = new Map<number, typeof tape.faults>();

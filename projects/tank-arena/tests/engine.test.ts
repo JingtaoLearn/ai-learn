@@ -14,7 +14,7 @@ import {
 import type { MatchReplay, TacticalReplayFrame } from "../src/shared/types.js";
 
 describe("2D Ricochet Engine", () => {
-  it("generates deterministic symmetric mazes for the same seed", () => {
+  it("generates deterministic mazes for the same seed", () => {
     const a1 = generateArena(42);
     const a2 = generateArena(42);
     const b = generateArena(99);
@@ -73,7 +73,8 @@ describe("2D Ricochet Engine", () => {
 });
 
 describe("seeded maps and matches", () => {
-  // Recorded before map generation moved out of the rule files: a seed must keep its maze, spawns, ping jitter and frames.
+  // Recorded before map generation moved out of the rule files: a seed must keep its revision-1 maze, spawns, ping jitter
+  // and frames, and a replay that records no map revision re-simulates on them.
   const GOLDEN: Record<number, Record<string, string>> = {
     101: {
       classicMap: "01eb0f941a03d2c40c278ca92bf867c31eb5763806b2eb894716d1cf0927f2de",
@@ -88,11 +89,26 @@ describe("seeded maps and matches", () => {
       tacticalFrames: "43189bf845df07194180bd712017386baa28467238e97ef7d66e55ee663ed66b"
     }
   };
+  // Recorded when revision 2 shipped: a later edit to its generator must not change its maps or stored replays.
+  const GOLDEN_REVISION_2: Record<number, Record<string, string>> = {
+    101: {
+      classicMap: "f97ff643436086641fa0c7f08cf7c36ec8f938a985f78b5aa97661a58c184b2b",
+      tacticalMap: "54d7d317d5e3acad11e94522ab01a0b28d58d9f36b64d5c9a5aa6bc1fe10335c",
+      classicFrames: "45d237299213166553b9d69c492e2afd870f33c2f0eb0c7c4de3bf4230edb2f7",
+      tacticalFrames: "b2c91b481b868eadbc5f13b9593ac5366aafd454f361f9dcef1007166ac78030"
+    },
+    202: {
+      classicMap: "513101eaf603931e99c5385c06059ec051581a32406166b3c5f26d8f55cc04fe",
+      tacticalMap: "95d7c323dd53f7069b1100c2a128d21b10339889094caa2a2084f4084a99ef53",
+      classicFrames: "c4fd759382325df3ca24a4890d97c41b859f756e686de09c1ffca427991333d6",
+      tacticalFrames: "dc1c0fccef179870a986fa2481528089dbf41725412de54e751ade072a961ebf"
+    }
+  };
   const sha256 = (value: unknown) => crypto.createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const r4 = (x: number) => Math.round(x * 10000) / 10000;
 
   // Random actions with frequent fire, so frames carry shots, kills, smoke and jittered sound pings.
-  function hydrated(tactical: boolean, seed: number) {
+  function hydrated(tactical: boolean, seed: number, mapRevision?: number) {
     const next = createPrng(seed);
     const ticks = Array.from({ length: 600 }, () => (tactical ? [0, 1, 2, 3] : [0, 1]).map(() => {
       if (next() < 0.05) return null;
@@ -102,7 +118,8 @@ describe("seeded maps and matches", () => {
     }));
     const variant = tactical ? "tactical-fog" : "classic";
     const replay = hydrateMatchReplay({
-      variant, seed, rules: DEFAULT_RULES, participants: [{ strategyId: "a", name: "A" }, { strategyId: "b", name: "B" }],
+      variant, seed, ...(mapRevision === undefined ? {} : { mapRevision }), rules: DEFAULT_RULES,
+      participants: [{ strategyId: "a", name: "A" }, { strategyId: "b", name: "B" }],
       frames: [], ...(tactical ? { tacticalRules: TACTICAL_RULES, tacticalRulesRevision: 2 } : {}),
       actionTape: { variant, ticks, faults: [] }, winnerSeat: null, winnerStrategyId: null, outcome: "draw", totalTicks: 0
     } as unknown as MatchReplay);
@@ -110,11 +127,18 @@ describe("seeded maps and matches", () => {
   }
 
   it.each([101, 202])("seed %i gives the maps, spawns, ping jitter and frames it always gave", (seed) => {
-    expect(sha256([generateArena(seed), getSpawnPoints(4, seed)])).toBe(GOLDEN[seed].classicMap);
-    expect(sha256(generateTacticalArena(seed))).toBe(GOLDEN[seed].tacticalMap);
+    expect(sha256([generateArena(seed, 1), getSpawnPoints(4, seed)])).toBe(GOLDEN[seed].classicMap);
+    expect(sha256(generateTacticalArena(seed, 1))).toBe(GOLDEN[seed].tacticalMap);
     expect(sha256(hydrated(false, seed))).toBe(GOLDEN[seed].classicFrames);
     const frames = hydrated(true, seed) as TacticalReplayFrame[];
     expect(frames.some((f) => f.soundPings.length > 0)).toBe(true);
     expect(sha256(frames)).toBe(GOLDEN[seed].tacticalFrames);
+  });
+
+  it.each([101, 202])("seed %i gives the revision 2 maps and frames it gave when revision 2 shipped", (seed) => {
+    expect(sha256([generateArena(seed, 2), getSpawnPoints(4, seed)])).toBe(GOLDEN_REVISION_2[seed].classicMap);
+    expect(sha256(generateTacticalArena(seed, 2))).toBe(GOLDEN_REVISION_2[seed].tacticalMap);
+    expect(sha256(hydrated(false, seed, 2))).toBe(GOLDEN_REVISION_2[seed].classicFrames);
+    expect(sha256(hydrated(true, seed, 2))).toBe(GOLDEN_REVISION_2[seed].tacticalFrames);
   });
 });

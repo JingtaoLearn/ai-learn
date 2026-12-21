@@ -414,7 +414,7 @@ function timeConditions(timeoutSec, clock, iterate) {
   if (!(timeoutSec > 0 && clock)) {
     return [
       `Time budget: none set. Stop once further changes no longer improve your results.`,
-      `If you stop without a verified submission, including at the time limit, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`
+      `If you stop without a verified submission, the Runner registers ./strategy.js under your seat as you leave it, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step. Once you have submitted, only your latest submission counts: later edits count only if you submit again.`
     ];
   }
   const deadline = utc(clock.deadlineAt);
@@ -425,14 +425,24 @@ function timeConditions(timeoutSec, clock, iterate) {
       : `This session started at ${utc(clock.startedAt)}. Deadline: ${deadline} (UTC).`) +
       " Check the time with `date -u`.",
     `At the deadline the session is stopped and your seat key stops working. Submit a valid strategy early, then resubmit improvements: only your latest submission before the deadline counts, and edits you have not submitted do not count.`,
-    `If you stop without a verified submission, including at the deadline, the Runner registers the current ./strategy.js under your seat, provided it passes validation${iterate ? " and differs from the parent" : ""}. Keep it valid at every step.`
+    `If you stop without a verified submission, including at the deadline, the Runner registers ./strategy.js under your seat as it was at the deadline, provided it passes validation${iterate ? " and differs from the parent" : ""}. A file changed after the deadline is not registered, so keep it valid at every step.`
   ];
+}
+
+const gib = (bytes) => `${bytes / 2 ** 30} GiB`;
+
+// The sandbox stops at these limits and the Runner then registers no draft, so the agent must know them.
+export function diskCondition() {
+  return `Disk: the workspace and session history must stay under ${gib(SANDBOX_DISK_LIMIT.bytes)} and ` +
+    `${SANDBOX_DISK_LIMIT.entries.toLocaleString("en-US")} files, with no file over ${gib(SANDBOX_MAX_FILE_BYTES)}. ` +
+    `Past that the sandbox stops and no draft is registered, so keep replay and log output small.`;
 }
 
 // The Runner registers ./strategy.js itself when an agent stops without a verified submission.
 function runConditions(timeoutSec, reference, iterate, clock) {
   return [
     ...timeConditions(timeoutSec, clock, iterate),
+    diskCondition(),
     `The sandbox has no internet. The arena API below is local to this seat; the guide lists what it allows.`,
     ...(reference
       ? [`./reference/ (read-only) holds the official game rules, match driver, types, limits and ranking code, sample maps and a local match runner for unlimited local games; start with ./reference/README.md.`]
@@ -486,9 +496,9 @@ export function buildHeadlessPrompt({
   ].join("\n");
 }
 
-// Neutral on purpose: an interruption must not change the task, its rules or its pace.
+// Neutral on purpose, about the cause too: an interruption must not change the task, its rules or its pace.
 export function resumeNotice(history) {
-  return `Your previous session was interrupted by an infrastructure restart. ` +
+  return `Your previous session was interrupted. ` +
     `Your workspace${history ? " and session history are" : " is"} preserved. Continue the same task under the same rules.`;
 }
 

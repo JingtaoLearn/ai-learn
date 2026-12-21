@@ -446,6 +446,8 @@ export type MatchActionTape = ClassicActionTape | TacticalActionTape;
 export interface MatchReplay {
   variant?: GameVariant;
   seed: number;
+  /** How the seed became the map: 1 point-symmetric, 2 random without symmetry. Absent = 1 (recorded before 2). */
+  mapRevision?: number;
   arena: ArenaLayout;
   rules: ArenaRules;
   participants: MatchParticipant[];
@@ -1069,6 +1071,8 @@ export interface SparringMatchDiagnostic {
 
 export interface SparringReport {
   validation: ValidationReport;
+  /** The seeds the request played, in order: those it named, or fresh random ones. Name them to replay the same maps. */
+  seeds: number[];
   /** Games finished; fewer than requestedGames when the request stopped early (see stopReason). */
   totalGames: number;
   requestedGames: number;

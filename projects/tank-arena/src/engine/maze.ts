@@ -1,4 +1,5 @@
 import type { ArenaLayout, ArenaRules, WallSegment } from "../shared/types.js";
+import { MAP_REVISION, type MapRevision } from "./mapRevision.js";
 import { DEFAULT_RULES, TankSimulation, type SpawnPoint } from "./physics.js";
 import { createPrng } from "./prng.js";
 
@@ -18,11 +19,17 @@ function edgeKey(e: InternalEdge): string {
   return `${e.kind}:${e.c}:${e.r}`;
 }
 
+/** The edge half a turn away about the maze centre. */
 function mirrorEdge(e: InternalEdge): InternalEdge {
   if (e.kind === "v") {
     return { kind: "v", c: ARENA_COLS - 2 - e.c, r: ARENA_ROWS - 1 - e.r };
   }
   return { kind: "h", c: ARENA_COLS - 1 - e.c, r: ARENA_ROWS - 2 - e.r };
+}
+
+function edgeOfKey(key: string): InternalEdge {
+  const [kind, c, r] = key.split(":");
+  return { kind: kind as InternalEdge["kind"], c: Number(c), r: Number(r) };
 }
 
 function isGridConnected(blocked: Set<string>): boolean {
@@ -73,10 +80,11 @@ function hasDeadEnd(blocked: Set<string>): boolean {
 }
 
 /**
- * Generates a deterministic, point-symmetric, loop-preserving 2D obstacle maze.
- * Every cell retains degree >= 2 so tanks always have flanking and bank-shot paths.
+ * The interior edges `seed` walls off under `revision`, as `kind:c:r` keys, and whether revision 2's coin turned them
+ * half a turn. Revision 1 adds walls in point-symmetric pairs; revision 2 adds them one at a time. Both keep the same
+ * wall budget and rules: the grid stays connected and every cell keeps at least two exits.
  */
-export function generateArena(seed: number): ArenaLayout {
+export function drawArenaWalls(seed: number, revision: MapRevision): { blocked: Set<string>; turned: boolean } {
   const rand = createPrng(seed);
   const candidates: InternalEdge[] = [];
 
@@ -103,17 +111,25 @@ export function generateArena(seed: number): ArenaLayout {
     if (blocked.size >= targetWalls) break;
     const k1 = edgeKey(edge);
     if (blocked.has(k1)) continue;
-    const m = mirrorEdge(edge);
-    const k2 = edgeKey(m);
-
-    blocked.add(k1);
-    blocked.add(k2);
+    const added = revision === 1 ? [k1, edgeKey(mirrorEdge(edge))] : [k1];
+    for (const key of added) blocked.add(key);
 
     if (!isGridConnected(blocked) || hasDeadEnd(blocked)) {
-      blocked.delete(k1);
-      blocked.delete(k2);
+      for (const key of added) blocked.delete(key);
     }
   }
+
+  // The last draw: a map and its half-turned twin are equally likely, so neither spawn corner is favoured.
+  const turned = revision === 2 && rand() < 0.5;
+  return { blocked: turned ? new Set([...blocked].map((key) => edgeKey(mirrorEdge(edgeOfKey(key))))) : blocked, turned };
+}
+
+/**
+ * Generates a deterministic, loop-preserving 2D obstacle maze (`drawArenaWalls`). Every cell retains degree >= 2 so
+ * tanks always have flanking and bank-shot paths.
+ */
+export function generateArena(seed: number, revision: MapRevision = MAP_REVISION): ArenaLayout {
+  const { blocked } = drawArenaWalls(seed, revision);
 
   const walls: WallSegment[] = [
     { x1: 0, y1: 0, x2: ARENA_WIDTH, y2: 0 },
@@ -177,11 +193,14 @@ export function getSpawnPoints(count: number, seed: number): SpawnPoint[] {
   return corners.slice(0, count);
 }
 
-/** A seeded match's simulation: the maze and spawn points `seed` generates. */
+/** A seeded match's simulation: the maze `seed` generates under `mapRevision`, and its spawn points. */
 export function createClassicSimulation(
   seed: number,
   entries: Array<{ strategyId: string; name: string }>,
-  rules: ArenaRules = DEFAULT_RULES
+  rules: ArenaRules = DEFAULT_RULES,
+  mapRevision: MapRevision = MAP_REVISION
 ): TankSimulation {
-  return new TankSimulation({ arena: generateArena(seed), spawns: getSpawnPoints(entries.length, seed) }, entries, rules);
+  return new TankSimulation(
+    { arena: generateArena(seed, mapRevision), spawns: getSpawnPoints(entries.length, seed) }, entries, rules
+  );
 }
