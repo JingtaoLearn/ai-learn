@@ -205,7 +205,7 @@ function TaskHarness({ task }: { task: EvalCompetitorRoundState }) {
   const profile = task.cli === "pi" ? task.harnessProfile : undefined;
   return (
     <>
-      <span className="badge badge-blue">{task.cli}{profile && ` · ${piProfileLabel(profile)}`}</span>{" "}
+      <span className="badge badge-blue">{task.cli}{task.cliVersion && ` ${task.cliVersion}`}{profile && ` · ${piProfileLabel(profile)}`}</span>{" "}
       <span className="name-wrap">{task.model}</span>
       {profile && task.profileTools && (
         <details className="eval-attempts name-wrap">

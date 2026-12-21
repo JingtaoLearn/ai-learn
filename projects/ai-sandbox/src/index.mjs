@@ -21,7 +21,7 @@ import { piCatalogFromImage, piProfile } from './pi-profiles.mjs';
 import {
   buildDockerRunArgs,
   buildDockerRunEnv,
-  dockerImageExists,
+  inspectDockerImage,
   executeDockerRun,
   resolveProxyBinding,
 } from './docker.mjs';
@@ -39,13 +39,10 @@ export {
 
 export function inspectPiCatalog(options = {}) {
   const image = resolveImageName('pi', options);
-  // `index` tolerates images whose Config has no Labels key at all.
-  const format = '{{.Id}} {{with index .Config "Labels"}}{{index . "ai-sandbox.pi-profiles"}}{{end}}';
-  const result = spawnSync('docker', ['image', 'inspect', '--format', format, image],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
-  if (result.status !== 0) throw Object.assign(new Error(`Cannot inspect the Pi image "${image}".`),
+  const info = inspectDockerImage(image);
+  if (!info) throw Object.assign(new Error(`Cannot inspect the Pi image "${image}".`),
     { code: 'SANDBOX_PROFILE_UNAVAILABLE' });
-  return piCatalogFromImage(result.stdout);
+  return piCatalogFromImage(info);
 }
 
 /**
@@ -72,13 +69,14 @@ export async function runSandbox(rawOptions = {}) {
   const runId = crypto.randomUUID();
   const containerName = `ai-sandbox-${opts.cli}-${runId.slice(0, 8)}`;
 
-  if (!dockerImageExists(opts.image)) {
+  const image = inspectDockerImage(opts.image);
+  if (!image) {
     throw Object.assign(new Error(
       `Docker image "${opts.image}" not found locally. Build it first with: ai-sandbox build ${opts.cli}`
     ), { code: 'SANDBOX_IMAGE_MISSING' });
   }
   const profile = opts.harnessProfile && piProfile(opts.harnessProfile, opts.model);
-  const catalog = profile && inspectPiCatalog(opts);
+  const catalog = profile && piCatalogFromImage(image);
   if (profile && (!catalog?.profiles.includes(opts.harnessProfile) ||
       (rawOptions.profileImageId !== undefined && rawOptions.profileImageId !== catalog.imageId))) {
     throw Object.assign(new Error('Pi profile unavailable on the selected image, or the pinned image changed.'),
@@ -154,7 +152,7 @@ export async function runSandbox(rawOptions = {}) {
 
     const dockerArgs = buildDockerRunArgs({
       // Run the inspected ID rather than resolving a mutable tag again at launch.
-      image: catalog?.imageId ?? opts.image,
+      image: image.id,
       harnessProfile: opts.harnessProfile,
       containerName,
       workspace: opts.workspace,
@@ -230,6 +228,7 @@ export async function runSandbox(rawOptions = {}) {
       runId,
       cli: opts.cli,
       image: opts.image,
+      cliVersion: image.cliVersion,
       ...identity,
       ...(profile && { piCatalog: catalog, profileTools: proxyMetrics.profileTools }),
       model: opts.model,
@@ -358,12 +357,10 @@ export async function runDoctor(options = {}) {
     const prefix = (options.imagePrefix ?? process.env.AI_SANDBOX_IMAGE_PREFIX ?? '').trim().replace(/\/+$/, '');
     const tag = (options.imageTag ?? process.env.AI_SANDBOX_IMAGE_TAG ?? 'latest').trim() || 'latest';
     const image = prefix ? `${prefix}/ai-sandbox-${target}:${tag}` : `ai-sandbox-${target}:${tag}`;
-    report.images[target] = {
-      image,
-      present: report.docker.ok ? dockerImageExists(image) : false,
-    };
+    const info = report.docker.ok && inspectDockerImage(image);
+    report.images[target] = { image, present: Boolean(info), cliVersion: info?.cliVersion };
+    if (target === 'pi' && info) report.piCatalog = piCatalogFromImage(info);
   }
-  if (report.images.pi.present) report.piCatalog = inspectPiCatalog({ image: report.images.pi.image });
 
   if (options.imagesOnly) return report;
   try {

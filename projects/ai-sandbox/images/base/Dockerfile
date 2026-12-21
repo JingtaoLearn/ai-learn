@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim
+FROM node:22.24.0-bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive \
     NODE_OPTIONS="--dns-result-order=ipv4first" \
@@ -22,6 +22,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ripgrep \
     tini \
     unzip \
+    && dpkg-query -W > /usr/local/share/ai-sandbox-packages.tsv \
     && rm -rf /var/lib/apt/lists/*
 
 # Ensure UID/GID 1000 exists as "sandbox" (node:22-bookworm-slim ships UID 1000 as "node")

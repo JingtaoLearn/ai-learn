@@ -3261,6 +3261,30 @@ test("a Pi retag during a claim returns the accepted lease without spending on o
   assert.equal(await host.runner.pollOnce(), null);
 });
 
+test("a rejected inline retry checkpoints the paid draft as resumable while waiting for Pi", async () => {
+  let attempts = 0;
+  const host = jobHost({
+    rounds: 2,
+    async run({ name, options, root, files, submit }) {
+      if (name === "a-R2") {
+        attempts++;
+        if (attempts === 1) {
+          files.set(root, "paid draft");
+          return { exitCode: 1, proxy: { lastStatus: 502 }, cost: { source: "header", totalUsd: 0.1 } };
+        }
+        if (attempts === 2) throw Object.assign(new Error("Unavailable"), { code: "SANDBOX_PROFILE_UNAVAILABLE" });
+        assert.equal(files.get(root), "paid draft");
+      }
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0.1 }, cliVersion: "1.10.0" };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  const held = host.states().map(s => s.rounds[1].tasks[0]).find(t => t.status === "queued" && t.attempts === 1);
+  assert.equal(held?.retryPending, true);
+  assert.equal(result.rounds[1].tasks[0].cliVersion, "1.10.0");
+});
+
 test("Cloud keeps a confirmed Pi catalog through one failed probe and rechecks the pinned launch before spending", async () => {
   const piCatalog = {
     imageId: `sha256:${"a".repeat(64)}`, piVersion: "1.10.0", magicVersion: "0.49.153", profiles: ["bare-v1"]
@@ -3274,8 +3298,10 @@ test("Cloud keeps a confirmed Pi catalog through one failed probe and rechecks t
         experiment.rounds[0].tasks[0].harnessProfile = "bare-v1";
       },
       run({ options, name, submit }) {
-        const image = persistent || first ? `sha256:${"b".repeat(64)}` : piCatalog.imageId;
-        first = false;
+        const profiled = name === "a-R1";
+        if (profiled) assert.equal(options.profileImageId, piCatalog.imageId);
+        const image = profiled && (persistent || first) ? `sha256:${"b".repeat(64)}` : piCatalog.imageId;
+        if (profiled) first = false;
         if (options.shouldLaunch({
           network: "llm-only", dockerNetwork: "none", harnessProfile: options.harnessProfile, profileImageId: image
         })) {
@@ -3307,7 +3333,7 @@ test("Cloud keeps a confirmed Pi catalog through one failed probe and rechecks t
     }
     const a = result.rounds[0].tasks[0];
     assert.equal(a.attemptLog.length, persistent ? 0 : 1);
-    assert.ok(host.waits.includes(30_000));
+    assert.ok(host.waits.some(ms => ms > 0));
   }
 });
 

@@ -8,11 +8,11 @@ const profiles = {
   },
 };
 
-export function piCatalogFromImage(metadata) {
-  const match = /^(sha256:[a-f0-9]{64}) v1:(\d+\.\d+\.\d+):(\d+\.\d+\.\d+)$/.exec(metadata.trim());
+export function piCatalogFromImage({ id, piLabel }) {
+  const match = /^v1:(\d+\.\d+\.\d+):(\d+\.\d+\.\d+)$/.exec(piLabel);
   if (!match) return undefined;
-  const [, imageId, piVersion, magicVersion] = match;
-  return { imageId, piVersion, magicVersion, profiles: Object.keys(profiles) };
+  const [, piVersion, magicVersion] = match;
+  return { imageId: id, piVersion, magicVersion, profiles: Object.keys(profiles) };
 }
 
 export function piProfile(id, model) {

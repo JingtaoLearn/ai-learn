@@ -56,18 +56,25 @@ export function resolveProxyBinding(networkName = 'bridge') {
   };
 }
 
-/**
- * Check if a local Docker image exists.
- */
-export function dockerImageExists(image) {
+/** Resolve the ID and package labels together so a retag cannot change the binary we run. */
+export function inspectDockerImage(image) {
+  const format = '{{.Id}} {{with index .Config "Labels"}}{{or (index . "ai-sandbox.cli-version") "-"}} ' +
+    '{{or (index . "ai-sandbox.pi-profiles") "-"}}{{end}}';
+  let data;
   try {
-    execFileSync('docker', ['image', 'inspect', image], {
-      stdio: ['ignore', 'ignore', 'ignore'],
+    data = execFileSync('docker', ['image', 'inspect', '--format', format, image], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     });
-    return true;
   } catch {
-    return false;
+    return null;
   }
+  const [id, version, piLabel] = data.trim().split(' ');
+  if (!/^sha256:[a-f0-9]{64}$/.test(id)) return null;
+  return { id, cliVersion: /^\d+\.\d+\.\d+$/.test(version) ? version : undefined, piLabel };
+}
+
+export function dockerImageExists(image) {
+  return Boolean(inspectDockerImage(image));
 }
 
 // Passed by name only so their values stay out of `ps`; docker reads them from its own environment.

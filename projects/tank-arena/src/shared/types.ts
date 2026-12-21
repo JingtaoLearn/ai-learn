@@ -587,6 +587,7 @@ export interface EvalRunnerMemory {
 /** One sandbox launch of a task. */
 export interface EvalTaskAttempt {
   attempt: number;
+  cliVersion?: string;
   /** Saved before the launch, so a launch that never reports back keeps its start. */
   startedAt: string;
   /** When the attempt's seat expired and its sandbox was due to stop; absent without a time limit. */
@@ -605,6 +606,7 @@ export interface EvalCompetitorRoundState {
   round: number;
   competitorKey: string;
   cli: EvalCli;
+  cliVersion?: string;
   harnessProfile?: EvalPiProfile;
   /** Names observed on a profiled session's first model request. */
   profileTools?: string[];

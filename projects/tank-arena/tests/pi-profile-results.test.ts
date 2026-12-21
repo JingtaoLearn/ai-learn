@@ -74,6 +74,6 @@ it("shows the pinned Pi and Magic versions alongside the profile-specific offici
   expect(table("Competitors")).toContain("pi [magic-astra-v1]");
   expect(table("By CLI")).toContain("pi [magic-memory-v1]");
   expect(table("By harness")).toContain("pi [bare-v1]");
-  expect(html).toContain(exp.piCatalog!.piVersion);
-  expect(html).toContain(exp.piCatalog!.magicVersion);
+  expect(html).toContain(`Pi ${exp.piCatalog!.piVersion}`);
+  expect(html).toContain(`Magic ${exp.piCatalog!.magicVersion}`);
 });

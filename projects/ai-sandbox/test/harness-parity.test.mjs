@@ -438,13 +438,14 @@ describe('Session transcripts', () => {
   });
 
   it('saves the transcript of a run without a retained history and leaves no session files behind', async (t) => {
+    const imageId = `sha256:${'a'.repeat(64)}`;
     const base = await fakeLiteLLM(t, (req, res) => res.end(JSON.stringify({
       data: [{ model_name: 'gpt-6.3-astra', model_info: { max_input_tokens: 1_050_000, max_output_tokens: 128_000 } }],
     })));
     const launches = [];
     let scratch;
     t.mock.method(childProcess, 'execFileSync', (cmd, args) => {
-      if (args[0] === 'image') return '';
+      if (args[0] === 'image') return `${imageId} 2.1.353`;
       throw new Error('no docker network here');
     });
     t.mock.method(childProcess, 'spawn', (cmd, args, options) => {
@@ -471,6 +472,8 @@ describe('Session transcripts', () => {
     });
 
     const env = dockerEnv(launches[0].args);
+    assert.equal(result.cliVersion, '2.1.353');
+    assert.ok(launches[0].args.includes(imageId), 'run the image whose version was recorded, not a mutable tag');
     assert.equal(env.SANDBOX_HISTORY, 'new');
     assert.deepEqual(
       [env.CLAUDE_CODE_MAX_CONTEXT_TOKENS, env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, env.CLAUDE_CODE_ALWAYS_ENABLE_EFFORT],

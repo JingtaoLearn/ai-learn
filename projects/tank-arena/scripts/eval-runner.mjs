@@ -71,6 +71,11 @@ function settleAttempt(task, billing, summary) {
     task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
   }
   if (task.harnessProfile && summary?.profileTools) task.profileTools = summary.profileTools;
+  if (summary?.cliVersion) {
+    task.cliVersion = summary.cliVersion;
+    const attempt = task.attemptLog?.find(a => a.attempt === task.attempts);
+    if (attempt) attempt.cliVersion = summary.cliVersion;
+  }
   delete task.pendingBill;
   return settled;
 }
@@ -1168,7 +1173,7 @@ async function executeExperiment(exp, runner) {
           if (attempt > 1) task.attempts = attempt - 1;
           else delete task.attempts;
           // Still a resume: a restart must not take its kept workspace for a fresh one.
-          if (retried) task.retryPending = true;
+          if (retried || attempt > 1) task.retryPending = true;
           delete task.pendingBill;
           delete task.runningSince;
         };
@@ -1881,7 +1886,7 @@ export class Runner {
       onClaim?.(exp.id);
       // A refresh while the claim was in flight cannot invalidate the accepted lease. Return it
       // without starting any of its seats if the image has been replaced in the meantime.
-      if (exp.piCatalog && exp.piCatalog.imageId !== this.piCatalog?.imageId) {
+      if (exp.piCatalog && this.piCatalog && exp.piCatalog.imageId !== this.piCatalog.imageId) {
         exp.unavailableProfiles = [...new Set(exp.rounds.flatMap(r => r.tasks.map(t => t.harnessProfile).filter(Boolean)))];
         const released = await this.apiJson(`/api/eval/runner/${exp.id}/release`, {
           method: "POST", replayable: true, body: JSON.stringify({ experiment: exp })

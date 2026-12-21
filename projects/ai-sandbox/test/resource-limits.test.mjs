@@ -299,7 +299,7 @@ describe('Sandbox launch', () => {
 
   function mockDockerCli(t) {
     t.mock.method(childProcess, 'execFileSync', (cmd, args) => {
-      if (args[0] === 'image') return '';
+      if (args[0] === 'image') return `sha256:${'a'.repeat(64)}`;
       throw new Error('no docker network here');
     });
   }

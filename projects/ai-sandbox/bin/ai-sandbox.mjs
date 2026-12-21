@@ -190,7 +190,7 @@ async function main() {
     );
     console.log('Images:');
     for (const [name, info] of Object.entries(report.images)) {
-      console.log(`  ${name.padEnd(8)} ${info.present ? 'PRESENT' : 'MISSING'}  (${info.image})`);
+      console.log(`  ${name.padEnd(8)} ${info.present ? 'PRESENT' : 'MISSING'}  (${info.image})${info.cliVersion ? ` ${info.cliVersion}` : ''}`);
     }
     if (!report.docker.ok || !report.litellm.ok) {
       process.exitCode = 1;

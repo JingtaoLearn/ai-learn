@@ -72,6 +72,14 @@ export S_LITELLM_API_KEY=<your-litellm-virtual-key>
 
 ### 2. Build Images
 
+Use one current set of images. `latest` is the distribution tag, not a package version.
+The CLI Dockerfiles pin the installed versions and check the binaries at build time:
+Claude Code 2.1.353, Codex 0.179.0, Copilot 1.0.129, Pi 1.10.0 (Magic Context 0.49.153),
+Antigravity 1.6.1 and Grok 1.0.116. Update the corresponding Dockerfile and any
+archive checksums or Pi npm lock together when upgrading. `doctor` reports the installed
+CLI versions; each run uses the inspected image ID and records `cliVersion` in its summary.
+The base records the installed Debian package versions in `/usr/local/share/ai-sandbox-packages.tsv`.
+
 Build all 5 images (base + 4 CLIs) or any individual CLI image:
 
 ```bash
