@@ -58,6 +58,8 @@ The server's own rules, match driver and ranking code for \`${variant}\`, sample
 
 Every game is played on a new map that the server generates and no strategy can know in advance; during the game ${g.seen}. Map generation is not part of this bundle. The samples come from the same generator, from seeds no real game uses, so they show what maps are like but are never played officially: write code for any map, not for these.
 
+Maps are random and have no symmetry: the two sides of a map differ, so a single game carries that map's luck. The final evaluation plays every map from both sides, as tournaments do by default, and \`--swap\` does the same here.
+
 ## Where things are
 
 | Concept | Code |

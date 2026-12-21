@@ -6,7 +6,12 @@ import {
   INIT_TIMEOUT_MS,
   TACTICAL_THINKING_CONFIG
 } from "../sandbox/genericDriver.js";
-import { MAX_SPARRING_OPPONENTS, MAX_SPARRING_SEEDS, SPARRING_TIME_BUDGET_MS } from "../sandbox/sparring.js";
+import {
+  DEFAULT_SPARRING_SEED_COUNT,
+  MAX_SPARRING_OPPONENTS,
+  MAX_SPARRING_SEEDS,
+  SPARRING_TIME_BUDGET_MS
+} from "../sandbox/sparring.js";
 import {
   MAX_STRATEGY_BYTES,
   VALIDATION_DECISION_BUDGET_MS,
@@ -39,22 +44,22 @@ export {
 export const DEFAULT_PROMPT_VERSION = "20261222-000000";
 export const DEFAULT_PROMPT_TITLE = "Classic Ricochet — Agent Strategy Guide (R1)";
 export const DEFAULT_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, and ./reference/ ships the rules, ranking code and sample maps but no map generator.";
+  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, maps are random without symmetry, and sparring without seeds plays fresh ones listed in report.seeds.";
 
 export const DEFAULT_ITERATE_PROMPT_VERSION = "20261222-000001";
 export const DEFAULT_ITERATE_PROMPT_TITLE = "Classic Ricochet — Iterative Optimization Guide (R2+)";
 export const DEFAULT_ITERATE_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, and ./reference/ ships the rules, ranking code and sample maps but no map generator.";
+  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, maps are random without symmetry, and sparring without seeds plays fresh ones listed in report.seeds.";
 
 export const DEFAULT_TACTICAL_PROMPT_VERSION = "20261222-000002";
 export const DEFAULT_TACTICAL_PROMPT_TITLE = "Tactical Fog 2v2 — Agent Strategy Guide (R1)";
 export const DEFAULT_TACTICAL_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, and shell and smoke ids count per team.";
+  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, shell and smoke ids count per team, maps are random without symmetry, and sparring without seeds plays fresh ones listed in report.seeds.";
 
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_VERSION = "20261222-000003";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_TITLE = "Tactical Fog 2v2 — Iterative Optimization Guide (R2+)";
 export const DEFAULT_TACTICAL_ITERATE_PROMPT_CHANGELOG =
-  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, and shell and smoke ids count per team.";
+  "init gets no seed or strategy name, ./reference/ ships the rules, ranking code and sample maps but no map generator, shell and smoke ids count per team, maps are random without symmetry, and sparring without seeds plays fresh ones listed in report.seeds.";
 
 export interface StrategyLimits {
   maxCodeBytes: number;
@@ -174,14 +179,14 @@ function rulesSection(variant: GameVariant, headless: boolean): string {
     ? `\`./reference/\` (read-only) holds ${contents}. The code is authoritative; this guide states only the contract. \`./reference/README.md\` maps files to concepts, and the paths below are relative to \`./reference/\`. If the folder is missing, write it from \`GET ${route}\`:`
     : `\`GET ${route}\` returns ${contents}, as \`{ hash, files: [{ path, content }] }\`. The code is authoritative; this guide states only the contract. Write the files to \`./reference/\` and start with \`./reference/README.md\`, which maps files to concepts; the paths below are relative to \`./reference/\`.`;
   const hidden = variant === "tactical-fog"
-    ? "Maps are hidden: every game is played on a new map, of which your squad sees only what it discovers."
-    : "Maps are hidden until a game starts: every game is played on a new map, which `state.arena` then gives whole.";
+    ? "Maps are hidden: every game is played on a new random map without symmetry, of which your squad sees only what it discovers; the part it has not seen does not mirror the part it has."
+    : "Maps are hidden until a game starts: every game is played on a new random map without symmetry, which `state.arena` then gives whole.";
   return `## Rules are code
 ${lead}
 \`\`\`bash
 curl -sS ${route} | ${WRITE_REFERENCE}
 \`\`\`
-${hidden} No map generator ships; the samples in \`maps.json\` only show what maps are like.`;
+${hidden} The two sides of a map differ, so a single game carries that map's luck; the final evaluation plays every map from both sides, as tournaments do by default. No map generator ships; the samples in \`maps.json\` only show what maps are like.`;
 }
 
 const CLASSIC_EXAMPLE = `function init(meta, memory) { /* optional: meta = { seat, totalTanks } */ }
@@ -257,7 +262,7 @@ Testing is unrestricted: play as many local and online games as you like.
 - **Online**: validation and games against the built-ins run only through the API${hidden}. Sparring plays \`code\` against built-ins named in \`opponentIds\`, inline \`baselineCode\` (any strategy source, reported as \`sparring-baseline\`) and \`selfPlay: true\` (a copy of \`code\`, reported as \`sparring-self\`). With none of the three it plays the built-ins ${codeList(defaults)}; \`baselineCode\` or \`selfPlay\` without \`opponentIds\` replaces them.${byId}${opponents}
   - Quick checks: \`POST ${API}/strategies/sparring\` returns \`{ report }\` for the first ${MAX_SPARRING_SEEDS} seeds and the first ${MAX_SPARRING_OPPONENTS} opponents by ID, and starts no new game after ${SPARRING_TIME_BUDGET_MS / 1000} s. At most ${SYNC_JOBS_PER_PRINCIPAL} of your requests can be queued or running at once.
   - Longer runs: \`POST ${API}/strategies/sparring/jobs\` queues the same body with up to ${MAX_JOB_SEEDS} seeds, ${MAX_JOB_OPPONENTS} opponents by ID and ${MAX_JOB_GAMES} games, and stops after about ${JOB_BUDGET_MS / 60_000} min of match time. At most ${JOBS_PER_PRINCIPAL} of your jobs can be queued or running at once. It answers 202 with \`job.id\` (use it as \`JOB_ID\`) and \`job.queuePosition\`. \`GET ${API}/strategies/sparring/jobs/$JOB_ID?waitMs=${MAX_JOB_WAIT_MS}\` returns when the job ends or after ${MAX_JOB_WAIT_MS / 1000} s, with \`job.status\` (\`queued\`, \`running\`, \`succeeded\`, \`failed\` or \`cancelled\`), \`job.progress\` and \`job.report\`, which is partial until the job ends; your ${FINISHED_JOBS_PER_PRINCIPAL} most recent finished jobs stay readable for ${FINISHED_JOB_TTL_MS / 60_000} min. \`DELETE ${API}/strategies/sparring/jobs/$JOB_ID\` cancels it.
-  - Each seed is one map; \`seeds\` default to \`[101, 202]\`. Games use both seats unless \`swapSeats: false\`, and full-length matches unless \`maxTicks\` (120-2400) is set. \`report.winRate\` is a percentage counting a draw as half a win, \`report.byOpponent\` splits the results and \`report.matches\` lists every game with its faults and decision times. A report with \`truncated: true\` holds fewer games than \`requestedGames\`.
+  - Each seed is one map. Without \`seeds\` a request plays ${DEFAULT_SPARRING_SEED_COUNT} fresh random seeds, so every request sees new maps; \`report.seeds\` lists the seeds played, and naming them plays the same maps again, e.g. to compare two versions. Games use both seats unless \`swapSeats: false\`, which plays one side of each map and keeps its luck, and full-length matches unless \`maxTicks\` (120-2400) is set. \`report.winRate\` is a percentage counting a draw as half a win, \`report.byOpponent\` splits the results and \`report.matches\` lists every game with its faults and decision times. A report with \`truncated: true\` holds fewer games than \`requestedGames\`.
 \`\`\`bash
 ${postJson("/strategies/sparring", `gameVariant: "${variant}", ${CODE}, seeds: [101, 202, 303]`)}
 ${postJson("/strategies/sparring/jobs", `gameVariant: "${variant}", ${CODE}, ${jobSeeds}`)}

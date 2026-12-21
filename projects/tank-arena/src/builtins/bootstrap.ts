@@ -92,7 +92,7 @@ export function buildIterateBootstrapInstruction(
       ? `1. Work strictly inside your own isolated subfolder; never read sibling folders or rivals' source code. Start from the parent's analysis.code.`
       : `1. Required inputs: the parent's code in ./strategy.js with an unmodified copy at ./prev-strategy.js (blind mode hides custom source, so analysis returns no code and the owner must supply it), and the submission metadata. ${PRIVATE_METADATA}`,
     `2. Inspect ${tournament ? "the tournament standings, " : ""}the analysis and available replays (${envApi}/matches/<MATCH_ID>) in this scope. Improve the parent based on that evidence.`,
-    `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") in two separate requests with identical seeds, swapSeats and match length: ` +
+    `3. Validate via ${envApi}/strategies/validate, then spar via ${envApi}/strategies/sparring (gameVariant="${variant}") in two separate requests with identical seeds (without seeds a request plays fresh random ones: name the first report's report.seeds in the second), swapSeats and match length: ` +
       `the built-in benchmarks (omit opponentIds, baselineCode and selfPlay) and ${parentRun}. ` +
       `selfPlay is only a symmetry check. Check report.byOpponent before claiming an improvement.` +
       (isPublic

@@ -34,8 +34,8 @@ which one wrote the strongest strategy, what more time buys, and how the strateg
 
 - **Game: Tactical Fog 2v2.**
   - One `decideSquad(state, memory)` call drives both tanks of a team.
-  - The map is a point-symmetric 12 × 8 maze of 90 px cells, generated from the match seed. Spawns are fixed, at
-    opposite ends of the map.
+  - The map is a point-symmetric 12 × 8 maze of 90 px cells, generated from the match seed (map revision 1). Spawns
+    are fixed, at opposite ends of the map.
   - Tanks have 3 HP. A hit does 1 damage from the front, 2 from the side and 3 from the rear, plus 1 after a ricochet.
     Friendly fire is on.
   - Tanks see 360 px with line of sight. Inside a bush (radius 34 px, 6 per map), enemies spot a tank only within
@@ -237,6 +237,8 @@ strategies that every new strategy plays on the same seeds.
 - **The deadline is part of the treatment.** It changed how long each agent worked.
 - **The cost of Opus and Fable is unknown**, because the local gateway records none.
 - **The rules allow rebuilding the map**, and the scores reflect it.
+- **Later runs play other maps.** These games used map revision 1, whose maps are point-symmetric. Runs after it use
+  revision 2, random maps without symmetry, so their results are not comparable with these on maps.
 
 ## Recommendations
 
