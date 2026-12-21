@@ -360,6 +360,9 @@ textarea.code-editor {
 .badge-blue { background: var(--blue-bg); color: var(--blue); }
 .badge-neutral { background: #ece9de; color: var(--ink-muted); }
 
+/* An Auto Eval submission a later one of the same task replaced. */
+.superseded { opacity: 0.55; }
+
 .stage-list {
   display: flex;
   flex-direction: column;

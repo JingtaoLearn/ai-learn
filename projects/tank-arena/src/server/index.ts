@@ -1355,7 +1355,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const filterPv = q.promptVersion?.trim() || "";
       const filterRound = q.round?.trim() || "all";
 
-      let standings = fullStandings;
+      const replaced = new Map(allStrategies.flatMap((s) => (s.supersededBy ? [[s.id, s.supersededBy] as const] : [])));
+      let standings = replaced.size
+        ? fullStandings.map((r) => (replaced.has(r.strategyId) ? { ...r, supersededBy: replaced.get(r.strategyId) } : r))
+        : fullStandings;
       if (filterPv) {
         standings = standings.filter((r) => r.promptVersion === filterPv || r.isBuiltin);
       }

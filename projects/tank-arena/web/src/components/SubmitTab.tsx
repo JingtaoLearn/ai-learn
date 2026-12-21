@@ -11,6 +11,7 @@ import type {
 import { api, envPrefix, type ApiSpec } from "../api";
 import { buildClientIteratePrompt, getRelevantTournaments } from "../iteratePrompt";
 import { gamePath, navigateTo } from "../router";
+import { SupersededBadge, SupersededToggle } from "./StandingBadges";
 
 interface Props {
   isCurrent: () => boolean;
@@ -56,6 +57,7 @@ export const SubmitTab: React.FC<Props> = ({
   const [busy, setBusy] = useState<false | "validate" | "sparring" | "submit" | "analyze">(false);
   const [statusMsg, setStatusMsg] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [showSuperseded, setShowSuperseded] = useState(false);
 
   // Interactive R2+ Iteration Prompt Builder (never blind-copies an arbitrary strategy!)
   const [showIterBuilder, setShowIterBuilder] = useState(false);
@@ -64,6 +66,8 @@ export const SubmitTab: React.FC<Props> = ({
 
   const apiRoot = envPrefix();
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
+  const superseded = strategies.filter((s) => s.supersededBy).length;
+  const listed = showSuperseded ? strategies : strategies.filter((s) => !s.supersededBy);
   const promptVersion = prompts.some((p) => p.version === promptChoice) ? promptChoice : "manual";
   const parentStrategyId = customStrategies.some((s) => s.id === parentChoice) ? parentChoice : "";
   const basedOnTournamentId = tournaments.some((t) => t.id === tourChoice) ? tourChoice : "";
@@ -400,7 +404,7 @@ export const SubmitTab: React.FC<Props> = ({
                   }}>
                     {customStrategies.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}
+                        {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}{s.supersededBy ? " · superseded" : ""}
                       </option>
                     ))}
                   </select>
@@ -518,7 +522,7 @@ export const SubmitTab: React.FC<Props> = ({
                   .filter((s) => !s.isBuiltin)
                   .map((s) => (
                     <option key={s.id} value={s.id}>
-                      {s.name} R{s.iterationRound} [{s.model}] ({s.version})
+                      {s.name} R{s.iterationRound} [{s.model}] ({s.version}){s.supersededBy ? " · superseded" : ""}
                     </option>
                   ))}
               </select>
@@ -814,7 +818,10 @@ PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</
       <div className="card">
         <div className="card-title">
           <span>Registered Strategies</span>
-          <span className="badge badge-neutral">{strategies.length} total</span>
+          <div className="row" style={{ gap: 6 }}>
+            <span className="badge badge-neutral">{strategies.length} total</span>
+            <SupersededToggle count={superseded} shown={showSuperseded} onToggle={() => setShowSuperseded(!showSuperseded)} />
+          </div>
         </div>
         <div className="table-wrap">
           <table>
@@ -828,8 +835,8 @@ PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</
               </tr>
             </thead>
             <tbody>
-              {strategies.map((s) => (
-                <tr key={s.id}>
+              {listed.map((s) => (
+                <tr key={s.id} className={s.supersededBy ? "superseded" : undefined}>
                   <td>
                     {editingId === s.id ? (
                       <div className="row" style={{ gap: 6 }}>
@@ -858,6 +865,9 @@ PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</
                         )}{" "}
                         <span className="badge badge-neutral mono">{s.version}</span>{" "}
                         {s.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                        {s.supersededBy && (
+                          <SupersededBadge version={strategies.find((p) => p.id === s.supersededBy)?.version} />
+                        )}
                         {s.parentStrategyId && (() => {
                           const parent = strategies.find((p) => p.id === s.parentStrategyId);
                           const srcTour = s.basedOnTournamentId

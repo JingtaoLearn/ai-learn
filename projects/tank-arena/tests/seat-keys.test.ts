@@ -9,7 +9,7 @@ import { requestPrincipal } from "../src/server/seats.js";
 import { runMatch } from "../src/sandbox/runner.js";
 import { compactReplayForStorage } from "../src/engine/hydrateReplay.js";
 import { DEFAULT_EVAL_CLAIM_GRACE_MS } from "../src/shared/evaluation.js";
-import type { ComputeLease, EvalExperimentRecord, EvalSeat } from "../src/shared/types.js";
+import type { ComputeLease, EvalExperimentRecord, EvalSeat, RatingEntry, StrategyRecord } from "../src/shared/types.js";
 
 const consoleToken = "c".repeat(64);
 const workerSecret = "seat-test-worker".padEnd(32, "-");
@@ -281,6 +281,40 @@ describe("Auto Eval seat keys", () => {
     expect((await w.as(live.key, "GET", spec)).statusCode).toBe(401);
     // A paused experiment issues no seat; the Runner observes the pause instead.
     expect((await w.issue(1, "b", 4)).json().experiment.status).toBe("pausing");
+  });
+
+  it("marks a task's other submissions superseded by the one that counts in strategy lists and the leaderboard", async ({ onTestFinished }) => {
+    const w = await world(onTestFinished);
+    const submit = async (key: string, turn: number) => {
+      const res = await w.as(key, "POST", `${w.env}/strategies`, { gameVariant: "classic", code: code(turn) });
+      expect(res.statusCode).toBeLessThan(300);
+      return res.json().strategy.id as string;
+    };
+    const first = await w.seat(1, "a");
+    const s1 = await submit(first.key, 0.1);
+    const s2 = await submit(first.key, 0.2);
+    // A later attempt's seat submits for the same task; the other competitor's lone submission is never superseded.
+    const second = await w.seat(1, "a", 2);
+    const s3 = await submit(second.key, 0.3);
+    const s4 = await submit(second.key, 0.4);
+    const other = await submit((await w.seat(1, "b")).key, -0.3);
+    const replaced = async () => {
+      const { strategies } = (await w.arena.inject(`${w.env}/games/classic/strategies`)).json() as { strategies: StrategyRecord[] };
+      return Object.fromEntries(strategies.filter((s) => !s.isBuiltin).map((s) => [s.id, s.supersededBy ?? null]));
+    };
+    expect(await replaced()).toEqual({ [s1]: s4, [s2]: s4, [s3]: s4, [s4]: null, [other]: null });
+    // Resubmitting an earlier version makes it the latest again.
+    expect(await submit(second.key, 0.3)).toBe(s3);
+    expect(await replaced()).toEqual({ [s1]: s3, [s2]: s3, [s3]: null, [s4]: s3, [other]: null });
+    // Once the task submitted, its own pick counts.
+    await w.report((exp) => Object.assign(exp.rounds[0].tasks[0], { status: "submitted", strategyId: s2 }));
+    expect(await replaced()).toEqual({ [s1]: s2, [s2]: null, [s3]: s2, [s4]: s2, [other]: null });
+    const board = (await w.arena.inject(`${w.env}/games/classic/leaderboard`)).json() as { standings: RatingEntry[] };
+    const custom = board.standings.filter((r) => !r.isBuiltin);
+    expect(Object.fromEntries(custom.map((r) => [r.strategyId, r.supersededBy ?? null])))
+      .toEqual({ [s1]: s2, [s2]: null, [s3]: s2, [s4]: s2, [other]: null });
+    // Nothing has played: every entry is unranked.
+    expect(board.standings.every((r) => r.games === 0 && r.rank === undefined)).toBe(true);
   });
 
   it("expires a seat at the Runner's deadline and then refuses its key on every route, but not the Runner's fallback", async ({ onTestFinished }) => {

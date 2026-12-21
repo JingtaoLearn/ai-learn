@@ -24,7 +24,8 @@ import { LiveRefreshBadge } from "./LiveRefreshBadge";
 import { MatchFilterBar, MatchTraitBadges } from "./MatchFilterBar";
 import { ReplayModal } from "./ReplayModal";
 import {
-  COMPACT_MATRIX_ENTRIES, FEEDBACK_HINT, isCarried, meanScore, ParentDelta, rankLabels, RoundBadge
+  COMPACT_MATRIX_ENTRIES, FEEDBACK_HINT, isCarried, meanScore, ParentDelta, rankLabels, RatingValue, RoundBadge,
+  SupersededBadge, SupersededToggle
 } from "./StandingBadges";
 
 interface Props {
@@ -71,6 +72,7 @@ export const TournamentTab: React.FC<Props> = ({
   const [detailRetry, setDetailRetry] = useState(0);
   const [activeMatches, setActiveMatches] = useState<MatchSummary[]>([]);
   const [showBaselines, setShowBuiltins] = useState<boolean | null>(null);
+  const [showSuperseded, setShowSuperseded] = useState(false);
   const [matchFilter, setMatchFilter] = useState<MatchFilterState>(() =>
     typeof window !== "undefined" ? parseFilterFromSearch(window.location.search) : EMPTY_MATCH_FILTER
   );
@@ -97,16 +99,19 @@ export const TournamentTab: React.FC<Props> = ({
 
   const customStrategies = strategies.filter((s) => !s.isBuiltin);
   const builtinStrategies = strategies.filter((s) => s.isBuiltin);
-  const showBuiltins = showBaselines ?? customStrategies.length < 2;
+  const superseded = customStrategies.filter((s) => s.supersededBy).length;
+  const pickable = showSuperseded ? customStrategies : customStrategies.filter((s) => !s.supersededBy);
+  const showBuiltins = showBaselines ?? pickable.length < 2;
   const limit = mode === "ffa" ? 4 : maxStrategies;
   const baseline = builtinStrategies.find((s) => s.name === "RicochetSniper") || builtinStrategies[0];
-  const defaults = customStrategies.length === 0
+  const defaults = pickable.length === 0
     ? builtinStrategies.slice(0, 4)
-    : customStrategies.length === 1 && baseline
-      ? [customStrategies[0], baseline]
-      : customStrategies.slice(0, Math.min(limit, DEFAULT_PICKS));
-  // null follows the current roster; an explicit Clear must stay empty on refresh.
-  const validIds = new Set(strategies.map((s) => s.id));
+    : pickable.length === 1 && baseline
+      ? [pickable[0], baseline]
+      : pickable.slice(0, Math.min(limit, DEFAULT_PICKS));
+  // null follows the current roster; an explicit Clear must stay empty on refresh. Hidden entries drop out.
+  const validIds = new Set([...pickable, ...builtinStrategies].map((s) => s.id));
+  const versionOf = (id: string) => strategies.find((s) => s.id === id)?.version;
   const selectedIds = [...new Set(selection ?? defaults.map((s) => s.id))].filter((id) => validIds.has(id));
   const validSelection = selectedIds.length >= 2 && selectedIds.length <= limit;
   const targetId = initialTournamentId || tournaments[0]?.id;
@@ -305,21 +310,21 @@ export const TournamentTab: React.FC<Props> = ({
               Submitted AI Strategies ({selectedIds.length} selected) · Choose 2–{limit}
             </label>
             <div className="row" style={{ gap: 6 }}>
-              {customStrategies.length > 0 && (
+              {pickable.length > 0 && (
                 <>
                   <button
                     className="btn btn-sm"
                     type="button"
-                    onClick={() => setSelectedIds(customStrategies.slice(0, limit).map((s) => s.id))}
+                    onClick={() => setSelectedIds(pickable.slice(0, limit).map((s) => s.id))}
                   >
-                    Select All Custom ({Math.min(limit, customStrategies.length)})
+                    Select All Custom ({Math.min(limit, pickable.length)})
                   </button>
                   <button
                     className="btn btn-sm"
                     type="button"
                     onClick={() => {
                       const latestByName = new Map<string, StrategyRecord>();
-                      for (const s of customStrategies) {
+                      for (const s of pickable) {
                         const key = s.name.toLowerCase();
                         const prev = latestByName.get(key);
                         if (!prev || s.iterationRound > prev.iterationRound || s.version > prev.version) {
@@ -343,19 +348,24 @@ export const TournamentTab: React.FC<Props> = ({
               >
                 {showBuiltins ? "Hide Built-ins" : `Show Built-ins (${builtinStrategies.length})`}
               </button>
+              <SupersededToggle count={superseded} shown={showSuperseded} onToggle={() => setShowSuperseded(!showSuperseded)} />
             </div>
           </div>
 
-          {customStrategies.length === 0 ? (
+          {pickable.length === 0 ? (
             <p style={{ margin: "4px 0 8px", fontSize: 12.5, color: "var(--ink-muted)" }}>
               No custom AI strategies submitted yet. Built-in baselines are shown below.
             </p>
           ) : (
             <div className="checklist-grid">
-              {customStrategies.map((s) => {
+              {pickable.map((s) => {
                 const checked = selectedIds.includes(s.id);
                 return (
-                  <label key={s.id} className={`check-card ${checked ? "selected" : ""}`} title={`${s.name} [${s.model}] (${s.version})`}>
+                  <label
+                    key={s.id}
+                    className={`check-card ${checked ? "selected" : ""}${s.supersededBy ? " superseded" : ""}`}
+                    title={`${s.name} [${s.model}] (${s.version})`}
+                  >
                     <input type="checkbox" checked={checked} disabled={!checked && selectedIds.length >= limit} onChange={() => toggleId(s.id)} />
                     <div className="check-card-body">
                       <span className="check-card-name">{s.name}</span>
@@ -366,6 +376,7 @@ export const TournamentTab: React.FC<Props> = ({
                         <span className="mono" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
                           {s.model}
                         </span>
+                        {s.supersededBy && <SupersededBadge version={versionOf(s.supersededBy)} />}
                       </div>
                     </div>
                   </label>
@@ -611,7 +622,7 @@ export const TournamentTab: React.FC<Props> = ({
                         <span className="badge badge-neutral">{r.promptVersion}</span>
                       </td>
                       <td className="mono">
-                        <strong>{r.rating}</strong>
+                        <RatingValue entry={r} />
                         {r.ratingDelta !== null && (
                           <div style={{ marginTop: 2 }}>
                             <ParentDelta delta={r.ratingDelta} />

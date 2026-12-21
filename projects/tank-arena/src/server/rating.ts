@@ -303,11 +303,19 @@ export class RatingAccumulator {
     const ratingById = new Map(ids.map((id, k) => [id, Math.round(btRating(strength[k]))]));
 
     // Equal records give equal strengths only up to the solver's tolerance, which a warm start can leave behind.
-    const standings: RatingEntry[] = rankEntries(
-      strength.map(Math.log),
-      (a, b) => cellScore(matrix[ids[a]][ids[b]]),
-      1e-6
-    ).map(({ index: k, rank, tied }) => {
+    // An entry without games has nothing to rank by, so it follows every ranked entry, unranked.
+    const all = ids.map((_, k) => k);
+    const hasGames = (k: number) => stats.get(ids[k])!.games > 0;
+    const played = all.filter(hasGames);
+    const order: Array<{ k: number; rank?: number; tied: boolean }> = [
+      ...rankEntries(
+        played.map((k) => Math.log(strength[k])),
+        (a, b) => cellScore(matrix[ids[played[a]]][ids[played[b]]]),
+        1e-6
+      ).map(({ index, rank, tied }) => ({ k: played[index], rank, tied })),
+      ...all.filter((k) => !hasGames(k)).map((k) => ({ k, tied: false }))
+    ];
+    const standings: RatingEntry[] = order.map(({ k, rank, tied }) => {
       const id = ids[k];
       const rec = byId.get(id)!;
       const st = stats.get(id)!;
@@ -332,7 +340,7 @@ export class RatingAccumulator {
         ratingDelta,
         isBuiltin: rec.isBuiltin,
         rating,
-        rank,
+        ...(rank === undefined ? {} : { rank }),
         ...(tied ? { tied } : {}),
         wins: st.wins,
         draws: st.draws,

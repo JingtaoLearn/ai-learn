@@ -15,6 +15,7 @@ import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
 import {
   CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRoundStandings, EvalRunControls, TaskDuration, TaskResult
 } from "../web/src/components/EvalTab";
+import { LeaderboardTab } from "../web/src/components/LeaderboardTab";
 import { isCarried, PARENT_DELTA_HINT } from "../web/src/components/StandingBadges";
 import { formatDurationSec } from "../web/src/format";
 import { TacticalCanvas } from "../web/src/components/TacticalCanvas";
@@ -819,6 +820,66 @@ it("offers a per-round time limit of 1-4 hours, 2 by default, and shows time use
   expect(count({ submissionCount: 0 })).toContain("0 submissions");
   expect(count({ submissionCount: 3, firstSubmittedAt: "2026-01-01T00:10:00.000Z", lastSubmittedAt: "2026-01-01T01:50:00.000Z" }))
     .toContain("3 submissions");
+  // While the task codes, its seats' submissions are counted live, over an earlier attempt's reconcile.
+  const own = (seatId: string, submittedAt: string) => ({ seatId, submittedAt, createdAt: submittedAt });
+  const live = (status: string) => renderToStaticMarkup(createElement(TaskSubmissions, {
+    task: { status, seatIds: ["seat-1", "seat-2"], submissionCount: 1 },
+    strategies: [own("seat-1", "2026-01-01T00:10:00.000Z"), own("seat-2", "2026-01-01T00:40:00.000Z"), own("seat-x", "2026-01-01T00:20:00.000Z")]
+  }));
+  expect(live("coding")).toContain("2 submissions so far");
+  expect(live("submitted")).toContain("1 submission<");
+});
+
+it("hides superseded Auto Eval submissions until asked and lists unplayed entries last without a rank", () => {
+  const entry = (id: string, name: string, games: number, extra: Partial<RatingEntry> = {}): RatingEntry => ({
+    strategyId: id, name, version: `v-${id}`, model: "m", promptVersion: "p", iterationRound: 1, parentStrategyId: null,
+    ratingDelta: null, isBuiltin: false, rating: 998, wins: 0, draws: 0, losses: games, games, score: 0, winRate: 0,
+    kills: 0, faults: 0, ...extra
+  });
+  const standings = [
+    entry("won", "Pi-A-R1", 2, { rank: 1, rating: 1100, wins: 2, losses: 0, score: 1, winRate: 100 }),
+    entry("lost", "Pi-B-R1", 2, { rank: 2, rating: 900 }),
+    entry("new", "Pi-C-R1", 0),
+    entry("old", "Pi-A-R1", 0, { supersededBy: "won" })
+  ];
+  const board = renderToStaticMarkup(createElement(LeaderboardTab, {
+    variant: "classic", standings, strategies: [], matrix: {}, totalMatches: 2, selectedPromptVersion: "", selectedRound: "all",
+    availablePromptVersions: [], onChangeFilter: () => {}, onRefresh: () => {}
+  }));
+  expect(board).toContain("Show Superseded (1)");
+  expect(board).not.toContain("v-old");
+  // Rank and rating cells: the unplayed entry has no rank, and its rating cell is a "No games yet" dash.
+  expect([...board.matchAll(/<td class="mono"><strong>([^<]+)<\/strong><\/td>/g)].map((m) => m[1]))
+    .toEqual(["#1", "1100", "#2", "900", "—"]);
+  expect(board).toContain('title="No games yet"');
+  const [, matrix] = board.split("Global Head-to-Head Matrix");
+  expect(matrix).toContain("Pi-B-R1");
+  expect(matrix).not.toContain("Pi-C-R1");
+
+  const validation = { metrics: { avgTickMs: 1 } } as StrategyRecord["validation"];
+  const roster = [strategy("A"), strategy("B"), { ...strategy("old"), name: "A", version: "20261201-000000", supersededBy: "A" }]
+    .map((s) => ({ ...s, validation }));
+  const cup = renderToStaticMarkup(createElement(TournamentTab, {
+    variant: "classic", strategies: roster, tournaments: [], onTournamentCreated: () => {}, isCurrent: () => true, computeStatus: null
+  }));
+  expect(cup).toContain("Show Superseded (1)");
+  expect(cup).toContain("Select All Custom (2)");
+  expect(cup).toContain("2 selected");
+  expect(cup).not.toContain("20261201-000000");
+  const arena = renderToStaticMarkup(createElement(ArenaTab, {
+    variant: "classic", strategies: roster, matches: [], activeMatchId: null, activeReplay: null,
+    loadingReplay: false, replayError: null, isCurrent: () => true,
+    onRetryReplay: () => {}, onSelectReplay: () => {}, onMatchCreated: () => {}
+  }));
+  expect(arena).not.toContain("20261201-000000");
+  vi.stubGlobal("window", { location: new URL(`https://arena.test/env/${envId}/games/classic/submit`) });
+  const registered = renderToStaticMarkup(createElement(SubmitTab, {
+    variant: "classic", strategies: roster, tournaments: [], prompts: [], spec: { envId, gameVariant: "classic" } as ApiSpec,
+    onStrategiesChanged: () => {}, isCurrent: () => true
+  })).split("Registered Strategies")[1];
+  expect(registered).toContain("3 total");
+  expect(registered).toContain("Show Superseded (1)");
+  expect(registered).not.toContain("20261201-000000");
 });
 
 it("offers a memory limit per sandbox next to the CPU limit and shows it on the run controls", () => {
