@@ -1961,6 +1961,8 @@ export class ArenaDatabase {
         // The Runner's own end of an attempt replaces the estimate made when the experiment ended.
         if (peer.attemptLog && peer.attemptLog.length >= (task.attemptLog?.length ?? 0)) {
           task.attemptLog = peer.attemptLog;
+          task.cliVersion = peer.attemptLog.at(-1)?.cliVersion;
+          task.profileTools = peer.profileTools;
           task.durationSec = peer.durationSec;
         }
       }

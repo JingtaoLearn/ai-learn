@@ -65,11 +65,15 @@ export function inspectDockerImage(image) {
     data = execFileSync('docker', ['image', 'inspect', '--format', format, image], {
       encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
     });
-  } catch {
-    return null;
+  } catch (err) {
+    if (/No such (image|object):/i.test(String(err.stderr))) return null;
+    throw Object.assign(new Error(`Docker could not inspect "${image}".`, { cause: err }),
+      { code: 'SANDBOX_IMAGE_PROBE_FAILED' });
   }
   const [id, version, piLabel] = data.trim().split(' ');
-  if (!/^sha256:[a-f0-9]{64}$/.test(id)) return null;
+  if (!/^sha256:[a-f0-9]{64}$/.test(id)) {
+    throw Object.assign(new Error(`Invalid Docker image ID for "${image}".`), { code: 'SANDBOX_IMAGE_PROBE_FAILED' });
+  }
   return { id, cliVersion: /^\d+\.\d+\.\d+$/.test(version) ? version : undefined, piLabel };
 }
 

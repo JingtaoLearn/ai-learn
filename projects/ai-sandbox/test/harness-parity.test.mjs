@@ -10,7 +10,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { harnessEnv } from '../src/config.mjs';
 import { buildDockerRunArgs } from '../src/docker.mjs';
-import { runSandbox } from '../src/index.mjs';
+import { runDoctor, runSandbox } from '../src/index.mjs';
 import { resolveModelLimits } from '../src/pricing.mjs';
 import { startLlmProxy } from '../src/proxy.mjs';
 import { createResponseTelemetryTap, formatRunTelemetry } from '../src/telemetry.mjs';
@@ -141,6 +141,22 @@ describe('Reasoning token metering', () => {
     assert.equal(mixed.usage.outputTokens, 77);
     assert.match(formatRunTelemetry({ cli: 'claude', exitCode: 0, durationMs: 1, ...mixed }), /reasoning=not reported/);
   });
+});
+
+it('reports an inconclusive Docker inventory instead of withdrawing a previously available Pi image', async t => {
+  let diagnostic = 'Cannot connect to the Docker daemon';
+  t.mock.method(childProcess, 'execFileSync', (_cmd, args) => {
+    if (args[0] === '--version') return 'Docker version 29';
+    if (args.at(-1).includes('ai-sandbox-pi:')) throw Object.assign(new Error('inspect failed'), { stderr: diagnostic });
+    return `sha256:${'b'.repeat(64)}`;
+  });
+  syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  await assert.rejects(runDoctor({ imagesOnly: true }), { code: 'SANDBOX_IMAGE_PROBE_FAILED' });
+  diagnostic = 'Error response from daemon: No such image: ai-sandbox-pi:latest';
+  const doctor = await runDoctor({ imagesOnly: true });
+  assert.equal(doctor.images.pi.present, false);
+  assert.equal(doctor.images.codex.present, true);
 });
 
 it('a Pi session cannot spend with the wrong tools, but its Historian can use the same metered proxy', async (t) => {

@@ -538,13 +538,17 @@ test("native history is opt-in, isolated by seat and round, and resumed only on 
     rounds: 2,
     run({ options, name, submit }) {
       launches.push([name, options.historyDir, options.resumeHistory]);
-      if (launches.length === 1) return { exitCode: 1, proxy: { lastStatus: 502 } };
+      if (launches.length === 1) return { exitCode: 1, proxy: { lastStatus: 502 }, cliVersion: "1.10.0" };
       submit(name, name);
       return { exitCode: 0, cost: { totalUsd: 0, source: "header" } };
     }
   });
   host.runner.historyRoot = path.resolve("private-history");
-  assert.equal((await host.runner.pollOnce()).status, "completed");
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "completed");
+  const retried = result.rounds[0].tasks[0];
+  assert.deepEqual(retried.attemptLog.map(a => a.cliVersion), ["1.10.0", undefined]);
+  assert.equal(retried.cliVersion, undefined, "an unlabeled retry is not the previous binary");
   assert.ok(launches[0][1]?.startsWith(host.runner.historyRoot + path.sep));
   assert.equal(launches[0][1], launches[1][1]);
   assert.equal(new Set(launches.map(l => l[1])).size, 4);

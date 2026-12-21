@@ -71,7 +71,7 @@ function settleAttempt(task, billing, summary) {
     task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
   }
   if (task.harnessProfile && summary?.profileTools) task.profileTools = summary.profileTools;
-  if (summary?.cliVersion) {
+  if (summary) {
     task.cliVersion = summary.cliVersion;
     const attempt = task.attemptLog?.find(a => a.attempt === task.attempts);
     if (attempt) attempt.cliVersion = summary.cliVersion;
@@ -1286,7 +1286,8 @@ async function executeExperiment(exp, runner) {
         } catch (err) {
           if (err?.code === "SANDBOX_NETWORK_OPEN") {
             refused = err;
-          } else if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "SANDBOX_PROFILE_UNAVAILABLE", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
+          } else if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "SANDBOX_IMAGE_PROBE_FAILED",
+            "SANDBOX_PROFILE_UNAVAILABLE", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
             declined = err.code;
           } else {
             thrown = err instanceof Error ? err.message : String(err);
