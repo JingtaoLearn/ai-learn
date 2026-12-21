@@ -54,6 +54,22 @@ const BUILTIN_VERSION = "20261216-000000";
 // Older releases reused timestamps for different public and headless templates.
 // Match the stored SHA-256 of the shipped content too: operators use the same version clock.
 const PRIOR_GUIDES: Record<string, readonly string[]> = {
+  "20261221-000003": [
+    "0972db5d459d2ac7a84ee674933e70fccca21e652f7bfc0a24bcbdc5433aea34",
+    "ed8f68d3109efef212295bb7fd02dbfe7cba6b5ddf11bd1b2cde8af1adeffb66"
+  ],
+  "20261221-000002": [
+    "f8d5489e8aea8ec0320c98e379853a72b56d7c9e2c527a42b9bc6c5a182a8aa9",
+    "5e35f53822ab6487ca3f45468fb05b803e31d69b63b24fdc7217fbaace5565c9"
+  ],
+  "20261221-000001": [
+    "33bea33ef45234c9845e1132c16c9fca1764be7a4c350c98dc6e9d0f2e2e84f9",
+    "78bdb14aa4bfef779b40c1e1aa994e0d167bd8f2c70dc0faab98a4d5eed8cda4"
+  ],
+  "20261221-000000": [
+    "22515924ce3d3e07524c1c22f76a8b6e6b92a1193ae880c0891020fa0a910d5d",
+    "073337d275602c569fdbcc79003d87e0ebf01af3e4cb0c3062a94a7647393052"
+  ],
   "20261220-233003": [
     "0972db5d459d2ac7a84ee674933e70fccca21e652f7bfc0a24bcbdc5433aea34",
     "7991299dc0098f54f4c4d3913a17e6ae15bf7ea64f4323531345781fe0f89f9f"
@@ -251,8 +267,8 @@ const PRIOR_GUIDES: Record<string, readonly string[]> = {
 // Active custom selections the operator approved replacing, keyed by the one built-in release that replaces them.
 // A selection older than a shipped guide looks like a rollback, so PRIOR_GUIDES alone cannot upgrade it.
 const SUPERSEDED_SELECTIONS: Record<string, Record<string, string>> = {
-  "20261221-000000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
-  "20261221-000001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
+  "20261222-000000": { "20261216-200658": "a227e8fc374083acc2df3476eb106e2b76ad6983c8307b76c5c90d003f32079f" },
+  "20261222-000001": { "20261216-200659": "d291781b27bf54802ce820576c60d07d6623cfb3c9f9aaeb267f6a52b1ee4106" }
 };
 
 export { MAX_EVAL_AUTO_RESUMES };
@@ -1464,6 +1480,13 @@ export class ArenaDatabase {
     const rows = this.db.prepare("SELECT seeds_json FROM tournaments WHERE env_id = ?")
       .all(normalizeEnvId(envId)) as Array<{ seeds_json: string }>;
     return rows.flatMap((r) => JSON.parse(r.seeds_json) as number[]);
+  }
+
+  /** Seeds of every tournament and manual match of the environment, which no server draw repeats. */
+  listUsedSeeds(envId: string): number[] {
+    const manual = this.db.prepare("SELECT seed FROM matches WHERE tournament_id IS NULL AND env_id = ?")
+      .all(normalizeEnvId(envId)) as Array<{ seed: number }>;
+    return [...this.listTournamentSeeds(envId), ...manual.map((r) => Number(r.seed))];
   }
 
   /** Status and error only, for pollers: a large tournament's summary runs to megabytes. */

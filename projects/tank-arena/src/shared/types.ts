@@ -26,7 +26,8 @@ export interface ArenaRules {
 }
 
 export interface ArenaLayout {
-  seed: number;
+  /** The generator seed of a map the server played. */
+  seed?: number;
   width: number;
   height: number;
   cols: number;
@@ -263,7 +264,8 @@ export interface TacticalRules {
 }
 
 export interface TacticalArenaLayout {
-  seed: number;
+  /** The generator seed of a map the server played. */
+  seed?: number;
   width: number;
   height: number;
   cols: number;
@@ -318,8 +320,11 @@ export interface TacticalStrategyState {
     maxHp: number;
     inBush: boolean;
   }>;
+  /** Your squad's shells and the enemy shells it sees. */
   visibleShells: Array<{
+    /** Your team's own number for the shell, counting shells in the order your state first shows them. */
     id: number;
+    /** The firing ally's id, or -1 for an enemy shell. */
     ownerId: number;
     ownerTeam: number;
     x: number;
@@ -329,6 +334,7 @@ export interface TacticalStrategyState {
     bouncesLeft: number;
     ttl: number;
   }>;
+  /** `id` counts clouds in the order your state first shows them, like `visibleShells`. */
   visibleSmokes: TacticalSmoke[];
   soundPings: TacticalSoundPing[];
   map: {
@@ -421,6 +427,8 @@ export interface ClassicActionTape {
   ticks: Array<Array<[number, number, 0 | 1] | null>>;
   /** Sparse VM fault/DQ events (tick = -1 indicates init-time boot fault). */
   faults: Array<{ tick: number; seat: number; reason: string; disqualified: boolean }>;
+  /** Runs of ticks a seat coasted while its decision computed: [seat, first tick, ticks]; absent when none or in older replays. */
+  stalls?: Array<[number, number, number]>;
 }
 
 export interface TacticalActionTape {
@@ -429,6 +437,8 @@ export interface TacticalActionTape {
   ticks: Array<Array<[number, number, number, 0 | 1] | null>>;
   /** Sparse VM fault/DQ events (tick = -1 indicates init-time boot fault). */
   faults: Array<{ tick: number; team: number; reason: string; disqualified: boolean }>;
+  /** Runs of ticks a team coasted while its decision computed: [team, first tick, ticks]; absent when none or in older replays. */
+  stalls?: Array<[number, number, number]>;
 }
 
 export type MatchActionTape = ClassicActionTape | TacticalActionTape;

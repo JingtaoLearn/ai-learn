@@ -246,9 +246,9 @@ export const ReplayModal: React.FC<Props> = ({
           )}
           {replay && (
             replay.variant === "tactical-fog" ? (
-              <TacticalCanvas replay={replay} />
+              <TacticalCanvas key={activeMatchId} replay={replay} />
             ) : (
-              <ArenaCanvas replay={replay} />
+              <ArenaCanvas key={activeMatchId} replay={replay} />
             )
           )}
         </div>

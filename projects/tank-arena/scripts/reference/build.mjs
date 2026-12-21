@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 // Builds the per-variant engine reference served at /games/:variant/reference: <out>/<variant>/ and <out>/<variant>.json.
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -13,10 +12,13 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "../..");
 const TSCONFIG = path.join(ROOT, "tsconfig.json");
 
+// A sample never names its seed: with createPrng shipped, (seed, map) pairs would help rebuild the generator.
+const withoutSeed = ({ seed: _seed, ...layout }) => layout;
+
+// Rules and ranking only: map generation and the seeding of official games stay on the server.
 const COMMON = [
+  "src/engine/geometry.ts",
   "src/engine/prng.ts",
-  "src/engine/maze.ts",
-  "src/engine/physics.ts",
   "src/sandbox/cpuCalibration.ts",
   "src/sandbox/genericDriver.ts",
   "src/server/rating.ts",
@@ -25,16 +27,39 @@ const COMMON = [
 
 export const VARIANTS = {
   classic: {
-    sources: [...COMMON, "src/sandbox/inProcessRunner.ts"],
-    runner: ["./sandbox/inProcessRunner.js", "executeMatchInProcess"],
-    rules: "DEFAULT_RULES"
+    sources: [...COMMON, "src/engine/physics.ts", "src/sandbox/classicMatch.ts"],
+    runner: ["./sandbox/classicMatch.js", "runClassicMatch"],
+    rules: ["./engine/physics.js", "DEFAULT_RULES"],
+    sampleMap: (gen, seed) => ({ arena: withoutSeed(gen.generateArena(seed)), spawns: gen.getSpawnPoints(4, seed) })
   },
   "tactical-fog": {
     sources: [...COMMON, "src/engine/tacticalFog.ts", "src/sandbox/tacticalMatch.ts"],
-    runner: ["./sandbox/tacticalMatch.js", "executeTacticalMatchInProcess"],
-    rules: "TACTICAL_RULES"
+    runner: ["./sandbox/tacticalMatch.js", "runTacticalMatch"],
+    rules: ["./engine/tacticalFog.js", "TACTICAL_RULES"],
+    sampleMap: (gen, seed) => withoutSeed(gen.generateTacticalArena(seed))
   }
 };
+
+export const SAMPLE_MAPS = 32;
+// No real game's seed reaches 2^31, so no sample is the map of a real game.
+export const sampleSeed = (i) => 2 ** 31 + i;
+
+/**
+ * What no shipped file may contain, in any letter case: map generation and its modules, the seeded match entry points,
+ * the realm-seed derivation, the map and ping RNG constants (esbuild prints them in decimal) and the samples' seeds.
+ */
+export const HIDDEN = [
+  "generateArena", "getSpawnPoints", "generateTacticalArena", "createClassicSimulation", "createTacticalSimulation",
+  "maze", /tacticalArena\.[jt]s/i, "inProcessRunner", "realmRandomSeed", "realm:",
+  "0x51a7c311", "1369948945", "0x2f6e2b1", "49734321", "0x9e3779b9", "2654435769",
+  ...Array.from({ length: SAMPLE_MAPS }, (_, i) => String(sampleSeed(i)))
+];
+
+/** The first HIDDEN term in `text`, or undefined. */
+export function hiddenTermIn(text) {
+  const lower = text.toLowerCase();
+  return HIDDEN.find((term) => (typeof term === "string" ? lower.includes(term.toLowerCase()) : term.test(text)));
+}
 
 // LF everywhere so a Windows checkout builds the same bundle and hash as Linux.
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8").replace(/\r\n/g, "\n");
@@ -90,19 +115,31 @@ function tournamentPlan({ decls }) {
     `import type { ${types.join(", ")} } from "../shared/types.js";\n\n${fn.getFullText(sf).replace(/^\n+/, "")}\n`;
 }
 
-async function loadStrategyLimits() {
+/** The server code the build itself runs: the limits and the map generators, which no bundle ships. */
+async function loadServer() {
+  const contents = [
+    `export { strategyLimits } from "./src/builtins/prompts.ts";`,
+    `export { generateArena, getSpawnPoints } from "./src/engine/maze.ts";`,
+    `export { generateTacticalArena } from "./src/engine/tacticalArena.ts";`
+  ].join("\n");
   const { outputFiles } = await esbuild.build({
-    stdin: { contents: `export { strategyLimits } from "./src/builtins/prompts.ts";`, resolveDir: ROOT, loader: "ts" },
+    stdin: { contents, resolveDir: ROOT, loader: "ts" },
     bundle: true, platform: "node", format: "esm", write: false, logLevel: "silent", tsconfig: TSCONFIG
   });
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tank-limits-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tank-reference-"));
   try {
-    const file = path.join(dir, "limits.mjs");
+    const file = path.join(dir, "server.mjs");
     fs.writeFileSync(file, outputFiles[0].text);
-    return (await import(pathToFileURL(file).href)).strategyLimits;
+    return await import(pathToFileURL(file).href);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** One compact layout per line. */
+function sampleMapsJson(variant, server) {
+  const maps = Array.from({ length: SAMPLE_MAPS }, (_, i) => VARIANTS[variant].sampleMap(server, sampleSeed(i)));
+  return `[\n${maps.map((m) => JSON.stringify(m)).join(",\n")}\n]\n`;
 }
 
 function listFiles(dir, prefix = "") {
@@ -118,7 +155,7 @@ export function manifestOf(variant, dir) {
   return { variant, hash, files };
 }
 
-async function buildVariant(variant, outDir, strategyLimits) {
+async function buildVariant(variant, outDir, server) {
   const spec = VARIANTS[variant];
   const dir = path.join(outDir, variant);
   fs.rmSync(dir, { recursive: true, force: true });
@@ -130,10 +167,10 @@ async function buildVariant(variant, outDir, strategyLimits) {
   sources.set("src/shared/types.ts", typesSubset(types, roots));
   const modules = [...sources.keys()].filter((rel) => rel !== "src/shared/types.ts").sort();
   sources.set("src/index.ts", [
-    "// Everything engine.mjs exports; runMatch runs one match exactly as the server's match worker does.",
+    "// Everything engine.mjs exports; runMatch plays one match on a simulation exactly as the server's match worker does.",
     ...modules.map((rel) => `export * from "./${rel.slice(4, -3)}.js";`),
     `export { ${spec.runner[1]} as runMatch } from "${spec.runner[0]}";`,
-    `export { ${spec.rules} as RULES } from "./engine/${spec.rules === "DEFAULT_RULES" ? "physics" : "tacticalFog"}.js";`,
+    `export { ${spec.rules[1]} as RULES } from "${spec.rules[0]}";`,
     `export const VARIANT = "${variant}";`,
     ""
   ].join("\n"));
@@ -150,20 +187,25 @@ async function buildVariant(variant, outDir, strategyLimits) {
     banner: { js: "// Generated by esbuild from ./src (see README.md); do not edit." }
   });
   fs.writeFileSync(path.join(dir, "engine.mjs"), outputFiles[0].text.replace(/\r\n/g, "\n"));
-  fs.writeFileSync(path.join(dir, "limits.json"), `${JSON.stringify(strategyLimits(variant), null, 2)}\n`);
+  fs.writeFileSync(path.join(dir, "limits.json"), `${JSON.stringify(server.strategyLimits(variant), null, 2)}\n`);
+  fs.writeFileSync(path.join(dir, "maps.json"), sampleMapsJson(variant, server));
   fs.writeFileSync(path.join(dir, "play.mjs"), fs.readFileSync(path.join(HERE, "play.mjs"), "utf8").replace(/\r\n/g, "\n"));
   fs.writeFileSync(path.join(dir, "README.md"), readme(variant));
 
   const manifest = manifestOf(variant, dir);
+  for (const { path: rel, content } of manifest.files) {
+    const term = hiddenTermIn(content);
+    if (term) throw new Error(`${variant}/${rel} would ship ${term}.`);
+  }
   fs.writeFileSync(path.join(outDir, `${variant}.json`), JSON.stringify(manifest));
   return manifest;
 }
 
 export async function buildReference(outDir) {
   fs.mkdirSync(outDir, { recursive: true });
-  const strategyLimits = await loadStrategyLimits();
+  const server = await loadServer();
   const built = [];
-  for (const variant of Object.keys(VARIANTS)) built.push(await buildVariant(variant, outDir, strategyLimits));
+  for (const variant of Object.keys(VARIANTS)) built.push(await buildVariant(variant, outDir, server));
   return built;
 }
 

@@ -47,6 +47,7 @@ import { MAX_STRATEGY_BYTES, validateStrategyCode, ValidationQueueFullError } fr
 import { validateTacticalStrategyCode } from "../sandbox/tacticalRunner.js";
 import { runMatch } from "../sandbox/runner.js";
 import { shutdownSharedMatchPool } from "../sandbox/matchPool.js";
+import { freshSeeds, normalizeSeed, SEED_LIMIT } from "../sandbox/seeds.js";
 import { hostThreadBudget } from "../sandbox/threadBudget.js";
 import { cpuCalibration } from "../sandbox/cpuCalibration.js";
 import {
@@ -518,19 +519,20 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     const seedCount = feedbackGames !== undefined
       ? feedbackSeedCount(feedbackGames, rawIds.length)
       : Math.min(10, Math.max(1, Math.floor(Number(body.seedCount) || 3)));
-    const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed)
-      ? Math.floor(Math.abs(body.baseSeed)) % 1000000
-      : previous?.seeds[0] ?? Math.floor(Math.random() * 50000) + 1000;
+    const baseSeed = typeof body.baseSeed === "number" && Number.isFinite(body.baseSeed) ? normalizeSeed(body.baseSeed) : null;
+    const seeds = baseSeed !== null
+      ? Array.from({ length: seedCount }, (_, k) => (baseSeed + k * 17) % SEED_LIMIT)
+      : previous?.seeds ?? freshSeeds(seedCount, db.listUsedSeeds(envId));
     const swapSeats = body.swapSeats !== false;
     const games = tournamentGames(rawIds.length, seedCount, swapSeats, mode);
     if (maxGames !== null && games > maxGames) {
       return reply.code(400).send({ error: `${scope} allow at most ${maxGames} games; this one would play ${games}.` });
     }
     const cupName = (variant: GameVariant) =>
-      body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${baseSeed}`;
+      body.name?.trim() || `${variant === "tactical-fog" ? "Tactical Cup" : "Arena Cup"} #${seeds[0]}`;
     if (previous) {
       if (previous.name !== cupName(previous.gameVariant) || previous.seeds.length !== seedCount ||
-          previous.seeds[0] !== baseSeed || previous.swapSeats !== swapSeats ||
+          previous.seeds[0] !== seeds[0] || previous.swapSeats !== swapSeats ||
           previous.mode !== (previous.gameVariant === "tactical-fog" ? "1v1" : mode) ||
           JSON.stringify(previous.strategyIds) !== JSON.stringify(rawIds)) {
         return reply.code(409).send({ error: "Idempotency key already used for a different tournament." });
@@ -557,11 +559,6 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return reply.code(400).send({ error: "All strategies in a tournament must belong to the same game variant." });
     }
     const effectiveMode = variant === "tactical-fog" ? "1v1" : mode;
-
-    const seeds: number[] = [];
-    for (let k = 0; k < seedCount; k++) {
-      seeds.push(baseSeed + k * 17);
-    }
 
     const summary = coordinator.enqueueTournament({
       id: tournamentId,
@@ -1298,10 +1295,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         return reply.code(400).send({ error: "Tactical Fog 2v2 matches require exactly 2 squad strategies." });
       }
 
-      const seed =
-        typeof body.seed === "number" && Number.isFinite(body.seed)
-          ? Math.floor(Math.abs(body.seed)) % 1000000
-          : Math.floor(Math.random() * 900000) + 1000;
+      const seed = typeof body.seed === "number" && Number.isFinite(body.seed)
+        ? normalizeSeed(body.seed)
+        : freshSeeds(1, db.listUsedSeeds(envId))[0];
       const maxTicks =
         typeof body.maxTicks === "number" && body.maxTicks >= 100 && body.maxTicks <= 4800
           ? Math.floor(body.maxTicks)

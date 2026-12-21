@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { createServer } from "../src/server/index.js";
@@ -36,6 +37,28 @@ describe("Tank Arena REST API", () => {
     expect(first.statusCode).toBe(202);
     expect((await run()).json().tournament.id).toBe(first.json().tournament.id);
     expect((await run("Different cup")).statusCode).toBe(409);
+  });
+
+  it("draws server seeds below 2^31 that the environment has not used, and folds a named seed into that range", async () => {
+    const env = (await app.inject({ method: "POST", url: "/api/env", payload: {} })).json().environment;
+    const prefix = `/api/env/${env.id}`;
+    const ids = ["builtin-target-dummy", "builtin-chaser-bot"];
+    const match = (seed?: number) => app.inject({ method: "POST", url: `${prefix}/matches`, payload: { strategyIds: ids, seed, maxTicks: 100 } });
+    const cup = (baseSeed?: number) => app.inject({
+      method: "POST", url: `${prefix}/tournaments`, payload: { strategyIds: ids, seedCount: 2, baseSeed, swapSeats: false }
+    });
+    expect((await match(2 ** 31 + 5)).json().summary.seed).toBe(5);
+    expect((await cup(-(2 ** 31 + 40))).json().tournament.seeds).toEqual([40, 57]);
+    // Each draw first offers seeds the environment used, in the manual match and the tournament.
+    const queued = [5, 40, 77, 57, 5, 300, 301];
+    const draw = vi.spyOn(crypto, "randomInt").mockImplementation((() => queued.shift()) as typeof crypto.randomInt);
+    try {
+      expect((await match()).json().summary.seed).toBe(77);
+      expect((await cup()).json().tournament).toMatchObject({ seeds: [300, 301], name: "Arena Cup #300" });
+      expect(draw).toHaveBeenCalledWith(0, 2 ** 31);
+    } finally {
+      draw.mockRestore();
+    }
   });
 
   it("isolates shared benchmark analysis, iteration guidance, and prompt versions by scope", async () => {

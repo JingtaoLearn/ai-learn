@@ -1,21 +1,16 @@
 export { createPrng } from "./prng.js";
+export { clamp, normalizeAngle, intersectRaySegment } from "./geometry.js";
 export {
   ARENA_COLS,
   ARENA_ROWS,
   CELL_SIZE,
   ARENA_WIDTH,
   ARENA_HEIGHT,
+  createClassicSimulation,
   generateArena,
   getSpawnPoints
 } from "./maze.js";
-export {
-  DEFAULT_RULES,
-  TANK_COLORS,
-  TankSimulation,
-  clamp,
-  normalizeAngle,
-  intersectRaySegment
-} from "./physics.js";
+export { DEFAULT_RULES, TANK_COLORS, TankSimulation, type ClassicLayout, type SpawnPoint } from "./physics.js";
 export {
   TACTICAL_COLS,
   TACTICAL_ROWS,
@@ -25,8 +20,8 @@ export {
   TACTICAL_RULES,
   TACTICAL_RULES_REVISION,
   TEAM_COLORS,
-  generateTacticalArena,
   classifyArmorArc,
   TacticalFogSimulation
 } from "./tacticalFog.js";
+export { createTacticalSimulation, generateTacticalArena } from "./tacticalArena.js";
 export { compactReplayForStorage, hydrateMatchReplay } from "./hydrateReplay.js";
