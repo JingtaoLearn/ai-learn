@@ -152,6 +152,8 @@ For Tactical Fog use `decideSquad(state, memory)` and return actions keyed by al
 
 The blocking `POST .../strategies/sparring` keeps its body, response and 35 s budget, and runs in a lane of its own that is validated and played ahead of jobs: 4 requests per session and 16 in all, beyond which it answers its usual 503, now with `Retry-After` and `retryAfterSec`. On both routes, `opponentIds` must be strings and `maxTicks` a number from 120 to 2400, otherwise the request gets 400.
 
+Tactical Fog replay frames record, per team, the enemy tanks and shells its strategy saw that tick (`spotted`, `spottedShells`), by the rule behind `visibleEnemies` and `visibleShells`. The replay page draws each team's vision at its true shape (360 px in line of sight, cut by walls and smoke) instead of whole 90 px cells, and a team view shows exactly what that team saw; explored cells stay the map memory strategies get. Replays rebuilt from an action tape gain the records on their next render.
+
 Full replays (`GET .../matches/<id>`) are rendered by at most two workers and cached (64 MB of gzipped bodies). Strategy analyses run in at most two workers. When their queues are full, or the estimated wait is too long, they answer 503 with `Retry-After`. A session may have 4 renders and 2 analyses queued or running; beyond that it gets 429 with `Retry-After`, while a request identical to one already queued still shares it.
 
 Untrusted strategy limits, also published in the spec's `limits`:

@@ -102,9 +102,9 @@ describe("engine reference bundle", () => {
     expect(byPath.get("README.md")).toMatch(/Official score: the final evaluation's mean score[^|]*\| `src\/server\/scoring\.ts` \(`scoreFinalEvaluation`\)/);
     expect(byPath.get("README.md")).toMatch(/Bradley-Terry ratings: a companion scale/);
 
-    // The scoring module, with its model and CLI means, adds about 27 KiB, source and compiled.
+    // The scoring module, with its model and CLI means, adds about 27 KiB, source and compiled; per-frame sightings 1 KiB.
     const kib = files.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0) / 1024;
-    expect(kib).toBeLessThan(tactical ? 270 : 188);
+    expect(kib).toBeLessThan(tactical ? 274 : 188);
   });
 
   it("type-checks the shipped sources on their own", () => {

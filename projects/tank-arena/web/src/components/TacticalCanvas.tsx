@@ -9,17 +9,17 @@ interface Props {
 const LEGEND_ITEMS: Array<{ label: string; desc: string; swatchStyle: React.CSSProperties }> = [
   {
     label: "Red vision",
-    desc: "Visible to Red",
+    desc: "Seen by Red now: 360 px in line of sight",
     swatchStyle: { background: "rgba(228, 108, 72, 0.38)", border: "1px solid rgba(228, 108, 72, 0.85)" }
   },
   {
     label: "Blue vision",
-    desc: "Visible to Blue",
+    desc: "Seen by Blue now: 360 px in line of sight",
     swatchStyle: { background: "rgba(64, 168, 224, 0.38)", border: "1px solid rgba(64, 168, 224, 0.85)" }
   },
   {
     label: "Shared vision",
-    desc: "Contested",
+    desc: "Seen by both",
     swatchStyle: { background: "rgba(196, 148, 255, 0.42)", border: "1px solid rgba(196, 148, 255, 0.9)" }
   },
   {
@@ -29,12 +29,12 @@ const LEGEND_ITEMS: Array<{ label: string; desc: string; swatchStyle: React.CSSP
   },
   {
     label: "Map memory",
-    desc: "Explored",
+    desc: "Explored 90 px cells",
     swatchStyle: { background: "rgba(35, 45, 58, 0.85)", border: "1px solid #6b7d94" }
   },
   {
     label: "Bushes",
-    desc: "50% cover until firing",
+    desc: "Hidden beyond 180 px until firing",
     swatchStyle: { background: "rgba(74, 168, 92, 0.5)", border: "1px dashed #80e090", borderRadius: "50%" }
   },
   {
