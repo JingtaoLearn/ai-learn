@@ -390,7 +390,7 @@ export async function mountSkills(fs, apiJson, root, pins) {
     if (skillDirHash(fs, dir) !== pin.hash) {
       const { id, hash, files } = await apiJson(`/api/eval/runner/skills/${pin.id}`);
       if (id !== pin.id || hash !== pin.hash || !Array.isArray(files) || filesHash(files) !== hash) {
-        throw new Error(`Skill ${pin.id} does not match the hash pinned at creation.`);
+        throw Object.assign(new Error(`Skill ${pin.id} does not match the hash pinned at creation.`), { code: "SKILL_PIN_MISMATCH" });
       }
       if (files.some(f => typeof f.content !== "string" || !REFERENCE_PATH_RE.test(f.path)) || !files.some(f => f.path === "SKILL.md")) {
         throw new Error(`Skill ${pin.id} has an unsafe path or no SKILL.md.`);
@@ -1202,24 +1202,6 @@ async function executeExperiment(exp, runner) {
         clock
       });
 
-      // Never launch a skill seat without its skills.
-      let skills = [];
-      if (task.skills?.length && !found.receipt && !task.fallbackPending) {
-        try {
-          skills = await mountSkills(fs, apiJson, path.join(workspaceRoot, ".eval-skills"), task.skills);
-        } catch (err) {
-          if (err.transient || err instanceof LocalDisconnect) throw err;
-          delete task.retryPending;
-          task.status = "failed";
-          task.costUsd ??= 0;
-          task.error = `Cannot mount the competitor's skills: ${err.message}`;
-          task.finishedAt = timestamp();
-          await pushState();
-          return;
-        }
-        if (terminal) return;
-      }
-
       delete task.runningSince;
       let last = { runResult: null, thrown: null };
       const requeue = async () => {
@@ -1244,6 +1226,30 @@ async function executeExperiment(exp, runner) {
         await pushState();
         if (terminal && !task.startedAt && task.costUsd == null) task.costUsd = 0;
       };
+
+      // Never launch a skill seat without exactly its skills; a server serving other content parks the arm.
+      let skills = [];
+      if (task.skills?.length && !found.receipt && !task.fallbackPending) {
+        try {
+          skills = await mountSkills(fs, apiJson, path.join(workspaceRoot, ".eval-skills"), task.skills);
+        } catch (err) {
+          if (err.transient || err instanceof LocalDisconnect) throw err;
+          if (err.code === "SKILL_PIN_MISMATCH") {
+            logger.error(`[eval-runner] ${task.strategyName}: ${err.message}`);
+            pauseProvider(task, "skills");
+            return requeue();
+          }
+          delete task.retryPending;
+          task.status = "failed";
+          task.costUsd ??= 0;
+          task.error = `Cannot mount the competitor's skills: ${err.message}`;
+          task.finishedAt = timestamp();
+          await pushState();
+          return;
+        }
+        if (terminal) return;
+      }
+
       while (!found.receipt && !task.fallbackPending) {
         if (terminal) {
           if (!task.startedAt && task.costUsd == null) task.costUsd = 0;
@@ -1744,7 +1750,7 @@ async function executeExperiment(exp, runner) {
 
 export const LOCAL_EXPERIMENT_ID = /^eval-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
-function validateLocalClaim(exp, id, runnerId) {
+function validateLocalClaim(exp, id, runnerId, skillClis) {
   if (exp.id !== id || exp.targetRunnerId !== runnerId || exp.runnerId !== runnerId ||
       !LOCAL_EXPERIMENT_ID.test(id) || !/^[a-f0-9]{64}$/.test(exp.envId) || !Number.isInteger(exp.claimGeneration)) {
     throw new Error("Claim does not match this Runner or its local approval.");
@@ -1761,6 +1767,11 @@ function validateLocalClaim(exp, id, runnerId) {
         task.model !== seat.model || task.harnessProfile !== seat.harnessProfile || /[*,]/.test(task.model) ||
         JSON.stringify(task.skills ?? []) !== JSON.stringify(seat.skills ?? []);
     })) throw new Error("Local workspace does not match the assigned competitors.");
+  }
+  // The server hands skill seats only to a claim that declared support for their harness.
+  if (exp.competitors.some(seat => seat.skills !== undefined && (!Array.isArray(seat.skills) || !skillClis.includes(seat.cli) ||
+      seat.skills.some(pin => !SKILL_ID_RE.test(pin?.id) || !/^[a-f0-9]{64}$/.test(pin?.hash))))) {
+    throw new Error("Claim has skills this Runner did not offer to mount, or an invalid skill pin.");
   }
 }
 
@@ -1995,16 +2006,17 @@ export class Runner {
     if (this.shutdown.signal.aborted || (this.target === "local" && !experimentId)) return null;
     if (this.activeEvalId) throw new Error("Runner is already executing an experiment.");
     const offered = this.claimPiCatalog();
+    const skillClis = [...this.skillClis];
     const { experiment: exp } = await this.apiJson("/api/eval/runner/claim", {
       method: "POST",
       keyed: true,
-      body: JSON.stringify({ runnerId: this.runnerId, experimentId, piCatalog: offered })
+      body: JSON.stringify({ runnerId: this.runnerId, experimentId, piCatalog: offered, skillClis })
     });
     if (!exp || exp.status !== "running") return exp ?? null;
     if ((exp.executionTarget ?? "cloud") !== this.target) {
       throw new Error("Claim does not match this Runner or its local approval.");
     }
-    if (this.target === "local") validateLocalClaim(exp, experimentId, this.runnerId);
+    if (this.target === "local") validateLocalClaim(exp, experimentId, this.runnerId, skillClis);
     if ((exp.piCatalog && exp.piCatalog.imageId !== offered?.imageId) ||
         exp.rounds.some(round => round.tasks.some(t => t.harnessProfile !== undefined &&
           (t.cli !== "pi" || !exp.piCatalog?.profiles.includes(t.harnessProfile))))) {

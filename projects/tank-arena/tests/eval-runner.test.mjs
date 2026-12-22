@@ -3513,15 +3513,10 @@ test("a skill seat gets its verified skill read-only outside every workspace; se
   assert.deepEqual(host.requests.findLast(r => r.path === "/api/eval/runner/heartbeat").body.skillClis, ["pi"]);
 });
 
-test("a skill that fails its pin fails its task before any launch, and other seats still run", async () => {
+test("a served skill that differs from its pin parks the arm before any launch, and other seats still run", async () => {
   const served = servedSkill();
   const tampered = { ...served, files: [...served.files, { path: "references/02-extra.md", content: "planted" }] };
-  const unsafe = servedSkill("fog-notes-v1", [{ path: "../SKILL.md", content: "x" }]);
-  for (const [manifest, pin] of [
-    [served, { id: served.id, hash: "0".repeat(64) }],
-    [tampered, { id: served.id, hash: served.hash }],
-    [{ ...unsafe }, { id: unsafe.id, hash: unsafe.hash }]
-  ]) {
+  for (const [manifest, pin] of [[served, { id: served.id, hash: "0".repeat(64) }], [tampered, { id: served.id, hash: served.hash }]]) {
     const started = [];
     const host = skillHost({
       served: manifest, pin,
@@ -3532,13 +3527,102 @@ test("a skill that fails its pin fails its task before any launch, and other sea
         return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
       }
     });
-    const result = await host.runner.pollOnce();
+    const paused = await host.runner.pollOnce();
     assert.deepEqual(started, ["b-R1"]);
-    const [a] = result.rounds[0].tasks;
-    assert.equal(a.status, "failed");
-    assert.equal(a.costUsd, 0);
-    assert.match(a.error, /^Cannot mount the competitor's skills: Skill fog-notes-v1 (does not match the hash pinned at creation|has an unsafe path)/);
+    assert.equal(paused.status, "awaiting_provider");
+    assert.deepEqual(paused.unavailableSkills, ["pi"]);
+    const [a, b] = paused.rounds[0].tasks;
+    assert.deepEqual([a.status, a.attempts, a.error], ["queued", undefined, undefined]);
+    assert.match(a.summary, /pi \+fog-notes-v1 \/ a unavailable/);
+    assert.equal(b.status, "submitted");
   }
+});
+
+test("a skill with an unsafe manifest fails its task before any launch", async () => {
+  const unsafe = servedSkill("fog-notes-v1", [{ path: "../SKILL.md", content: "x" }]);
+  const started = [];
+  const host = skillHost({
+    served: unsafe,
+    run({ name, submit }) {
+      started.push(name);
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.deepEqual(started, ["b-R1"]);
+  const [a] = result.rounds[0].tasks;
+  assert.deepEqual([a.status, a.costUsd], ["failed", 0]);
+  assert.match(a.error, /^Cannot mount the competitor's skills: Skill fog-notes-v1 has an unsafe path/);
+});
+
+test("a claim declares the harnesses whose images mount skills", async () => {
+  const host = skillHost();
+  await host.runner.refreshCapabilities();
+  await host.runner.pollOnce();
+  assert.deepEqual(host.requests.find(r => r.path === "/api/eval/runner/claim").body.skillClis, ["pi"]);
+});
+
+test("a skill seat refuses a sandbox that would mount other skills than its own", async () => {
+  const served = servedSkill();
+  const refusals = [];
+  const host = skillHost({
+    served,
+    run({ name, options, submit }) {
+      if (options.skills) {
+        for (const skills of [[], ["other-v1"], [served.id, "other-v1"]]) {
+          try {
+            options.shouldLaunch({ ...OFFLINE, skills });
+            refusals.push(null);
+          } catch (err) {
+            refusals.push(err.code);
+          }
+        }
+      }
+      submit(name, name);
+      return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+    }
+  });
+  assert.equal((await host.runner.pollOnce()).status, "completed");
+  assert.deepEqual(refusals, Array(3).fill("SANDBOX_SKILLS_UNSUPPORTED"));
+});
+
+test("skill reads keep each file's first sighting across attempts", async () => {
+  const served = servedSkill();
+  const at = n => `2026-01-01T00:00:0${n}.000Z`;
+  let attempt = 0;
+  const host = skillHost({
+    served,
+    run({ name, options, submit }) {
+      if (!options.skills) {
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+      if (++attempt === 1) {
+        return {
+          exitCode: 1, stderr: "terminated: Body Timeout Error (UND_ERR_BODY_TIMEOUT)", cost: { source: "header", totalUsd: 0.1 },
+          skillReads: [{ marker: `${served.id}/SKILL.md`, request: 3, at: at(1) }]
+        };
+      }
+      submit(name, name);
+      // A resumed session re-sends what it already read.
+      return {
+        exitCode: 0, cost: { source: "header", totalUsd: 0.1 },
+        skillReads: [
+          { marker: `${served.id}/SKILL.md`, request: 1, at: at(2) },
+          { marker: `${served.id}/references/01-aim.md`, request: 2, at: at(3) }
+        ]
+      };
+    }
+  });
+  const result = await host.runner.pollOnce();
+  assert.equal(attempt, 2);
+  const [a] = result.rounds[0].tasks;
+  assert.deepEqual([a.status, a.attempts], ["submitted", 2]);
+  assert.deepEqual(a.skillReads, [
+    { marker: `${served.id}/SKILL.md`, request: 3, at: at(1), attempt: 1 },
+    { marker: `${served.id}/references/01-aim.md`, request: 2, at: at(3), attempt: 2 }
+  ]);
 });
 
 test("a skill seat never starts without its skills: on a harness without support it parks the experiment", async () => {

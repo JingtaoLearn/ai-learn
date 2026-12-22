@@ -221,8 +221,9 @@ and record it.
 
 - **Add a skill.** Put it in `eval-skills/<variant>/<id>/` with a `SKILL.md` whose frontmatter `name` is `<id>`,
   give every `.md` file its read marker, and build with `npm run build:eval-skills` (part of `npm run build`).
-  Published skills are immutable: a change ships as a new `-vN` id. Layout, markers and build checks:
-  [eval-skills/README.md](eval-skills/README.md).
+  Publish it by adding its id and hash to `eval-skills/published.json`; the build refuses unpublished skills
+  and published ones whose files changed, so a change ships as a new `-vN` id. Layout, markers, publishing and
+  build checks: [eval-skills/README.md](eval-skills/README.md).
 - **List.** `GET /api/eval/skills[?variant=<variant>]` returns `{ skills: [{ id, variant, description, hash, fileCount }] }`,
   never the files. The Console offers a skills choice per competitor for the experiment's game; a harness whose
   images the selected Runner reports without skill support cannot take one.
@@ -240,7 +241,9 @@ and record it.
   ```
 
   Creation refuses unknown ids, another game's skills, duplicates and harnesses the Runner cannot mount skills
-  for. The server pins each skill as `skills: [{ id, hash }]` on the competitor and on each of its tasks; a
+  for, and needs that Runner online. A Runner claims an experiment with skill seats only when its claim
+  declares skill support (`skillClis`) for every such seat's harness; older Runners, which send none, claim
+  only experiments without skills. The server pins each skill as `skills: [{ id, hash }]` on the competitor and on each of its tasks; a
   Runner's state report cannot change them. Strategy names of skill seats gain `+Skill`
   (`Pi-Gemini4Neon+Skill-R1`), and the final evaluation counts the skills as part of the CLI factor
   (`pi +tactical-fog-playbook-v1`), so the crossed model × harness analysis separates the arms.
@@ -250,16 +253,17 @@ and record it.
   task's pin, and writes the files read-only to `<EVAL_WORKSPACE_ROOT>/.eval-skills/<hash>/<id>/`, outside every
   workspace. It then mounts that folder read-only into this seat's sandbox only (AI Sandbox `skills`), where
   each CLI registers it as a skill. Seats without the skill have no copy, mount or route to it. A skill seat
-  never launches without its skills: a mismatched hash or an unsafe manifest fails the task, and a sandbox that
-  would start without exactly the task's skills is refused. If the selected harness's image lacks skill support,
-  the seat waits, then parks the experiment as a provider interruption.
+  never launches without its skills: an unsafe manifest fails the task, a served skill whose hash differs from
+  the pin parks the experiment as a provider interruption (the skill arm waits for an operator instead of being
+  lost), and a sandbox that would start without exactly the task's skills is refused. If the selected
+  harness's image lacks skill support, the seat waits, then parks the experiment the same way.
 - **Read telemetry.** Each skill file carries a marker; the AI Sandbox proxy records the first model request
   that carried it. The Runner copies these as the task's `skillReads`
   (`[{ marker: "tactical-fog-playbook-v1/SKILL.md", request, at, attempt }]`, first sighting over all attempts),
   and the progress page shows per seat whether `SKILL.md` and which references reached the model. A seat
   whose sandbox reported nothing shows "reads not reported".
 - **Deployment.** The AI Sandbox images of every harness that takes skills must carry the label
-  `ai-sandbox.skills="v1"`; the Runner reports these harnesses in its heartbeat (`skillClis`). Build them from
+  `ai-sandbox.skills="v1"`; the Runner reports these harnesses in its heartbeat and claims (`skillClis`). Build them from
   the AI Sandbox release with mounted skills, then restart the Runner. The [Local Runner](deploy/local-runner/README.md)
   runs a copy of the scripts: reinstall it from this release.
 

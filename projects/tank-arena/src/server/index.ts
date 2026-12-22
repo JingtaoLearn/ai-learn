@@ -187,6 +187,10 @@ const skillInfo = ({ files, ...info }: EvalSkillManifest): EvalSkillInfo => ({ .
 
 const EVAL_CLIS: EvalCli[] = ["claude", "codex", "copilot", "pi", "antigravity", "grok"];
 
+/** Harnesses a Runner reports skill support for; none from an older Runner. */
+const reportedSkillClis = (value: unknown): EvalCli[] =>
+  Array.isArray(value) ? EVAL_CLIS.filter((cli) => value.includes(cli)) : [];
+
 function resolveBaseUrl(req: FastifyRequest): string {
   if (process.env.PUBLIC_BASE_URL) {
     return process.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
@@ -1659,7 +1663,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (!("expectedUpdatedAt" in req.body) || req.body.expectedUpdatedAt !== exp.updatedAt || "additionalUsd" in req.body) {
         return reply.code(409).send({ error: "Pause changed. Refresh before resuming." });
       }
-      if ((exp.status === "awaiting_provider" || exp.unavailableModels?.length) &&
+      if ((exp.status === "awaiting_provider" || exp.unavailableModels?.length || exp.unavailableProfiles?.length ||
+           exp.unavailableSkills?.length) &&
           !evalProvidersReady(exp.competitors, live, exp.updatedAt)) {
         return reply.code(409).send({ error: "Wait for a fresh runner catalog with every original harness and model." });
       }
@@ -1717,7 +1722,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       piCatalog: reportedPiCatalog(req.body?.piCatalog),
       catalogAt,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
-      skillClis: Array.isArray(req.body?.skillClis) ? EVAL_CLIS.filter((cli) => (req.body.skillClis as unknown[]).includes(cli)) : [],
+      skillClis: reportedSkillClis(req.body?.skillClis),
       memory: runnerMemory(req.body?.memory),
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
@@ -1767,7 +1772,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return sendJsonCompressed(req, reply, skill);
   });
 
-  app.post<{ Body: { runnerId?: string; experimentId?: string; piCatalog?: EvalPiCatalog } }>("/api/eval/runner/claim", async (req, reply) => {
+  app.post<{
+    Body: { runnerId?: string; experimentId?: string; piCatalog?: EvalPiCatalog; skillClis?: unknown };
+  }>("/api/eval/runner/claim", async (req, reply) => {
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
     const target = authorizeRunner(req, reply, runnerId);
     if (!target) return;
@@ -1775,7 +1782,9 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (target === "local" && (typeof localExperiment !== "string" || !/^eval-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(localExperiment))) {
       return reply.code(400).send({ error: "Local claims require one approved experiment ID." });
     }
-    const experiment = db.claimNextQueuedEvalExperiment(runnerId, requestKey(req), localExperiment, reportedPiCatalog(req.body?.piCatalog));
+    const experiment = db.claimNextQueuedEvalExperiment(
+      runnerId, requestKey(req), localExperiment, reportedPiCatalog(req.body?.piCatalog), reportedSkillClis(req.body?.skillClis)
+    );
     return { experiment };
   });
 
@@ -2038,8 +2047,12 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         }
         skills.push({ id: skill.id, hash: skill.hash });
       }
+      const runnerName = target === "local" ? "Local Runner" : "Cloud Runner";
+      if (skills.length && !liveRunner) {
+        return reply.code(409).send({ error: `The ${runnerName} is offline; start it to check which harnesses can mount skills.` });
+      }
       if (skills.length && !liveRunner?.skillClis?.includes(c.cli)) {
-        return reply.code(400).send({ error: `The ${target === "local" ? "Local" : "Cloud"} Runner cannot mount skills for ${c.cli}.` });
+        return reply.code(400).send({ error: `The ${runnerName} cannot mount skills for ${c.cli}.` });
       }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");

@@ -11,6 +11,7 @@ eval-skills/
     └── <id>/               the skill; the folder name is its id
         ├── SKILL.md        YAML frontmatter (name, description) and the entry notes
         └── references/     optional further files, read on demand
+published.json              the lock: { "<id>": "<hash>" } of every published skill
 ```
 
 `npm run build:eval-skills` (part of `npm run build`) writes one manifest per skill to
@@ -19,11 +20,18 @@ sorted by path with LF line endings, and `hash` is the SHA-256 of `JSON.stringif
 engine reference. An experiment pins each competitor's skills by this hash; a Runner refuses a skill whose
 served files do not match the pin.
 
-## Versioning
+## Publishing and versioning
 
 A published skill is immutable: once an experiment may have used it, never edit its files. Ship a change
 as a new skill with the next suffix (`tactical-fog-playbook-v2`), so every recorded pin still names the
 content its agents saw. Ids are unique across games.
+
+`published.json` enforces this. The build fails for a skill whose id is missing from it, and for one whose
+hash differs from its locked hash. Publishing is the explicit step of adding the entry:
+
+1. Finish the skill's files, then run `npm run build:eval-skills`; it fails with the line to add, e.g.
+   `"tactical-fog-playbook-v2": "<hash>"`.
+2. Add that line to `published.json` and commit it with the skill. Never change or remove an existing entry.
 
 ## Read markers
 
@@ -43,9 +51,16 @@ The build fails when a skill:
 
 - has a folder name that is not a valid skill name (`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`), or a
   `SKILL.md` whose frontmatter `name` differs from it;
-- has no `description`, or one longer than 1024 characters, or writes either field over several lines;
-- contains, in any file, a term the engine reference keeps hidden (map generation, seeds, RNG constants);
+- has frontmatter other than exactly one `name: value` and one `description: value` line, each a one-line
+  plain YAML string: starting with a letter (no quotes or indicators such as `[ { * & ! % @ | > '`),
+  without `: `, ` #`, a trailing `:` or whitespace, control characters, or a value YAML reads as a boolean
+  or null (`yes`, `off`, `null`, ...);
+- has no `description`, one longer than 1024 characters or one containing `<` or `>`, or a `name` containing
+  `claude` or `anthropic`;
+- contains, in any file or file path, a term the engine reference keeps hidden (map generation, seeds, RNG
+  constants);
 - has a `.md` file without its own marker, or with another file's marker;
 - has a path other than plain relative names (letters, digits, `.`, `_`, `-`), or anything but files and
   folders;
-- shares its id with a skill of another game, or sits under a folder that is not a game variant.
+- shares its id with a skill of another game, or sits under a folder that is not a game variant;
+- is missing from `published.json`, or no longer matches its hash there.
