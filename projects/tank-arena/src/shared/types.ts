@@ -548,15 +548,44 @@ export interface EvalPiCatalog {
   profiles: EvalPiProfile[];
 }
 
+/** A published eval skill, pinned by the hash of its files at experiment creation. */
+export interface EvalSkillPin {
+  id: string;
+  hash: string;
+}
+
+/** What /api/eval/skills lists: never the files themselves. */
+export interface EvalSkillInfo extends EvalSkillPin {
+  variant: GameVariant;
+  description: string;
+  fileCount: number;
+}
+
+/** The first inference request that carried a skill file's read marker. */
+export interface EvalSkillRead {
+  /** `<skill id>/<path in the skill>`, e.g. `tactical-fog-playbook-v1/SKILL.md`. */
+  marker: string;
+  /** 1-based ordinal of the inference request within its attempt. */
+  request: number;
+  at: string;
+  /** The task attempt that first carried it. */
+  attempt?: number;
+}
+
 export interface EvalCompetitorSpec {
   key: string;
   cli: EvalCli;
   /** Omission means the CLI's normal behavior, not a verified bare session. */
   harnessProfile?: EvalPiProfile;
+  /** Skills mounted into every one of this competitor's sandboxes; absent means none. */
+  skills?: EvalSkillPin[];
   model: string;
   reasoningEffort?: string;
   label?: string;
 }
+
+/** A competitor as an operator requests it: skills by id; the server pins them. */
+export type EvalCompetitorInput = Omit<EvalCompetitorSpec, "skills"> & { skills?: string[] };
 
 export type EvalRunStatus =
   | "queued"
@@ -612,6 +641,10 @@ export interface EvalCompetitorRoundState {
   harnessProfile?: EvalPiProfile;
   /** Names observed on a profiled session's first model request. */
   profileTools?: string[];
+  /** The competitor's pinned skills. */
+  skills?: EvalSkillPin[];
+  /** First sighting per skill file in the agent's model requests over all attempts; absent until a run reports it. */
+  skillReads?: EvalSkillRead[];
   model: string;
   reasoningEffort: string;
   strategyName: string;
@@ -729,6 +762,8 @@ export interface EvalExperimentRecord {
   unavailableModels?: string[];
   /** A missing pinned image is not an outage of every seat using its model. */
   unavailableProfiles?: EvalPiProfile[];
+  /** Harnesses whose images could not mount skills for the seats that have them. */
+  unavailableSkills?: EvalCli[];
   /** Seeds per pair (both seats) in the final evaluation of experiments created before finalSeedsPerPair. */
   finalSeedCount?: number;
   /** The only official score. Round tournaments are feedback for the agents. */

@@ -6,11 +6,14 @@ import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest }
 import fastifyStatic from "@fastify/static";
 import type {
   EvalCli,
+  EvalCompetitorInput,
   EvalCompetitorSpec,
   EvalExperimentRecord,
   EvalPiCatalog,
   EvalRunnerMemory,
   EvalSeat,
+  EvalSkillInfo,
+  EvalSkillPin,
   EvalTarget,
   GameVariant,
   LeaderboardScope,
@@ -31,9 +34,9 @@ import {
 import {
   DEFAULT_FEEDBACK_GAMES_PER_STRATEGY, DEFAULT_FINAL_GAMES_PER_STRATEGY, DEFAULT_SANDBOX_CPUS, EVAL_COMPETITOR_KEY_RE,
   allowedPiProfiles, evalFinalMatches, evalProvidersReady, evalTopUp, feedbackSeedCount, finalEvalSizeIssue, finalSeedsPerPair,
-  canonicalPiProfiles, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_FEEDBACK_GAMES_PER_STRATEGY,
-  MAX_FINAL_GAMES_PER_STRATEGY, MIN_FEEDBACK_GAMES_PER_STRATEGY, MIN_FINAL_GAMES_PER_STRATEGY, SANDBOX_CPU_OPTIONS,
-  tournamentGames, tournamentLimits
+  canonicalPiProfiles, EVAL_SKILL_ID_RE, isEvalModelCompatible, maxEvalCompetitors, MAX_EVAL_BUDGET_USD, MAX_EVAL_SKILLS,
+  MAX_FEEDBACK_GAMES_PER_STRATEGY, MAX_FINAL_GAMES_PER_STRATEGY, MIN_FEEDBACK_GAMES_PER_STRATEGY, MIN_FINAL_GAMES_PER_STRATEGY,
+  SANDBOX_CPU_OPTIONS, tournamentGames, tournamentLimits
 } from "../shared/evaluation.js";
 import {
   DEFAULT_EVAL_CLAIM_GRACE_MS, DEFAULT_SANDBOX_MEMORY_GB, MAX_EVAL_TIME_LIMIT_SEC, MIN_EVAL_TIME_LIMIT_SEC, SANDBOX_MEMORY_GB_OPTIONS
@@ -159,6 +162,31 @@ function readReference(variant: GameVariant): unknown {
   return references.get(file);
 }
 
+interface EvalSkillManifest extends Omit<EvalSkillInfo, "fileCount"> {
+  files: Array<{ path: string; content: string }>;
+}
+
+const evalSkillSets = new Map<string, Map<string, EvalSkillManifest>>();
+
+/** Manifests from scripts/eval-skills/build.mjs by id; empty before they are built. */
+function readEvalSkills(): Map<string, EvalSkillManifest> {
+  const dir = process.env.EVAL_SKILLS_DIR || path.resolve(__dirname, "../eval-skills");
+  if (!evalSkillSets.has(dir)) {
+    if (!fs.existsSync(dir)) return new Map();
+    const skills = new Map<string, EvalSkillManifest>();
+    for (const name of fs.readdirSync(dir).filter((n) => n.endsWith(".json")).sort()) {
+      const manifest = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")) as EvalSkillManifest;
+      if (`${manifest.id}.json` === name && EVAL_SKILL_ID_RE.test(manifest.id)) skills.set(manifest.id, manifest);
+    }
+    evalSkillSets.set(dir, skills);
+  }
+  return evalSkillSets.get(dir)!;
+}
+
+const skillInfo = ({ files, ...info }: EvalSkillManifest): EvalSkillInfo => ({ ...info, fileCount: files.length });
+
+const EVAL_CLIS: EvalCli[] = ["claude", "codex", "copilot", "pi", "antigravity", "grok"];
+
 function resolveBaseUrl(req: FastifyRequest): string {
   if (process.env.PUBLIC_BASE_URL) {
     return process.env.PUBLIC_BASE_URL.replace(/\/+$/, "");
@@ -196,6 +224,8 @@ interface EvalRunnerHeartbeat {
   clis: string[];
   modelClis?: Record<string, EvalCli[]>;
   piCatalog?: EvalPiCatalog;
+  /** Harnesses whose images can mount eval skills. */
+  skillClis?: EvalCli[];
   busy: boolean;
   activeEvalId: string | null;
   lastSeenMs: number;
@@ -1539,7 +1569,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       concurrency?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
-      competitors?: EvalCompetitorSpec[];
+      competitors?: EvalCompetitorInput[];
     };
   }>("/api/console/:token/experiments", async (req, reply) => {
     if (!verifyConsoleToken(req.params.token)) {
@@ -1656,6 +1686,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       modelClis?: Record<string, EvalCli[]>;
       piCatalog?: EvalPiCatalog;
       clis?: string[];
+      skillClis?: unknown;
       busy?: boolean;
       activeEvalId?: string | null;
       claimGeneration?: number;
@@ -1686,6 +1717,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       piCatalog: reportedPiCatalog(req.body?.piCatalog),
       catalogAt,
       clis: Array.isArray(req.body?.clis) ? req.body.clis : ["claude", "codex", "copilot", "pi", "antigravity", "grok"],
+      skillClis: Array.isArray(req.body?.skillClis) ? EVAL_CLIS.filter((cli) => (req.body.skillClis as unknown[]).includes(cli)) : [],
       memory: runnerMemory(req.body?.memory),
       busy: Boolean(req.body?.busy),
       activeEvalId: req.body?.activeEvalId ?? null,
@@ -1720,6 +1752,21 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     return { id: strat.id, code: strat.code };
   });
 
+  // Eval skills that an experiment may mount for chosen competitors; their files go to Runners only.
+  app.get<{ Querystring: { variant?: string } }>("/api/eval/skills", async (req, reply) => {
+    const variant = req.query?.variant;
+    if (variant !== undefined && !isGameVariant(variant)) return reply.code(404).send({ error: `Unknown game variant: ${variant}` });
+    return { skills: [...readEvalSkills().values()].filter((s) => !variant || s.variant === variant).map(skillInfo) };
+  });
+
+  app.get<{ Params: { id: string } }>("/api/eval/runner/skills/:id", async (req, reply) => {
+    const target = authorizeRunner(req, reply);
+    if (!target) return;
+    const skill = EVAL_SKILL_ID_RE.test(req.params.id) ? readEvalSkills().get(req.params.id) : undefined;
+    if (!skill) return reply.code(404).send({ error: "Eval skill not found." });
+    return sendJsonCompressed(req, reply, skill);
+  });
+
   app.post<{ Body: { runnerId?: string; experimentId?: string; piCatalog?: EvalPiCatalog } }>("/api/eval/runner/claim", async (req, reply) => {
     const runnerId = (req.body?.runnerId || "ailearn-eval-runner").trim();
     const target = authorizeRunner(req, reply, runnerId);
@@ -1750,7 +1797,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       return round.tasks.length === tasks?.length && round.tasks.every((seat, j) => {
         const t = tasks[j];
         return t?.competitorKey === seat.competitorKey && t.round === seat.round && t.cli === seat.cli &&
-          t.model === seat.model && t.reasoningEffort === seat.reasoningEffort && t.harnessProfile === seat.harnessProfile;
+          t.model === seat.model && t.reasoningEffort === seat.reasoningEffort && t.harnessProfile === seat.harnessProfile &&
+          JSON.stringify(t.skills) === JSON.stringify(seat.skills);
       });
     });
   const sameClaim = (existing: EvalExperimentRecord, incoming: EvalExperimentRecord) =>
@@ -1899,7 +1947,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       sandboxMemoryGb?: number;
       timeoutSec?: number;
       maxTotalCostUsd?: number;
-      competitors?: EvalCompetitorSpec[];
+      competitors?: EvalCompetitorInput[];
     };
     // Refuse before queueing: the Runner could not create the tournament after paid work.
     if (evalRunnerConfigIssue) return reply.code(409).send({ error: evalRunnerConfigIssue });
@@ -1939,7 +1987,7 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       });
     }
 
-    const validClis = new Set<EvalCli>(["claude", "codex", "copilot", "pi", "antigravity", "grok"]);
+    const validClis = new Set<EvalCli>(EVAL_CLIS);
     const rawCompetitors = Array.isArray(body.competitors) ? body.competitors : [];
     const limit = maxEvalCompetitors(totalRounds);
     if (rawCompetitors.length > limit) {
@@ -1977,6 +2025,22 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
            !allowedPiProfiles(c.cli, model, liveRunner.piCatalog).includes(c.harnessProfile))) {
         return reply.code(400).send({ error: "Unsupported Pi profile for this runner, harness or model." });
       }
+      const skillIds: unknown = c.skills ?? [];
+      if (!Array.isArray(skillIds) || skillIds.length > MAX_EVAL_SKILLS || skillIds.some((id) => typeof id !== "string") ||
+          new Set(skillIds).size !== skillIds.length) {
+        return reply.code(400).send({ error: `Each competitor may have up to ${MAX_EVAL_SKILLS} different skill IDs.` });
+      }
+      const skills: EvalSkillPin[] = [];
+      for (const id of [...(skillIds as string[])].sort()) {
+        const skill = readEvalSkills().get(id);
+        if (!skill || skill.variant !== gameVariant) {
+          return reply.code(400).send({ error: `Unknown ${gameVariant} eval skill: ${JSON.stringify(id)}.` });
+        }
+        skills.push({ id: skill.id, hash: skill.hash });
+      }
+      if (skills.length && !liveRunner?.skillClis?.includes(c.cli)) {
+        return reply.code(400).send({ error: `The ${target === "local" ? "Local" : "Cloud"} Runner cannot mount skills for ${c.cli}.` });
+      }
       const effort = (c.reasoningEffort || "high").trim();
       const baseKey = (c.key || `${c.cli}-${model}-${effort}`).replace(/[^a-zA-Z0-9._-]/g, "_");
       if (!EVAL_COMPETITOR_KEY_RE.test(baseKey) || baseKey.length > 180) {
@@ -1990,9 +2054,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         key,
         cli: c.cli,
         harnessProfile: c.harnessProfile,
+        ...(skills.length > 0 && { skills }),
         model,
         reasoningEffort: effort,
-        label: c.label?.trim() || `${c.cli} / ${model}`
+        label: c.label?.trim() || `${c.cli} / ${model}${skills.map((s) => ` +${s.id}`).join("")}`
       });
     }
 

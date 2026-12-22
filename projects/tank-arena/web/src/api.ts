@@ -3,10 +3,11 @@ import type {
   ComputeStatusResponse,
   EnvironmentRecord,
   EvalCli,
-  EvalCompetitorSpec,
+  EvalCompetitorInput,
   EvalExperimentRecord,
   EvalPiCatalog,
   EvalRunnerMemory,
+  EvalSkillInfo,
   EvalTarget,
   GameVariant,
   HeadToHeadCell,
@@ -83,6 +84,8 @@ export interface EvalRunnerStatus {
     modelClis?: Record<string, EvalCli[]>;
     catalogAt?: number;
     piCatalog?: EvalPiCatalog;
+    /** Harnesses whose images can mount eval skills. */
+    skillClis?: EvalCli[];
     /** Console status only. */
     memory?: EvalRunnerMemory;
     busy: boolean;
@@ -117,7 +120,7 @@ export interface EvalLaunchInput {
   sandboxMemoryGb?: number;
   timeoutSec: number;
   maxTotalCostUsd: number;
-  competitors: EvalCompetitorSpec[];
+  competitors: EvalCompetitorInput[];
 }
 
 function currentEnv(explicit?: string): string {
@@ -412,6 +415,7 @@ export const api = {
           : "additionalUsd" in change ? { ...change, expectedBudgetUsd: experiment.maxTotalCostUsd } : change)
       }
     ),
+  listEvalSkills: (signal?: AbortSignal) => request<{ skills: EvalSkillInfo[] }>("/api/eval/skills", { signal }),
   createEvalExperiment: async (
     input: Omit<EvalLaunchInput, "executionTarget">,
     passcode?: string

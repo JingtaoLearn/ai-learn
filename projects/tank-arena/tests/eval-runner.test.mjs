@@ -7,8 +7,8 @@ import fsReal from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import {
-  agentLog, diskFloor, dispatchOrder, lockWorkspace, MAX_STRATEGY_BYTES, memoryNeededGb, readChangedStrategy, readMemInfo,
-  diskCondition, resumeNotice, Runner, writeSafeFile
+  agentLog, diskFloor, dispatchOrder, lockWorkspace, MAX_STRATEGY_BYTES, memoryNeededGb, mountSkills, readChangedStrategy,
+  readMemInfo, diskCondition, resumeNotice, Runner, writeSafeFile
 } from "../scripts/eval-runner.mjs";
 import { createExperimentBudget } from "../scripts/eval-budget.mjs";
 
@@ -382,7 +382,7 @@ function jobHost({
       for (const file of files.keys()) {
         if (!file.startsWith(dir + path.sep)) continue;
         const [name, child] = path.relative(dir, file).split(path.sep);
-        entries.set(name, { name, isDirectory: () => !!child, isFile: () => !child });
+        entries.set(name, { name, isDirectory: () => !!child, isFile: () => !child, isSymbolicLink: () => false });
       }
       return [...entries.values()];
     },
@@ -3447,4 +3447,174 @@ test("the free-space floor defaults to 5 GiB, follows its settings and takes onl
     serverUrl: "https://arena.invalid", workspaceRoot: "memory", sandbox: {}, minFreeBytes: 7, freeSpacePaths: ["/mnt/c"]
   });
   assert.deepEqual(runner.diskLimit, { bytes: 2 ** 31, entries: 50_000, minFreeBytes: 7, freeSpacePaths: ["/mnt/c"] });
+});
+
+// What the arena serves at /api/eval/runner/skills/:id: the hash covers the serialized files array.
+function servedSkill(id = "fog-notes-v1", files = [
+  { path: "SKILL.md", content: `---\nname: ${id}\ndescription: Notes.\n---\n<!-- ai-sandbox-skill-read: ${id}/SKILL.md -->\n` },
+  { path: "references/01-aim.md", content: `<!-- ai-sandbox-skill-read: ${id}/references/01-aim.md -->\nAim.\n` }
+]) {
+  return { id, variant: "classic", description: "Notes.", hash: crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex"), files };
+}
+
+// Task a of every round pins the skill; b has none.
+function skillHost({ served = servedSkill(), pin = { id: served.id, hash: served.hash }, skills = "v1", rounds = 1, run } = {}) {
+  const host = jobHost({
+    rounds,
+    setup({ experiment }) {
+      for (const round of experiment.rounds) round.tasks[0].skills = [pin];
+    },
+    intercept: ({ path: url }) => (url === `/api/eval/runner/skills/${pin.id}` ? served : undefined),
+    run
+  });
+  host.runner.sandbox.runDoctor = async () => ({ images: { pi: { present: true, skills } } });
+  return host;
+}
+
+test("a skill seat gets its verified skill read-only outside every workspace; seats without it get nothing", async () => {
+  const served = servedSkill();
+  const launches = [];
+  const host = skillHost({
+    served,
+    rounds: 2,
+    run({ name, options, submit, files }) {
+      const names = options.skills?.map(s => s.name) ?? [];
+      assert.equal(options.shouldLaunch({ ...OFFLINE, skills: names }), true);
+      launches.push({ name, skills: options.skills, skill: options.skills && files.get(path.join(options.skills[0].dir, "SKILL.md")) });
+      submit(name, `final ${name}`);
+      return {
+        exitCode: 0, cost: { source: "header", totalUsd: 0 },
+        ...(options.skills && { skillReads: [{ marker: `${served.id}/SKILL.md`, request: 2, at: "2026-01-01T00:00:02.000Z" }] })
+      };
+    }
+  });
+  const modes = new Map();
+  host.runner.fs.chmodSync = (file, mode) => modes.set(file, mode);
+  const result = await host.runner.pollOnce();
+  assert.equal(result.status, "completed");
+  const dir = path.join("memory", ".eval-skills", served.hash, served.id);
+  assert.deepEqual(launches.map(l => [l.name, l.skills, l.skill]), [
+    ["a-R1", [{ name: served.id, dir }], served.files[0].content], ["b-R1", undefined, undefined],
+    ["a-R2", [{ name: served.id, dir }], served.files[0].content], ["b-R2", undefined, undefined]
+  ]);
+  // Downloaded once, then reused while it verifies.
+  assert.equal(host.requests.filter(r => r.path === `/api/eval/runner/skills/${served.id}`).length, 1);
+  assert.equal(modes.get(path.join(dir, "SKILL.md")), 0o444);
+  assert.equal(modes.get(path.join(dir, "references", "01-aim.md")), 0o444);
+  assert.equal(modes.get(dir), 0o555);
+  assert.equal(modes.get(path.join(dir, "references")), 0o555);
+  for (const round of result.rounds) {
+    const rel = path.relative(path.join("memory", result.id, `round-${round.round}`), dir);
+    assert.ok(rel.startsWith(".."), rel);
+  }
+  const [a, b] = result.rounds[0].tasks;
+  assert.deepEqual(a.skillReads, [{ marker: `${served.id}/SKILL.md`, request: 2, at: "2026-01-01T00:00:02.000Z", attempt: 1 }]);
+  assert.equal(b.skillReads, undefined);
+  assert.deepEqual(host.requests.findLast(r => r.path === "/api/eval/runner/heartbeat").body.skillClis, ["pi"]);
+});
+
+test("a skill that fails its pin fails its task before any launch, and other seats still run", async () => {
+  const served = servedSkill();
+  const tampered = { ...served, files: [...served.files, { path: "references/02-extra.md", content: "planted" }] };
+  const unsafe = servedSkill("fog-notes-v1", [{ path: "../SKILL.md", content: "x" }]);
+  for (const [manifest, pin] of [
+    [served, { id: served.id, hash: "0".repeat(64) }],
+    [tampered, { id: served.id, hash: served.hash }],
+    [{ ...unsafe }, { id: unsafe.id, hash: unsafe.hash }]
+  ]) {
+    const started = [];
+    const host = skillHost({
+      served: manifest, pin,
+      run({ name, options, submit }) {
+        started.push(name);
+        options.shouldLaunch({ ...OFFLINE, skills: [] });
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0 } };
+      }
+    });
+    const result = await host.runner.pollOnce();
+    assert.deepEqual(started, ["b-R1"]);
+    const [a] = result.rounds[0].tasks;
+    assert.equal(a.status, "failed");
+    assert.equal(a.costUsd, 0);
+    assert.match(a.error, /^Cannot mount the competitor's skills: Skill fog-notes-v1 (does not match the hash pinned at creation|has an unsafe path)/);
+  }
+});
+
+test("a skill seat never starts without its skills: on a harness without support it parks the experiment", async () => {
+  for (const unsupported of ["image", "launch"]) {
+    const started = [];
+    const host = skillHost({
+      skills: unsupported === "image" ? null : "v1",
+      run({ name, options, submit }) {
+        // An older sandbox reports no skills in its launch identity.
+        assert.equal(options.shouldLaunch(OFFLINE), true);
+        started.push(name);
+        submit(name, name);
+        return { exitCode: 0, cost: { source: "header", totalUsd: 0.25 } };
+      }
+    });
+    const paused = await host.runner.pollOnce();
+    assert.deepEqual(started, ["b-R1"], unsupported);
+    assert.equal(paused.status, "awaiting_provider");
+    assert.deepEqual(paused.unavailableSkills, ["pi"]);
+    assert.ok(!paused.unavailableModels?.length);
+    const [a] = paused.rounds[0].tasks;
+    assert.deepEqual([a.status, a.attempts], ["queued", undefined]);
+    assert.match(a.summary, /pi \+fog-notes-v1 \/ a unavailable/);
+  }
+});
+
+test("skills are written whole and read-only, reused while intact and rewritten when changed", async (t) => {
+  const root = fsReal.mkdtempSync(path.join(os.tmpdir(), "eval-skills-"));
+  t.after(() => {
+    for (const dir of [root, ...fsReal.readdirSync(root, { recursive: true }).map(rel => path.join(root, rel))]) {
+      try { fsReal.chmodSync(dir, 0o755); } catch {}
+    }
+    fsReal.rmSync(root, { recursive: true, force: true });
+  });
+  const served = servedSkill();
+  let fetches = 0;
+  const apiJson = async (url) => {
+    assert.equal(url, `/api/eval/runner/skills/${served.id}`);
+    fetches++;
+    return served;
+  };
+  const pins = [{ id: served.id, hash: served.hash }];
+  const [mount] = await mountSkills(fsReal, apiJson, root, pins);
+  assert.deepEqual(mount, { name: served.id, dir: path.join(root, served.hash, served.id) });
+  assert.equal(fsReal.readFileSync(path.join(mount.dir, "references", "01-aim.md"), "utf8"), served.files[1].content);
+  if (process.platform !== "win32") {
+    assert.equal(fsReal.statSync(path.join(mount.dir, "SKILL.md")).mode & 0o777, 0o444);
+    assert.equal(fsReal.statSync(mount.dir).mode & 0o777, 0o555);
+  }
+  await mountSkills(fsReal, apiJson, root, pins);
+  assert.equal(fetches, 1);
+  // A changed copy is replaced, never mounted.
+  const file = path.join(mount.dir, "SKILL.md");
+  fsReal.chmodSync(mount.dir, 0o755);
+  fsReal.chmodSync(file, 0o644);
+  fsReal.writeFileSync(file, "changed");
+  await mountSkills(fsReal, apiJson, root, pins);
+  assert.equal(fetches, 2);
+  assert.equal(fsReal.readFileSync(file, "utf8"), served.files[0].content);
+  await assert.rejects(mountSkills(fsReal, apiJson, root, [{ id: "../x", hash: served.hash }]), /Invalid skill pin/);
+});
+
+test("the local game socket never relays the skill routes", async () => {
+  const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
+  const seen = [];
+  const fetch = async (url) => {
+    seen.push(url);
+    return Response.json({ files: [] });
+  };
+  await withSeatApi({ envId: "d".repeat(64), origin: "https://arena.invalid", key: `seat_${"k".repeat(43)}`, fetch }, async ({ socketPath }) => {
+    for (const url of [
+      "/api/eval/runner/skills/tactical-fog-playbook-v1", "/api/env/local/../../eval/runner/skills/tactical-fog-playbook-v1",
+      "/api/eval/skills", "/api/env/local/eval/skills", "/api/env/local/eval/runner/skills/tactical-fog-playbook-v1"
+    ]) {
+      assert.equal((await seatRequest(socketPath, "GET", url)).status, 403, url);
+    }
+  });
+  assert.deepEqual(seen, []);
 });

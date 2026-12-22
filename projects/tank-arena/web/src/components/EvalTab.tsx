@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from "react";
 import type {
   EvalCli,
+  EvalCompetitorInput,
   EvalCompetitorRoundState,
-  EvalCompetitorSpec,
   EvalExperimentRecord,
   EvalRoundSummary,
+  EvalSkillInfo,
   EvalTarget,
   GameVariant,
   RatingEntry,
@@ -51,7 +52,7 @@ interface Props {
 
 const CLI_OPTIONS: EvalCli[] = ["pi", "codex", "copilot", "claude", "antigravity", "grok"];
 
-const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompetitorSpec[] }> = [
+const PRESET_MATRICES: Array<{ id: string; label: string; competitors: EvalCompetitorInput[] }> = [
   {
     id: "top-5-harness",
     label: "5-Harness × Top Models (including Antigravity)",
@@ -135,6 +136,7 @@ export const EvalRunControls: React.FC<{
   experiment: Pick<EvalExperimentRecord,
     "executionTarget" | "status" | "concurrency" | "sandboxCpus" | "sandboxMemoryGb" | "cpuStatus" |
     "unavailableModels" | "unavailableProfiles" | "piCatalog"> &
+    Partial<Pick<EvalExperimentRecord, "unavailableSkills">> &
     Partial<Pick<EvalExperimentRecord, "competitors">>;
   providersReady?: boolean;
   onAction?: (action: EvalAction) => void;
@@ -145,7 +147,8 @@ export const EvalRunControls: React.FC<{
   const [cpus, setCpus] = useState(sandboxCpus);
   const canPause = status === "queued" || status === "running";
   const paused = status === "paused" || status === "awaiting_provider";
-  const outage = status === "awaiting_provider" || Boolean(experiment.unavailableModels?.length || experiment.unavailableProfiles?.length);
+  const outage = status === "awaiting_provider" ||
+    Boolean(experiment.unavailableModels?.length || experiment.unavailableProfiles?.length || experiment.unavailableSkills?.length);
   const resumeIssue = runnerResumeIssue(experiment, providersReady);
   if (!paused && status !== "pausing" && !(onAction && (canPause || status === "awaiting_budget"))) return null;
 
@@ -178,6 +181,7 @@ export const EvalRunControls: React.FC<{
         {paused && outage && <div>
           {experiment.unavailableProfiles?.length ? `Pi image unavailable: ${experiment.unavailableProfiles.map(piProfileLabel).join(", ")}. ` : ""}
           {experiment.unavailableModels?.length ? `Provider interruption: ${experiment.unavailableModels.join(", ")}. ` : ""}
+          {experiment.unavailableSkills?.length ? `Skills unsupported by the images of: ${experiment.unavailableSkills.join(", ")}. ` : ""}
           {providersReady
           ? "Original configuration is available. Manual resume required."
           : resumeIssue ?? "Waiting for a fresh catalog with all original harnesses and models."}</div>}
@@ -213,6 +217,40 @@ function TaskHarness({ task }: { task: EvalCompetitorRoundState }) {
           First primary request: {task.profileTools.join(", ") || "none"}
         </details>
       )}
+      <TaskSkills task={task} />
+    </>
+  );
+}
+
+/** A seat's mounted skills and which of their files reached the model. */
+export function TaskSkills({ task }: { task: Pick<EvalCompetitorRoundState, "skills" | "skillReads" | "attempts"> }) {
+  if (!task.skills?.length) return null;
+  return (
+    <>
+      {task.skills.map(skill => {
+        const badge = <span className="badge badge-neutral" title={`sha256 ${skill.hash}`}>+{skill.id}</span>;
+        if (!task.skillReads) {
+          return <div key={skill.id} className="eval-attempts">{badge}{task.attempts ? " reads not reported" : ""}</div>;
+        }
+        const reads = task.skillReads.filter(r => r.marker.startsWith(`${skill.id}/`));
+        const file = (marker: string) => marker.slice(skill.id.length + 1);
+        const main = reads.some(r => file(r.marker) === "SKILL.md");
+        const others = reads.length - Number(main);
+        const state = main ? `SKILL.md read${others ? ` · ${others} reference${others > 1 ? "s" : ""}` : ""}`
+          : reads.length ? `SKILL.md not read · ${reads.length} reference${reads.length > 1 ? "s" : ""}` : "not read";
+        return (
+          <details key={skill.id} className="eval-attempts name-wrap">
+            <summary>{badge} {state}</summary>
+            {reads.length ? (
+              <ol>
+                {reads.map(r => (
+                  <li key={r.marker}>{file(r.marker)} · request {r.request}{r.attempt ? `, attempt ${r.attempt}` : ""}</li>
+                ))}
+              </ol>
+            ) : "No file of this skill reached the model."}
+          </details>
+        );
+      })}
     </>
   );
 }
@@ -533,6 +571,17 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
       ac.abort();
       window.clearInterval(timer);
     };
+  }, [consoleToken, isCurrent]);
+
+  // Published skills change only with a deployment: one read per Console visit.
+  const [skillCatalog, setSkillCatalog] = useState<EvalSkillInfo[]>([]);
+  useEffect(() => {
+    if (!consoleToken) return;
+    const ac = new AbortController();
+    api.listEvalSkills(ac.signal)
+      .then(res => { if (!ac.signal.aborted && isCurrent()) setSkillCatalog(res.skills); })
+      .catch(() => {});
+    return () => ac.abort();
   }, [consoleToken, isCurrent]);
 
   // Poll active private experiment progress every 3s
@@ -1061,11 +1110,12 @@ export const EvalTab: React.FC<Props> = ({ envId, variant, consoleToken, onExper
       onTargetChange={setExecutionTarget}
       onLaunch={handleCreate}
       recentCount={recentLinks.length}
+      skillCatalog={skillCatalog}
     />
   );
 };
 
-function localDefaults(clis: EvalCli[], modelsFor: (cli: EvalCli) => string[]): EvalCompetitorSpec[] {
+function localDefaults(clis: EvalCli[], modelsFor: (cli: EvalCli) => string[]): EvalCompetitorInput[] {
   if (!clis.length) return [];
   const [first, second = first] = clis;
   const model = modelsFor(first)[0];
@@ -1084,7 +1134,9 @@ export const EvalConsole: React.FC<{
   runnerError?: string | null;
   runnerSyncedAt?: number | null;
   recentCount?: number;
-}> = ({ status, executionTarget, onTargetChange, onLaunch, runnerError, runnerSyncedAt = null, recentCount = 0 }) => {
+  /** Published eval skills of every game. */
+  skillCatalog?: EvalSkillInfo[];
+}> = ({ status, executionTarget, onTargetChange, onLaunch, runnerError, runnerSyncedAt = null, recentCount = 0, skillCatalog = [] }) => {
   const [expVariant, setExpVariant] = useState<GameVariant>("tactical-fog");
   const [totalRounds, setTotalRounds] = useState(3);
   const [feedbackGames, setFeedbackGames] = useState(DEFAULT_FEEDBACK_GAMES_PER_STRATEGY);
@@ -1098,7 +1150,7 @@ export const EvalConsole: React.FC<{
   const [formError, setFormError] = useState<string | null>(null);
   const [names, setNames] = useState({ cloud: "Tactical Fog — 5-Harness Top Models R1→R3", local: "Local Auto Eval" });
   const [cloudMatrix, setCloudMatrix] = useState(PRESET_MATRICES[0].competitors);
-  const [localMatrix, setLocalMatrix] = useState<EvalCompetitorSpec[]>([]);
+  const [localMatrix, setLocalMatrix] = useState<EvalCompetitorInput[]>([]);
 
   const serverExperiments = status?.experiments ?? [];
   const runners = status?.runners ?? (status ? { cloud: status } : null);
@@ -1119,12 +1171,15 @@ export const EvalConsole: React.FC<{
   const competitors = isLocal ? (localMatrix.length ? localMatrix : defaults) : cloudMatrix;
   const setCompetitors = isLocal ? setLocalMatrix : setCloudMatrix;
   const piCatalog = runner?.modelClis ? runner.piCatalog : undefined;
+  const variantSkills = skillCatalog.filter(s => s.variant === expVariant);
   const matrix = competitors.map(c => {
     const cliModels = modelsFor(c.cli);
     const modelAvailable = cliModels.includes(c.model);
     const profiles = modelAvailable ? allowedPiProfiles(c.cli, c.model, piCatalog) : [];
     const unavailableProfile = c.harnessProfile && !profiles.includes(c.harnessProfile) ? c.harnessProfile : undefined;
-    return { c, cliModels, modelAvailable, profiles, unavailableProfile };
+    const skillsSupported = Boolean(runner?.skillClis?.includes(c.cli));
+    const unknownSkills = (c.skills ?? []).filter(id => !variantSkills.some(s => s.id === id));
+    return { c, cliModels, modelAvailable, profiles, unavailableProfile, skillsSupported, unknownSkills };
   });
   // Every competitor starts at once unless the operator picks fewer.
   const maxParallel = Math.max(1, competitors.length);
@@ -1149,6 +1204,9 @@ export const EvalConsole: React.FC<{
       ? `Time limit must be none or ${MIN_EVAL_TIME_LIMIT_SEC}–${MAX_EVAL_TIME_LIMIT_SEC} seconds.`
     : matrix.some(row => !row.modelAvailable) ? "Select an available harness and model for each competitor."
     : matrix.some(row => row.unavailableProfile) ? "A selected Pi profile is unavailable. Change the selection or wait for the Runner."
+    : matrix.some(row => row.unknownSkills.length) ? "A selected skill is not published for this game. Clear it before launching."
+    : matrix.some(row => row.c.skills?.length && !row.skillsSupported)
+      ? "The selected Runner cannot mount skills for every harness that has one. Clear them or update its images."
     : finalEvalSizeIssue(evalFinalMatches(competitors.length, totalRounds, finalSeedsPerPair(finalGames, competitors.length * totalRounds))));
 
   const addCompetitor = () => {
@@ -1160,7 +1218,7 @@ export const EvalConsole: React.FC<{
     ]);
   };
 
-  const updateCompetitor = (idx: number, patch: Partial<EvalCompetitorSpec>) => {
+  const updateCompetitor = (idx: number, patch: Partial<EvalCompetitorInput>) => {
     setCompetitors((prev) =>
       prev.map((c, i) => {
         if (i !== idx) return c;
@@ -1408,7 +1466,11 @@ export const EvalConsole: React.FC<{
           <small> Round tournaments are feedback for the agents, except after the last round; the final evaluation is the official score.</small>
 
           <div className="eval-comp-list">
-            {matrix.map(({ c, cliModels, modelAvailable, profiles, unavailableProfile }, idx) => {
+            {matrix.map(({ c, cliModels, modelAvailable, profiles, unavailableProfile, skillsSupported, unknownSkills }, idx) => {
+              const toggleSkill = (id: string, on: boolean) => {
+                const next = (c.skills ?? []).filter(s => s !== id).concat(on ? [id] : []);
+                updateCompetitor(idx, { skills: next.length ? next : undefined });
+              };
               return (
                 <div key={`${c.key}-${idx}`} className="eval-comp-card">
                   <div className="eval-comp-field">
@@ -1474,6 +1536,32 @@ export const EvalConsole: React.FC<{
                         {profiles.map(p => <option key={p} value={p}>{piProfileLabel(p)}</option>)}
                       </select>
                     </label>
+                  )}
+
+                  {(variantSkills.length > 0 || unknownSkills.length > 0) && (
+                    <fieldset className="eval-comp-field eval-comp-skills" aria-label={`Skills for competitor ${idx + 1}`}>
+                      <span className="eval-comp-sub">
+                        Skills{!skillsSupported && ` (not supported by ${c.cli} on this Runner)`}
+                      </span>
+                      <div className="eval-skill-options">
+                        {variantSkills.map(s => {
+                          const checked = Boolean(c.skills?.includes(s.id));
+                          return (
+                            <label key={s.id} className="eval-skill-option" title={s.description}>
+                              <input type="checkbox" checked={checked} disabled={!checked && !skillsSupported}
+                                onChange={e => toggleSkill(s.id, e.target.checked)} />
+                              <span className="mono">{s.id}</span>
+                            </label>
+                          );
+                        })}
+                        {unknownSkills.map(id => (
+                          <label key={id} className="eval-skill-option">
+                            <input type="checkbox" checked onChange={() => toggleSkill(id, false)} />
+                            <span className="mono">{id} (unavailable)</span>
+                          </label>
+                        ))}
+                      </div>
+                    </fieldset>
                   )}
 
                   <div className="eval-comp-remove">
