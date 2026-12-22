@@ -4,6 +4,7 @@ set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
   exec pi --version
 fi
+source "$(dirname "${BASH_SOURCE[0]}")/skills.sh"
 
 mkdir -p "${HOME}/.pi/agent"
 
@@ -118,6 +119,10 @@ elif [[ "${SANDBOX_ALLOW_ALL}" == "true" ]]; then
 else
   ARGS+=(--tools read,edit,write,grep,find,ls)
 fi
+# An explicit --skill loads even after a profile's --no-skills.
+for skill in "${SKILLS[@]}"; do
+  ARGS+=(--skill "${SKILLS_DIR}/${skill}")
+done
 
 if [[ -n "${SANDBOX_EXTRA_ARGS:-}" ]]; then
   while IFS= read -r -d '' arg; do

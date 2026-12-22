@@ -1,9 +1,11 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { TRANSCRIPT_MAX_BYTES } from './transcript.mjs';
 import { piProfile } from './pi-profiles.mjs';
+import { normalizeSkills } from './skills.mjs';
 
 export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi', 'antigravity', 'grok']);
 export const MESSAGES_CLIS = Object.freeze(['claude', 'copilot', 'pi']);
@@ -277,6 +279,10 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
       throw new Error(`State path is not a directory: ${stateDir}`);
     }
   }
+  const summaryOut = raw.summaryOut ? path.resolve(raw.summaryOut) : '';
+  // Scratch session history and proxy sockets are created in the temp directory during the run.
+  const skills = normalizeSkills(raw.skills, [workspace, stateDir, historyDir],
+    [os.tmpdir(), transcriptOut && path.dirname(transcriptOut), summaryOut && path.dirname(summaryOut)]);
 
   return {
     cli,
@@ -300,6 +306,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],
     passthroughArgs: Array.isArray(raw.passthroughArgs) ? raw.passthroughArgs.map(String) : [],
     tags,
+    skills,
     memory,
     memorySwap: String(raw.memorySwap || memory),
     oomScoreAdj,
@@ -309,7 +316,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     maxFileSize,
     diskLimit,
     keepContainer: Boolean(raw.keepContainer),
-    summaryOut: raw.summaryOut ? path.resolve(raw.summaryOut) : '',
+    summaryOut,
     interactive: raw.interactive !== undefined ? Boolean(raw.interactive) : !raw.prompt,
     timeoutMs,
     captureOutput: Boolean(raw.captureOutput),

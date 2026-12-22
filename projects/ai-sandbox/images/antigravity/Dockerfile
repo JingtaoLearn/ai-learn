@@ -20,6 +20,8 @@ RUN set -eu; case "$(dpkg --print-architecture)" in \
 LABEL ai-sandbox.cli-version="${AGY_VERSION}"
 
 COPY images/antigravity/adapter.sh /opt/sandbox/adapter.sh
+COPY images/base/skills.sh /opt/sandbox/skills.sh
 RUN chmod 0755 /opt/sandbox/adapter.sh
+LABEL ai-sandbox.skills="v1"
 
 USER sandbox

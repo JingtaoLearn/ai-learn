@@ -4,6 +4,7 @@ set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
   exec copilot --version
 fi
+source "$(dirname "${BASH_SOURCE[0]}")/skills.sh"
 
 export COPILOT_HOME="${HOME}/.copilot"
 mkdir -p "${COPILOT_HOME}"
@@ -14,6 +15,8 @@ export COPILOT_PROVIDER_TYPE=openai
 export COPILOT_PROVIDER_BASE_URL="${LLM_PROXY_URL%/}/v1"
 export COPILOT_PROVIDER_API_KEY="${LLM_SESSION_TOKEN}"
 export COPILOT_MODEL="${SANDBOX_MODEL}"
+# COPILOT_HOME hides ~/.agents/skills from Copilot; this adds the mounted skills' parent directory.
+if [[ ${#SKILLS[@]} -gt 0 ]]; then export COPILOT_SKILLS_DIRS="${SKILLS_DIR}"; fi
 
 if [[ "${SANDBOX_WIRE_API}" == "messages" ]]; then
   export COPILOT_PROVIDER_TYPE=anthropic

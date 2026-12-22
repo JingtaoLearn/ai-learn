@@ -308,17 +308,21 @@ describe('Context window per harness', () => {
   });
 });
 
-// The real adapter with a stand-in CLI that records how it was launched, as on the image's Linux.
+// The real adapter beside skills.sh as in /opt/sandbox, with a stand-in CLI that records how it was launched.
 function launchAdapter(t, cli, command, env, stub = '') {
   const dir = tmpDir(t, `ai-sandbox-${cli}-`);
   const home = path.join(dir, 'home');
   const bin = path.join(dir, 'bin');
+  const opt = path.join(dir, 'opt');
   fs.mkdirSync(home);
   fs.mkdirSync(bin);
+  fs.mkdirSync(opt);
+  fs.copyFileSync(adapterPath(cli), path.join(opt, 'adapter.sh'));
+  fs.copyFileSync(fileURLToPath(new URL('../images/base/skills.sh', import.meta.url)), path.join(opt, 'skills.sh'));
   const out = path.join(dir, 'launch.json');
   const record = `node -e 'require("fs").writeFileSync(process.env.STUB_OUT, JSON.stringify(process.argv.slice(1)))' -- "$@"`;
   fs.writeFileSync(path.join(bin, command), `#!/usr/bin/env bash\n${stub}\n${record}\n`, { mode: 0o755 });
-  execFileSync('bash', [adapterPath(cli)], {
+  execFileSync('bash', [path.join(opt, 'adapter.sh')], {
     env: {
       ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, STUB_OUT: out, LLM_PROXY_URL: 'http://127.0.0.1:4141',
       LLM_SESSION_TOKEN: SESSION_TOKEN, SANDBOX_ALLOW_ALL: 'true', SANDBOX_READ_ONLY: 'false', SANDBOX_WIRE_API: 'auto', ...env,
