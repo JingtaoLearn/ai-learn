@@ -37,7 +37,11 @@ const sse = (res, events) => {
   for (const [type, data] of events) res.write(`${type ? `event: ${type}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`);
   res.end();
 };
-const usage = { input_tokens: 10, output_tokens: 1, total_tokens: 11 };
+// Grok parses the Responses usage details strictly.
+const usage = {
+  input_tokens: 10, output_tokens: 1, total_tokens: 11,
+  input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 },
+};
 
 function messages(res, body) {
   const message = { id: 'msg_1', type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, usage };
@@ -104,9 +108,13 @@ function chat(res, body) {
 const upstream = http.createServer(async (req, res) => {
   let raw = '';
   for await (const chunk of req) raw += chunk;
-  if (req.url === '/model/info') {
+  // Claude Code calls /v1/messages?beta=true.
+  const route = new URL(req.url, 'http://upstream').pathname;
+  if (route === '/model/info') {
     res.writeHead(200, { 'content-type': 'application/json' });
-    return res.end(JSON.stringify({ data: [] }));
+    // Claude Code refuses a gateway model whose window it cannot learn.
+    return res.end(JSON.stringify({ data: ['gpt-6.3-astra', 'gemini-4-neon'].map((model_name) => (
+      { model_name, model_info: { max_input_tokens: 200_000, max_output_tokens: 16_000 } })) }));
   }
   if (req.method === 'GET') {
     res.writeHead(200, { 'content-type': 'application/json' });
@@ -114,11 +122,11 @@ const upstream = http.createServer(async (req, res) => {
   }
   const body = JSON.parse(raw);
   bodies.push(raw);
-  if (req.url === '/v1/messages') return messages(res, body);
-  if (req.url === '/v1/responses') {
+  if (route === '/v1/messages') return messages(res, body);
+  if (route === '/v1/responses') {
     return responses(res, body, piReadTurn && !raw.includes('ai-sandbox-skill-read'));
   }
-  if (req.url === '/v1/chat/completions') return chat(res, body);
+  if (route === '/v1/chat/completions') return chat(res, body);
   res.writeHead(404).end();
 });
 
@@ -155,7 +163,9 @@ try {
     try {
       const result = await runSandbox({ ...common, ...run, workspace });
       const first = bodies.findIndex((b) => b.includes(promptMark));
-      assert.equal(result.exitCode, 0, `${label} exited ${result.exitCode}: ${result.stderr.slice(-500)}`);
+      if (process.env.VERIFY_SKILLS_DEBUG) console.error(label, bodies.map((b, i) => `#${i + 1} prompt=${b.includes(promptMark)} token=${b.includes(token)} skillsWord=${(b.match(/skill/gi) || []).length} len=${b.length}`).join(' | '));
+      if (process.env.VERIFY_SKILLS_DEBUG) fs.writeFileSync(path.join(os.tmpdir(), `verify-skills-${label.replace(/W/g, '_')}.json`), JSON.stringify(bodies));
+      assert.equal(result.exitCode, 0, `${label} exited ${result.exitCode}: ${result.stderr.slice(-500)} ${result.stdout.slice(-800)}`);
       assert.ok(first >= 0, `${label} sent no request with the prompt`);
       assert.ok(bodies[first].includes(token), `${label}: request ${first + 1} lacks the skill description`);
       assert.deepEqual(result.skills, [name]);

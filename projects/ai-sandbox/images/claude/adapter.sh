@@ -25,7 +25,11 @@ export DISABLE_AUTOUPDATER=1
 # Pre-seed minimal onboarding state in ephemeral home so headless runs never block
 mkdir -p "${HOME}/.claude"
 # Claude Code writes into ~/.claude/skills itself, so only the linked skills are read-only.
-if [[ ${#SKILLS[@]} -gt 0 ]]; then link_skills "${HOME}/.claude/skills"; fi
+if [[ ${#SKILLS[@]} -gt 0 ]]; then
+  link_skills "${HOME}/.claude/skills"
+  # The listing budget is 1% of the window; under it Claude Code drops mounted skills' descriptions.
+  export SLASH_COMMAND_TOOL_CHAR_BUDGET="${SLASH_COMMAND_TOOL_CHAR_BUDGET:-40000}"
+fi
 if [[ ! -f "${HOME}/.claude.json" ]]; then
   cat > "${HOME}/.claude.json" <<'EOF'
 {"hasCompletedOnboarding":true,"theme":"dark"}
