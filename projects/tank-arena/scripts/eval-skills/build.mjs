@@ -14,19 +14,34 @@ export const MAX_DESCRIPTION_CHARS = 1024;
 const SAFE_PATH_RE = /^[\w-][\w.-]*(?:\/[\w-][\w.-]*)*$/;
 const MARKER_RE = /<!-- ai-sandbox-skill-read: ([^\s]+) -->/g;
 
-/** `key: value` lines of SKILL.md's YAML frontmatter, and where its body starts. */
+const FRONTMATTER_KEYS = ["name", "description"];
+// YAML 1.1 and 1.2 read these plain scalars as booleans or null.
+const YAML_WORDS = /^(?:y|n|yes|no|on|off|true|false|null)$/i;
+
+/** SKILL.md's frontmatter in a subset every YAML parser reads alike: `name: value` and `description: value`, plain one-line strings. */
 function frontmatter(text, where) {
   const match = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
   if (!match) throw new Error(`${where} needs YAML frontmatter between --- lines.`);
   const fields = {};
   for (const line of match[1].split("\n")) {
-    const kv = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
-    if (!kv) continue;
-    let value = kv[2].trim();
-    if (/^[|>]/.test(value)) throw new Error(`${where}: write ${kv[1]} on one line.`);
-    if (/^(["']).*\1$/.test(value)) value = value.slice(1, -1);
-    fields[kv[1]] = value;
+    const kv = /^([a-z]+): (.*)$/.exec(line);
+    if (!kv || !FRONTMATTER_KEYS.includes(kv[1]) || Object.hasOwn(fields, kv[1])) {
+      throw new Error(`${where}: the frontmatter may hold only one name and one description line, each "key: value"; found ${JSON.stringify(line)}.`);
+    }
+    const [, key, value] = kv;
+    const issue = !/^\p{L}/u.test(value) ? "must start with a letter (no quotes or YAML indicators)"
+      : /\s$/.test(value) ? "must not end with whitespace"
+        : /\p{Cc}/u.test(value) ? "must not contain tabs or control characters"
+          : value.includes(": ") || value.endsWith(":") ? "must not contain \": \" or end with \":\""
+            : value.includes(" #") ? "must not contain \" #\""
+              : YAML_WORDS.test(value) ? "must not be a YAML boolean or null"
+                : null;
+    if (issue) throw new Error(`${where}: the ${key} ${issue}.`);
+    fields[key] = value;
   }
+  // Claude's skill rules.
+  if (/[<>]/.test(fields.description ?? "")) throw new Error(`${where}: the description must not contain < or >.`);
+  if (/claude|anthropic/i.test(fields.name ?? "")) throw new Error(`${where}: the name must not contain "claude" or "anthropic".`);
   return { fields, bodyStart: match[0].length };
 }
 
@@ -62,7 +77,7 @@ export function skillManifest(variant, dir) {
   }
 
   for (const { path: rel, content } of files) {
-    const term = hiddenTermIn(content);
+    const term = hiddenTermIn(`${id}/${rel}`) ?? hiddenTermIn(content);
     if (term) throw new Error(`${where}/${rel} would ship ${term}.`);
     if (!rel.endsWith(".md")) continue;
     // Telemetry counts a file as read when its marker reaches the model, so a marker must name its own file.
@@ -82,7 +97,12 @@ export function skillManifest(variant, dir) {
 
 const subdirs = (dir) => fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => e.name).sort();
 
+/** The published lock: skill id -> the hash an experiment may have pinned. */
+export const PUBLISHED_FILE = "published.json";
+
 export function buildEvalSkills(srcDir, outDir) {
+  const lockFile = path.join(srcDir, PUBLISHED_FILE);
+  const published = fs.existsSync(lockFile) ? JSON.parse(fs.readFileSync(lockFile, "utf8")) : {};
   const built = [];
   for (const variant of subdirs(srcDir)) {
     if (!Object.hasOwn(VARIANTS, variant)) throw new Error(`eval-skills/${variant}: not a game variant.`);
@@ -90,6 +110,14 @@ export function buildEvalSkills(srcDir, outDir) {
       const manifest = skillManifest(variant, path.join(srcDir, variant, id));
       if (built.some((m) => m.id === id)) throw new Error(`Skill ${id} exists in more than one game.`);
       built.push(manifest);
+    }
+  }
+  for (const { id, hash } of built) {
+    if (!Object.hasOwn(published, id)) {
+      throw new Error(`Skill ${id} is not published: add "${id}": "${hash}" to eval-skills/${PUBLISHED_FILE}.`);
+    }
+    if (published[id] !== hash) {
+      throw new Error(`Skill ${id} changed after publishing (hash ${hash}, published ${published[id]}); ship the change as a new skill id.`);
     }
   }
   fs.mkdirSync(outDir, { recursive: true });

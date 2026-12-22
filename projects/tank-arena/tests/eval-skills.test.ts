@@ -70,14 +70,61 @@ describe("eval skill build", () => {
     ["no description", { "SKILL.md": "---\nname: notes-v1\n---\n<!-- ai-sandbox-skill-read: notes-v1/SKILL.md -->\n" }, /has no description/],
     ["a description over 1024 characters", { "SKILL.md": `---\nname: notes-v1\ndescription: ${"x".repeat(1025)}\n---\n<!-- ai-sandbox-skill-read: notes-v1/SKILL.md -->\n` }, /1025 characters; the limit is 1024/],
     ["a reference without its marker", { "references/01-notes.md": "# More\n" }, /01-notes\.md needs the read marker/],
-    ["a marker only in the frontmatter", { "SKILL.md": "---\nname: notes-v1\ndescription: <!-- ai-sandbox-skill-read: notes-v1/SKILL.md -->\n---\nBody.\n" }, /SKILL\.md needs the read marker/],
+    ["a SKILL.md without its marker in the body", { "SKILL.md": "---\nname: notes-v1\ndescription: Notes.\n---\nBody.\n" }, /SKILL\.md needs the read marker/],
     ["another file's marker", { "references/02-copy.md": "<!-- ai-sandbox-skill-read: notes-v1/references/02-copy.md -->\n<!-- ai-sandbox-skill-read: notes-v1/SKILL.md -->\n" }, /carries the marker of notes-v1\/SKILL\.md/],
     ["a hidden term", { "references/01-notes.md": "<!-- ai-sandbox-skill-read: notes-v1/references/01-notes.md -->\nCall generateTacticalArena(seed).\n" }, /would ship generateTacticalArena/],
-    ["an unsafe file name", { "references/bad name.md": "<!-- ai-sandbox-skill-read: notes-v1/references/bad name.md -->\n" }, /unsafe path/]
+    ["an unsafe file name", { "references/bad name.md": "<!-- ai-sandbox-skill-read: notes-v1/references/bad name.md -->\n" }, /unsafe path/],
+    ["a hidden term in a file path", { "references/maze.txt": "Plain notes.\n" }, /references\/maze\.txt would ship maze/]
   ])("refuses a skill with %s", (_, files, error) => {
     const src = tempDir("eval-skills-bad-");
     writeSkill(src, "classic", "notes-v1", files as Record<string, string>);
     expect(() => buildEvalSkills(src, path.join(src, "out"))).toThrow(error);
+  });
+
+  const fm = (lines: string) => ({ "SKILL.md": `---\n${lines}\n---\n<!-- ai-sandbox-skill-read: notes-v1/SKILL.md -->\n` });
+  it.each([
+    ["another key", "name: notes-v1\ndescription: Notes.\nlicense: MIT", /only one name and one description line/],
+    ["a repeated key", "name: notes-v1\ndescription: Notes.\ndescription: More.", /only one name and one description line/],
+    ["a continuation line", "name: notes-v1\ndescription: Notes\n  continued.", /only one name and one description line/],
+    ["a comment line", "# comment\nname: notes-v1\ndescription: Notes.", /only one name and one description line/],
+    ["no space after the colon", "name: notes-v1\ndescription:Notes.", /only one name and one description line/],
+    ["a quoted name", "name: \"notes-v1\"\ndescription: Notes.", /the name must start with a letter/],
+    ...["[", "{", "*", "&", "!", "%", "@", "|", ">", "'", "\"", "`", "-", "#", "?", ":", " "].map(c =>
+      [`a description starting with ${c}`, `name: notes-v1\ndescription: ${c}Notes.`, /the description must start with a letter/] as const),
+    ["\": \" inside a value", "name: notes-v1\ndescription: Notes: more.", /the description must not contain ": "/],
+    ["a trailing colon", "name: notes-v1\ndescription: Notes:", /end with ":"/],
+    ["\" #\" inside a value", "name: notes-v1\ndescription: Notes #1.", /the description must not contain " #"/],
+    ["trailing whitespace", "name: notes-v1\ndescription: Notes. ", /must not end with whitespace/],
+    ["a tab", "name: notes-v1\ndescription: Notes\tmore.", /control characters/],
+    ["a YAML boolean", "name: notes-v1\ndescription: Yes", /YAML boolean or null/],
+    ["< or > in the description", "name: notes-v1\ndescription: Use a<b checks.", /must not contain < or >/]
+  ])("refuses frontmatter with %s", (_, lines, error) => {
+    const src = tempDir("eval-skills-fm-");
+    writeSkill(src, "classic", "notes-v1", fm(lines));
+    expect(() => buildEvalSkills(src, path.join(src, "out"))).toThrow(error);
+  });
+
+  it("accepts colons, hashes and brackets inside plain values, and refuses reserved words in names", () => {
+    const description = "Notes for C# - ratio 3:2, item#4 [x] {y} — fine.";
+    const ok = writeSkill(tempDir("eval-skills-fm-"), "classic", "notes-v1", fm(`name: notes-v1\ndescription: ${description}`));
+    expect(skillManifest("classic", ok).description).toBe(description);
+    for (const id of ["claude-notes-v1", "notes-anthropic-v1"]) {
+      const dir = writeSkill(tempDir("eval-skills-fm-"), "classic", id);
+      expect(() => skillManifest("classic", dir)).toThrow(/must not contain "claude" or "anthropic"/);
+    }
+  });
+
+  it("builds only published skills whose files still match their locked hash", () => {
+    const src = tempDir("eval-skills-lock-");
+    const dir = writeSkill(src, "classic", "notes-v1");
+    const out = tempDir("eval-skills-lock-out-");
+    const { hash } = skillManifest("classic", dir);
+    expect(() => buildEvalSkills(src, out))
+      .toThrow(`Skill notes-v1 is not published: add "notes-v1": "${hash}" to eval-skills/published.json.`);
+    fs.writeFileSync(path.join(src, "published.json"), JSON.stringify({ "notes-v1": hash }));
+    expect(buildEvalSkills(src, out).map(m => m.hash)).toEqual([hash]);
+    fs.appendFileSync(path.join(dir, "references", "01-notes.md"), "Edited after publishing.\n");
+    expect(() => buildEvalSkills(src, out)).toThrow(/Skill notes-v1 changed after publishing .*new skill id/);
   });
 
   it("refuses invalid ids, unknown games and an id used by two games", () => {
@@ -96,18 +143,25 @@ describe("eval skill build", () => {
 const consoleToken = "e".repeat(64);
 const workerSecret = "skills-test-worker".padEnd(32, "-");
 const worker = { authorization: `Bearer ${workerSecret}` };
+const localSecret = "skills-test-local".padEnd(32, "-");
+const local = { authorization: `Bearer ${localSecret}` };
 const portal = `/api/console/${consoleToken}`;
 
 /** A server with the published playbook and a classic fixture skill, and a Cloud Runner that mounts skills for pi. */
-async function skillWorld() {
+async function skillWorld({ online = true } = {}) {
   const src = tempDir("eval-skills-src-");
   fs.cpSync(path.join(ROOT, "eval-skills", "tactical-fog"), path.join(src, "tactical-fog"), { recursive: true });
-  writeSkill(src, "classic", "classic-notes-v1");
+  const classic = writeSkill(src, "classic", "classic-notes-v1");
+  const published = JSON.parse(fs.readFileSync(path.join(ROOT, "eval-skills", "published.json"), "utf8"));
+  fs.writeFileSync(path.join(src, "published.json"),
+    JSON.stringify({ ...published, "classic-notes-v1": skillManifest("classic", classic).hash }));
   const out = path.join(src, "out");
   buildEvalSkills(src, out);
   const playbook = JSON.parse(fs.readFileSync(path.join(out, `${PLAYBOOK}.json`), "utf8"));
   vi.stubEnv("EVAL_CONSOLE_TOKEN", consoleToken);
   vi.stubEnv("COMPUTE_WORKER_TOKEN", workerSecret);
+  vi.stubEnv("EVAL_LOCAL_RUNNER_TOKEN", localSecret);
+  vi.stubEnv("EVAL_LOCAL_RUNNER_ID", "desk");
   const arena: FastifyInstance = await createServer(":memory:").finally(() => vi.unstubAllEnvs());
   onTestFinished(() => arena.close());
   vi.stubEnv("EVAL_SKILLS_DIR", out);
@@ -118,9 +172,9 @@ async function skillWorld() {
     runnerId: "vm", models: ["m-a", "m-b"], clis: ["pi", "codex"],
     modelClis: { "m-a": ["pi", "codex"], "m-b": ["pi", "codex"] }, skillClis, catalogAt: Date.now()
   }, worker);
-  const create = (competitors: object[], gameVariant = "tactical-fog", totalRounds = 2) =>
-    post(`${portal}/experiments`, { gameVariant, totalRounds, competitors });
-  await heartbeat(["pi", "bogus"]);
+  const create = (competitors: object[], gameVariant = "tactical-fog", totalRounds = 2, executionTarget = "cloud") =>
+    post(`${portal}/experiments`, { gameVariant, totalRounds, competitors, executionTarget });
+  if (online) await heartbeat(["pi", "bogus"]);
   return { arena, post, heartbeat, create, playbook };
 }
 
@@ -177,11 +231,63 @@ describe("eval skills on the server", () => {
     expect((await create([pi([PLAYBOOK]), pi()])).statusCode).toBe(400);
   });
 
+  it("says the Runner is offline instead of blaming its skill support", async () => {
+    const { create } = await skillWorld({ online: false });
+    const reply = await create([{ cli: "pi", model: "m-a", skills: [PLAYBOOK] }, { cli: "pi", model: "m-a" }]);
+    expect(reply.statusCode).toBe(409);
+    expect(reply.json().error).toMatch(/^The Cloud Runner is offline/);
+  });
+
+  it("hands skill seats only to a claim that declares skill support for their harness", async () => {
+    const { post, create } = await skillWorld();
+    const claim = (runnerId: string, skillClis?: unknown) =>
+      post("/api/eval/runner/claim", { runnerId, ...(skillClis !== undefined && { skillClis }) }, worker);
+    const skilled = (await create([{ cli: "pi", model: "m-a", skills: [PLAYBOOK] }, { cli: "pi", model: "m-a" }], "tactical-fog", 1)).json().experiment;
+    const plain = (await create([{ cli: "pi", model: "m-a" }, { cli: "pi", model: "m-b" }], "tactical-fog", 1)).json().experiment;
+    // An older Runner sends no capability and still takes experiments without skills.
+    expect((await claim("old")).json().experiment.id).toBe(plain.id);
+    for (const skillClis of [undefined, [], ["codex"], "pi", [["pi"]]]) {
+      expect((await claim("other", skillClis)).json().experiment, JSON.stringify(skillClis)).toBeNull();
+    }
+    expect((await claim("vm", ["codex", "pi"])).json().experiment).toMatchObject({ id: skilled.id, status: "running" });
+  });
+
+  it("hands a Local skill experiment only to a Local claim that declares skill support", async () => {
+    const { post, create } = await skillWorld();
+    await post("/api/eval/runner/heartbeat", {
+      runnerId: "desk", models: ["m-a"], clis: ["pi"], modelClis: { "m-a": ["pi"] }, skillClis: ["pi"], catalogAt: Date.now()
+    }, local);
+    const created = await create([{ cli: "pi", model: "m-a", skills: [PLAYBOOK] }, { cli: "pi", model: "m-a" }], "tactical-fog", 1, "local");
+    expect(created.statusCode).toBe(201);
+    const { id } = created.json().experiment;
+    const claim = (skillClis?: string[]) => post("/api/eval/runner/claim", { runnerId: "desk", experimentId: id, skillClis }, local);
+    expect((await claim()).json().experiment).toBeNull();
+    expect((await claim(["codex"])).json().experiment).toBeNull();
+    expect((await claim(["pi"])).json().experiment).toMatchObject({ id, status: "running" });
+  });
+
+  it("resumes a paused experiment with a skill outage only once the Runner mounts skills again", async () => {
+    const { post, create, heartbeat } = await skillWorld();
+    const { experiment } = (await create([{ cli: "pi", model: "m-a", skills: [PLAYBOOK] }, { cli: "pi", model: "m-b" }], "tactical-fog", 1)).json();
+    const active = (await post("/api/eval/runner/claim", { runnerId: "vm", skillClis: ["pi"] }, worker)).json().experiment;
+    const path = `${portal}/env/${experiment.envId}`;
+    await post(`${path}/pause`, {});
+    const paused = (await post(`/api/eval/runner/${active.id}/state`, {
+      experiment: { ...active, status: "paused", unavailableSkills: ["pi"] }
+    }, worker)).json().experiment;
+    expect(paused).toMatchObject({ status: "paused", unavailableSkills: ["pi"] });
+    const resume = () => post(`${path}/resume`, { expectedUpdatedAt: paused.updatedAt });
+    await heartbeat();
+    expect((await resume()).statusCode).toBe(409);
+    await heartbeat(["pi"]);
+    expect((await resume()).statusCode).toBe(200);
+  });
+
   it("refuses a Runner state that alters a seat's skills and a seat key on the skill routes", async () => {
     const { arena, post, create, playbook } = await skillWorld();
     const created = await create([{ cli: "pi", model: "m-a", skills: [PLAYBOOK] }, { cli: "pi", model: "m-b" }], "tactical-fog", 1);
     expect(created.statusCode).toBe(201);
-    const active: EvalExperimentRecord = (await post("/api/eval/runner/claim", { runnerId: "vm" }, worker)).json().experiment;
+    const active: EvalExperimentRecord = (await post("/api/eval/runner/claim", { runnerId: "vm", skillClis: ["pi"] }, worker)).json().experiment;
     expect(active.rounds[0].tasks[0].skills).toEqual([{ id: PLAYBOOK, hash: playbook.hash }]);
     const state = (exp: EvalExperimentRecord) => post(`/api/eval/runner/${active.id}/state`, { experiment: exp }, worker);
     const altered = [
@@ -216,7 +322,7 @@ describe("eval skills on the server", () => {
 describe("skill arms in names and scores", () => {
   const pin = { id: PLAYBOOK, hash: "f".repeat(64) };
 
-  it("keeps names without skills unchanged and never trims the round from a long skill name", () => {
+  it("keeps names without skills unchanged and trims the model tag, never +Skill or the round, from a long skill name", () => {
     const db = new ArenaDatabase(":memory:");
     onTestFinished(() => db.close());
     const long = "gemini-4-neon-preview-extended-context";
@@ -224,19 +330,25 @@ describe("skill arms in names and scores", () => {
       { key: "a", cli: "antigravity", model: long, reasoningEffort: "xhigh", skills: [pin] },
       { key: "b", cli: "antigravity", model: long, reasoningEffort: "medium", skills: [pin] },
       { key: "c", cli: "antigravity", model: long, reasoningEffort: "xhigh" },
-      { key: "d", cli: "pi", model: "gpt-6.3-astra" }
+      { key: "d", cli: "pi", model: "gpt-6.3-astra" },
+      { key: "e", cli: "antigravity", model: long, reasoningEffort: "xhigh", skills: [pin] }
     ];
     const exp = db.createEvalExperiment({
-      name: "Skill names", gameVariant: "tactical-fog", totalRounds: 2, feedbackGamesPerStrategy: 10,
+      name: "Skill names", gameVariant: "tactical-fog", totalRounds: 10, feedbackGamesPerStrategy: 10,
       finalGamesPerStrategy: 10, finalSeedsPerPair: 2, swapSeats: true, concurrency: 1, sandboxCpus: 1,
       sandboxMemoryGb: 3, timeoutSec: 0, maxTotalCostUsd: 5, competitors
     });
     const names = exp.rounds.map(r => r.tasks.map(t => t.strategyName));
     expect(names.flat().every(n => n.length <= 48)).toBe(true);
-    expect(new Set(names.flat().map(n => n.toLowerCase())).size).toBe(8);
-    expect(names[0][0]).toMatch(/^Antigravity-Gemini4NeonPreviewExte\+Skill-xhi.*-R1$/);
-    expect(names[1][0]).toMatch(/-R2$/);
-    expect(names[0].slice(2)).toEqual(["Antigravity-Gemini4NeonPreviewExte-R1", "Pi-Gpt6.3Astra-R1"]);
+    expect(new Set(names.flat().map(n => n.toLowerCase())).size).toBe(50);
+    expect(names[0]).toEqual([
+      "Antigravity-Gemini4NeonPreviewExt+Skill-xhigh-R1", "Antigravity-Gemini4NeonPreviewEx+Skill-medium-R1",
+      "Antigravity-Gemini4NeonPreviewExte-R1", "Pi-Gpt6.3Astra-R1", "Antigravity-Gemini4NeonPreviewE+Skill-xhigh-2-R1"
+    ]);
+    expect(names[9]).toEqual([
+      "Antigravity-Gemini4NeonPreviewEx+Skill-xhigh-R10", "Antigravity-Gemini4NeonPreviewE+Skill-medium-R10",
+      "Antigravity-Gemini4NeonPreviewExte-R10", "Pi-Gpt6.3Astra-R10", "Antigravity-Gemini4NeonPreview+Skill-xhigh-2-R10"
+    ]);
   });
 
   it("counts the skills in the CLI factor of the final evaluation", () => {

@@ -191,6 +191,33 @@ it("rejects wrong assignments and unsafe workspaces before touching local files"
   expect(readdirSync(root)).toEqual([]);
 });
 
+it("declares skill support in a Local claim and rejects skill seats it did not offer or with unsafe pins", async ({ onTestFinished }) => {
+  const { arena, create, claim, heartbeat } = await fixture();
+  onTestFinished(() => arena.close());
+  await heartbeat(local, "desk", "desk-model");
+  const queued = (await create("local", "desk-model")).json().experiment;
+  const exp = (await claim(local, "desk", queued.id)).json().experiment;
+  const root = mkdtempSync(join(tmpdir(), "unused-workspace-"));
+  onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const claims: Array<{ skillClis?: unknown }> = [];
+  const runner = new Runner({
+    runnerId: "desk", target: "local", token: local, serverUrl: "https://preview.invalid", workspaceRoot: root,
+    fetch: async (url: string, init?: { body?: string }) => {
+      if (!url.endsWith("/claim")) throw new Error("No other requests are expected.");
+      claims.push(JSON.parse(init?.body ?? "{}"));
+      return Response.json({ experiment: exp });
+    }
+  });
+  const pin = (hash: string) => [{ id: "fog-notes-v1", hash }];
+  exp.competitors[0].skills = exp.rounds[0].tasks[0].skills = pin("a".repeat(64));
+  await expect(runner.pollOnce(exp.id)).rejects.toThrow(/skills this Runner did not offer/);
+  runner.skillClis = ["pi"];
+  exp.competitors[0].skills = exp.rounds[0].tasks[0].skills = pin("../x");
+  await expect(runner.pollOnce(exp.id)).rejects.toThrow(/skills this Runner did not offer/);
+  expect(claims.map(c => c.skillClis)).toEqual([[], ["pi"]]);
+  expect(readdirSync(root)).toEqual([]);
+});
+
 async function runnerFixture(onTestFinished: (cleanup: () => Promise<void>) => void, interrupt?: (signal: AbortSignal) => void) {
   const { arena, post, create } = await fixture();
   const root = mkdtempSync(join(tmpdir(), "arena-desk-"));
