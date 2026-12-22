@@ -4,6 +4,7 @@ set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
   exec grok --version
 fi
+source "$(dirname "${BASH_SOURCE[0]}")/skills.sh"
 
 mkdir -p "${HOME}/.grok"
 
@@ -59,6 +60,9 @@ const lines = [
   `max_completion_tokens = ${Math.floor(maxTokens)}`,
   ""
 ];
+if (process.env.SANDBOX_SKILLS) {
+  lines.push("[skills]", `paths = [${JSON.stringify(process.env.SANDBOX_SKILLS_DIR || "/run/ai-sandbox/skills")}]`, "");
+}
 fs.writeFileSync(path.join(process.env.HOME, ".grok", "config.toml"), lines.join("\n"));
 '
 

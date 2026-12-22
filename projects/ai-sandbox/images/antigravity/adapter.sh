@@ -4,6 +4,7 @@ set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
   exec agy --version
 fi
+source "$(dirname "${BASH_SOURCE[0]}")/skills.sh"
 
 export GEMINI_API_KEY="${LLM_SESSION_TOKEN}"
 export GOOGLE_GEMINI_BASE_URL="${LLM_PROXY_URL%/}"
@@ -11,6 +12,7 @@ export GOOGLE_GEMINI_BASE_URL="${LLM_PROXY_URL%/}"
 # Configure Antigravity CLI for headless API-key mode (no Google OAuth required)
 AGY_DIR="${HOME}/.gemini/antigravity-cli"
 mkdir -p "${AGY_DIR}"
+if [[ ${#SKILLS[@]} -gt 0 ]]; then link_skills "${AGY_DIR}/skills"; fi
 node -e '
 const fs = require("node:fs");
 const path = require("node:path");

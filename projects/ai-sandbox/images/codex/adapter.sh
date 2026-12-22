@@ -4,9 +4,12 @@ set -euo pipefail
 if [[ "${1:-}" == "--version" ]]; then
   exec codex --version
 fi
+source "$(dirname "${BASH_SOURCE[0]}")/skills.sh"
 
 export CODEX_HOME="${HOME}/.codex"
 mkdir -p "${CODEX_HOME}"
+# Codex has no setting for another skill root and must be able to write $CODEX_HOME/skills.
+if [[ ${#SKILLS[@]} -gt 0 ]]; then link_skills "${HOME}/.agents/skills"; fi
 
 # Generate ephemeral Codex config pointing exclusively at the host credential proxy
 node -e '
@@ -44,6 +47,10 @@ lines.push(
   `wire_api = ${JSON.stringify(wireApi)}`,
   ""
 );
+// Since 0.176 Codex lists skills by name only unless told otherwise; the other CLIs show descriptions.
+if (process.env.SANDBOX_SKILLS) {
+  lines.push("[features]", "omit_skill_descriptions = false", "");
+}
 fs.writeFileSync(path.join(process.env.CODEX_HOME, "config.toml"), lines.join("\n"));
 '
 

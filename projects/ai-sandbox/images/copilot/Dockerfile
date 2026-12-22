@@ -10,6 +10,8 @@ RUN npm install -g "@github/copilot@${COPILOT_VERSION}" \
 LABEL ai-sandbox.cli-version="${COPILOT_VERSION}"
 
 COPY images/copilot/adapter.sh /opt/sandbox/adapter.sh
+COPY images/base/skills.sh /opt/sandbox/skills.sh
 RUN chmod 0755 /opt/sandbox/adapter.sh
+LABEL ai-sandbox.skills="v1"
 
 USER sandbox

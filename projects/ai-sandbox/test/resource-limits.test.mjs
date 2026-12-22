@@ -315,7 +315,7 @@ describe('Sandbox launch', () => {
         return false;
       },
     })), { code: 'SANDBOX_LAUNCH_DECLINED' });
-    assert.deepEqual(seen, [{ network: 'open', dockerNetwork: 'bridge' }]);
+    assert.deepEqual(seen, [{ network: 'open', dockerNetwork: 'bridge', skills: [] }]);
     assert.equal(launches.length, 0);
   });
 
@@ -340,7 +340,7 @@ describe('Sandbox launch', () => {
         return true;
       },
     }));
-    assert.deepEqual(seen, [{ network: 'llm-only', dockerNetwork: 'none' }, 'none']);
+    assert.deepEqual(seen, [{ network: 'llm-only', dockerNetwork: 'none', skills: [] }, 'none']);
     assert.deepEqual(modes, [0o600, 0o700]);
   });
 

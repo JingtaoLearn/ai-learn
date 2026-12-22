@@ -19,6 +19,7 @@ import {
   normalizeGeminiReasoningEffort,
   openAIChatToGeminiResponse,
 } from './gemini-bridge.mjs';
+import { createSkillReadTracker } from './skills.mjs';
 
 const MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB safety limit for inference payloads
 // Per session: a runner hosts many sessions in one heap, and a held body lives as long as its response.
@@ -471,6 +472,8 @@ export async function startLlmProxy({
   pricingMap = null,
   onInferenceCost,
   expectedProfileTools,
+  // Names of the run's mounted skills; only then are read markers recorded.
+  skillNames = [],
   maxInflightRequests = MAX_INFLIGHT_REQUESTS,
   maxBufferedBytes = MAX_BUFFERED_BYTES,
 }) {
@@ -506,6 +509,7 @@ export async function startLlmProxy({
       ? pricingMap
       : await fetchLiteLLMPricing(litellmBaseUrl, litellmApiKey);
 
+  const skillReads = skillNames.length ? createSkillReadTracker(skillNames) : null;
   const costSourcesSeen = new Set();
   const modelsUsedSet = new Set();
   const effortsObservedSet = new Set();
@@ -902,6 +906,7 @@ export async function startLlmProxy({
     );
 
     if (closing) return res.destroy();
+    skillReads?.observe(parsedBody);
     const meter = trackInference({
       pathname: parsedUrl.pathname,
       usagePath: '/v1/chat/completions',
@@ -1172,7 +1177,9 @@ export async function startLlmProxy({
     }
 
     if (closing) return res.destroy();
-    const meter = parsedUrl.pathname.endsWith('/messages/count_tokens')
+    const countTokens = parsedUrl.pathname.endsWith('/messages/count_tokens');
+    if (!countTokens) skillReads?.observe(parsedBody);
+    const meter = countTokens
       ? null
       : trackInference({ pathname: parsedUrl.pathname, stream: isStreamRequest, requestedModel, requestedEffort, startMs });
     metrics.allowedRequests += 1;
@@ -1492,6 +1499,7 @@ export async function startLlmProxy({
         },
         estimatedCostUsd: roundUsd(metrics.estimatedCostUsd),
         byModel: byModelOut,
+        ...(skillReads && { skillReads: skillReads.list() }),
       };
     },
     async close() {

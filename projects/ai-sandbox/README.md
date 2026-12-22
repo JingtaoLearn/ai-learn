@@ -39,7 +39,7 @@ Built to be general-purpose for any autonomous coding workflow, with first-class
   - With `captureOutput`, the result keeps the first and last 256 K characters of each stream, with an `[ai-sandbox: N characters omitted]` line in between, so an output flood cannot exhaust the host process. Each stream is decoded as UTF-8 across chunk boundaries, and neither cut splits a character. `onOutput` still receives every chunk; an observer that throws is reported once.
   - `maxFileSize` (bytes) sets `--ulimit fsize`, the largest file any process in the container may write, bind mounts and tmpfs included. Off by default.
   - `diskLimit: { bytes, entries, intervalMs = 5000, minFreeBytes = 0, freeSpacePaths = [] }` checks the host directories the agent can write (`/workspace` unless read-only, the session history and a `--state-dir`) about every `intervalMs`: the next check starts that long after one ends, and checks go on while a graceful stop runs. Each check reads at most `entries` + 1 entries, never follows a link and treats names as bytes, so one that is not valid UTF-8 still counts; a check cut short by its 5 s budget is judged on what it counted. Over `bytes` (allocated) or `entries`, or with a folder the host cannot read, the container is killed at once, even mid-stop. With `minFreeBytes`, a check first reads the free space (`statfs`) of the filesystems holding those directories and of `freeSpacePaths` (absolute paths, read once at launch), and kills the container when one has less: a backstop for writes no walk sees, such as a deleted file still held open. A tmpfs is exempt, since its pages count against the container's memory limit. The result and `summary.json` then carry `diskLimitExceeded: { reason, ... }`; such a stop is neither `timedOut` nor `interrupted`. Off by default. What a writer adds between two checks can exceed the limit.
-  - `shouldLaunch({ network, dockerNetwork })` is called with the network the container is about to get, so a caller can refuse anything but `llm-only`.
+  - `shouldLaunch({ network, dockerNetwork, skills })` is called with the network the container is about to get and the names of its [mounted skills](#mounted-skills), so a caller can refuse anything but `llm-only`.
 - **Programmatic Node.js ESM API**: zero runtime dependencies (`node >= 22`), importable directly by Tank Arena or other orchestrators.
 
 ## Architecture
@@ -160,7 +160,7 @@ Omit `harnessProfile` for the existing Pi defaults, **not** an explicitly bare c
 
 | `harnessProfile` | Extension tools in addition to `read,bash,edit,write,grep,find,ls` | Compaction |
 | --- | --- | --- |
-| `bare-v1` | None; disable automatic extensions, skills, MCP, templates and context files | Native Pi |
+| `bare-v1` | None; disable automatic extensions, discovered skills, MCP, templates and context files | Native Pi |
 | `magic-memory-v1` | `ctx_search`, `ctx_memory`, `ctx_note`, `ctx_expand` | Native Pi; Historian off |
 | `magic-astra-v1` | The four above and `ctx_reduce` | Magic Context; Historian uses `litellm/gpt-6.3-astra` at `max`, without fallbacks |
 
@@ -169,6 +169,9 @@ todo tool are off. A helper call shares the seat's model proxy, budget and resou
 extension paths and arguments; workspace configuration cannot select a different plugin. Explicit profiles
 require a headless prompt, `--allow-all`, `--network llm-only`, one allowed model, no persistent home and
 no extra CLI arguments. They use file-backed Pi sessions even when the session directory is temporary.
+Every explicit profile still passes `--no-skills`, so Pi discovers no skills of its own. A
+[mounted skill](#mounted-skills) is added explicitly with `--skill` after the profile's arguments and loads
+despite `--no-skills`; the summary records it in `skills`, separately from `harnessProfile`.
 Magic Context data lives in the disposable home, **not** in the mounted transcript directory. Retrying
 can resume a retained Pi conversation but starts a fresh plugin database.
 
@@ -185,6 +188,51 @@ image with a recognized profile contract. Pass its `imageId` as `profileImageId`
 the selection. The host runs the inspected image ID and checks the first model request's declared tools
 before forwarding. `profileTools` records those names, not a claim that the agent used them or that
 the Historian completed a summary.
+
+## Mounted skills
+
+`runSandbox({ skills: [{ name, dir }] })` gives the agent extra Agent Skills without
+changing its prompt. Each `name` matches `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` and is unique, with at most
+16 skills. Each `dir` is an absolute host path to a real directory, not a link, holding a regular `SKILL.md`
+file, and must not overlap the workspace, the state directory or the session history.
+
+Docker mounts each directory read-only at `/run/ai-sandbox/skills/<name>`, outside `/home/sandbox` and
+`/workspace`, and the container's root file system is read-only, so the agent cannot change a skill or add one
+next to it. The adapter gets `SANDBOX_SKILLS_DIR=/run/ai-sandbox/skills` and `SANDBOX_SKILLS=<name>,<name>`,
+checks every name again and registers the skills the way its CLI discovers them:
+
+| CLI | Registration |
+| --- | --- |
+| Claude Code | Links `~/.claude/skills/<name>` to the mount. Claude Code writes into `~/.claude/skills` itself, so only the linked skills are read-only. |
+| Copilot | Sets `COPILOT_SKILLS_DIRS=/run/ai-sandbox/skills`. The adapter's `COPILOT_HOME` keeps Copilot from reading `~/.agents/skills`. |
+| Codex | Links `~/.agents/skills/<name>` to the mount, since Codex has no setting for another skill root, and sets `[features] omit_skill_descriptions = false` so Codex lists descriptions like the other CLIs. `$CODEX_HOME/skills` stays writable. |
+| Pi | Adds `--skill /run/ai-sandbox/skills/<name>` per skill, with or without an [experiment profile](#pi-experiment-profiles). |
+| Antigravity | Links `~/.gemini/antigravity-cli/skills/<name>` to the mount. |
+| Grok | Adds `[skills] paths = ["/run/ai-sandbox/skills"]` to the generated `~/.grok/config.toml`. |
+
+Registration is repeatable on a persistent home: links are replaced, and the adapter stops if the agent left
+anything other than a link under a skill's name. Images that register skills carry the label
+`ai-sandbox.skills="v1"`. `runDoctor({ imagesOnly: true })` reports it per image as `skills: "v1" | null`, and
+`runSandbox()` refuses skills on an image without it (error code `SANDBOX_SKILLS_UNSUPPORTED`).
+
+The summary lists the mounted `skills` by name. To show which files the agent read, put a marker in a skill
+file's body, not in its frontmatter: `<!-- ai-sandbox-skill-read: <name>/<relative path> -->`. When the run has
+skills, the proxy searches the strings of every inference request for
+`/<!-- ai-sandbox-skill-read: ([a-z0-9-]+\/[A-Za-z0-9._\/-]+) -->/g` and records the first request carrying each
+marker of a mounted skill. Token counts and refused requests do not count. The result is
+`skillReads: [{ marker, request, at }]` in order of first sighting, with the 1-based inference request number and
+the time; it is `[]` when no marker was seen and absent for a run without skills. A marker in a request means the
+file's text reached the model, usually through a tool result, not that the agent followed it.
+
+```bash
+# Offline fixture: real images, synthetic model responses, no key needed. Optionally name CLIs.
+node scripts/verify-skills.mjs
+node scripts/verify-skills.mjs claude pi
+```
+
+The fixture mounts a skill whose description holds a random token and checks for each CLI that the first
+request with the prompt shows the token. It also checks that the mount rejects writes and, for Pi, that reading
+the file records its marker.
 
 ## LiteLLM Protocol Compatibility Notes
 
@@ -272,6 +320,9 @@ npm test
 
 # Live Docker E2E verification (secret isolation, llm-only socket relay, read-only)
 node ./scripts/verify-e2e.mjs
+
+# Mounted skills per CLI, offline (synthetic model responses)
+node ./scripts/verify-skills.mjs
 
 # Comprehensive 12-combination live matrix (4 CLIs x multiple models x efforts x permissions x network x state-dir + token/cache/cost checks)
 node ./scripts/verify-matrix.mjs

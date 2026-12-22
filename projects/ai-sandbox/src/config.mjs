@@ -4,6 +4,7 @@ import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { TRANSCRIPT_MAX_BYTES } from './transcript.mjs';
 import { piProfile } from './pi-profiles.mjs';
+import { normalizeSkills } from './skills.mjs';
 
 export const SUPPORTED_CLIS = Object.freeze(['claude', 'codex', 'copilot', 'pi', 'antigravity', 'grok']);
 export const MESSAGES_CLIS = Object.freeze(['claude', 'copilot', 'pi']);
@@ -277,6 +278,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
       throw new Error(`State path is not a directory: ${stateDir}`);
     }
   }
+  const skills = normalizeSkills(raw.skills, [workspace, stateDir, historyDir]);
 
   return {
     cli,
@@ -300,6 +302,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     extraArgs: Array.isArray(raw.extraArgs) ? raw.extraArgs.map(String) : [],
     passthroughArgs: Array.isArray(raw.passthroughArgs) ? raw.passthroughArgs.map(String) : [],
     tags,
+    skills,
     memory,
     memorySwap: String(raw.memorySwap || memory),
     oomScoreAdj,

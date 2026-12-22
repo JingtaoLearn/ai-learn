@@ -3,6 +3,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import process from 'node:process';
 import { StringDecoder } from 'node:string_decoder';
 import { checkDiskLimits } from './disk-usage.mjs';
+import { SKILLS_MOUNT, SKILL_NAME_RE } from './skills.mjs';
 
 function getLocalIpv4Addresses() {
   const out = new Set();
@@ -59,7 +60,7 @@ export function resolveProxyBinding(networkName = 'bridge') {
 /** Resolve the ID and package labels together so a retag cannot change the binary we run. */
 export function inspectDockerImage(image) {
   const format = '{{.Id}} {{with index .Config "Labels"}}{{or (index . "ai-sandbox.cli-version") "-"}} ' +
-    '{{or (index . "ai-sandbox.pi-profiles") "-"}}{{end}}';
+    '{{or (index . "ai-sandbox.pi-profiles") "-"}} {{or (index . "ai-sandbox.skills") "-"}}{{end}}';
   let data;
   try {
     data = execFileSync('docker', ['image', 'inspect', '--format', format, image], {
@@ -70,11 +71,16 @@ export function inspectDockerImage(image) {
     throw Object.assign(new Error(`Docker could not inspect "${image}".`, { cause: err }),
       { code: 'SANDBOX_IMAGE_PROBE_FAILED' });
   }
-  const [id, version, piLabel] = data.trim().split(' ');
+  const [id, version, piLabel, skillsLabel] = data.trim().split(' ');
   if (!/^sha256:[a-f0-9]{64}$/.test(id)) {
     throw Object.assign(new Error(`Invalid Docker image ID for "${image}".`), { code: 'SANDBOX_IMAGE_PROBE_FAILED' });
   }
-  return { id, cliVersion: /^\d+\.\d+\.\d+$/.test(version) ? version : undefined, piLabel };
+  return {
+    id,
+    cliVersion: /^\d+\.\d+\.\d+$/.test(version) ? version : undefined,
+    piLabel,
+    skills: skillsLabel && skillsLabel !== '-' ? skillsLabel : null,
+  };
 }
 
 export function dockerImageExists(image) {
@@ -116,6 +122,7 @@ export function buildDockerRunArgs({
   proxyUrl,
   proxySocketHostPath = '',
   seatSocketPath = '',
+  skills = [],
   dockerNetwork = 'bridge',
   addHostGateway = false,
   memory = '2g',
@@ -182,6 +189,11 @@ export function buildDockerRunArgs({
     if (dockerNetwork !== 'none') throw new Error('The game socket requires an isolated sandbox.');
     args.push('-v', `${seatSocketPath}:/run/ai-sandbox/seat.sock:ro`);
   }
+  // Outside the home and the workspace, so no CLI can write into a mounted skill.
+  for (const { name, dir } of skills) {
+    if (!SKILL_NAME_RE.test(name)) throw new Error('Invalid skill name.');
+    args.push('-v', `${dir}:${SKILLS_MOUNT}/${name}:ro`);
+  }
 
   // Unified sandbox environment contract (NO real secrets)
   const envMap = {
@@ -195,6 +207,8 @@ export function buildDockerRunArgs({
     SANDBOX_WIRE_API: wireApi,
     SANDBOX_REASONING_EFFORT: reasoningEffort,
     SANDBOX_EXTRA_ARGS: extraArgs.length > 0 ? JSON.stringify(extraArgs) : '',
+    SANDBOX_SKILLS_DIR: SKILLS_MOUNT,
+    SANDBOX_SKILLS: skills.map((s) => s.name).join(','),
     ...harnessEnv,
   };
 

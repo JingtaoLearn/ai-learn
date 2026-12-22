@@ -17,7 +17,9 @@ RUN cd /opt/sandbox/pi \
 
 COPY src/pi-profiles.mjs images/pi/launch-profile.mjs /opt/sandbox/pi/
 COPY images/pi/adapter.sh /opt/sandbox/adapter.sh
-RUN sed -i 's/\r$//' /opt/sandbox/adapter.sh && chmod 0755 /opt/sandbox/adapter.sh
-LABEL ai-sandbox.cli-version="${PI_VERSION}" ai-sandbox.pi-profiles="v1:${PI_VERSION}:${MAGIC_VERSION}"
+COPY images/base/skills.sh /opt/sandbox/skills.sh
+RUN sed -i 's/\r$//' /opt/sandbox/adapter.sh /opt/sandbox/skills.sh && chmod 0755 /opt/sandbox/adapter.sh
+LABEL ai-sandbox.cli-version="${PI_VERSION}" ai-sandbox.pi-profiles="v1:${PI_VERSION}:${MAGIC_VERSION}" \
+      ai-sandbox.skills="v1"
 
 USER sandbox
