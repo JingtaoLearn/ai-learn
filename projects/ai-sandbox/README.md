@@ -191,48 +191,66 @@ the Historian completed a summary.
 
 ## Mounted skills
 
-`runSandbox({ skills: [{ name, dir }] })` gives the agent extra Agent Skills without
-changing its prompt. Each `name` matches `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` and is unique, with at most
-16 skills. Each `dir` is an absolute host path to a real directory, not a link, holding a regular `SKILL.md`
-file, and must not overlap the workspace, the state directory or the session history.
+`runSandbox({ skills: [{ name, dir }] })` gives the agent extra Agent Skills without changing its task prompt;
+the CLIs add the skills' descriptions to their system prompt themselves. Each `name` matches
+`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` and is unique, with at most 16 skills. Each `dir` is an absolute host
+path to a real directory, not a link, holding a regular `SKILL.md` file. The tree under it holds only regular
+files and directories (no links anywhere), at most 512 entries and 8 levels deep. A skill must not overlap the
+workspace, the state directory or the session history, and must not contain the host's temp directory (scratch
+session history and proxy sockets are created there) or the folder of `transcriptOut` or `summaryOut`.
 
 Docker mounts each directory read-only at `/run/ai-sandbox/skills/<name>`, outside `/home/sandbox` and
-`/workspace`, and the container's root file system is read-only, so the agent cannot change a skill or add one
-next to it. The adapter gets `SANDBOX_SKILLS_DIR=/run/ai-sandbox/skills` and `SANDBOX_SKILLS=<name>,<name>`,
-checks every name again and registers the skills the way its CLI discovers them:
+`/workspace`, and the container's root file system is read-only, so the agent cannot change a mounted skill or
+add one next to it. The adapter gets `SANDBOX_SKILLS_DIR=/run/ai-sandbox/skills` and `SANDBOX_SKILLS=<name>,<name>`
+only when skills are mounted, so a run without skills keeps its environment. It checks every name again and
+registers the skills the way its CLI discovers them:
 
 | CLI | Registration |
 | --- | --- |
-| Claude Code | Links `~/.claude/skills/<name>` to the mount. Claude Code writes into `~/.claude/skills` itself, so only the linked skills are read-only. |
+| Claude Code | Links `~/.claude/skills/<name>` to the mount and sets `SLASH_COMMAND_TOOL_CHAR_BUDGET=40000` unless it is already set: Claude Code's skill listing budget is 1% of the context window, and below it Claude Code drops the mounted skills' descriptions. |
 | Copilot | Sets `COPILOT_SKILLS_DIRS=/run/ai-sandbox/skills`. The adapter's `COPILOT_HOME` keeps Copilot from reading `~/.agents/skills`. |
-| Codex | Links `~/.agents/skills/<name>` to the mount, since Codex has no setting for another skill root, and sets `[features] omit_skill_descriptions = false` so Codex lists descriptions like the other CLIs. `$CODEX_HOME/skills` stays writable. |
+| Codex | Links `~/.agents/skills/<name>` to the mount, since Codex has no setting for another skill root, and sets `[features] omit_skill_descriptions = false` so Codex lists descriptions like the other CLIs. |
 | Pi | Adds `--skill /run/ai-sandbox/skills/<name>` per skill, with or without an [experiment profile](#pi-experiment-profiles). |
 | Antigravity | Links `~/.gemini/antigravity-cli/skills/<name>` to the mount. |
 | Grok | Adds `[skills] paths = ["/run/ai-sandbox/skills"]` to the generated `~/.grok/config.toml`. |
 
-Registration is repeatable on a persistent home: links are replaced, and the adapter stops if the agent left
-anything other than a link under a skill's name. Images that register skills carry the label
-`ai-sandbox.skills="v1"`. `runDoctor({ imagesOnly: true })` reports it per image as `skills: "v1" | null`, and
-`runSandbox()` refuses skills on an image without it (error code `SANDBOX_SKILLS_UNSUPPORTED`).
+The skill roots in the home (`~/.claude/skills`, `~/.agents/skills` and `$CODEX_HOME/skills` for Codex,
+`~/.gemini/antigravity-cli/skills` for Antigravity) stay writable, so an agent can add skills of its own there;
+only the mounted skills are read-only. Registration is repeatable on a persistent home: links are replaced, and
+the adapter stops if the agent left anything other than a link under a skill's name. Images that register skills
+carry the label `ai-sandbox.skills="v1"`. `runDoctor({ imagesOnly: true })` reports it per image as
+`skills: "v1" | null`, and `runSandbox()` refuses skills on an image without it (error code
+`SANDBOX_SKILLS_UNSUPPORTED`).
 
 The summary lists the mounted `skills` by name. To show which files the agent read, put a marker in a skill
-file's body, not in its frontmatter: `<!-- ai-sandbox-skill-read: <name>/<relative path> -->`. When the run has
-skills, the proxy searches the strings of every inference request for
-`/<!-- ai-sandbox-skill-read: ([a-z0-9-]+\/[A-Za-z0-9._\/-]+) -->/g` and records the first request carrying each
-marker of a mounted skill. Token counts and refused requests do not count. The result is
-`skillReads: [{ marker, request, at }]` in order of first sighting, with the 1-based inference request number and
-the time; it is `[]` when no marker was seen and absent for a run without skills. A marker in a request means the
-file's text reached the model, usually through a tool result, not that the agent followed it.
+file's body, not in its frontmatter: `<!-- ai-sandbox-skill-read: <name>/<relative path> -->`. Place it directly
+after the frontmatter or the title, so a read tool that truncates long output still returns it. Before the run,
+the host collects the markers that the skill's text files (up to 1 MiB each) hold for that skill's name. When the
+run has skills, the proxy searches the strings of every inference request for
+`/<!-- ai-sandbox-skill-read: ([a-z0-9-]+\/[A-Za-z0-9._\/-]+) -->/g`, also with `<` and `>` written as the JSON
+escapes `\u003c` and `\u003e` (a tool result that is itself JSON), and records the first request carrying each
+collected marker. A marker no skill file holds is ignored, so an agent that prints markers cannot fake reads.
+Token counts and refused requests do not count, and a request the scan cannot read is forwarded unchanged. The
+result is `skillReads: [{ marker, request, at }]` in order of first sighting, with the 1-based inference request
+number and the time; it is `[]` when no marker was seen and absent for a run without skills. A marker in a
+request means the file's text reached the model, usually through a tool result, not that the agent followed it.
 
 ```bash
 # Offline fixture: real images, synthetic model responses, no key needed. Optionally name CLIs.
 node scripts/verify-skills.mjs
 node scripts/verify-skills.mjs claude pi
+# Also print each request's prompt/token/size and save the request bodies to <tmp>/verify-skills-<cli>.json.
+VERIFY_SKILLS_DEBUG=1 node scripts/verify-skills.mjs codex
 ```
 
 The fixture mounts a skill whose description holds a random token and checks for each CLI that the first
 request with the prompt shows the token. It also checks that the mount rejects writes and, for Pi, that reading
 the file records its marker.
+
+Verified against the real images on 2026-12-22: all six CLIs list the mounted skill's description in the first
+request with the prompt, the mount rejects writes, Pi records the read marker after a turn that reads the skill
+file, and Pi's `bare-v1` profile loads `--skill` despite its `--no-skills`. Read telemetry is verified end to
+end for Pi only; for the other CLIs it rests on the proxy tests.
 
 ## LiteLLM Protocol Compatibility Notes
 

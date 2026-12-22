@@ -207,10 +207,13 @@ export function buildDockerRunArgs({
     SANDBOX_WIRE_API: wireApi,
     SANDBOX_REASONING_EFFORT: reasoningEffort,
     SANDBOX_EXTRA_ARGS: extraArgs.length > 0 ? JSON.stringify(extraArgs) : '',
-    SANDBOX_SKILLS_DIR: SKILLS_MOUNT,
-    SANDBOX_SKILLS: skills.map((s) => s.name).join(','),
     ...harnessEnv,
   };
+  // A run without skills keeps the environment it had before skills existed.
+  if (skills.length) {
+    envMap.SANDBOX_SKILLS_DIR = SKILLS_MOUNT;
+    envMap.SANDBOX_SKILLS = skills.map((s) => s.name).join(',');
+  }
 
   if (historyDir) {
     args.push('-v', `${historyDir}:/session-history:rw`);

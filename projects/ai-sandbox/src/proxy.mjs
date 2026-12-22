@@ -472,8 +472,8 @@ export async function startLlmProxy({
   pricingMap = null,
   onInferenceCost,
   expectedProfileTools,
-  // Names of the run's mounted skills; only then are read markers recorded.
-  skillNames = [],
+  // Read markers in the run's mounted skill files; null for a run without skills.
+  skillMarkers = null,
   maxInflightRequests = MAX_INFLIGHT_REQUESTS,
   maxBufferedBytes = MAX_BUFFERED_BYTES,
 }) {
@@ -509,7 +509,7 @@ export async function startLlmProxy({
       ? pricingMap
       : await fetchLiteLLMPricing(litellmBaseUrl, litellmApiKey);
 
-  const skillReads = skillNames.length ? createSkillReadTracker(skillNames) : null;
+  const skillReads = skillMarkers ? createSkillReadTracker(skillMarkers) : null;
   const costSourcesSeen = new Set();
   const modelsUsedSet = new Set();
   const effortsObservedSet = new Set();

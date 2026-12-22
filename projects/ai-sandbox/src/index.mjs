@@ -54,7 +54,8 @@ export function inspectPiCatalog(options = {}) {
  * Optional shouldLaunch({ network, dockerNetwork, skills }) is checked right before the container starts, with the
  * network it is about to get; false rejects with code SANDBOX_LAUNCH_DECLINED and nothing runs.
  * Optional skills [{ name, dir }] mounts each host directory read-only at /run/ai-sandbox/skills/<name>, where the
- * CLI's adapter registers it; the summary's skillReads lists the first request that carried each read marker.
+ * CLI's adapter registers it; the summary's skillReads lists the first request that carried each read marker
+ * found in the skill files.
  * Optional onOutput(stream, text) observes captured CLI output as it arrives; the result keeps only
  * the start and the end of each stream.
  * Optional maxFileSize caps every file the container writes, in bytes. Optional diskLimit { bytes, entries,
@@ -90,6 +91,7 @@ export async function runSandbox(rawOptions = {}) {
     throw Object.assign(new Error(`Image "${opts.image}" cannot register mounted skills; rebuild it.`),
       { code: 'SANDBOX_SKILLS_UNSUPPORTED' });
   }
+  const skillMarkers = skillNames.length ? opts.skills.flatMap((s) => s.markers) : null;
 
   let dockerNetwork = 'bridge';
   let socketDir = '';
@@ -121,7 +123,7 @@ export async function runSandbox(rawOptions = {}) {
         tags: opts.tags,
         runId,
         expectedProfileTools: profile?.tools,
-        skillNames,
+        skillMarkers,
         onInferenceCost: rawOptions.onInferenceCost,
         socketPath,
       });
@@ -138,7 +140,7 @@ export async function runSandbox(rawOptions = {}) {
         cli: opts.cli,
         tags: opts.tags,
         runId,
-        skillNames,
+        skillMarkers,
         onInferenceCost: rawOptions.onInferenceCost,
         bindHost: binding.bindHost,
       });

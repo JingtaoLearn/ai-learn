@@ -25,12 +25,15 @@ function tmpDir(t, prefix) {
   return dir;
 }
 
-function skillDir(t, name = 'skill') {
+function skillDir(t, name = 'skill', body = '') {
   const dir = path.join(tmpDir(t, 'ai-sandbox-skill-'), name);
   fs.mkdirSync(dir);
-  fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: fixture\n---\n`);
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: fixture\n---\n${body}`);
   return dir;
 }
+
+const marker = (rel) => `<!-- ai-sandbox-skill-read: ${rel} -->`;
+const nameDir = ({ name, dir }) => ({ name, dir });
 
 function dockerEnv(args) {
   return Object.fromEntries(args.filter((_, i) => args[i - 1] === '-e' && args[i].includes('='))
@@ -50,7 +53,7 @@ describe('Mounted skill options', () => {
   it('accepts up to 16 uniquely named skill directories with a SKILL.md', (t) => {
     const name64 = `a${'b'.repeat(62)}c`;
     const skills = [{ name: 'tactical-fog-playbook-v1', dir: skillDir(t) }, { name: name64, dir: skillDir(t) }];
-    assert.deepEqual(normalizeRunOptions(baseOptions(t, { skills })).skills, skills);
+    assert.deepEqual(normalizeRunOptions(baseOptions(t, { skills })).skills.map(nameDir), skills);
     assert.deepEqual(normalizeRunOptions(baseOptions(t)).skills, []);
     const many = Array.from({ length: 16 }, (_, i) => ({ name: `s${i}`, dir: skills[0].dir }));
     assert.equal(normalizeRunOptions(baseOptions(t, { skills: many })).skills.length, 16);
@@ -91,6 +94,45 @@ describe('Mounted skill options', () => {
     reject(link, /not a link/);
   });
 
+  it('rejects links anywhere in a skill tree and trees past the size caps', (t) => {
+    const reject = (dir, pattern) => assert.throws(
+      () => normalizeRunOptions(baseOptions(t, { skills: [{ name: 'a', dir }] })), pattern);
+    const deep = skillDir(t);
+    let nested = deep;
+    for (let i = 0; i < 7; i++) fs.mkdirSync(nested = path.join(nested, `d${i}`));
+    fs.writeFileSync(path.join(nested, 'eighth.md'), 'x');
+    assert.equal(normalizeRunOptions(baseOptions(t, { skills: [{ name: 'a', dir: deep }] })).skills.length, 1);
+    fs.mkdirSync(path.join(nested, 'ninth'));
+    fs.writeFileSync(path.join(nested, 'ninth', 'x.md'), 'x');
+    reject(deep, /deeper than 8/);
+
+    const wide = skillDir(t);
+    for (let i = 0; i < 511; i++) fs.writeFileSync(path.join(wide, `f${i}.md`), '');
+    assert.equal(normalizeRunOptions(baseOptions(t, { skills: [{ name: 'a', dir: wide }] })).skills.length, 1);
+    fs.writeFileSync(path.join(wide, 'one-more.md'), '');
+    reject(wide, /more than 512/);
+
+    const linked = skillDir(t);
+    fs.mkdirSync(path.join(linked, 'refs'));
+    try {
+      fs.symlinkSync(tmpDir(t, 'ai-sandbox-outside-'), path.join(linked, 'refs', 'outside'),
+        process.platform === 'win32' ? 'junction' : 'dir');
+    } catch (err) {
+      t.skip(`symlinks unavailable: ${err.code}`);
+      return;
+    }
+    reject(linked, /refs\/outside is a link/);
+  });
+
+  it('collects the read markers each skill\'s own text files hold', (t) => {
+    const dir = skillDir(t, 'alpha', `${marker('alpha/SKILL.md')}\n${marker('beta/SKILL.md')}\n`);
+    fs.mkdirSync(path.join(dir, 'references'));
+    fs.writeFileSync(path.join(dir, 'references', 'maps.md'), `# Maps\n${marker('alpha/references/maps.md')}`);
+    fs.writeFileSync(path.join(dir, 'blob.bin'), Buffer.concat([Buffer.from(marker('alpha/blob.bin')), Buffer.alloc(1)]));
+    const [skill] = normalizeRunOptions(baseOptions(t, { skills: [{ name: 'alpha', dir }] })).skills;
+    assert.deepEqual(skill.markers.sort(), ['alpha/SKILL.md', 'alpha/references/maps.md']);
+  });
+
   it('rejects a skill the agent could write through another mount', (t) => {
     const workspace = tmpDir(t, 'ai-sandbox-ws-');
     const inner = path.join(workspace, 'skill');
@@ -107,6 +149,29 @@ describe('Mounted skill options', () => {
     const stateDir = path.join(skillDir(t), 'state');
     assert.throws(() => normalizeRunOptions(baseOptions(t, { stateDir, skills: [{ name: 'a', dir: path.dirname(stateDir) }] })),
       /overlaps/);
+    // `..ws` is a child of the skill, not a path out of it.
+    const dotted = path.join(outer, '..ws');
+    fs.mkdirSync(dotted);
+    assert.throws(() => normalizeRunOptions(baseOptions(t, { workspace: dotted, skills: [{ name: 'a', dir: outer }] })),
+      /overlaps/);
+  });
+
+  it('rejects a skill that holds the temp directory or the folder of an output file', (t) => {
+    const dir = skillDir(t);
+    const skills = [{ name: 'a', dir }];
+    for (const extra of [
+      { transcriptOut: path.join(dir, 'logs', 'run.jsonl') }, { summaryOut: path.join(dir, 'summary.json') },
+    ]) {
+      assert.throws(() => normalizeRunOptions(baseOptions(t, { ...extra, skills })), /overlaps/, Object.keys(extra)[0]);
+    }
+    // Writing next to a skill leaves it alone, and a fresh scratch directory cannot be inside one.
+    const beside = path.join(path.dirname(dir), 'out');
+    assert.equal(normalizeRunOptions(baseOptions(t, {
+      transcriptOut: path.join(beside, 't.jsonl'), summaryOut: path.join(beside, 's.json'), skills,
+    })).skills.length, 1);
+    const options = baseOptions(t, { skills });
+    t.mock.method(os, 'tmpdir', () => path.join(dir, 'tmp'));
+    assert.throws(() => normalizeRunOptions(options), /overlaps/);
   });
 
   it('allows mounted skills with a Pi experiment profile', (t) => {
@@ -132,9 +197,10 @@ describe('Mounted skill Docker arguments', () => {
     assert.deepEqual([dockerEnv(args).SANDBOX_SKILLS_DIR, dockerEnv(args).SANDBOX_SKILLS], [SKILLS_MOUNT, 'alpha,beta-v1']);
   });
 
-  it('names no skills and mounts none by default, and refuses an unchecked name', () => {
+  it('leaves a run without skills unchanged, and refuses an unchecked name', () => {
     const args = buildDockerRunArgs(common);
-    assert.equal(dockerEnv(args).SANDBOX_SKILLS, '');
+    assert.ok(!args.some((a) => a.startsWith('SANDBOX_SKILLS')), 'no skill variables');
+    assert.deepEqual(buildDockerRunArgs({ ...common, skills: [] }), args);
     assert.ok(!mounts(args).some((m) => m.includes(SKILLS_MOUNT)));
     assert.throws(() => buildDockerRunArgs({ ...common, skills: [{ name: '../home', dir: '/x' }] }), /skill name/);
   });
@@ -179,8 +245,6 @@ function fakeDocker(t, skillsLabel, onLaunch) {
   return launches;
 }
 
-const marker = (rel) => `<!-- ai-sandbox-skill-read: ${rel} -->`;
-
 describe('Mounted skills in a sandbox run', () => {
   it('refuses an image without the skills label before anything starts', async (t) => {
     const launches = fakeDocker(t, '-');
@@ -191,14 +255,16 @@ describe('Mounted skills in a sandbox run', () => {
   });
 
   it('names the skills to shouldLaunch, keeps them out of the disk check and reports their reads', async (t) => {
-    const dir = skillDir(t, 'alpha');
+    const dir = skillDir(t, 'alpha', marker('alpha/SKILL.md'));
     fs.writeFileSync(path.join(dir, 'big.md'), Buffer.alloc(256 * 1024, 1));
     const base = await fakeLiteLLM(t);
     const launches = fakeDocker(t, 'v1', async (args, options) => {
       const url = dockerEnv(args).LLM_PROXY_URL.replace('host.docker.internal', '127.0.0.1');
       const res = await fetch(`${url}/v1/responses`, {
         method: 'POST', headers: { authorization: `Bearer ${options.env.LLM_SESSION_TOKEN}` },
-        body: JSON.stringify({ model: 'm', input: [{ role: 'user', content: `read: ${marker('alpha/SKILL.md')}` }] }),
+        body: JSON.stringify({
+          model: 'm', input: [{ role: 'user', content: `${marker('alpha/made-up.md')} ${marker('alpha/SKILL.md')}` }],
+        }),
       });
       await res.text();
     });
@@ -215,6 +281,14 @@ describe('Mounted skills in a sandbox run', () => {
     assert.deepEqual(result.skillReads.map(({ marker: m, request }) => [m, request]), [['alpha/SKILL.md', 1]]);
   });
 
+  it('refuses skills on an image that predates the labels', async (t) => {
+    t.mock.method(childProcess, 'execFileSync', (cmd, args) => (args[0] === 'image' ? `${IMAGE_ID}\n` : 'Docker version 29'));
+    syncBuiltinESMExports();
+    t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+    await assert.rejects(runSandbox(baseOptions(t, { skills: [{ name: 'a', dir: skillDir(t) }] })),
+      { code: 'SANDBOX_SKILLS_UNSUPPORTED' });
+  });
+
   it('records no skill reads for a run without skills', async (t) => {
     fakeDocker(t, '-');
     const base = await fakeLiteLLM(t);
@@ -229,18 +303,26 @@ describe('Mounted skills in a sandbox run', () => {
     assert.equal(doctor.images.claude.skills, 'v1');
     assert.ok(Object.values(doctor.images).every((i) => 'skills' in i && 'cliVersion' in i));
   });
+
+  it('reports a null skills capability for an image without the label', async (t) => {
+    fakeDocker(t, '-');
+    const doctor = await runDoctor({ imagesOnly: true });
+    assert.ok(Object.values(doctor.images).every((i) => i.present && i.skills === null));
+  });
 });
 
 describe('Skill read markers', () => {
   it('matches exactly the contract marker and records each one at its first request', () => {
-    const tracker = createSkillReadTracker(['alpha', 'beta-v1']);
+    const tracker = createSkillReadTracker([
+      'alpha/SKILL.md', 'beta-v1/references/maps.md', 'alpha/notes_2.v1.md', 'alpha/x.md', 'Alpha/x.md',
+    ]);
     tracker.observe({ input: 'no marker yet' });
     tracker.observe({ messages: [{ content: [{ text: `x ${marker('alpha/SKILL.md')} y` }] }] });
     tracker.observe({
       a: [marker('alpha/SKILL.md'), `${marker('beta-v1/references/maps.md')}${marker('alpha/notes_2.v1.md')}`],
       ignored: [
         '<!--ai-sandbox-skill-read: alpha/x.md-->', marker('Alpha/x.md'), marker('alpha'), marker('alpha/x y.md'),
-        marker('other/SKILL.md'), '<!-- ai-sandbox-skill-read: alpha/x.md  -->',
+        marker('other/SKILL.md'), '<!-- ai-sandbox-skill-read: alpha/x.md  -->', marker('alpha/made-up.md'),
       ],
     });
     const reads = tracker.list();
@@ -250,12 +332,30 @@ describe('Skill read markers', () => {
     for (const r of reads) assert.equal(new Date(r.at).toISOString(), r.at);
   });
 
+  it('matches markers JSON-escaped inside a string, and ignores markers no skill file holds', () => {
+    const tracker = createSkillReadTracker(['alpha/SKILL.md', 'alpha/b.md']);
+    for (let i = 0; i < 300; i++) tracker.observe({ input: marker(`alpha/fake-${i}.md`) });
+    const escaped = (text) => text.replace(/[<>]/g, (c) => `\\u00${c.charCodeAt(0).toString(16)}`);
+    tracker.observe({ input: `tool output: ${escaped(marker('alpha/SKILL.md'))}` });
+    tracker.observe({ input: escaped(marker('alpha/b.md')).replace(/u003([ce])/g, (_, c) => 'u003' + c.toUpperCase()) });
+    assert.deepEqual(tracker.list().map((r) => [r.marker, r.request]), [['alpha/SKILL.md', 301], ['alpha/b.md', 302]]);
+  });
+
+  it('walks huge arrays and never throws, so telemetry cannot fail a request', () => {
+    const tracker = createSkillReadTracker(['alpha/SKILL.md']);
+    const huge = new Array(1_000_000).fill(0);
+    huge.push(marker('alpha/SKILL.md'));
+    tracker.observe({ input: huge });
+    assert.doesNotThrow(() => tracker.observe({ get input() { throw new Error('unreadable'); } }));
+    assert.deepEqual(tracker.list().map((r) => [r.marker, r.request]), [['alpha/SKILL.md', 1]]);
+  });
+
   it('records reads from inference requests in every dialect, and only for runs with skills', async (t) => {
     const base = await fakeLiteLLM(t);
-    const start = (skillNames) => startLlmProxy({
-      litellmBaseUrl: base, litellmApiKey: 'fixture', allowedModels: ['m', 'gemini-4-neon'], pricingMap: new Map(), skillNames,
+    const start = (skillMarkers) => startLlmProxy({
+      litellmBaseUrl: base, litellmApiKey: 'fixture', allowedModels: ['m', 'gemini-4-neon'], pricingMap: new Map(), skillMarkers,
     });
-    const proxy = await start(['alpha']);
+    const proxy = await start(['alpha/SKILL.md', 'alpha/refused.md', 'alpha/counted.md', 'alpha/references/b.md']);
     t.after(() => proxy.close());
     const post = async (p, body) => (await fetch(proxy.listenUrl + p, {
       method: 'POST', headers: { authorization: `Bearer ${proxy.sessionToken}` },
@@ -276,7 +376,7 @@ describe('Skill read markers', () => {
       ['alpha/SKILL.md', 2], ['alpha/references/b.md', 4],
     ]);
 
-    const plain = await start([]);
+    const plain = await start(null);
     t.after(() => plain.close());
     await fetch(`${plain.listenUrl}/v1/responses`, {
       method: 'POST', headers: { authorization: `Bearer ${plain.sessionToken}` },
