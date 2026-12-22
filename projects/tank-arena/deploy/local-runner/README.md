@@ -111,6 +111,10 @@ Windows drive behind it still has, so put `EVAL_FREE_SPACE_PATHS=/mnt/c` (comma-
 profile to hold the floor on that drive as well. The Runner refuses to start if it cannot read a listed path.
 To update the installed runtime, stop the unit and rerun the installer. It pins the current Node
 executable; reinstall after changing Node versions.
+[Eval skills](../../README.md#eval-skills) need a runtime from that release and AI Sandbox images that carry
+the `ai-sandbox.skills="v1"` label: reinstall, rebuild the images, then restart. The Runner writes a skill seat's
+verified files read-only to `.eval-skills/` under its workspaces folder and reports which harnesses can mount
+them; until it does, the Console cannot give a Local competitor a skill.
 
 If the workstation also runs a [tournament compute worker](../feng-worker/README.md), as `wsl-devbox`
 does, put `WORKER_BACKGROUND=0` in that worker's `~/tank-arena-worker/.env` and restart it. Final-evaluation

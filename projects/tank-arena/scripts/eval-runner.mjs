@@ -71,6 +71,7 @@ function settleAttempt(task, billing, summary) {
     task.effortsObserved = Array.isArray(usage.effortsObserved) ? usage.effortsObserved : [];
   }
   if (task.harnessProfile && summary?.profileTools) task.profileTools = summary.profileTools;
+  if (task.skills?.length && Array.isArray(summary?.skillReads)) recordSkillReads(task, summary.skillReads);
   if (summary) {
     task.cliVersion = summary.cliVersion;
     const attempt = task.attemptLog?.find(a => a.attempt === task.attempts);
@@ -78,6 +79,16 @@ function settleAttempt(task, billing, summary) {
   }
   delete task.pendingBill;
   return settled;
+}
+
+// First sighting per skill file over all attempts; a resumed session re-sends what it already read.
+function recordSkillReads(task, reads) {
+  const known = task.skillReads ?? [];
+  for (const { marker, request, at } of reads) {
+    if (typeof marker !== "string" || known.some(r => r.marker === marker)) continue;
+    known.push({ marker, request, at, attempt: task.attempts });
+  }
+  task.skillReads = known;
 }
 
 // A final receipt, or else the charge journal, which a crash may leave without its last line: only a subtotal.
@@ -316,6 +327,83 @@ async function writeReference(fs, apiJson, envApi, variant, workDir) {
     writeReadOnly(fs, file, content);
   }
   return hash;
+}
+
+const SKILL_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const filesHash = files => crypto.createHash("sha256").update(JSON.stringify(files)).digest("hex");
+
+// Plain files and folders only, as the build hashed them; null for anything else, such as a link.
+function readSkillTree(fs, dir, prefix = "") {
+  const files = [];
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isSymbolicLink()) return null;
+    if (ent.isDirectory()) {
+      const sub = readSkillTree(fs, full, `${prefix}${ent.name}/`);
+      if (!sub) return null;
+      files.push(...sub);
+    } else if (ent.isFile()) {
+      files.push({ path: `${prefix}${ent.name}`, content: fs.readFileSync(full, "utf8") });
+    } else {
+      return null;
+    }
+  }
+  return files;
+}
+
+function skillDirHash(fs, dir) {
+  try {
+    if (!fs.lstatSync(dir).isDirectory()) return null;
+    const files = readSkillTree(fs, dir);
+    return files && filesHash(files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)));
+  } catch {
+    return null;
+  }
+}
+
+// Folders of a tree, deepest first; never through a link.
+function skillDirs(fs, dir) {
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  if (!stat?.isDirectory()) return [];
+  const subs = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.isSymbolicLink());
+  return [...subs.flatMap(e => skillDirs(fs, path.join(dir, e.name))), dir];
+}
+
+function writeSkillDir(fs, dir, files) {
+  // A read-only folder from an earlier write must become writable again to be removed.
+  for (const sub of skillDirs(fs, dir)) fs.chmodSync(sub, 0o755);
+  fs.rmSync(dir, { recursive: true, force: true });
+  for (const { path: rel, content } of files) {
+    const file = path.join(dir, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeReadOnly(fs, file, content);
+  }
+  for (const sub of skillDirs(fs, dir)) fs.chmodSync(sub, 0o555);
+}
+
+// Each pinned skill, verified and read-only in <root>/<hash>/<id>/: outside every workspace, shared by tasks that pin it.
+export async function mountSkills(fs, apiJson, root, pins) {
+  const mounts = [];
+  for (const pin of pins) {
+    if (!SKILL_ID_RE.test(pin?.id) || !/^[a-f0-9]{64}$/.test(pin?.hash)) throw new Error(`Invalid skill pin ${JSON.stringify(pin)}.`);
+    const dir = path.join(root, pin.hash, pin.id);
+    if (skillDirHash(fs, dir) !== pin.hash) {
+      const { id, hash, files } = await apiJson(`/api/eval/runner/skills/${pin.id}`);
+      if (id !== pin.id || hash !== pin.hash || !Array.isArray(files) || filesHash(files) !== hash) {
+        throw new Error(`Skill ${pin.id} does not match the hash pinned at creation.`);
+      }
+      if (files.some(f => typeof f.content !== "string" || !REFERENCE_PATH_RE.test(f.path)) || !files.some(f => f.path === "SKILL.md")) {
+        throw new Error(`Skill ${pin.id} has an unsafe path or no SKILL.md.`);
+      }
+      // Another task may have written it while this one waited for the arena.
+      if (skillDirHash(fs, dir) !== pin.hash) {
+        writeSkillDir(fs, dir, files);
+        if (skillDirHash(fs, dir) !== pin.hash) throw new Error(`Skill ${pin.id} does not match its hash after writing.`);
+      }
+    }
+    mounts.push({ name: pin.id, dir });
+  }
+  return mounts;
 }
 
 // Ends early, without an error, once the signal aborts.
@@ -877,15 +965,18 @@ async function executeExperiment(exp, runner) {
     const shuffled = dispatchOrder(roundObj.tasks, roundObj.dispatchSeed).filter(task => task.status === "queued");
     // A half-done agent resumes before fresh launches take the slots; each group keeps the seeded order.
     const queued = [...shuffled.filter(task => task.retryPending), ...shuffled.filter(task => !task.retryPending)];
-    const pairOf = task => `${task.cli}${task.harnessProfile ? ` [${task.harnessProfile}]` : ""} / ${task.model}`;
+    const pairOf = task => `${task.cli}${task.harnessProfile ? ` [${task.harnessProfile}]` : ""}` +
+      `${(task.skills ?? []).map(s => ` +${s.id}`).join("")} / ${task.model}`;
     const unavailable = new Set();
     const blocked = task => unavailable.has(pairOf(task));
     // Only new launches of this harness and model stop; running sandboxes and other pairs carry on.
-    const pauseProvider = (task, missingProfile = false) => {
+    const pauseProvider = (task, missing = "model") => {
       if (terminal || blocked(task)) return;
       unavailable.add(pairOf(task));
-      if (missingProfile && task.harnessProfile) {
+      if (missing === "profile" && task.harnessProfile) {
         exp.unavailableProfiles = [...new Set([...(exp.unavailableProfiles ?? []), task.harnessProfile])];
+      } else if (missing === "skills") {
+        exp.unavailableSkills = [...new Set([...(exp.unavailableSkills ?? []), task.cli])];
       } else {
         exp.unavailableModels = [...new Set([...(exp.unavailableModels ?? []), task.model])];
       }
@@ -911,12 +1002,13 @@ async function executeExperiment(exp, runner) {
         if (terminal || halted()) return false;
         const profileReady = !task.harnessProfile || (runner.piCatalog?.imageId === exp.piCatalog.imageId &&
           runner.piCatalog.profiles.includes(task.harnessProfile));
-        if (profileReady && runner.clis.includes(task.cli) && runner.modelClis[task.model]?.includes(task.cli)) {
+        const skillsReady = !task.skills?.length || runner.skillClis.includes(task.cli);
+        if (profileReady && skillsReady && runner.clis.includes(task.cli) && runner.modelClis[task.model]?.includes(task.cli)) {
           runner.health.ok(pair);
           return true;
         }
         if (runner.health.miss(pair)) {
-          pauseProvider(task, !profileReady);
+          pauseProvider(task, !profileReady ? "profile" : !skillsReady ? "skills" : "model");
           return false;
         }
         await hold(task, `Waiting for ${pair}: missing from the Runner's catalog or images. Retrying before parking.`);
@@ -1110,6 +1202,24 @@ async function executeExperiment(exp, runner) {
         clock
       });
 
+      // Never launch a skill seat without its skills.
+      let skills = [];
+      if (task.skills?.length && !found.receipt && !task.fallbackPending) {
+        try {
+          skills = await mountSkills(fs, apiJson, path.join(workspaceRoot, ".eval-skills"), task.skills);
+        } catch (err) {
+          if (err.transient || err instanceof LocalDisconnect) throw err;
+          delete task.retryPending;
+          task.status = "failed";
+          task.costUsd ??= 0;
+          task.error = `Cannot mount the competitor's skills: ${err.message}`;
+          task.finishedAt = timestamp();
+          await pushState();
+          return;
+        }
+        if (terminal) return;
+      }
+
       delete task.runningSince;
       let last = { runResult: null, thrown: null };
       const requeue = async () => {
@@ -1262,6 +1372,7 @@ async function executeExperiment(exp, runner) {
             allowedModels: [task.model],
             reasoningEffort: task.reasoningEffort,
             ...(task.harnessProfile && { harnessProfile: task.harnessProfile, profileImageId: exp.piCatalog.imageId }),
+            ...(skills.length && { skills }),
             allowAll: true,
             network: "llm-only",
             seatSocketPath: api.socketPath,
@@ -1290,6 +1401,10 @@ async function executeExperiment(exp, runner) {
                 throw Object.assign(new Error(`Refused to launch ${pairOf(task)} with a different Pi profile or image.`),
                   { code: "SANDBOX_PROFILE_UNAVAILABLE" });
               }
+              if (JSON.stringify(launch.skills ?? []) !== JSON.stringify(skills.map(s => s.name))) {
+                throw Object.assign(new Error(`Refused to launch ${pairOf(task)} without exactly its skills.`),
+                  { code: "SANDBOX_SKILLS_UNSUPPORTED" });
+              }
               return !terminal && !halted() && !blocked(task) && !budget.exhausted();
             }
           }));
@@ -1297,7 +1412,7 @@ async function executeExperiment(exp, runner) {
           if (err?.code === "SANDBOX_NETWORK_OPEN") {
             refused = err;
           } else if (["SANDBOX_LAUNCH_DECLINED", "SANDBOX_IMAGE_MISSING", "SANDBOX_IMAGE_PROBE_FAILED",
-            "SANDBOX_PROFILE_UNAVAILABLE", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
+            "SANDBOX_PROFILE_UNAVAILABLE", "SANDBOX_SKILLS_UNSUPPORTED", "LOCAL_MODEL_UNAVAILABLE"].includes(err?.code)) {
             declined = err.code;
           } else {
             thrown = err instanceof Error ? err.message : String(err);
@@ -1327,8 +1442,10 @@ async function executeExperiment(exp, runner) {
           if (declined === "SANDBOX_LAUNCH_DECLINED") return requeue();
           // A harness or model missing at launch is one failed probe: retry before parking the pair.
           if (declined === "SANDBOX_IMAGE_MISSING") runner.clis = runner.clis.filter(cli => cli !== task.cli);
+          if (declined === "SANDBOX_SKILLS_UNSUPPORTED") runner.skillClis = runner.skillClis.filter(cli => cli !== task.cli);
           if (runner.health.miss(`launch:${pairOf(task)}`)) {
-            pauseProvider(task, declined === "SANDBOX_PROFILE_UNAVAILABLE");
+            pauseProvider(task, declined === "SANDBOX_PROFILE_UNAVAILABLE" ? "profile"
+              : declined === "SANDBOX_SKILLS_UNSUPPORTED" ? "skills" : "model");
             return requeue();
           }
           task.status = "queued";
@@ -1641,7 +1758,8 @@ function validateLocalClaim(exp, id, runnerId) {
     if (round.round !== i + 1 || round.tasks.length !== exp.competitors.length || round.tasks.some((task, j) => {
       const seat = exp.competitors[j];
       return task.competitorKey !== seat.key || task.round !== round.round || task.cli !== seat.cli ||
-        task.model !== seat.model || task.harnessProfile !== seat.harnessProfile || /[*,]/.test(task.model);
+        task.model !== seat.model || task.harnessProfile !== seat.harnessProfile || /[*,]/.test(task.model) ||
+        JSON.stringify(task.skills ?? []) !== JSON.stringify(seat.skills ?? []);
     })) throw new Error("Local workspace does not match the assigned competitors.");
   }
 }
@@ -1692,6 +1810,7 @@ export class Runner {
     this.activeEvalId = null;
     this.modelClis = {};
     this.clis = [];
+    this.skillClis = [];
     this.shutdown = new AbortController();
   }
 
@@ -1756,10 +1875,12 @@ export class Runner {
     if (doc && doc.docker?.ok !== false) {
       this.health.ok("doctor");
       this.clis = this.sandbox.SUPPORTED_CLIS.filter((cli) => doc.images?.[cli]?.present);
+      this.skillClis = this.clis.filter((cli) => doc.images[cli].skills === "v1");
       this.piCatalog = doc.images?.pi?.present ? doc.piCatalog : undefined;
       this.piCatalogAt = Date.now();
     } else if (this.health.miss("doctor")) {
       this.clis = [];
+      this.skillClis = [];
       this.piCatalog = undefined;
     }
   }
@@ -1833,6 +1954,7 @@ export class Runner {
           catalogAt,
           catalogAgeMs: catalogAt == null ? undefined : Math.max(0, Date.now() - catalogAt),
           clis: this.clis,
+          skillClis: this.skillClis,
           memory: this.memoryReport(),
           busy: Boolean(this.activeEvalId),
           activeEvalId: this.activeEvalId,

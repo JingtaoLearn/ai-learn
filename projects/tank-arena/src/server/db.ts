@@ -1549,9 +1549,10 @@ export class ArenaDatabase {
     const now = new Date().toISOString();
 
     // Disambiguate strategyName when multiple competitors share (cli, model) by including effort / suffix
+    const baseTag = (c: EvalCompetitorSpec) => `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}${c.skills?.length ? "+Skill" : ""}`;
     const baseTagCounts = new Map<string, number>();
     for (const c of input.competitors) {
-      const base = `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}`;
+      const base = baseTag(c);
       baseTagCounts.set(base, (baseTagCounts.get(base) || 0) + 1);
     }
 
@@ -1567,15 +1568,17 @@ export class ArenaDatabase {
         finishedAt: null,
         tasks: input.competitors.map((c) => {
           const effort = (c.reasoningEffort || "high").trim();
-          const base = `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}`;
+          const base = baseTag(c);
           const needsEffort = (baseTagCounts.get(base) || 0) > 1;
           const effortSuffix = needsEffort
             ? `-${effort.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6)}`
             : "";
-          let candidateName = `${base}${effortSuffix}-R${r}`.slice(0, 48);
+          // Trim the tags, never the round: a name must differ between rounds.
+          const named = (suffix: string) => `${`${base}${effortSuffix}`.slice(0, 48 - suffix.length)}${suffix}`;
+          let candidateName = named(`-R${r}`);
           let dupIdx = 2;
           while (usedNames.has(candidateName.toLowerCase())) {
-            candidateName = `${base}${effortSuffix}-${dupIdx++}-R${r}`.slice(0, 48);
+            candidateName = named(`-${dupIdx++}-R${r}`);
           }
           usedNames.add(candidateName.toLowerCase());
           return {
@@ -1583,6 +1586,7 @@ export class ArenaDatabase {
             competitorKey: c.key,
             cli: c.cli,
             harnessProfile: c.harnessProfile,
+            ...(c.skills && { skills: c.skills }),
             model: c.model,
             reasoningEffort: effort,
             strategyName: candidateName,
@@ -1745,7 +1749,7 @@ export class ArenaDatabase {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
       // Past the cap a silent Cloud claim waits for an operator instead of failing for good.
-      const unavailable = exp.unavailableModels?.length || exp.unavailableProfiles?.length;
+      const unavailable = exp.unavailableModels?.length || exp.unavailableProfiles?.length || exp.unavailableSkills?.length;
       const capped = exp.status === "running" && exp.executionTarget !== "local" && !unavailable &&
         resumes >= MAX_EVAL_AUTO_RESUMES;
       const park = exp.status === "pausing" || exp.executionTarget === "local" || capped
@@ -1792,7 +1796,8 @@ export class ArenaDatabase {
   /** A clean stop hands the claim back now, without using an automatic resume. */
   releaseEvalExperiment(existing: EvalExperimentRecord, incoming: EvalExperimentRecord): EvalExperimentRecord {
     const park = existing.executionTarget === "local" || existing.status === "pausing"
-      ? "paused" : incoming.unavailableModels?.length || incoming.unavailableProfiles?.length ? "awaiting_provider" : null;
+      ? "paused" : incoming.unavailableModels?.length || incoming.unavailableProfiles?.length || incoming.unavailableSkills?.length
+        ? "awaiting_provider" : null;
     const released: EvalExperimentRecord = {
       ...incoming,
       status: park ?? "queued",
@@ -1881,6 +1886,7 @@ export class ArenaDatabase {
     };
     delete resumed.unavailableModels;
     delete resumed.unavailableProfiles;
+    delete resumed.unavailableSkills;
     // An old tab or a retried click cannot add the same money twice.
     const result = this.db.prepare(`
       UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,

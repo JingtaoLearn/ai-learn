@@ -212,6 +212,57 @@ Each game has a reference bundle so agents read the rules as code and test local
 - **Auto Eval.** At every launch the Runner downloads the bundle, checks its hash, writes it read-only to `./reference/` in the workspace, records the hash as the task's `referenceHash` and points the agent to `./reference/README.md`. If that fails, the task runs without it, and the guide's download command fetches it through the seat API, which admits the route.
 - **Fidelity.** `play.mjs` charges thinking latency like the server, from measured CPU time, so a decision near `thinkingUnitMs` can stall differently on another machine (Windows thread-CPU time advances in steps of about 16 ms; official matches run on Linux). `--think-latency off` (`setThinkingLatency(false)`) charges every decision exactly one tick. Tests compare that mode with the official driver under a fixed CPU clock: built-in pairs on several sample maps in both seats, with the random draws play.mjs reports, produce the same winner, ticks, kills and action tape.
 
+## Eval skills
+
+An Auto Eval experiment can give chosen competitors an [Agent Skill](eval-skills/README.md), such as a strategy
+knowledge base, without changing any prompt. Typical use: does a weaker model with a strategy skill beat a
+stronger one without it? The skill is the only difference between the arms, so the experiment must isolate it
+and record it.
+
+- **Add a skill.** Put it in `eval-skills/<variant>/<id>/` with a `SKILL.md` whose frontmatter `name` is `<id>`,
+  give every `.md` file its read marker, and build with `npm run build:eval-skills` (part of `npm run build`).
+  Published skills are immutable: a change ships as a new `-vN` id. Layout, markers and build checks:
+  [eval-skills/README.md](eval-skills/README.md).
+- **List.** `GET /api/eval/skills[?variant=<variant>]` returns `{ skills: [{ id, variant, description, hash, fileCount }] }`,
+  never the files. The Console offers a skills choice per competitor for the experiment's game; a harness whose
+  images the selected Runner reports without skill support cannot take one.
+- **Configure.** A competitor's `skills` lists up to 16 different ids of the experiment's game:
+
+  ```json
+  {
+    "gameVariant": "tactical-fog",
+    "competitors": [
+      { "cli": "pi", "model": "gemini-4-neon", "reasoningEffort": "high", "skills": ["tactical-fog-playbook-v1"] },
+      { "cli": "pi", "model": "gemini-4-neon", "reasoningEffort": "high" },
+      { "cli": "pi", "model": "gpt-6.3-astra", "reasoningEffort": "high" }
+    ]
+  }
+  ```
+
+  Creation refuses unknown ids, another game's skills, duplicates and harnesses the Runner cannot mount skills
+  for. The server pins each skill as `skills: [{ id, hash }]` on the competitor and on each of its tasks; a
+  Runner's state report cannot change them. Strategy names of skill seats gain `+Skill`
+  (`Pi-Gemini4Neon+Skill-R1`), and the final evaluation counts the skills as part of the CLI factor
+  (`pi +tactical-fog-playbook-v1`), so the crossed model × harness analysis separates the arms.
+- **Isolation.** The files reach Runners only: `GET /api/eval/runner/skills/<id>` needs a Runner credential,
+  and seat keys and the game socket are refused on it (HTTP 403) like on every route outside their list.
+  For a skill seat the Runner downloads the manifest, checks that its hash matches both the served hash and the
+  task's pin, and writes the files read-only to `<EVAL_WORKSPACE_ROOT>/.eval-skills/<hash>/<id>/`, outside every
+  workspace. It then mounts that folder read-only into this seat's sandbox only (AI Sandbox `skills`), where
+  each CLI registers it as a skill. Seats without the skill have no copy, mount or route to it. A skill seat
+  never launches without its skills: a mismatched hash or an unsafe manifest fails the task, and a sandbox that
+  would start without exactly the task's skills is refused. If the selected harness's image lacks skill support,
+  the seat waits, then parks the experiment as a provider interruption.
+- **Read telemetry.** Each skill file carries a marker; the AI Sandbox proxy records the first model request
+  that carried it. The Runner copies these as the task's `skillReads`
+  (`[{ marker: "tactical-fog-playbook-v1/SKILL.md", request, at, attempt }]`, first sighting over all attempts),
+  and the progress page shows per seat whether `SKILL.md` and which references reached the model. A seat
+  whose sandbox reported nothing shows "reads not reported".
+- **Deployment.** The AI Sandbox images of every harness that takes skills must carry the label
+  `ai-sandbox.skills="v1"`; the Runner reports these harnesses in its heartbeat (`skillClis`). Build them from
+  the AI Sandbox release with mounted skills, then restart the Runner. The [Local Runner](deploy/local-runner/README.md)
+  runs a copy of the scripts: reinstall it from this release.
+
 ## Development
 
 ```bash

@@ -13,7 +13,8 @@ import { api, type ApiSpec, type EvalConsoleStatus } from "../web/src/api";
 import { ArenaTab } from "../web/src/components/ArenaTab";
 import { ArenaCanvas } from "../web/src/components/ArenaCanvas";
 import {
-  CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRoundStandings, EvalRunControls, TaskDuration, TaskResult
+  CostDisplay, EvalBudget, EvalConsole, EvalExperimentControls, EvalRoundStandings, EvalRunControls, TaskDuration, TaskResult,
+  TaskSkills
 } from "../web/src/components/EvalTab";
 import { LeaderboardTab } from "../web/src/components/LeaderboardTab";
 import { visionPolygon } from "../web/src/components/tacticalRenderer";
@@ -994,4 +995,46 @@ it("offers a memory limit per sandbox next to the CPU limit and shows it on the 
     onAction: () => {}, pending: false
   }));
   expect(controls).toContain("6 GB memory per sandbox");
+});
+
+it("offers the game's published skills per competitor, only where the Runner can mount them", () => {
+  const skillCatalog = [
+    { id: "fog-notes-v1", variant: "tactical-fog" as const, description: "Fog notes.", hash: "f".repeat(64), fileCount: 3 },
+    { id: "classic-notes-v1", variant: "classic" as const, description: "Classic notes.", hash: "c".repeat(64), fileCount: 1 }
+  ];
+  const local = { ...desk.runners.local, runner: { ...desk.runners.local.runner, skillClis: ["pi" as const] } };
+  const html = renderToStaticMarkup(createElement(EvalConsole, {
+    status: { ...desk, runners: { ...desk.runners, local } }, executionTarget: "local", onTargetChange: () => {},
+    onLaunch: async () => {}, skillCatalog
+  }));
+  const fields = [...html.matchAll(/<fieldset\b[^>]*aria-label="Skills for competitor (\d)"[^>]*>(.*?)<\/fieldset>/gs)];
+  expect(fields.map(([, n]) => n)).toEqual(["1", "2"]);
+  const [pi, claude] = fields.map(([, , body]) => body);
+  expect(claude).toContain("not supported by claude on this Runner");
+  expect(claude).toMatch(/<input type="checkbox"[^>]*disabled/);
+  expect(pi).not.toContain("not supported");
+  expect(pi).not.toMatch(/disabled/);
+  expect(pi).toContain('title="Fog notes."');
+  expect(html).not.toContain("classic-notes-v1");
+  expect(consoleView(desk, "local")).not.toContain("<fieldset");
+});
+
+it("shows a seat's skills and which of their files reached the model", () => {
+  const skills = [{ id: "fog-notes-v1", hash: "f".repeat(64) }];
+  const view = (task: Parameters<typeof TaskSkills>[0]["task"]) => renderToStaticMarkup(createElement(TaskSkills, { task }));
+  expect(view({})).toBe("");
+  expect(view({ skills })).toContain("+fog-notes-v1");
+  expect(view({ skills })).not.toContain("reads not reported");
+  expect(view({ skills, attempts: 1 })).toContain("reads not reported");
+  expect(view({ skills, attempts: 1, skillReads: [] })).toContain("not read");
+  const read = view({ skills, attempts: 2, skillReads: [
+    { marker: "fog-notes-v1/SKILL.md", request: 1, at: "2026-12-22T10:00:00Z", attempt: 1 },
+    { marker: "fog-notes-v1/references/02-aim.md", request: 4, at: "2026-12-22T10:01:00Z", attempt: 1 },
+    { marker: "fog-notes-v1/references/05-fog.md", request: 2, at: "2026-12-22T11:00:00Z", attempt: 2 }
+  ] });
+  expect(read).toContain("SKILL.md read · 2 references");
+  expect(read).toContain("references/02-aim.md · request 4, attempt 1");
+  expect(read).toContain("references/05-fog.md · request 2, attempt 2");
+  const refsOnly = view({ skills, skillReads: [{ marker: "fog-notes-v1/references/02-aim.md", request: 3, at: "2026-12-22T10:00:00Z" }] });
+  expect(refsOnly).toContain("SKILL.md not read · 1 reference");
 });

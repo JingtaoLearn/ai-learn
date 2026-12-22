@@ -1,4 +1,4 @@
-import type { EvalCli, EvalCompetitorSpec, EvalPiCatalog, EvalPiProfile, EvalRunnerMemory } from "./types.js";
+import type { EvalCli, EvalCompetitorSpec, EvalPiCatalog, EvalPiProfile, EvalRunnerMemory, EvalSkillPin } from "./types.js";
 import { ENV_ID_PUBLIC } from "./variants.js";
 
 export const MAX_TOURNAMENT_STRATEGIES = 48;
@@ -181,15 +181,29 @@ export function allowedPiProfiles(cli: EvalCli, model: string, catalog?: EvalPiC
     (id !== "magic-astra-v1" || model === "gpt-6.3-astra"));
 }
 
+/** The ai-sandbox skill name rule: a skill id is also its mount folder. */
+export const EVAL_SKILL_ID_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+export const MAX_EVAL_SKILLS = 16;
+
+/** The CLI factor of a seat: its harness, a Pi profile and its skills are one treatment. */
+export function evalCliLabel(cli: EvalCli, harnessProfile?: EvalPiProfile, skills?: EvalSkillPin[]): string {
+  const base = cli === "pi" && harnessProfile ? `pi [${harnessProfile}]` : cli;
+  return [base, ...(skills ?? []).map(s => `+${s.id}`)].join(" ");
+}
+
 export function evalProvidersReady(
   competitors: EvalCompetitorSpec[],
-  runner: { models: string[]; clis: string[]; modelClis?: Record<string, EvalCli[]>; catalogAt?: number; piCatalog?: EvalPiCatalog } | null,
+  runner: {
+    models: string[]; clis: string[]; modelClis?: Record<string, EvalCli[]>; catalogAt?: number; piCatalog?: EvalPiCatalog;
+    skillClis?: EvalCli[];
+  } | null,
   since?: string,
   pinned?: EvalPiCatalog
 ): boolean {
   if (!runner?.modelClis || (since && (runner.catalogAt ?? 0) < Date.parse(since))) return false;
   if (pinned && JSON.stringify(pinned) !== JSON.stringify(runner.piCatalog)) return false;
-  return competitors.every(({ model, cli, harnessProfile }) =>
+  return competitors.every(({ model, cli, harnessProfile, skills }) =>
     runner.models.includes(model) && runner.clis.includes(cli) && isEvalModelCompatible(cli, model, runner.modelClis) &&
-    (!harnessProfile || allowedPiProfiles(cli, model, runner.piCatalog).includes(harnessProfile)));
+    (!harnessProfile || allowedPiProfiles(cli, model, runner.piCatalog).includes(harnessProfile)) &&
+    (!skills?.length || Boolean(runner.skillClis?.includes(cli))));
 }

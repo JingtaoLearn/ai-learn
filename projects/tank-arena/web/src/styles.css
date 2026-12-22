@@ -2840,3 +2840,33 @@ tr:last-child td {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+.eval-comp-skills {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+@media (min-width: 721px) {
+  .eval-comp-skills {
+    grid-column: 1 / -2;
+  }
+}
+
+.eval-skill-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+}
+
+.eval-skill-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.eval-skill-option input:disabled + span {
+  color: var(--ink-subtle);
+}
