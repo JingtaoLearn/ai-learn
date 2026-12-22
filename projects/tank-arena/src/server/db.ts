@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import type {
   EnvironmentRecord,
+  EvalCli,
   EvalCompetitorRoundState,
   EvalCompetitorSpec,
   EvalExperimentRecord,
@@ -1549,9 +1550,11 @@ export class ArenaDatabase {
     const now = new Date().toISOString();
 
     // Disambiguate strategyName when multiple competitors share (cli, model) by including effort / suffix
+    const skillTag = (c: EvalCompetitorSpec) => (c.skills?.length ? "+Skill" : "");
+    const baseTag = (c: EvalCompetitorSpec) => `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}${skillTag(c)}`;
     const baseTagCounts = new Map<string, number>();
     for (const c of input.competitors) {
-      const base = `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}`;
+      const base = baseTag(c);
       baseTagCounts.set(base, (baseTagCounts.get(base) || 0) + 1);
     }
 
@@ -1567,15 +1570,20 @@ export class ArenaDatabase {
         finishedAt: null,
         tasks: input.competitors.map((c) => {
           const effort = (c.reasoningEffort || "high").trim();
-          const base = `${formatHarnessTag(c.cli)}-${formatModelTag(c.model)}`;
+          const base = baseTag(c);
           const needsEffort = (baseTagCounts.get(base) || 0) > 1;
           const effortSuffix = needsEffort
             ? `-${effort.replace(/[^a-zA-Z0-9]/g, "").slice(0, 6)}`
             : "";
-          let candidateName = `${base}${effortSuffix}-R${r}`.slice(0, 48);
+          // Trim the model tag, never +Skill or the round: a name must show its arm and differ between rounds.
+          const head = `${formatHarnessTag(c.cli)}-`;
+          const tail = `${skillTag(c)}${effortSuffix}`;
+          const named = (suffix: string) =>
+            `${head}${formatModelTag(c.model).slice(0, Math.max(0, 48 - head.length - tail.length - suffix.length))}${tail}${suffix}`;
+          let candidateName = named(`-R${r}`);
           let dupIdx = 2;
           while (usedNames.has(candidateName.toLowerCase())) {
-            candidateName = `${base}${effortSuffix}-${dupIdx++}-R${r}`.slice(0, 48);
+            candidateName = named(`-${dupIdx++}-R${r}`);
           }
           usedNames.add(candidateName.toLowerCase());
           return {
@@ -1583,6 +1591,7 @@ export class ArenaDatabase {
             competitorKey: c.key,
             cli: c.cli,
             harnessProfile: c.harnessProfile,
+            ...(c.skills && { skills: c.skills }),
             model: c.model,
             reasoningEffort: effort,
             strategyName: candidateName,
@@ -1745,7 +1754,7 @@ export class ArenaDatabase {
       const exp = JSON.parse(r.state_json) as EvalExperimentRecord;
       const resumes = exp.autoResumes ?? 0;
       // Past the cap a silent Cloud claim waits for an operator instead of failing for good.
-      const unavailable = exp.unavailableModels?.length || exp.unavailableProfiles?.length;
+      const unavailable = exp.unavailableModels?.length || exp.unavailableProfiles?.length || exp.unavailableSkills?.length;
       const capped = exp.status === "running" && exp.executionTarget !== "local" && !unavailable &&
         resumes >= MAX_EVAL_AUTO_RESUMES;
       const park = exp.status === "pausing" || exp.executionTarget === "local" || capped
@@ -1792,7 +1801,8 @@ export class ArenaDatabase {
   /** A clean stop hands the claim back now, without using an automatic resume. */
   releaseEvalExperiment(existing: EvalExperimentRecord, incoming: EvalExperimentRecord): EvalExperimentRecord {
     const park = existing.executionTarget === "local" || existing.status === "pausing"
-      ? "paused" : incoming.unavailableModels?.length || incoming.unavailableProfiles?.length ? "awaiting_provider" : null;
+      ? "paused" : incoming.unavailableModels?.length || incoming.unavailableProfiles?.length || incoming.unavailableSkills?.length
+        ? "awaiting_provider" : null;
     const released: EvalExperimentRecord = {
       ...incoming,
       status: park ?? "queued",
@@ -1819,7 +1829,9 @@ export class ArenaDatabase {
     return released;
   }
 
-  claimNextQueuedEvalExperiment(runnerId: string, key?: string, approvedId?: string, piCatalog?: EvalPiCatalog): EvalExperimentRecord | null {
+  claimNextQueuedEvalExperiment(
+    runnerId: string, key?: string, approvedId?: string, piCatalog?: EvalPiCatalog, skillClis: EvalCli[] = []
+  ): EvalExperimentRecord | null {
     // Match the server-normalized catalog even on a receipt replay. Older runners cannot execute profiles.
     const catalog = piCatalog ? JSON.stringify(piCatalog) : null;
     const claimKey = key ? JSON.stringify(approvedId ? ["local", runnerId, approvedId, key] : [runnerId, key]) : null;
@@ -1837,7 +1849,13 @@ export class ArenaDatabase {
         state_json = json_set(state_json, '$.status', 'running', '$.runnerId', ?, '$.updatedAt', ?, '$.cpuStatus', 'applied',
           '$.claimGeneration', coalesce(json_extract(state_json, '$.claimGeneration'), -1) + 1)
       WHERE id = (SELECT id FROM eval_experiments WHERE status = 'queued'
-      AND (json_extract(state_json, '$.piCatalog') IS NULL OR json_extract(state_json, '$.piCatalog') = ?) AND (
+      AND (json_extract(state_json, '$.piCatalog') IS NULL OR json_extract(state_json, '$.piCatalog') = ?)
+      -- Skill seats go only to a claimant that declared skill support for their harness; older Runners declare none.
+      AND NOT EXISTS (
+        SELECT 1 FROM json_each(state_json, '$.competitors') seat
+        WHERE coalesce(json_array_length(seat.value, '$.skills'), 0) > 0
+        AND json_extract(seat.value, '$.cli') NOT IN (SELECT value FROM json_each(?))
+      ) AND (
         (? IS NULL AND coalesce(json_extract(state_json, '$.executionTarget'), 'cloud') = 'cloud') OR
         (id = ? AND json_extract(state_json, '$.executionTarget') = 'local'
           AND json_extract(state_json, '$.targetRunnerId') = ?
@@ -1848,7 +1866,7 @@ export class ArenaDatabase {
           ))
       ) ORDER BY created_at, rowid LIMIT 1)
       RETURNING state_json
-    `).get(claimKey, now, runnerId, now, catalog, approvedId ?? null, approvedId ?? null, runnerId, runnerId);
+    `).get(claimKey, now, runnerId, now, catalog, JSON.stringify(skillClis), approvedId ?? null, approvedId ?? null, runnerId, runnerId);
     return row ? JSON.parse(String(row.state_json)) : null;
   }
 
@@ -1881,6 +1899,7 @@ export class ArenaDatabase {
     };
     delete resumed.unavailableModels;
     delete resumed.unavailableProfiles;
+    delete resumed.unavailableSkills;
     // An old tab or a retried click cannot add the same money twice.
     const result = this.db.prepare(`
       UPDATE eval_experiments SET status = 'queued', state_json = ?, updated_at = ?,

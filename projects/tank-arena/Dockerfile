@@ -8,6 +8,8 @@ COPY tsconfig.json vite.config.ts ./
 COPY src/ ./src/
 COPY web/ ./web/
 COPY scripts/reference/ ./scripts/reference/
+COPY scripts/eval-skills/ ./scripts/eval-skills/
+COPY eval-skills/ ./eval-skills/
 RUN npm run build
 
 FROM node:24-slim AS runtime

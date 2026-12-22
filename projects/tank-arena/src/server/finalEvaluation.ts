@@ -4,7 +4,7 @@ import { Worker } from "node:worker_threads";
 import type {
   EvalExperimentRecord, EvalFinalEvaluation, EvalFinalResults, EvalFinalStage, StrategyRecord, TournamentPair, TournamentSummary
 } from "../shared/types.js";
-import { DEFAULT_FINAL_SEED_COUNT, finalEvalSizeIssue, tournamentGames } from "../shared/evaluation.js";
+import { DEFAULT_FINAL_SEED_COUNT, evalCliLabel, finalEvalSizeIssue, tournamentGames } from "../shared/evaluation.js";
 import { freshSeeds } from "../sandbox/seeds.js";
 import type { TournamentCoordinator } from "./compute.js";
 import type { ArenaDatabase } from "./db.js";
@@ -101,9 +101,8 @@ export function finalScoringJob(db: ArenaDatabase, exp: EvalExperimentRecord, db
   const entrants = exp.competitors.flatMap((c) => exp.rounds.flatMap((r): FinalEntrant[] => {
     const task = r.tasks.find((t) => t.competitorKey === c.key);
     if (!task?.strategyId || !ids.has(task.strategyId)) return [];
-    // The versioned profile belongs to the CLI factor, never to the model or the seat's lineage.
-    const profile = task.harnessProfile ?? c.harnessProfile;
-    const cli = task.cli === "pi" && profile ? `pi [${profile}]` : task.cli;
+    // Versioned profiles and skills belong to the CLI factor, never to the model or the seat's lineage.
+    const cli = evalCliLabel(task.cli, task.harnessProfile ?? c.harnessProfile, task.skills ?? c.skills);
     const model = `${task.model} @ ${task.reasoningEffort}`;
     return [{
       id: task.strategyId,
