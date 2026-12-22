@@ -233,7 +233,7 @@ and record it.
   {
     "gameVariant": "tactical-fog",
     "competitors": [
-      { "cli": "pi", "model": "gemini-4-neon", "reasoningEffort": "high", "skills": ["tactical-fog-playbook-v1"] },
+      { "cli": "pi", "model": "gemini-4-neon", "reasoningEffort": "high", "skills": ["tactical-fog-playbook-v2"] },
       { "cli": "pi", "model": "gemini-4-neon", "reasoningEffort": "high" },
       { "cli": "pi", "model": "gpt-6.3-astra", "reasoningEffort": "high" }
     ]
@@ -246,7 +246,7 @@ and record it.
   only experiments without skills. The server pins each skill as `skills: [{ id, hash }]` on the competitor and on each of its tasks; a
   Runner's state report cannot change them. Strategy names of skill seats gain `+Skill`
   (`Pi-Gemini4Neon+Skill-R1`), and the final evaluation counts the skills as part of the CLI factor
-  (`pi +tactical-fog-playbook-v1`), so the crossed model × harness analysis separates the arms.
+  (`pi +tactical-fog-playbook-v2`), so the crossed model × harness analysis separates the arms.
 - **Isolation.** The files reach Runners only: `GET /api/eval/runner/skills/<id>` needs a Runner credential,
   and seat keys and the game socket are refused on it (HTTP 403) like on every route outside their list.
   For a skill seat the Runner downloads the manifest, checks that its hash matches both the served hash and the
@@ -259,7 +259,7 @@ and record it.
   harness's image lacks skill support, the seat waits, then parks the experiment the same way.
 - **Read telemetry.** Each skill file carries a marker; the AI Sandbox proxy records the first model request
   that carried it. The Runner copies these as the task's `skillReads`
-  (`[{ marker: "tactical-fog-playbook-v1/SKILL.md", request, at, attempt }]`, first sighting over all attempts),
+  (`[{ marker: "tactical-fog-playbook-v2/SKILL.md", request, at, attempt }]`, first sighting over all attempts),
   and the progress page shows per seat whether `SKILL.md` and which references reached the model. A seat
   whose sandbox reported nothing shows "reads not reported".
 - **Deployment.** The AI Sandbox images of every harness that takes skills must carry the label

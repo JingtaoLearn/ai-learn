@@ -38,19 +38,19 @@ function writeSkill(src: string, variant: string, id: string, files: Record<stri
 }
 
 describe("eval skill build", () => {
-  it("builds the published playbook into a manifest hashed like the engine reference", () => {
+  it.each([[PLAYBOOK, 8], ["tactical-fog-playbook-v2", 9]])("builds the published playbook %s into a manifest hashed like the engine reference", (id, references) => {
     const out = tempDir("eval-skills-out-");
     fs.writeFileSync(path.join(out, "removed-skill-v1.json"), "{}");
     const built = buildEvalSkills(path.join(ROOT, "eval-skills"), out);
-    expect(built.map(m => m.id)).toContain(PLAYBOOK);
+    expect(built.map(m => m.id)).toContain(id);
     expect(fs.existsSync(path.join(out, "removed-skill-v1.json"))).toBe(false);
-    const manifest = JSON.parse(fs.readFileSync(path.join(out, `${PLAYBOOK}.json`), "utf8"));
-    expect(manifest).toMatchObject({ id: PLAYBOOK, variant: "tactical-fog" });
+    const manifest = JSON.parse(fs.readFileSync(path.join(out, `${id}.json`), "utf8"));
+    expect(manifest).toMatchObject({ id, variant: "tactical-fog" });
     expect(manifest.description.length).toBeLessThanOrEqual(1024);
     const paths = manifest.files.map((f: { path: string }) => f.path);
     expect(paths).toEqual([...paths].sort());
     expect(paths).toContain("SKILL.md");
-    expect(paths.filter((p: string) => p.startsWith("references/"))).toHaveLength(8);
+    expect(paths.filter((p: string) => p.startsWith("references/"))).toHaveLength(references);
     expect(manifest.files.every((f: { content: string }) => !f.content.includes("\r"))).toBe(true);
     expect(manifest.hash).toBe(sha256(JSON.stringify(manifest.files)));
   });
@@ -182,9 +182,10 @@ describe("eval skills on the server", () => {
   it("lists metadata without files and serves files to Runner credentials only", async () => {
     const { arena, playbook } = await skillWorld();
     const all = (await arena.inject("/api/eval/skills")).json().skills;
-    expect(all.map((s: { id: string }) => s.id)).toEqual(["classic-notes-v1", PLAYBOOK]);
+    expect(all.map((s: { id: string }) => s.id)).toEqual(["classic-notes-v1", PLAYBOOK, "tactical-fog-playbook-v2"]);
     const fog = (await arena.inject("/api/eval/skills?variant=tactical-fog")).json().skills;
-    expect(fog).toEqual([{ id: PLAYBOOK, variant: "tactical-fog", description: playbook.description, hash: playbook.hash, fileCount: 9 }]);
+    expect(fog.map((s: { id: string }) => s.id)).toEqual([PLAYBOOK, "tactical-fog-playbook-v2"]);
+    expect(fog[0]).toEqual({ id: PLAYBOOK, variant: "tactical-fog", description: playbook.description, hash: playbook.hash, fileCount: 9 });
     expect((await arena.inject("/api/eval/skills?variant=chess")).statusCode).toBe(404);
     expect((await arena.inject(`/api/eval/runner/skills/${PLAYBOOK}`)).statusCode).toBe(401);
     const served = await arena.inject({ url: `/api/eval/runner/skills/${PLAYBOOK}`, headers: worker });
