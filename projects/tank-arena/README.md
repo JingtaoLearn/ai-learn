@@ -116,6 +116,7 @@ full access, and the public environment is unchanged.
   - `/tournaments` & `/tournaments/:id` — Multi-seed seat-swapped round-robin / FFA tournaments
   - `/leaderboard` & `/leaderboard?games=final|all&promptVersion=...` — Bradley-Terry leaderboard of an experiment's final evaluation or of every game, with prompt-version filtering
   - `/prompts` — Versioned AI prompt registry & stable agent quickstart
+  - `/talks/ai-tank-battle.html` — Slides of the 2026-12-23 team talk on the Auto Eval experiments (in Chinese), linked from the home page; a static file in `web/public/talks/` that Vite copies into the build as-is
 - **Agent-Native Closed-Loop API**:
   - `GET /llms.txt` & `GET /api/prompts/latest` — Fetch the live versioned agent development guide (`YYYYMMDD-HHMMSS`)
   - `GET /api/prompts` / `POST /api/prompts` / `POST /api/prompts/:version/activate` — Immutable prompt version registry
