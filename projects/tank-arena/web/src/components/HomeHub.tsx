@@ -158,6 +158,15 @@ export const HomeHub: React.FC<Props> = ({ initialEnvId }) => {
           </div>
         </div>
         <div className="hub-hero-actions">
+          <a
+            href="/talks/ai-tank-battle.html"
+            className="btn btn-sm"
+            target="_blank"
+            rel="noopener"
+            title="Slides of the team talk on the Auto Eval experiments (in Chinese)"
+          >
+            <span>Talk: AI Tank Battle ↗</span>
+          </a>
           {savedToken ? (
             <a
               href={`/console/${savedToken}`}

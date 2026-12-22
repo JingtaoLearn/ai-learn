@@ -1,0 +1,816 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>趣味实验分享：AI 坦克大战</title>
+<link rel="icon" href="data:,">
+<script>
+  (() => {
+    const param = new URLSearchParams(window.location.search).get("scoutTheme");
+    // Always light for the talk; ?scoutTheme=dark still switches.
+    const theme = param || "light";
+    document.documentElement.setAttribute("data-theme", theme);
+  })();
+</script>
+<style>
+:root {
+  color-scheme: light;
+  --cp-bg: #f7f4ef;
+  --cp-bg-elevated: #fcfbf8;
+  --cp-surface: #ffffff;
+  --cp-surface-soft: #f5f5f5;
+  --cp-border: #dedede;
+  --cp-border-strong: #919191;
+  --cp-text: #242424;
+  --cp-text-muted: #5c5c5c;
+  --cp-text-soft: #6f6f6f;
+  --cp-accent: #b11f4b;
+  --cp-accent-hover: #9a1a41;
+  --cp-accent-soft: rgba(177, 31, 75, 0.08);
+  --cp-accent-fg: #ffffff;
+  --cp-success: #16a34a;
+  --cp-danger: #dc2626;
+  --cp-warning: #f59e0b;
+  --cp-link: #0078d4;
+  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.12);
+  --cp-overlay: rgba(255, 255, 255, 0.8);
+  --cp-panel: rgba(255, 255, 255, 0.86);
+  --cp-panel-strong: rgba(255, 255, 255, 0.96);
+  --cp-sheen: rgba(255, 255, 255, 0.55);
+  --cp-highlight: rgba(177, 31, 75, 0.12);
+}
+html[data-theme="dark"] {
+  color-scheme: dark;
+  --cp-bg: #3d3b3a;
+  --cp-bg-elevated: #343231;
+  --cp-surface: #292929;
+  --cp-surface-soft: #2e2e2e;
+  --cp-border: #474747;
+  --cp-border-strong: #5f5f5f;
+  --cp-text: #dedede;
+  --cp-text-muted: #919191;
+  --cp-text-soft: #b0b0b0;
+  --cp-accent: #fd8ea1;
+  --cp-accent-hover: #fb7b91;
+  --cp-accent-soft: rgba(253, 142, 161, 0.14);
+  --cp-accent-fg: #1a1a1a;
+  --cp-success: #4ade80;
+  --cp-danger: #f87171;
+  --cp-warning: #fbbf24;
+  --cp-link: #4da6ff;
+  --cp-shadow: 0 18px 48px rgba(0, 0, 0, 0.32);
+  --cp-overlay: rgba(41, 41, 41, 0.88);
+  --cp-panel: rgba(41, 41, 41, 0.72);
+  --cp-panel-strong: rgba(41, 41, 41, 0.96);
+  --cp-sheen: rgba(255, 255, 255, 0.04);
+  --cp-highlight: rgba(253, 142, 161, 0.12);
+}
+
+/* Chart series: theme hues, validated against the chart surface (dark steps mixed toward the surface). */
+:root { --series-a: var(--cp-accent); --series-b: var(--cp-link); --series-before: var(--cp-text-muted); }
+html[data-theme="dark"] {
+  --series-a: color-mix(in oklab, var(--cp-accent) 75%, var(--cp-surface));
+  --series-b: color-mix(in oklab, var(--cp-link) 80%, var(--cp-surface));
+}
+
+* { box-sizing: border-box; }
+html { font-size: clamp(15px, min(1.42vw, 2.5vh), 46px); }
+body {
+  margin: 0; height: 100vh; overflow: hidden;
+  background: var(--cp-bg); color: var(--cp-text);
+  font-family: "Segoe UI", Aptos, Calibri, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.45; -webkit-font-smoothing: antialiased;
+}
+a { color: var(--cp-link); }
+code, .mono { font-family: Consolas, "Courier New", Courier, monospace; }
+
+/* ---------- deck chrome ---------- */
+.progress { position: fixed; top: 0; left: 0; right: 0; height: 4px; background: var(--cp-border); z-index: 20; }
+.progress i { display: block; height: 100%; width: 0; background: var(--cp-accent); transition: width .35s ease; }
+.chrome {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: .7rem 1.6rem; font-size: .72rem; color: var(--cp-text-soft); pointer-events: none;
+}
+.chrome .sec { letter-spacing: .06em; }
+.chrome .right { display: flex; align-items: center; gap: .6rem; pointer-events: auto; }
+.navbtn {
+  font: inherit; font-size: .8rem; line-height: 1; color: var(--cp-text-muted);
+  background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 0.625rem;
+  width: 2rem; height: 2rem; cursor: pointer;
+}
+.navbtn:hover { color: var(--cp-accent); border-color: var(--cp-border-strong); }
+.navbtn:focus-visible, a:focus-visible, summary:focus-visible, [data-tip]:focus-visible { outline: 2px solid var(--cp-accent); outline-offset: 2px; }
+
+/* ---------- slides ---------- */
+.slide {
+  position: fixed; inset: 0; padding: 2.2rem 3.4rem 3.2rem;
+  display: flex; flex-direction: column; justify-content: center;
+  opacity: 0; visibility: hidden; transform: translateX(1.2rem);
+  transition: opacity .35s ease, transform .35s ease, visibility 0s linear .35s;
+}
+.slide.past { transform: translateX(-1.2rem); }
+.slide.active { opacity: 1; visibility: visible; transform: none; transition: opacity .35s ease, transform .35s ease; }
+.inner { width: 100%; max-width: 66rem; margin: 0 auto; }
+.notes { display: none; }
+
+.kicker { font-size: .78rem; letter-spacing: .14em; color: var(--cp-accent); font-weight: 600; margin: 0 0 .5rem; }
+h1 { font-size: 3.3rem; line-height: 1.12; margin: 0 0 .9rem; font-weight: 700; letter-spacing: -.01em; }
+h2 { font-size: 2.05rem; line-height: 1.2; margin: 0 0 .35rem; font-weight: 700; }
+.sub { font-size: 1.05rem; color: var(--cp-text-muted); margin: 0 0 1.3rem; }
+.lead { font-size: 1.25rem; color: var(--cp-text-muted); margin: 0; }
+.accent { color: var(--cp-accent); }
+.muted { color: var(--cp-text-muted); }
+.small { font-size: .78rem; color: var(--cp-text-soft); }
+strong { font-weight: 650; }
+
+.card {
+  background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 16px;
+  box-shadow: 0 0 2px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.14);
+  padding: 1rem 1.15rem;
+}
+.card h3 { font-size: 1.05rem; margin: 0 0 .3rem; }
+.card p { margin: 0; color: var(--cp-text-muted); font-size: .9rem; }
+.grid { display: grid; gap: .9rem; }
+.g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.split { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); gap: 1.6rem; align-items: center; }
+.split.wide-left { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+
+.icon { width: 2rem; height: 2rem; color: var(--cp-accent); margin-bottom: .45rem; display: block; }
+.callout {
+  margin-top: 1.1rem; padding: .8rem 1.1rem; border-left: 4px solid var(--cp-accent);
+  background: var(--cp-accent-soft); border-radius: 0 0.625rem 0.625rem 0; font-size: 1.02rem;
+}
+.chip {
+  display: inline-block; font-size: .78rem; padding: .22rem .65rem; margin: .2rem .35rem .2rem 0;
+  border: 1px solid var(--cp-border); border-radius: 999px; background: var(--cp-surface); color: var(--cp-text-muted);
+}
+.replay {
+  display: flex; align-items: center; gap: .8rem; text-decoration: none; color: var(--cp-text);
+  background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 16px;
+  padding: .75rem 1rem; margin-top: .6rem;
+  box-shadow: 0 0 2px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.14);
+}
+.replay:hover { border-color: var(--cp-accent); }
+.replay .play {
+  flex: none; width: 2.1rem; height: 2.1rem; border-radius: 50%; display: grid; place-items: center;
+  background: var(--cp-accent); color: var(--cp-accent-fg); font-size: .8rem;
+}
+.replay b { display: block; font-size: .95rem; }
+.replay span { display: block; font-size: .78rem; color: var(--cp-text-muted); }
+.tag { font-size: .72rem; letter-spacing: .03em; color: var(--cp-text-soft); margin-bottom: .2rem; }
+
+/* cover */
+.cover { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 2.4rem; align-items: center; }
+.cover h1 { font-size: 3.6rem; }
+.hint { margin-top: 1.6rem; font-size: .74rem; color: var(--cp-text-soft); }
+.kbd { font-family: Consolas, "Courier New", Courier, monospace; border: 1px solid var(--cp-border); border-bottom-width: 2px; border-radius: 6px; padding: 0 .35rem; background: var(--cp-surface); }
+.art { width: 100%; height: auto; display: block; }
+
+/* flow */
+.flow { display: flex; align-items: stretch; gap: .45rem; flex-wrap: wrap; margin: .3rem 0 .2rem; }
+.step { flex: 1 1 0; min-width: 6.2rem; background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 0.625rem; padding: .6rem .7rem; text-align: center; }
+.step b { display: block; font-size: .95rem; }
+.step span { display: block; font-size: .72rem; color: var(--cp-text-muted); margin-top: .15rem; }
+.arrow { align-self: center; color: var(--cp-text-soft); font-size: 1rem; }
+.loop { margin-top: .4rem; font-size: .85rem; color: var(--cp-text-muted); }
+.loop b { color: var(--cp-accent); }
+.formula { display: flex; align-items: center; gap: .7rem; flex-wrap: wrap; font-size: 1.05rem; margin: .9rem 0 1rem; }
+.formula .box { background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 0.625rem; padding: .45rem .8rem; }
+.formula .box small { display: block; font-size: .7rem; color: var(--cp-text-soft); }
+.formula .op { color: var(--cp-text-soft); font-size: 1.3rem; }
+
+/* mapping */
+.map { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: .7rem; margin-top: 1rem; }
+.map div { background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 0.625rem; padding: .55rem .7rem; font-size: .88rem; }
+.map b { color: var(--cp-accent); }
+
+/* code */
+pre.code {
+  margin: 0; padding: .9rem 1rem; font-size: .74rem; line-height: 1.55; overflow-x: auto;
+  background: var(--cp-surface-soft); border: 1px solid var(--cp-border); border-radius: 0.625rem; color: var(--cp-text);
+  font-family: Consolas, "Courier New", Courier, monospace; white-space: pre;
+}
+pre.code .hl { background: var(--cp-highlight); display: inline-block; width: 100%; }
+pre.code .cm { color: var(--cp-accent); }
+
+/* figures */
+.hero { font-size: 3.4rem; font-weight: 700; line-height: 1; letter-spacing: -.02em; }
+.hero-cap { font-size: .9rem; color: var(--cp-text-muted); margin-top: .35rem; }
+.big-statement { font-size: 2.7rem; line-height: 1.25; font-weight: 700; margin: 0 0 1.4rem; }
+.big-statement span { color: var(--cp-accent); }
+ul.points { margin: .8rem 0 0; padding-left: 1.1rem; }
+ul.points li { margin: .35rem 0; font-size: 1.02rem; }
+ul.points li::marker { color: var(--cp-accent); }
+
+/* charts */
+.chart-card { background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 16px; padding: .8rem .9rem .5rem; box-shadow: 0 0 2px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.14); }
+.chart-title { font-size: .92rem; font-weight: 650; margin: 0 0 .15rem; }
+.chart-sub { font-size: .74rem; color: var(--cp-text-muted); margin: 0 0 .3rem; }
+.chart svg { width: 100%; height: auto; display: block; overflow: visible; }
+.chart text { font-family: "Segoe UI", Aptos, Calibri, -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif; fill: var(--cp-text); }
+.chart .tick { fill: var(--cp-text-soft); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart .grid-line { stroke: var(--cp-border); stroke-width: 1; }
+.chart .axis-line { stroke: var(--cp-border-strong); stroke-width: 1; }
+.chart .lbl { font-size: 13px; }
+.chart .lbl-muted { font-size: 12px; fill: var(--cp-text-muted); }
+.chart [data-tip] { cursor: default; }
+.legend { display: flex; gap: 1rem; flex-wrap: wrap; font-size: .74rem; color: var(--cp-text-muted); margin: .1rem 0 .3rem; }
+.legend i { display: inline-block; vertical-align: middle; margin-right: .35rem; }
+.legend .line { width: 1.1rem; height: 3px; border-radius: 2px; }
+.legend .dot { width: .6rem; height: .6rem; border-radius: 50%; }
+details.data { margin-top: .2rem; }
+details.data summary { font-size: .7rem; color: var(--cp-text-soft); cursor: pointer; }
+details.data table { border-collapse: collapse; font-size: .7rem; margin: .3rem 0 .2rem; font-variant-numeric: tabular-nums; }
+details.data th, details.data td { border-bottom: 1px solid var(--cp-border); padding: .15rem .5rem; text-align: right; }
+details.data th:first-child, details.data td:first-child { text-align: left; }
+.tip {
+  position: fixed; z-index: 50; pointer-events: none; display: none;
+  background: var(--cp-panel-strong); color: var(--cp-text); border: 1px solid var(--cp-border);
+  border-radius: 0.625rem; padding: .35rem .6rem; font-size: .78rem; box-shadow: var(--cp-shadow); max-width: 18rem;
+}
+
+/* speaker notes */
+.notes-panel {
+  position: fixed; left: 50%; transform: translateX(-50%); bottom: 2.8rem; z-index: 30;
+  width: min(60rem, 92vw); max-height: 34vh; overflow: auto;
+  background: var(--cp-panel-strong); border: 1px solid var(--cp-border); border-radius: 16px;
+  box-shadow: var(--cp-shadow); padding: .8rem 1.1rem; font-size: .85rem; line-height: 1.6;
+}
+.notes-panel[hidden] { display: none; }
+.notes-panel .t { font-size: .7rem; letter-spacing: .12em; color: var(--cp-accent); margin-bottom: .2rem; }
+
+/* ---------- narrow / portrait screens: each slide scrolls ---------- */
+@media (max-width: 760px), (max-aspect-ratio: 4/5) {
+  html { font-size: 15px; }
+  .slide { padding: 1.4rem 1.1rem 4.4rem; justify-content: flex-start; overflow-y: auto; }
+  h1, .cover h1 { font-size: 2.2rem; }
+  h2 { font-size: 1.55rem; }
+  .big-statement { font-size: 1.8rem; }
+  .hero { font-size: 2.6rem; }
+  .cover, .split, .split.wide-left, .g2, .g3, .g4, .map { grid-template-columns: minmax(0, 1fr); }
+  .cover { gap: 1.2rem; }
+  .flow { flex-direction: column; }
+  .arrow { transform: rotate(90deg); }
+  .chrome { padding: .6rem .9rem; background: var(--cp-bg); border-top: 1px solid var(--cp-border); }
+  /* Keep chart text legible on phones: wide charts scroll sideways instead of shrinking. */
+  .chart { overflow-x: auto; }
+  #chart-agents svg { min-width: 620px; }
+  #chart-models svg { min-width: 520px; }
+}
+
+@media print {
+  body { height: auto; overflow: visible; }
+  .slide { position: relative; opacity: 1; visibility: visible; transform: none; min-height: 100vh; page-break-after: always; break-after: page; }
+  .progress, .chrome, .notes-panel, .tip { display: none !important; }
+}
+@media (prefers-reduced-motion: reduce) { .slide, .progress i { transition: none; } }
+</style>
+</head>
+<body>
+<div class="progress" aria-hidden="true"><i></i></div>
+<main id="deck">
+
+<!-- 1 · cover -->
+<section class="slide" data-section="AI 分享会" aria-label="封面">
+  <div class="inner cover">
+    <div>
+      <p class="kicker">双周 AI 分享会 · 趣味实验</p>
+      <h1>趣味实验分享：<br><span class="accent">AI 坦克大战</span></h1>
+      <p class="lead">我办了一场只有 AI 能参加的坦克比赛</p>
+      <p class="hint">2026 年 12 月 23 日 &nbsp;·&nbsp; <span class="kbd">←</span> <span class="kbd">→</span> 翻页 &nbsp; <span class="kbd">F</span> 全屏 &nbsp; <span class="kbd">N</span> 讲稿</p>
+    </div>
+    <svg class="art" viewBox="0 0 560 380" role="img" aria-label="示意图：迷雾地图里，一辆坦克的炮弹撞墙反弹后飞向另一辆坦克">
+      <defs>
+        <mask id="fog-mask">
+          <rect x="0" y="0" width="560" height="380" fill="white"/>
+          <circle cx="104" cy="300" r="150" fill="black"/>
+        </mask>
+        <clipPath id="arena-clip"><rect x="10" y="10" width="540" height="360" rx="14"/></clipPath>
+      </defs>
+      <rect x="10" y="10" width="540" height="360" rx="14" fill="var(--cp-surface)" stroke="var(--cp-border)"/>
+      <g fill="color-mix(in oklab, var(--cp-success) 22%, var(--cp-surface))">
+        <circle cx="330" cy="312" r="28"/><circle cx="196" cy="118" r="26"/><circle cx="486" cy="306" r="22"/>
+      </g>
+      <g stroke="var(--cp-border-strong)" stroke-width="7" stroke-linecap="round">
+        <line x1="138" y1="12" x2="138" y2="150"/><line x1="262" y1="250" x2="262" y2="368"/>
+        <line x1="372" y1="96" x2="520" y2="96"/><line x1="44" y1="214" x2="176" y2="214"/>
+        <line x1="404" y1="190" x2="404" y2="300"/><line x1="236" y1="54" x2="320" y2="54"/>
+      </g>
+      <path d="M128 288 L404 236 L462 168" fill="none" stroke="var(--cp-accent)" stroke-width="3" stroke-dasharray="1 9" stroke-linecap="round"/>
+      <circle cx="404" cy="236" r="9" fill="none" stroke="var(--cp-accent)" stroke-width="2"/>
+      <text x="412" y="262" font-size="13" fill="var(--cp-text-muted)">跳弹</text>
+      <circle cx="447" cy="186" r="5.5" fill="var(--cp-accent)"/>
+      <g transform="translate(96 302) rotate(-12)">
+        <rect x="-20" y="-14" width="40" height="28" rx="6" fill="var(--series-a)"/>
+        <line x1="0" y1="0" x2="30" y2="-4" stroke="var(--series-a)" stroke-width="6" stroke-linecap="round"/>
+        <circle r="8.5" fill="var(--cp-surface)" stroke="var(--series-a)" stroke-width="3"/>
+      </g>
+      <g transform="translate(478 150) rotate(150)">
+        <rect x="-20" y="-14" width="40" height="28" rx="6" fill="var(--series-b)"/>
+        <line x1="0" y1="0" x2="30" y2="0" stroke="var(--series-b)" stroke-width="6" stroke-linecap="round"/>
+        <circle r="8.5" fill="var(--cp-surface)" stroke="var(--series-b)" stroke-width="3"/>
+      </g>
+      <rect x="10" y="10" width="540" height="360" rx="14" fill="var(--cp-text)" opacity="0.07" mask="url(#fog-mask)"/>
+      <circle cx="104" cy="300" r="150" fill="none" stroke="var(--cp-border-strong)" stroke-width="1" opacity=".6" clip-path="url(#arena-clip)"/>
+      <text x="40" y="186" font-size="13" fill="var(--cp-text-muted)">视野</text>
+      <text x="470" y="40" font-size="13" fill="var(--cp-text-muted)">迷雾</text>
+    </svg>
+  </div>
+  <aside class="notes">开场：今天分享一个有点好玩的实验——我办了一场只有 AI 能参加的坦克比赛。AI 不是来开坦克的，而是来写“开坦克的程序”的。接下来 10 分钟：规则、为什么这么测、怎么测、结论和下一步。</aside>
+</section>
+
+<!-- 2 · rules -->
+<section class="slide" data-section="01 游戏规则" aria-label="一句话规则">
+  <div class="inner">
+    <p class="kicker">01 游戏规则</p>
+    <h2>2v2 坦克 · 战争迷雾 · 120 秒内打掉对面两辆坦克</h2>
+    <p class="sub">AI 不能手操：赛前写好一段代码（≤ 64 KB），比赛时代码自己开坦克</p>
+    <div class="grid g3">
+      <div class="card">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/></svg>
+        <h3>3 滴血</h3><p>每辆坦克 3 HP，打光就出局</p>
+      </div>
+      <div class="card">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20 12 6l9 14"/><path d="M2 4h20"/><circle cx="12" cy="6" r="1.6" fill="currentColor"/></svg>
+        <h3>跳弹</h3><p>炮弹最多反弹 3 次，反弹后伤害 +1</p>
+      </div>
+      <div class="card">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.4 3.4 7.6 8 9 4.6-1.4 8-4.6 8-9V6z"/></svg>
+        <h3>装甲有方向</h3><p>打正面 1 点 · 侧面 2 点 · 背面 3 点</p>
+      </div>
+      <div class="card">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg>
+        <h3>战争迷雾</h3><p>视野 360，躲进草丛更难被发现；开火会暴露自己 2 秒</p>
+      </div>
+      <div class="card">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4.5" stroke-dasharray="2 2.4"/></svg>
+        <h3>缩圈</h3><p>第 75 秒开始缩圈，逼双方交战</p>
+      </div>
+      <div class="card">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="13" r="8"/><path d="M12 13V9M9 2h6M12 2v3"/></svg>
+        <h3>每步 12 毫秒</h3><p>想太久，坦克只能按上一步的指令继续走</p>
+      </div>
+    </div>
+  </div>
+  <aside class="notes">规则一句话：2 对 2、迷雾、120 秒。几个关键机制后面会反复出现：炮弹会反弹，打侧面、背面伤害更高，开火会暴露自己的位置。思考时间也算进比赛：每步只有 12 毫秒，算得太慢，坦克就会“发呆”。</aside>
+</section>
+
+<!-- 3 · rules are code -->
+<section class="slide" data-section="01 游戏规则" aria-label="规则就是代码">
+  <div class="inner split">
+    <div>
+      <p class="kicker">01 游戏规则</p>
+      <h2>规则就是代码</h2>
+      <ul class="points">
+        <li>我们<strong>不写规则说明书</strong></li>
+        <li>直接把游戏引擎源码交给 AI：<strong>17 个文件，约 35 万字符</strong></li>
+        <li>AI 自己读懂规则、写策略、在本地对打测试</li>
+      </ul>
+      <div class="callout">像新人入职：不给培训手册，直接给代码库</div>
+    </div>
+    <div>
+      <div class="tag">回放 ① · 最新实验的冠军之争</div>
+      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-eef53d90-5743-4034-a973-d20330a58486">
+        <span class="play">▶</span><span><b>Copilot 赢的一局 · 21 秒</b><span>Copilot 对 Pi（第 3 版），2:0</span></span>
+      </a>
+      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-7a66449f-6afc-44fd-aeef-df07ad5d9152">
+        <span class="play">▶</span><span><b>Pi 赢的一局 · 31 秒</b><span>同一对选手，12 炮中 6 发，2:0</span></span>
+      </a>
+      <p class="small" style="margin-top:.6rem">看点：迷雾里探路 → 发现敌人 → 两辆坦克交叉火力</p>
+    </div>
+  </div>
+  <aside class="notes">我们没有写规则文档，而是把引擎源码直接给 AI，让它自己读。放一局最新实验里冠军之争的回放：注意迷雾里谁先发现对方，以及两辆坦克怎么配合交叉射击。两局各赢一次——后面会讲，这两位最后的分数几乎一样。</aside>
+</section>
+
+<!-- 4 · why -->
+<section class="slide" data-section="02 为什么用它测 AI" aria-label="为什么用坦克大战测 AI">
+  <div class="inner">
+    <p class="kicker">02 为什么用它测 AI</p>
+    <h2>为什么用坦克大战测 AI？</h2>
+    <p class="sub">它有一个好的业务问题该有的三个特点</p>
+    <div class="grid g3">
+      <div class="card"><h3><span class="accent">①</span> 目标清晰，但没有标准答案</h3><p>“赢”很明确；怎么赢，没有固定解法</p></div>
+      <div class="card"><h3><span class="accent">②</span> 规则明确</h3><p>全部写在代码里，规则之内怎么做都行</p></div>
+      <div class="card"><h3><span class="accent">③</span> 指标客观</h3><p>几千局打出来的胜率，没有主观打分</p></div>
+    </div>
+    <div class="map">
+      <div><b>胜率</b> ↔ AU</div>
+      <div><b>游戏规则</b> ↔ 产品与合规边界</div>
+      <div><b>策略</b> ↔ 增长方案</div>
+      <div><b>几千局对战</b> ↔ 大规模 A/B 实验</div>
+    </div>
+    <div class="callout">相当于把一个业务问题抽象出来：规则之内怎么做都行，效果直接看数字</div>
+  </div>
+  <aside class="notes">为什么选坦克？它像我们做业务的缩影：比如目标是提升 AU——目标很清楚，但怎么做没有标准答案；只要在产品和合规规则之内都可以；最后效果直接看数字，没有主观因素。我们把这类问题抽象成一个游戏，就能直接看 AI 的效果。</aside>
+</section>
+
+<!-- 5 · setup -->
+<section class="slide" data-section="03 实验怎么做" aria-label="实验怎么做">
+  <div class="inner">
+    <p class="kicker">03 实验怎么做</p>
+    <h2>实验怎么做</h2>
+    <div class="formula">
+      <span class="box"><small>AI 选手</small>一位参赛者</span><span class="op">=</span>
+      <span class="box"><small>模型（大脑）</small>GPT-6.3 Astra · Claude Opus 5.5 · Claude Fable 5</span><span class="op">+</span>
+      <span class="box"><small>Agent（提示词 · 工具 · 工作循环）</small>Claude Code · Copilot · Codex · Pi</span>
+    </div>
+    <div class="flow">
+      <div class="step"><b>读规则</b><span>引擎源码</span></div><span class="arrow">→</span>
+      <div class="step"><b>写策略</b><span>JavaScript</span></div><span class="arrow">→</span>
+      <div class="step"><b>自测</b><span>陪练 · 本地对打</span></div><span class="arrow">→</span>
+      <div class="step"><b>提交</b><span>可多次</span></div><span class="arrow">→</span>
+      <div class="step"><b>循环赛</b><span>和其他 AI 对打</span></div><span class="arrow">→</span>
+      <div class="step"><b>复盘</b><span>看战报和回放</span></div>
+    </div>
+    <p class="loop">↻ 每轮 <b>60 分钟</b>，共 <b>3 轮</b> · 每位选手一个沙箱：2 核、4 GB、不能上网</p>
+    <div class="grid g2" style="margin-top:1rem">
+      <div class="card"><h3>最终评测：4,896 局</h3><p>所有策略两两对打，每对 16 张新地图，双方交换位置再打一遍</p></div>
+      <div class="card"><h3>公平措施</h3><p style="margin-top:.2rem"><span class="chip">隐藏地图种子</span><span class="chip">每局随机地图</span><span class="chip">按 CPU 时间计思考</span><span class="chip">赛后审计作弊</span></p></div>
+    </div>
+  </div>
+  <aside class="notes">每位 AI 选手 = 一个模型 + 一个 Agent（Claude Code、Copilot、Codex、Pi 这类工具，负责提示词、读写文件、跑命令和多轮工作）。流程和人类工程师一样：读规则、写代码、自测、提交、打循环赛、看回放复盘。三轮，每轮一小时。最后所有版本两两对打近五千局，算出客观分数。</aside>
+</section>
+
+<!-- 6 · experiment 1: models -->
+<section class="slide" data-section="04 实验结论" aria-label="实验一：换模型">
+  <div class="inner split wide-left">
+    <div>
+      <p class="kicker">04 实验结论 · 实验一</p>
+      <h2>换模型：差距巨大</h2>
+      <p class="sub">第二赛季（60 分钟一轮），每个模型取两种 Agent 的平均</p>
+      <div class="chart-card">
+        <p class="chart-title">最终得分（赢 1 · 平 0.5 · 输 0）</p>
+        <div class="chart" id="chart-models"></div>
+        <details class="data"><summary>数据表</summary><div id="table-models"></div></details>
+      </div>
+    </div>
+    <div>
+      <div class="hero accent">0.87 vs 0.43</div>
+      <div class="hero-cap">最强和第二强模型之间的差距</div>
+      <div class="callout" style="margin-top:1.4rem">弱模型复盘三轮，<br>也追不上强模型的初稿</div>
+      <p class="small" style="margin-top:.5rem">Fable 第 3 轮 0.333 &lt; Opus 第 1 轮 0.342 · 第一赛季（2 小时一轮）排序相同</p>
+    </div>
+  </div>
+  <aside class="notes">第一个实验：换模型。差距非常大：Astra 0.87，Opus 0.43，Fable 0.33。更扎心的是：弱模型拿到三轮复盘机会，最后一版也追不上强模型的第一版。两个赛季结论一样。</aside>
+</section>
+
+<!-- 7 · loophole -->
+<section class="slide" data-section="04 实验结论" aria-label="插曲：AI 会钻规则漏洞">
+  <div class="inner split">
+    <div>
+      <p class="kicker">04 实验结论 · 插曲</p>
+      <h2>AI 会钻规则漏洞</h2>
+      <ul class="points">
+        <li>第一赛季 24 个策略里，<strong>17 个“开了全图”</strong>：开局就用地图种子复刻出整张地图</li>
+        <li>3 个策略更进一步：反推出声音定位里的随机噪声，<strong>算出敌人的精确位置</strong></li>
+        <li>修规则：隐藏种子 + 每局随机地图 → 第二赛季审计<strong>全部干净</strong></li>
+      </ul>
+      <div class="callout">指标一旦成为目标，就会被“优化”——<br>设计规则和设计指标同样重要</div>
+    </div>
+    <div>
+      <div class="tag">第一赛季 · Claude Code + Astra 写的代码</div>
+<pre class="code">function init(meta,mem) {
+  team=meta.team;
+<span class="hl"> <span class="cm">// Rebuild the public seed's symmetric grid and connectivity.</span></span>
+<span class="hl">  let s=meta.seed^0x51a7c311;</span>
+  function rng() {s=(s+0x6d2b79f5)&gt;&gt;&gt;0; …}
+  V=new Uint8Array(104);H=new Uint8Array(108);
+  …</pre>
+      <p class="small" style="margin-top:.5rem">注释原文：“用公开的种子，重建对称的地图和连通关系”</p>
+    </div>
+  </div>
+  <aside class="notes">一个插曲：第一赛季我们发现，大部分 AI 都在“开全图”——地图是用一个种子生成的，而这个种子开局就告诉了策略，生成代码它也读得到。于是它把地图生成器复刻进自己的代码，第 0 帧就知道整张地图。更狠的是有 3 个策略反推出了声音定位的随机噪声。这不算作弊，规则没禁止——就像 KPI 一旦成为目标就会被“优化”。我们随后修了规则。</aside>
+</section>
+
+<!-- 8 · experiment 2: agents -->
+<section class="slide" data-section="04 实验结论" aria-label="实验二：同一个模型，换 4 种 Agent">
+  <div class="inner split wide-left">
+    <div>
+      <p class="kicker">04 实验结论 · 实验二（最新）</p>
+      <h2>同一个模型，换 4 种 Agent</h2>
+      <p class="sub">模型都是 GPT-6.3 Astra（max），只换 Agent；Pi 同一配置跑了 3 次</p>
+      <div class="chart-card">
+        <p class="chart-title">各轮最终得分</p>
+        <div class="legend"><span><i class="line" style="background:var(--series-a)"></i>Pi（同一配置跑了 3 次）</span><span><i class="line" style="background:var(--series-b)"></i>Claude Code、Copilot、Codex</span></div>
+        <div class="chart" id="chart-agents"></div>
+        <details class="data"><summary>数据表</summary><div id="table-agents"></div></details>
+      </div>
+    </div>
+    <div>
+      <div class="hero accent">6 倍 → 打平</div>
+      <div class="hero-cap">第 1 轮得分 0.09–0.55，第 3 轮 0.59–0.70</div>
+      <ul class="points" style="margin-top:1.2rem">
+        <li>冠军 Copilot 0.700，第二名 Pi 0.698<br>夺冠概率 <strong>48% 对 39%</strong></li>
+        <li>起跑快 ≠ 最后赢：Copilot 第 1 轮倒数第二</li>
+        <li>Pi 跑了 3 次：第 1 轮相差 0.29，第 3 轮只差 0.09</li>
+      </ul>
+    </div>
+  </div>
+  <aside class="notes">第二个实验是 12 月 22 日刚跑完的：模型固定用最强的 Astra，只换 Agent。第 1 轮差距巨大，最高是最低的 6 倍；但三轮迭代之后几乎打平，前四名统计上分不出高下。冠军 Copilot 第 1 轮还是倒数第二。Pi 我们用同一配置跑了 3 次，正好量出单跑一次的“运气”有多大：第 1 轮能差 0.29，迭代到第 3 轮只差 0.09。</aside>
+</section>
+
+<!-- 9 · winning pattern -->
+<section class="slide" data-section="04 实验结论" aria-label="胜负手：少开炮、打得准、抢一血">
+  <div class="inner">
+    <p class="kicker">04 实验结论 · 胜负手</p>
+    <h2>少开炮、打得准、抢一血</h2>
+    <p class="sub">第 1 版到第 3 版，6 个 AI 都学会了同一件事</p>
+    <div class="legend" style="margin-bottom:.4rem"><span><i class="dot" style="background:var(--series-before)"></i>第 1 版</span><span><i class="dot" style="background:var(--series-a)"></i>第 3 版</span></div>
+    <div class="grid g3" style="align-items:stretch">
+      <div class="chart-card">
+        <p class="chart-title">每局开炮：12–28 → 8–12 发</p>
+        <div class="chart" id="chart-shots"></div>
+        <details class="data"><summary>数据表</summary><div id="table-shots"></div></details>
+      </div>
+      <div class="chart-card">
+        <p class="chart-title">命中率：5–28% → 31–43%</p>
+        <div class="chart" id="chart-hits"></div>
+        <details class="data"><summary>数据表</summary><div id="table-hits"></div></details>
+      </div>
+      <div style="display:flex;flex-direction:column;justify-content:space-between">
+        <div class="card">
+          <div class="hero accent">93–97%</div>
+          <div class="hero-cap">先拿一血的一方，赢下比赛的比例</div>
+        </div>
+        <div>
+          <div class="tag" style="margin-top:.8rem">回放 ② · 同一个 AI 的第 1 版 vs 第 3 版</div>
+          <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-d2d4a81c-d6ab-4839-9bff-c28f5544f6f0">
+            <span class="play">▶</span><span><b>Copilot 第 1 版 vs 第 3 版 · 22 秒</b><span>第 1 版 18 炮全空；第 3 版 14 炮中 6 发</span></span>
+          </a>
+        </div>
+      </div>
+    </div>
+  </div>
+  <aside class="notes">赢的关键是什么？我们把所有对局按动作记录重新模拟了一遍：第 1 版普遍乱开炮，命中率只有 5% 到 28%；到第 3 版，大家开炮更少、命中率 31% 到 43%。原因是开火会暴露自己，乱开炮等于告诉对手你在哪。而先拿一血的一方，93% 以上都赢了。回放：同一个 Copilot，第 1 版 18 炮全空，第 3 版 14 炮中 6 发。</aside>
+</section>
+
+<!-- 10 · surprises -->
+<section class="slide" data-section="04 实验结论" aria-label="几个意外发现">
+  <div class="inner">
+    <p class="kicker">04 实验结论 · 彩蛋</p>
+    <h2>几个意外发现</h2>
+    <div class="grid g2" style="margin-top:1rem">
+      <div class="card"><h3>卷王 vs 提前交卷</h3><p>Astra 每轮平均用掉 94–98% 的时间；Opus、Fable 只用 60–73% 就交卷</p></div>
+      <div class="card"><h3>单跑一次不可靠</h3><p>同一配置跑三次，第 1 轮分数能差 0.29——比较 Agent 至少要跑 3 次</p></div>
+      <div class="card"><h3>上下文根本没用完</h3><p>一小时最多用到窗口的 30%，“上下文压缩”一次都没触发</p></div>
+      <div class="card"><h3>乌龙：自己打死自己</h3><p>被自己的跳弹击毁，最新实验的 4,896 局里出现了 86 次</p>
+        <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-e7efc8a5-082c-4449-b8c6-7f2548350f10">
+          <span class="play">▶</span><span><b>回放 ③ · 开局第 6 秒</b><span>一发跳弹打回自己身上，整局只有 8 秒</span></span>
+        </a>
+      </div>
+    </div>
+  </div>
+  <aside class="notes">几个彩蛋：Astra 是卷王，总是干到最后一分钟，Opus 和 Fable 会提前交卷。同一配置跑三次差 0.29，说明单次结果要谨慎。上下文只用了三成，所以“上下文压缩”这个卖点在一小时的任务里根本没机会发挥。最后放个乌龙：坦克被自己的跳弹打死，第 6 秒就出局。</aside>
+</section>
+
+<!-- 11 · summary -->
+<section class="slide" data-section="04 实验结论" aria-label="一句话总结">
+  <div class="inner">
+    <p class="kicker">04 实验结论 · 一句话总结</p>
+    <p class="big-statement"><span>模型</span>决定上限，<span>迭代</span>决定结果，<br><span>Agent</span> 只影响起步</p>
+    <div class="grid g3">
+      <div class="card"><h3>0.87 vs 0.43</h3><p>换模型：差一倍</p></div>
+      <div class="card"><h3>6 倍 → 打平</h3><p>换 Agent：三轮迭代后几乎没差别</p></div>
+      <div class="card"><h3>17 / 24</h3><p>规则有漏洞，AI 一定会找到</p></div>
+    </div>
+  </div>
+  <aside class="notes">总结一句话：模型决定上限，迭代决定结果，Agent 只影响起步。另外一条经验：规则有漏洞，AI 一定会找到——这对我们设计业务指标同样适用。</aside>
+</section>
+
+<!-- 12 · next season -->
+<section class="slide" data-section="05 之后的延展" aria-label="下一季">
+  <div class="inner">
+    <p class="kicker">05 之后的延展</p>
+    <h2>下一季</h2>
+    <div class="grid g2" style="margin-top:1rem">
+      <div class="card"><h3>拼兵法：AI 版田忌赛马</h3><p>把打法写成一本兵法交给模型：中等模型能挑战顶尖模型吗？</p>
+        <p class="small" style="margin-top:.45rem"><span class="accent">● 已开跑</span>　试点里 Neon 自己读完了 10 章兵法，连《孙子兵法》都没落下；正式实验：3 个模型 × 有无兵法 × 各跑 2 次</p></div>
+      <div class="card"><h3>测上下文管理</h3><p>3–4 小时的长任务，或者三轮共用一个会话，让压缩真正派上用场</p></div>
+      <div class="card"><h3>多跑几次</h3><p>每个配置至少跑 3 次，结论才可靠</p></div>
+      <div class="card"><h3>搬到业务里</h3><p>能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果</p></div>
+    </div>
+  </div>
+  <aside class="notes">下一季最想做的是“拼兵法”：把这次 AI 自己总结出来的打法写成一本兵法，交给中等模型，看知识能不能弥补模型差距——AI 版田忌赛马。这个实验已经开跑：试点里 Neon 自己把 10 章兵法全读完了，连《孙子兵法》那章都没落下；正式实验是 Astra、Opus、Neon 三个模型，有兵法和没兵法各跑两次，每轮 2 小时。另外会测长任务下的上下文管理、每个配置多跑几次；更重要的是把这套方法搬到业务问题上。</aside>
+</section>
+
+<!-- 13 · end -->
+<section class="slide" data-section="谢谢" aria-label="结束">
+  <div class="inner" style="text-align:center">
+    <p class="kicker">谢谢</p>
+    <p class="big-statement">规则之内，<span>怎么赢都行</span></p>
+    <p class="lead">Q &amp; A</p>
+  </div>
+  <aside class="notes">结束：规则之内，怎么赢都行——这既是 AI 在比赛里做的事，也是我们做业务的方式。谢谢大家，欢迎提问。</aside>
+</section>
+
+</main>
+
+<div class="chrome" aria-hidden="false">
+  <span class="sec"></span>
+  <span class="right"><span class="num"></span>
+    <button class="navbtn" id="prev" aria-label="上一页">‹</button>
+    <button class="navbtn" id="next" aria-label="下一页">›</button>
+  </span>
+</div>
+<div class="notes-panel" id="notes" hidden><div class="t">讲稿</div><div id="notes-body"></div></div>
+<div class="tip" id="tip" role="tooltip"></div>
+
+<script>
+(() => {
+  "use strict";
+  const NS = "http://www.w3.org/2000/svg";
+  const svg = (tag, attrs = {}, parent) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+    if (parent) parent.appendChild(n);
+    return n;
+  };
+  const text = (parent, x, y, str, cls, anchor = "start", extra = {}) => {
+    const t = svg("text", { x, y, class: cls, "text-anchor": anchor, ...extra }, parent);
+    t.textContent = str;
+    return t;
+  };
+  const table = (host, head, rows) => {
+    const t = document.createElement("table");
+    t.innerHTML = "<thead><tr>" + head.map((h) => `<th>${h}</th>`).join("") + "</tr></thead><tbody>" +
+      rows.map((r) => "<tr>" + r.map((c) => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody>";
+    host.appendChild(t);
+  };
+  const tipped = (node, tip) => { node.setAttribute("data-tip", tip); node.setAttribute("tabindex", "0"); return node; };
+
+  // ---- data (final evaluations; see the experiment reports) ----
+  const MODELS = [
+    { name: "GPT-6.3 Astra", s2: 0.872, s1: 0.876 },
+    { name: "Claude Opus 5.5", s2: 0.433, s1: 0.496 },
+    { name: "Claude Fable 5", s2: 0.333, s1: 0.312 },
+  ];
+  const AGENTS = [
+    { name: "Copilot", g: "b", v: [0.144, 0.516, 0.700] },
+    { name: "Pi ②", g: "a", v: [0.552, 0.658, 0.698] },
+    { name: "Pi ①", g: "a", v: [0.263, 0.502, 0.678] },
+    { name: "Claude Code", g: "b", v: [0.222, 0.638, 0.668] },
+    { name: "Pi ③", g: "a", v: [0.408, 0.531, 0.606] },
+    { name: "Codex", g: "b", v: [0.087, 0.538, 0.590] },
+  ];
+  const SHOOTING = [
+    { name: "Copilot", shots: [28.0, 11.4], hit: [5.9, 37.1] },
+    { name: "Codex", shots: [18.0, 8.2], hit: [5.4, 42.0] },
+    { name: "Claude Code", shots: [17.3, 10.2], hit: [9.9, 37.5] },
+    { name: "Pi ①", shots: [15.5, 9.8], hit: [13.7, 40.7] },
+    { name: "Pi ②", shots: [11.9, 9.2], hit: [28.3, 43.3] },
+    { name: "Pi ③", shots: [11.9, 11.7], hit: [22.3, 30.8] },
+  ];
+
+  // ---- chart 1: model scores (single series, horizontal bars) ----
+  (function models() {
+    const W = 640, H = 196, L = 150, R = 590, x = (v) => L + v * (R - L);
+    const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "三个模型的最终得分条形图" }, document.getElementById("chart-models"));
+    for (const t of [0, 0.25, 0.5, 0.75, 1]) {
+      svg("line", { x1: x(t), x2: x(t), y1: 8, y2: 160, class: "grid-line" }, s);
+      text(s, x(t), 182, t === 0 ? "0" : t.toFixed(2).replace(/0$/, ""), "tick", "middle");
+    }
+    MODELS.forEach((m, i) => {
+      const y = 34 + i * 52, x1 = x(m.s2), h = 22, r = 4;
+      text(s, L - 12, y + 5, m.name, "lbl", "end");
+      const bar = svg("path", { d: `M${L} ${y - h / 2} H${x1 - r} Q${x1} ${y - h / 2} ${x1} ${y - h / 2 + r} V${y + h / 2 - r} Q${x1} ${y + h / 2} ${x1 - r} ${y + h / 2} H${L} Z`, fill: "var(--series-a)" }, s);
+      tipped(bar, `${m.name}：第二赛季 ${m.s2.toFixed(3)} · 第一赛季 ${m.s1.toFixed(3)}`);
+      text(s, x1 + 8, y + 5, m.s2.toFixed(2), "lbl", "start", { "font-weight": "600" });
+    });
+    svg("line", { x1: L, x2: L, y1: 8, y2: 160, class: "axis-line" }, s);
+    table(document.getElementById("table-models"), ["模型", "第二赛季（60 分钟）", "第一赛季（2 小时）"], MODELS.map((m) => [m.name, m.s2.toFixed(3), m.s1.toFixed(3)]));
+  })();
+
+  // ---- chart 2: agent convergence (two colour groups, leader-line end labels) ----
+  (function agents() {
+    const W = 720, H = 372, X = [96, 268, 440], y = (v) => 312 - v * 350;
+    const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "4 种 Agent（Pi 跑了 3 次）三轮得分折线图：第 1 轮差距大，第 3 轮收拢" }, document.getElementById("chart-agents"));
+    for (const t of [0, 0.2, 0.4, 0.6, 0.8]) {
+      svg("line", { x1: 60, x2: 460, y1: y(t), y2: y(t), class: "grid-line" }, s);
+      text(s, 50, y(t) + 4, t === 0 ? "0" : t.toFixed(1), "tick", "end");
+    }
+    const r1 = AGENTS.map((h) => h.v[0]), r3 = AGENTS.map((h) => h.v[2]);
+    svg("rect", { x: X[0] - 9, width: 18, y: y(Math.max(...r1)) - 9, height: y(Math.min(...r1)) - y(Math.max(...r1)) + 18, rx: 9, fill: "var(--cp-text)", opacity: 0.06 }, s);
+    svg("rect", { x: X[2] - 9, width: 18, y: y(Math.max(...r3)) - 9, height: y(Math.min(...r3)) - y(Math.max(...r3)) + 18, rx: 9, fill: "var(--cp-text)", opacity: 0.06 }, s);
+    ["第 1 轮", "第 2 轮", "第 3 轮"].forEach((l, i) => text(s, X[i], 336, l, "lbl", "middle"));
+    text(s, X[0], 356, "相差 6 倍", "lbl-muted", "middle");
+    text(s, X[2], 356, "几乎打平", "lbl-muted", "middle");
+    const col = (g) => (g === "a" ? "var(--series-a)" : "var(--series-b)");
+    for (const h of AGENTS) {
+      svg("polyline", { points: h.v.map((v, i) => `${X[i]},${y(v)}`).join(" "), fill: "none", stroke: col(h.g), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }, s);
+    }
+    for (const h of AGENTS) h.v.forEach((v, i) => {
+      const c = svg("circle", { cx: X[i], cy: y(v), r: 5, fill: col(h.g), stroke: "var(--cp-surface)", "stroke-width": 2 }, s);
+      tipped(c, `${h.name} · 第 ${i + 1} 轮：${v.toFixed(3)}`);
+    });
+    // end labels: spread in a column, joined to their line ends by leader lines
+    const sorted = [...AGENTS].sort((a, b) => b.v[2] - a.v[2]);
+    const mid = sorted.reduce((n, h) => n + y(h.v[2]), 0) / sorted.length, gap = 26, top = mid - gap * (sorted.length - 1) / 2;
+    sorted.forEach((h, i) => {
+      const ly = top + i * gap, lx = 500;
+      svg("polyline", { points: `${X[2] + 7},${y(h.v[2])} ${lx - 16},${ly} ${lx - 8},${ly}`, fill: "none", stroke: "var(--cp-border-strong)", "stroke-width": 1 }, s);
+      svg("circle", { cx: lx, cy: ly, r: 4.5, fill: col(h.g) }, s);
+      const t = text(s, lx + 10, ly + 4.5, h.name + "  ", "lbl");
+      const v = svg("tspan", { class: "lbl-muted" }, t); v.textContent = h.v[2].toFixed(3);
+    });
+    table(document.getElementById("table-agents"), ["Agent", "第 1 轮", "第 2 轮", "第 3 轮"], AGENTS.map((h) => [h.name, ...h.v.map((v) => v.toFixed(3))]));
+  })();
+
+  // ---- charts 3–4: before/after dumbbells (two separate scales, never a dual axis) ----
+  function dumbbell(hostId, tableId, key, max, ticks, unit, label) {
+    const W = 360, rowH = 34, top = 22, L = 116, R = 340, x = (v) => L + (v / max) * (R - L);
+    const H = top + rowH * SHOOTING.length + 26;
+    const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": label }, document.getElementById(hostId));
+    const axisY = top + rowH * SHOOTING.length - 8;
+    for (const t of ticks) {
+      svg("line", { x1: x(t), x2: x(t), y1: 6, y2: axisY, class: "grid-line" }, s);
+      text(s, x(t), axisY + 18, `${t}${unit}`, "tick", "middle");
+    }
+    SHOOTING.forEach((d, i) => {
+      const yy = top + i * rowH, [a, b] = d[key];
+      text(s, L - 10, yy + 4.5, d.name, "lbl", "end");
+      svg("line", { x1: x(a), x2: x(b), y1: yy, y2: yy, stroke: "var(--cp-border-strong)", "stroke-width": 2, "stroke-linecap": "round" }, s);
+      tipped(svg("circle", { cx: x(a), cy: yy, r: 5, fill: "var(--series-before)", stroke: "var(--cp-surface)", "stroke-width": 2 }, s), `${d.name} 第 1 版：${a}${unit}`);
+      tipped(svg("circle", { cx: x(b), cy: yy, r: 6, fill: "var(--series-a)", stroke: "var(--cp-surface)", "stroke-width": 2 }, s), `${d.name} 第 3 版：${b}${unit}`);
+    });
+    table(document.getElementById(tableId), ["Agent", "第 1 版", "第 3 版"], SHOOTING.map((d) => [d.name, d[key][0] + unit, d[key][1] + unit]));
+  }
+  dumbbell("chart-shots", "table-shots", "shots", 30, [0, 10, 20, 30], "", "每局开炮数，第 1 版到第 3 版");
+  dumbbell("chart-hits", "table-hits", "hit", 50, [0, 25, 50], "%", "命中率，第 1 版到第 3 版");
+
+  // ---- tooltip (hover and keyboard focus) ----
+  const tip = document.getElementById("tip");
+  const showTip = (el, x, y) => { tip.textContent = el.getAttribute("data-tip"); tip.style.display = "block"; placeTip(x, y); };
+  const placeTip = (x, y) => {
+    const w = tip.offsetWidth, h = tip.offsetHeight;
+    tip.style.left = Math.min(window.innerWidth - w - 8, x + 14) + "px";
+    tip.style.top = Math.max(8, y - h - 12) + "px";
+  };
+  document.addEventListener("mouseover", (e) => { const el = e.target.closest("[data-tip]"); if (el) showTip(el, e.clientX, e.clientY); });
+  document.addEventListener("mousemove", (e) => { if (tip.style.display === "block") placeTip(e.clientX, e.clientY); });
+  document.addEventListener("mouseout", (e) => { if (e.target.closest("[data-tip]")) tip.style.display = "none"; });
+  document.addEventListener("focusin", (e) => { const el = e.target.closest("[data-tip]"); if (el) { const r = el.getBoundingClientRect(); showTip(el, r.right, r.top); } });
+  document.addEventListener("focusout", () => { tip.style.display = "none"; });
+
+  // ---- navigation ----
+  const slides = [...document.querySelectorAll(".slide")];
+  const bar = document.querySelector(".progress i"), sec = document.querySelector(".chrome .sec"), num = document.querySelector(".chrome .num");
+  const notes = document.getElementById("notes"), notesBody = document.getElementById("notes-body");
+  let cur = -1;
+  function go(i) {
+    i = Math.max(0, Math.min(slides.length - 1, i));
+    if (i === cur) return;
+    cur = i;
+    slides.forEach((s, k) => {
+      s.classList.toggle("active", k === i);
+      s.classList.toggle("past", k < i);
+      s.setAttribute("aria-hidden", k === i ? "false" : "true");
+      if (k === i) s.scrollTop = 0;
+    });
+    bar.style.width = ((i + 1) / slides.length) * 100 + "%";
+    sec.textContent = slides[i].dataset.section || "";
+    num.textContent = `${i + 1} / ${slides.length}`;
+    const n = slides[i].querySelector(".notes");
+    notesBody.textContent = n ? n.textContent : "";
+    tip.style.display = "none";
+    if (location.hash !== "#" + (i + 1)) history.replaceState(null, "", "#" + (i + 1));
+  }
+  const fromHash = () => { const n = parseInt(location.hash.slice(1), 10); return Number.isFinite(n) ? n - 1 : 0; };
+  window.addEventListener("hashchange", () => go(fromHash()));
+  document.getElementById("prev").addEventListener("click", () => go(cur - 1));
+  document.getElementById("next").addEventListener("click", () => go(cur + 1));
+  const interactive = (t) => t.closest("a, button, summary, details, input, [data-tip], pre, .chart-card, .notes-panel");
+  document.addEventListener("keydown", (e) => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const k = e.key;
+    if (["ArrowRight", "PageDown", "ArrowDown"].includes(k) || (k === " " && !interactive(e.target))) { e.preventDefault(); go(cur + 1); }
+    else if (["ArrowLeft", "PageUp", "ArrowUp", "Backspace"].includes(k)) { e.preventDefault(); go(cur - 1); }
+    else if (k === "Home") go(0);
+    else if (k === "End") go(slides.length - 1);
+    else if (k === "f" || k === "F") { if (document.fullscreenElement) document.exitFullscreen(); else document.documentElement.requestFullscreen?.(); }
+    else if (k === "n" || k === "N") notes.hidden = !notes.hidden;
+  });
+  document.getElementById("deck").addEventListener("click", (e) => {
+    if (interactive(e.target) || window.getSelection().toString()) return;
+    go(e.clientX < window.innerWidth * 0.3 ? cur - 1 : cur + 1);
+  });
+  let tx = null, ty = null;
+  document.addEventListener("touchstart", (e) => {
+    // A swipe that starts on a sideways-scrolling chart scrolls the chart, not the deck.
+    if (e.target.closest(".chart")) { tx = ty = null; return; }
+    tx = e.touches[0].clientX; ty = e.touches[0].clientY;
+  }, { passive: true });
+  document.addEventListener("touchend", (e) => {
+    if (tx === null) return;
+    const dx = e.changedTouches[0].clientX - tx, dy = e.changedTouches[0].clientY - ty;
+    if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) go(dx < 0 ? cur + 1 : cur - 1);
+    tx = ty = null;
+  }, { passive: true });
+  go(fromHash());
+})();
+</script>
+</body>
+</html>
