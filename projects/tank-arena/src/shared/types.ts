@@ -962,6 +962,11 @@ export interface StrategyRecord {
   code: string;
   codeHash: string;
   isBuiltin: boolean;
+  /** Its code reaches environment admins only; others read `code: ""` and cannot change or delete it. */
+  codeProtected: boolean;
+  /** Imported copies: the strategy and environment copied from. Admin views only (an env ID is a capability). */
+  sourceStrategyId?: string | null;
+  sourceEnvId?: string | null;
   validation: ValidationReport;
   telemetry?: StrategyTelemetry | null;
   /** Auto Eval seat that registered it; null for submissions without a seat key. */

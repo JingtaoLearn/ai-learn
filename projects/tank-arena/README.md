@@ -268,6 +268,35 @@ and record it.
   the AI Sandbox release with mounted skills, then restart the Runner. The [Local Runner](deploy/local-runner/README.md)
   runs a copy of the scripts: reinstall it from this release.
 
+## Protected strategies
+
+The public leaderboard can be seeded with Auto Eval winners whose source stays private. A strategy is protected when
+its `codeProtected` flag is set (column `code_protected`); only an import sets it.
+
+- **Who sees the code.** Only environment admins: the private Console's token in `x-eval-console-token`, the
+  trigger passcode or the Runner/worker credential (as for 48-entry tournaments). Everyone else gets `code: ""` and
+  `codeProtected: true` from the strategy lists, `GET .../strategies/<id>` (with or without `includeCode`), the
+  analysis, the PATCH response and the experiment page's listing. Seat keys never count as admins.
+- **Who changes it.** `PATCH` and `DELETE .../strategies/<id>` answer 403 to non-admins; `deleteStrategy` refuses
+  a protected row unless the caller passes `allowProtected`. Non-admins also cannot submit or rename a strategy to a
+  protected strategy's name (409), so no copy passes for it.
+- **Play.** The server runs the code itself, so protected strategies enter matches, tournaments, sparring (where the
+  environment allows rivals) and the leaderboard like any other, and their replays are viewable. Matches, replays,
+  tournaments and sparring reports never carry strategy code.
+- **Provenance.** An imported copy records `sourceStrategyId` and `sourceEnvId` (columns `source_strategy_id`,
+  `source_env_id`). Only admins see them, since an experiment's environment ID is its capability URL.
+- **Import.** `POST /api/console/<token>/env/<envId>/strategies/import` with
+  `{ "items": [{ "sourceStrategyId": "strat-…", "name": "…", "author": "…", "description": "…" }], "protect": true }`
+  (`name`, `author` and `description` are optional overrides; `protect` defaults to true; 1-50 items). Each source,
+  from any environment, becomes a new strategy in `<envId>` with the same code, hash, validation, model, harness,
+  guide version, game, version, description and iteration notes, and no parent, tournament, seat or round (it is
+  R1). The batch is all or nothing: a missing source (404), a built-in (400) or a name already used by that game in
+  the target environment, built-ins included (409), refuses it. A source already copied there with the same
+  protection returns that copy instead (`created: false`), so rerunning an import creates no duplicates. The
+  response lists `items: [{ strategy, created }]` with full records; 201 if anything was created, else 200.
+- **Web.** The strategy page shows "Code hidden — Auto Eval benchmark" for a protected strategy, marks it
+  **Benchmark · code hidden** in the list and offers no edit, delete or iterate action for it.
+
 ## Development
 
 ```bash

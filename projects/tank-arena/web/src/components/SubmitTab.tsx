@@ -71,11 +71,13 @@ export const SubmitTab: React.FC<Props> = ({
   const promptVersion = prompts.some((p) => p.version === promptChoice) ? promptChoice : "manual";
   const parentStrategyId = customStrategies.some((s) => s.id === parentChoice) ? parentChoice : "";
   const basedOnTournamentId = tournaments.some((t) => t.id === tourChoice) ? tourChoice : "";
+  // An iteration prompt needs the base's code, which a protected benchmark never gives out.
+  const iterable = customStrategies.filter((s) => !s.codeProtected);
   const builderStrategy =
-    customStrategies.find((s) => s.id === builderStrategyId) ??
-    customStrategies.find((s) => s.id === initialStrategyId) ??
-    customStrategies.find((s) => s.id === parentStrategyId) ??
-    customStrategies[0];
+    iterable.find((s) => s.id === builderStrategyId) ??
+    iterable.find((s) => s.id === initialStrategyId) ??
+    iterable.find((s) => s.id === parentStrategyId) ??
+    iterable[0];
   const builderRelevantTours = showIterBuilder && builderStrategy
     ? getRelevantTournaments(tournaments, builderStrategy.id)
     : [];
@@ -97,7 +99,7 @@ export const SubmitTab: React.FC<Props> = ({
   const targetId = initialStrategyId ?? "";
   const switching = draftId !== targetId;
   const selected = strategies.find((s) => s.id === targetId);
-  const hiddenSource = spec?.blindMode && selected && !selected.isBuiltin;
+  const hiddenSource = selected && !selected.isBuiltin && (spec?.blindMode || selected.codeProtected);
   const canRun = !busy && !switching && !!code.trim();
 
   useEffect(() => {
@@ -248,7 +250,7 @@ export const SubmitTab: React.FC<Props> = ({
   };
 
   const handleToggleIterBuilder = () => {
-    if (customStrategies.length === 0) {
+    if (iterable.length === 0) {
       setStatusMsg({
         kind: "info",
         text: "Submit at least one Round 1 strategy first before creating a Round 2+ iteration prompt."
@@ -402,7 +404,7 @@ export const SubmitTab: React.FC<Props> = ({
                     setBuilderStrategyId(e.target.value);
                     setBuilderTournamentId(undefined);
                   }}>
-                    {customStrategies.map((s) => (
+                    {iterable.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name} R{s.iterationRound} · {s.version} [{s.model}] · {s.author}{s.supersededBy ? " · superseded" : ""}
                       </option>
@@ -442,7 +444,10 @@ export const SubmitTab: React.FC<Props> = ({
 
           {hiddenSource && (switching || !code.trim()) && (
             <div className="alert alert-info">
-              Source code is hidden in blind mode. Paste your own code or load the template to continue.
+              {selected?.codeProtected
+                ? "Code hidden — Auto Eval benchmark. It plays in matches, tournaments and sparring, but its source stays private."
+                : "Source code is hidden in blind mode."}{" "}
+              Paste your own code or load the template to continue.
             </div>
           )}
           {!switching && statusMsg && (
@@ -865,6 +870,11 @@ PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</
                         )}{" "}
                         <span className="badge badge-neutral mono">{s.version}</span>{" "}
                         {s.isBuiltin && <span className="badge badge-blue">Built-in</span>}
+                        {s.codeProtected && (
+                          <span className="badge badge-blue" title="Auto Eval benchmark: code hidden, cannot be edited or deleted">
+                            Benchmark · code hidden
+                          </span>
+                        )}
                         {s.supersededBy && (
                           <SupersededBadge version={strategies.find((p) => p.id === s.supersededBy)?.version} />
                         )}
@@ -968,7 +978,7 @@ PATCH ${apiRoot}/strategies/:id                    # Fix name/model metadata`}</
                           >
                             Analyze
                           </button>
-                          {!s.isBuiltin && (
+                          {!s.isBuiltin && !s.codeProtected && (
                             <>
                               <button
                                 className="btn btn-secondary btn-sm"

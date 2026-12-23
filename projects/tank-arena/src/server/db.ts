@@ -308,7 +308,8 @@ const usd8 = (value: number) => Number(value.toFixed(8));
 const STRATEGY_SELECT = `
   id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version,
   parent_strategy_id, iteration_round, based_on_tournament_id, iteration_notes,
-  description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, submitted_at, created_at
+  description, code, code_hash, is_builtin, validation_json, telemetry_json, seat_id, submitted_at, created_at,
+  code_protected, source_strategy_id, source_env_id
 `;
 
 
@@ -399,7 +400,10 @@ export class ArenaDatabase {
         telemetry_json TEXT,
         seat_id TEXT,
         submitted_at TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        code_protected INTEGER NOT NULL DEFAULT 0,
+        source_strategy_id TEXT,
+        source_env_id TEXT
       );
 
       CREATE INDEX IF NOT EXISTS idx_strategies_name ON strategies(name, version DESC);
@@ -559,6 +563,15 @@ export class ArenaDatabase {
     }
     if (!colNames.has("submitted_at")) {
       this.db.exec("ALTER TABLE strategies ADD COLUMN submitted_at TEXT;");
+    }
+    if (!colNames.has("code_protected")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN code_protected INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!colNames.has("source_strategy_id")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN source_strategy_id TEXT;");
+    }
+    if (!colNames.has("source_env_id")) {
+      this.db.exec("ALTER TABLE strategies ADD COLUMN source_env_id TEXT;");
     }
     const latest = this.db.prepare("SELECT max(coalesce(submitted_at, created_at)) AS at FROM strategies").get() as { at: string | null };
     this.lastSubmittedMs = Date.parse(latest.at ?? "") || 0;
@@ -1087,6 +1100,7 @@ export class ArenaDatabase {
         code: input.code,
         codeHash: input.validation.codeHash,
         isBuiltin: false,
+        codeProtected: false,
         validation: input.validation,
         telemetry: input.telemetry ?? null,
         seatId,
@@ -1148,10 +1162,14 @@ export class ArenaDatabase {
     return { record: this.getStrategy(id) };
   }
 
-  deleteStrategy(id: string, envId?: string): { deleted: boolean; reason?: string } {
+  /** A protected strategy goes only when an admin asked (`allowProtected`), so no other caller removes one by accident. */
+  deleteStrategy(id: string, envId?: string, options: { allowProtected?: boolean } = {}): { deleted: boolean; reason?: string } {
     const rec = this.getStrategy(id, envId);
     if (!rec) return { deleted: false, reason: "Strategy not found." };
     if (rec.isBuiltin) return { deleted: false, reason: "Built-in benchmark strategies cannot be deleted." };
+    if (rec.codeProtected && !options.allowProtected) {
+      return { deleted: false, reason: "Protected strategies can only be deleted by an environment admin." };
+    }
     const pending = this.db.prepare(`
       SELECT 1 FROM tournaments t, json_each(t.strategy_ids_json) seat
       WHERE t.env_id = ? AND t.status IN ('queued', 'running') AND seat.value = ? LIMIT 1
@@ -1164,6 +1182,75 @@ export class ArenaDatabase {
     }
     this.db.prepare("DELETE FROM strategies WHERE id = ?").run(id);
     return { deleted: true };
+  }
+
+  /** Whether the environment has a protected strategy of this name, which only an admin may reuse. */
+  protectedNameTaken(envId: string, gameVariant: GameVariant, name: string, exceptId?: string): boolean {
+    return Boolean(this.db.prepare(
+      `SELECT 1 FROM strategies WHERE env_id = ? AND game_variant = ? AND lower(name) = lower(?) AND code_protected = 1
+         AND id IS NOT ? LIMIT 1`
+    ).get(normalizeEnvId(envId), gameVariant, name.trim(), exceptId ?? null));
+  }
+
+  /**
+   * Copies strategies from any environment into `envId` as new records without lineage, all or none.
+   * A protected copy drops the iteration notes, which can describe or quote the hidden code.
+   * A source already copied there with the same protection returns that copy, so a rerun creates nothing.
+   */
+  importStrategies(
+    envId: string,
+    items: Array<{ sourceStrategyId: string; name?: string; author?: string; description?: string }>,
+    protect: boolean
+  ): { items: Array<{ strategy: StrategyRecord; created: boolean }> } | { status: number; error: string } {
+    const cleanEnv = normalizeEnvId(envId);
+    const findCopy = this.db.prepare(
+      `SELECT ${STRATEGY_SELECT} FROM strategies
+       WHERE env_id = ? AND source_strategy_id = ? AND source_env_id = ? AND code_protected = ? LIMIT 1`
+    );
+    const nameTaken = this.db.prepare(
+      "SELECT 1 FROM strategies WHERE (is_builtin = 1 OR env_id = ?) AND game_variant = ? AND lower(name) = lower(?) LIMIT 1"
+    );
+    const insert = this.db.prepare(
+      `INSERT INTO strategies (id, env_id, game_variant, name, model, author, agent_harness, prompt_version, version, parent_strategy_id,
+         iteration_round, based_on_tournament_id, iteration_notes, description, code, code_hash, is_builtin, validation_json,
+         telemetry_json, seat_id, submitted_at, created_at, code_protected, source_strategy_id, source_env_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1, NULL, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, ?, ?, ?, ?)`
+    );
+    this.db.exec("BEGIN IMMEDIATE");
+    const fail = (status: number, error: string) => {
+      this.db.exec("ROLLBACK");
+      return { status, error };
+    };
+    try {
+      const out: Array<{ strategy: StrategyRecord; created: boolean }> = [];
+      for (const item of items) {
+        const source = this.getStrategy(item.sourceStrategyId);
+        if (!source) return fail(404, `Source strategy not found: ${item.sourceStrategyId}`);
+        if (source.isBuiltin) return fail(400, `Built-in strategies cannot be imported: ${source.id}`);
+        const copy = findCopy.get(cleanEnv, source.id, source.envId, protect ? 1 : 0) as Record<string, unknown> | undefined;
+        if (copy) {
+          out.push({ strategy: this.mapStrategy(copy), created: false });
+          continue;
+        }
+        const name = item.name?.trim() || source.name;
+        if (nameTaken.get(cleanEnv, source.gameVariant, name)) {
+          return fail(409, `A ${source.gameVariant} strategy named '${name}' already exists in this environment.`);
+        }
+        const id = `strat-${crypto.randomUUID()}`;
+        const at = this.submissionTime();
+        insert.run(
+          id, cleanEnv, source.gameVariant, name, source.model, item.author?.trim() || source.author, source.agentHarness,
+          source.promptVersion, source.version, protect ? "" : source.iterationNotes, item.description?.trim() ?? source.description,
+          source.code, source.codeHash, JSON.stringify(source.validation), at, at, protect ? 1 : 0, source.id, source.envId
+        );
+        out.push({ strategy: this.getStrategy(id)!, created: true });
+      }
+      this.db.exec("COMMIT");
+      return { items: out };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   // ---- Matches & Tournaments (Strictly Env-Scoped) ----
@@ -2139,6 +2226,8 @@ export class ArenaDatabase {
       code: String(r.code),
       codeHash: String(r.code_hash),
       isBuiltin: Boolean(r.is_builtin),
+      codeProtected: Boolean(r.code_protected),
+      ...(r.source_strategy_id ? { sourceStrategyId: String(r.source_strategy_id), sourceEnvId: String(r.source_env_id) } : {}),
       validation: JSON.parse(String(r.validation_json)) as ValidationReport,
       telemetry: r.telemetry_json ? (JSON.parse(String(r.telemetry_json)) as StrategyTelemetry) : null,
       seatId: r.seat_id ? String(r.seat_id) : null,

@@ -135,6 +135,7 @@ export function sparringRecord(
     code,
     codeHash: validation.codeHash,
     isBuiltin: false,
+    codeProtected: false,
     validation,
     createdAt: new Date().toISOString()
   };
