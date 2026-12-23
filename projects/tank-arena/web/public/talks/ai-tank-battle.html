@@ -162,6 +162,14 @@ strong { font-weight: 650; }
 .replay b { display: block; font-size: .95rem; }
 .replay span { display: block; font-size: .78rem; color: var(--cp-text-muted); }
 .tag { font-size: .72rem; letter-spacing: .03em; color: var(--cp-text-soft); margin-bottom: .2rem; }
+.quote { margin-top: 1rem; padding: .75rem 1rem; background: var(--cp-surface); border: 1px solid var(--cp-border); border-radius: 16px; box-shadow: 0 0 2px rgba(0,0,0,0.12), 0 1px 2px rgba(0,0,0,0.14); }
+.quote q { display: block; font-size: .95rem; font-weight: 600; quotes: "“" "”"; }
+.quote .by { display: block; font-size: .74rem; color: var(--cp-text-muted); margin-top: .3rem; }
+.mini-replay { display: inline-block; margin-top: .45rem; font-size: .8rem; font-weight: 600; color: var(--cp-accent); text-decoration: none; }
+.mini-replay:hover { text-decoration: underline; }
+.rows { display: grid; grid-template-columns: auto 1fr; gap: .3rem .9rem; margin-top: .55rem; font-size: .95rem; align-items: baseline; }
+.rows span { color: var(--cp-text-muted); }
+.rows em { font-style: normal; font-weight: 700; color: var(--cp-accent); font-size: 1.1rem; }
 
 /* cover */
 .cover { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 2.4rem; align-items: center; }
@@ -222,6 +230,7 @@ ul.points li::marker { color: var(--cp-accent); }
 .legend i { display: inline-block; vertical-align: middle; margin-right: .35rem; }
 .legend .line { width: 1.1rem; height: 3px; border-radius: 2px; }
 .legend .dot { width: .6rem; height: .6rem; border-radius: 50%; }
+.legend .line.dashed { background: repeating-linear-gradient(90deg, var(--series-b) 0 5px, transparent 5px 8px); }
 details.data { margin-top: .2rem; }
 details.data summary { font-size: .7rem; color: var(--cp-text-soft); cursor: pointer; }
 details.data table { border-collapse: collapse; font-size: .7rem; margin: .3rem 0 .2rem; font-variant-numeric: tabular-nums; }
@@ -258,7 +267,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
   .chrome { padding: .6rem .9rem; background: var(--cp-bg); border-top: 1px solid var(--cp-border); }
   /* Keep chart text legible on phones: wide charts scroll sideways instead of shrinking. */
   .chart { overflow-x: auto; }
-  #chart-agents svg { min-width: 620px; }
+  #chart-agents svg, #chart-playbook svg { min-width: 620px; }
   #chart-models svg { min-width: 520px; }
 }
 
@@ -373,7 +382,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       <div class="callout">像新人入职：不给培训手册，直接给代码库</div>
     </div>
     <div>
-      <div class="tag">回放 ① · 最新实验的冠军之争</div>
+      <div class="tag">回放 ① · 冠军之争</div>
       <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-eef53d90-5743-4034-a973-d20330a58486">
         <span class="play">▶</span><span><b>Copilot 赢的一局 · 21 秒</b><span>Copilot 对 Pi（第 3 版），2:0</span></span>
       </a>
@@ -383,7 +392,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       <p class="small" style="margin-top:.6rem">看点：迷雾里探路 → 发现敌人 → 两辆坦克交叉火力</p>
     </div>
   </div>
-  <aside class="notes">我们没有写规则文档，而是把引擎源码直接给 AI，让它自己读。放一局最新实验里冠军之争的回放：注意迷雾里谁先发现对方，以及两辆坦克怎么配合交叉射击。两局各赢一次——后面会讲，这两位最后的分数几乎一样。</aside>
+  <aside class="notes">我们没有写规则文档，而是把引擎源码直接给 AI，让它自己读。放一局冠军之争的回放（来自后面要讲的实验二）：注意迷雾里谁先发现对方，以及两辆坦克怎么配合交叉射击。两局各赢一次——后面会讲，这两位最后的分数几乎一样。</aside>
 </section>
 
 <!-- 4 · why -->
@@ -416,7 +425,8 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <div class="formula">
       <span class="box"><small>AI 选手</small>一位参赛者</span><span class="op">=</span>
       <span class="box"><small>模型（大脑）</small>GPT-6.3 Astra · Claude Opus 5.5 · Claude Fable 5</span><span class="op">+</span>
-      <span class="box"><small>Agent（提示词 · 工具 · 工作循环）</small>Claude Code · Copilot · Codex · Pi</span>
+      <span class="box"><small>Agent（提示词 · 工具 · 工作循环）</small>Claude Code · Copilot · Codex · Pi</span><span class="op">+</span>
+      <span class="box"><small>知识（实验三）</small>一本兵法</span>
     </div>
     <div class="flow">
       <div class="step"><b>读规则</b><span>引擎源码</span></div><span class="arrow">→</span>
@@ -432,7 +442,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       <div class="card"><h3>公平措施</h3><p style="margin-top:.2rem"><span class="chip">隐藏地图种子</span><span class="chip">每局随机地图</span><span class="chip">按 CPU 时间计思考</span><span class="chip">赛后审计作弊</span></p></div>
     </div>
   </div>
-  <aside class="notes">每位 AI 选手 = 一个模型 + 一个 Agent（Claude Code、Copilot、Codex、Pi 这类工具，负责提示词、读写文件、跑命令和多轮工作）。流程和人类工程师一样：读规则、写代码、自测、提交、打循环赛、看回放复盘。三轮，每轮一小时。最后所有版本两两对打近五千局，算出客观分数。</aside>
+  <aside class="notes">每位 AI 选手 = 一个模型 + 一个 Agent（Claude Code、Copilot、Codex、Pi 这类工具，负责提示词、读写文件、跑命令和多轮工作），实验三再加上一本兵法。流程和人类工程师一样：读规则、写代码、自测、提交、打循环赛、看回放复盘。三轮，每轮一小时。最后所有版本两两对打近五千局，算出客观分数。</aside>
 </section>
 
 <!-- 6 · experiment 1: models -->
@@ -490,7 +500,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
 <section class="slide" data-section="04 实验结论" aria-label="实验二：同一个模型，换 4 种 Agent">
   <div class="inner split wide-left">
     <div>
-      <p class="kicker">04 实验结论 · 实验二（最新）</p>
+      <p class="kicker">04 实验结论 · 实验二</p>
       <h2>同一个模型，换 4 种 Agent</h2>
       <p class="sub">模型都是 GPT-6.3 Astra（max），只换 Agent；Pi 同一配置跑了 3 次</p>
       <div class="chart-card">
@@ -510,7 +520,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       </ul>
     </div>
   </div>
-  <aside class="notes">第二个实验是 12 月 22 日刚跑完的：模型固定用最强的 Astra，只换 Agent。第 1 轮差距巨大，最高是最低的 6 倍；但三轮迭代之后几乎打平，前四名统计上分不出高下。冠军 Copilot 第 1 轮还是倒数第二。Pi 我们用同一配置跑了 3 次，正好量出单跑一次的“运气”有多大：第 1 轮能差 0.29，迭代到第 3 轮只差 0.09。</aside>
+  <aside class="notes">第二个实验是 12 月 22 日白天跑的：模型固定用最强的 Astra，只换 Agent。第 1 轮差距巨大，最高是最低的 6 倍；但三轮迭代之后几乎打平，前四名统计上分不出高下。冠军 Copilot 第 1 轮还是倒数第二。Pi 我们用同一配置跑了 3 次，正好量出单跑一次的“运气”有多大：第 1 轮能差 0.29，迭代到第 3 轮只差 0.09。</aside>
 </section>
 
 <!-- 9 · winning pattern -->
@@ -548,7 +558,76 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
   <aside class="notes">赢的关键是什么？我们把所有对局按动作记录重新模拟了一遍：第 1 版普遍乱开炮，命中率只有 5% 到 28%；到第 3 版，大家开炮更少、命中率 31% 到 43%。原因是开火会暴露自己，乱开炮等于告诉对手你在哪。而先拿一血的一方，93% 以上都赢了。回放：同一个 Copilot，第 1 版 18 炮全空，第 3 版 14 炮中 6 发。</aside>
 </section>
 
-<!-- 10 · surprises -->
+<!-- 10 · experiment 3: playbook -->
+<section class="slide" data-section="04 实验结论" aria-label="实验三：给模型一本兵法">
+  <div class="inner split wide-left">
+    <div>
+      <p class="kicker">04 实验结论 · 实验三（最新）</p>
+      <h2>给模型一本兵法</h2>
+      <p class="sub">Astra、Opus、Neon 有 / 无兵法各跑 2 次 · 都用 Copilot · 每轮 2 小时</p>
+      <div class="chart-card">
+        <p class="chart-title">各轮平均得分</p>
+        <div class="legend"><span><i class="line" style="background:var(--series-a)"></i>有兵法</span><span><i class="line dashed"></i>没兵法</span></div>
+        <div class="chart" id="chart-playbook"></div>
+        <details class="data"><summary>数据表</summary><div id="table-playbook"></div></details>
+      </div>
+    </div>
+    <div>
+      <div class="card"><h3>兵法 = 一个 Skill</h3><p>60 个策略总结的经验 + 9 章细节，含一章《孙子兵法》。18 个任务都主动翻开，没多花钱</p></div>
+      <div class="hero accent" style="margin-top:1.2rem">0.18 → 0.53</div>
+      <div class="hero-cap">Opus 有了兵法，平均分涨到近 3 倍</div>
+      <ul class="points" style="margin-top:.8rem">
+        <li>同模型对打，有兵法的一方拿 <strong>69–92%</strong> 的分</li>
+      </ul>
+      <div class="quote">
+        <q>OH!! MY!! GOODNESS!! 这段简直就是《孙子兵法》‘以正合，以奇胜’的教科书！</q>
+        <span class="by">—— Neon 第 3 轮复盘，看排名第一的 Astra 怎么打赢自己</span>
+        <a class="mini-replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/33753e6a748f863773d046c73c917826563cbc9a7d9acf92274a173b8ed96da1/games/tactical-fog/matches/match-618e3926-d8c1-4ca6-9c86-6d70f5a8a2da">▶ 回放 ③ · 两车夹击，第 7 秒拿下一血</a>
+      </div>
+    </div>
+  </div>
+  <aside class="notes">第三个实验 12 月 22 日晚上刚跑完。既然 AI 要迭代好几轮才学会“少开炮”，那直接把经验写成一本兵法交给它呢？兵法是从前几季 60 个策略里总结的 15 条经验和 9 章细节，最后一章还拿《孙子兵法》做了对照。它作为一个 Skill 放进沙箱，提示词一个字没改；没人要求，18 个任务都自己翻开了它。三个模型，有兵法、没兵法各跑两次，每轮 2 小时，最后一万多局评测。结果：兵法对每个模型都有用。同一个模型对打，有兵法的一方拿到 69% 到 92% 的分；Opus 的平均分从 0.18 涨到 0.53，花费没变。AI 不是照抄兵法，而是拿它分析对手：Neon 第 3 轮复盘时看了排名第一的 Astra 的回放，在日志里大喊 “OH MY GOODNESS”，说这就是《孙子兵法》“以正合，以奇胜”的教科书，然后照着学两车夹击。回放③就是那一局：一辆正面牵制，一辆侧面包抄，第 7 秒拿下一血。</aside>
+</section>
+
+<!-- 11 · experiment 3: knowledge is not capability -->
+<section class="slide" data-section="04 实验结论" aria-label="兵法抬高起点，补不了上限">
+  <div class="inner split">
+    <div>
+      <p class="kicker">04 实验结论 · 实验三</p>
+      <h2>兵法抬高起点，补不了上限</h2>
+      <div class="hero accent" style="margin-top:1rem">24%</div>
+      <div class="hero-cap">带兵法的 Opus 对上<strong>没兵法</strong>的 Astra，只拿到 24% 的分（Neon 14%）</div>
+      <div class="grid g2" style="margin-top:1.1rem">
+        <div class="card"><h3>Astra、Neon：省 1–2 轮</h3><p>有兵法的第 1 版就超过自己摸索的第 2 版；第 3 轮基本追平</p></div>
+        <div class="card"><h3>Opus：练 3 轮也追不上</h3><p>没兵法的第 3 版 0.26，不到有兵法第 1 版 0.52 的一半</p></div>
+      </div>
+      <div class="callout">兵法主要是从 Astra 的冠军策略里总结的——<br>拿着 Astra 的经验，也打不过 Astra</div>
+    </div>
+    <div>
+      <div class="card">
+        <h3>兵法第一条：不打没把握的远炮</h3>
+        <p>第 1 版命中率，没兵法 → 有兵法</p>
+        <div class="rows">
+          <b>Astra</b><span><em>18% → 47%</em></span>
+          <b>Opus</b><span><em>9% → 25%</em></span>
+          <b>Neon</b><span><em>5% → 25%</em></span>
+        </div>
+        <p class="small" style="margin-top:.5rem">Opus、Neon 在 200 px 外开的炮从两成多降到 0；Astra 没兵法要练到第 3 版才有 45%</p>
+      </div>
+      <div class="tag" style="margin-top:1rem">回放 ④ · 同一个 Opus：有兵法 vs 没兵法</div>
+      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/33753e6a748f863773d046c73c917826563cbc9a7d9acf92274a173b8ed96da1/games/tactical-fog/matches/match-1cc9e25b-4fb0-4acb-b1ca-0fb5364ab555">
+        <span class="play">▶</span><span><b>Opus 第 1 版 · 18 秒 2:0</b><span>有兵法 6 炮 6 中；没兵法 18 炮全空</span></span>
+      </a>
+      <div class="tag" style="margin-top:.9rem">回放 ⑤ · 带兵法的 Opus vs 没兵法的 Astra</div>
+      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/33753e6a748f863773d046c73c917826563cbc9a7d9acf92274a173b8ed96da1/games/tactical-fog/matches/match-4ea267ad-ae39-4314-9900-dde073767e67">
+        <span class="play">▶</span><span><b>都是第 3 版 · 15 秒 2:0</b><span>Astra 13 炮中 6 发；Opus 2 炮中 1 发</span></span>
+      </a>
+    </div>
+  </div>
+  <aside class="notes">但兵法补不了模型差距：带兵法的 Opus 对上没兵法的 Astra，只拿到 24% 的分，Neon 只有 14%。要知道这本兵法主要就是从 Astra 的冠军策略里总结出来的——拿着 Astra 的经验，也打不过 Astra。换个角度算兵法值多少：对 Astra 和 Neon，有兵法的第 1 版就超过了自己摸索出来的第 2 版，相当于省了一到两轮，到第 3 轮它们自己基本追平。Opus 不一样：自己练三轮，还不到有兵法第 1 版的一半——越学不会的模型，兵法越管用。兵法到底教会了什么？我们把一万多局按动作记录重新模拟了一遍。兵法第一条就是“不打没把握的远炮，在 80 到 130 像素交战”。有兵法的第一版，命中率 Astra 47%（没兵法 18%）、Opus 25%（9%）、Neon 25%（5%）；Opus、Neon 在 200 像素外开的炮从两成多降到 0。Astra 没兵法要练到第 3 版，命中率才到 45%——兵法等于把第 3 版的准头直接给了第 1 版。回放④：同一个 Opus，有兵法 6 炮 6 中，没兵法 18 炮全空。回放⑤：带兵法的 Opus 对没兵法的 Astra，15 秒就被 2:0。两点说明：每组只跑了 2 次，误差不小；Opus 在 Copilot 里上下文窗口只有 128k，每轮被压缩 2 到 6 次，对它不利——不过上一季在 Claude Code 里从不压缩的 Opus 也只有 0.46，差距主要不在窗口。</aside>
+</section>
+
+<!-- 12 · surprises -->
 <section class="slide" data-section="04 实验结论" aria-label="几个意外发现">
   <div class="inner">
     <p class="kicker">04 实验结论 · 彩蛋</p>
@@ -556,29 +635,30 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <div class="grid g2" style="margin-top:1rem">
       <div class="card"><h3>卷王 vs 提前交卷</h3><p>Astra 每轮平均用掉 94–98% 的时间；Opus、Fable 只用 60–73% 就交卷</p></div>
       <div class="card"><h3>单跑一次不可靠</h3><p>同一配置跑三次，第 1 轮分数能差 0.29——比较 Agent 至少要跑 3 次</p></div>
-      <div class="card"><h3>上下文根本没用完</h3><p>一小时最多用到窗口的 30%，“上下文压缩”一次都没触发</p></div>
-      <div class="card"><h3>乌龙：自己打死自己</h3><p>被自己的跳弹击毁，最新实验的 4,896 局里出现了 86 次</p>
+      <div class="card"><h3>上下文：有人用不完，有人不够用</h3><p>Astra 一小时最多用到窗口的 30%，从没压缩；Opus 在 Copilot 里窗口只有 128k，两小时一轮要压缩 2–6 次</p></div>
+      <div class="card"><h3>乌龙：自己打死自己</h3><p>被自己的跳弹击毁，实验二的 4,896 局里出现了 86 次</p>
         <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-e7efc8a5-082c-4449-b8c6-7f2548350f10">
-          <span class="play">▶</span><span><b>回放 ③ · 开局第 6 秒</b><span>一发跳弹打回自己身上，整局只有 8 秒</span></span>
+          <span class="play">▶</span><span><b>回放 ⑥ · 开局第 6 秒</b><span>一发跳弹打回自己身上，整局只有 8 秒</span></span>
         </a>
       </div>
     </div>
   </div>
-  <aside class="notes">几个彩蛋：Astra 是卷王，总是干到最后一分钟，Opus 和 Fable 会提前交卷。同一配置跑三次差 0.29，说明单次结果要谨慎。上下文只用了三成，所以“上下文压缩”这个卖点在一小时的任务里根本没机会发挥。最后放个乌龙：坦克被自己的跳弹打死，第 6 秒就出局。</aside>
+  <aside class="notes">几个彩蛋：Astra 是卷王，总是干到最后一分钟，Opus 和 Fable 会提前交卷。同一配置跑三次差 0.29，说明单次结果要谨慎。上下文方面，Astra 一小时只用了窗口的三成，“上下文压缩”根本没机会发挥；反过来，Opus 在 Copilot 里窗口只有 128k，开工几分钟就开始压缩，两小时一轮要压缩 2 到 6 次。最后放个乌龙：坦克被自己的跳弹打死，第 6 秒就出局。</aside>
 </section>
 
 <!-- 11 · summary -->
 <section class="slide" data-section="04 实验结论" aria-label="一句话总结">
   <div class="inner">
     <p class="kicker">04 实验结论 · 一句话总结</p>
-    <p class="big-statement"><span>模型</span>决定上限，<span>迭代</span>决定结果，<br><span>Agent</span> 只影响起步</p>
-    <div class="grid g3">
+    <p class="big-statement"><span>模型</span>决定上限，<span>迭代</span>决定结果，<br><span>Agent</span> 和<span>兵法</span>决定起点</p>
+    <div class="grid g4">
       <div class="card"><h3>0.87 vs 0.43</h3><p>换模型：差一倍</p></div>
-      <div class="card"><h3>6 倍 → 打平</h3><p>换 Agent：三轮迭代后几乎没差别</p></div>
+      <div class="card"><h3>6 倍 → 打平</h3><p>换 Agent：三轮后几乎没差别</p></div>
+      <div class="card"><h3>0.18 → 0.53</h3><p>给兵法：Opus 涨近 3 倍，仍输 Astra</p></div>
       <div class="card"><h3>17 / 24</h3><p>规则有漏洞，AI 一定会找到</p></div>
     </div>
   </div>
-  <aside class="notes">总结一句话：模型决定上限，迭代决定结果，Agent 只影响起步。另外一条经验：规则有漏洞，AI 一定会找到——这对我们设计业务指标同样适用。</aside>
+  <aside class="notes">总结一句话：模型决定上限，迭代决定结果，Agent 和兵法决定起点。对我们的启发：把经验写成 Skill 是最便宜的提升，弱模型受益最大，但别指望它把弱模型变成强模型；难的任务，先选对模型。另外一条经验：规则有漏洞，AI 一定会找到——这对我们设计业务指标同样适用。</aside>
 </section>
 
 <!-- 12 · next season -->
@@ -587,14 +667,13 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <p class="kicker">05 之后的延展</p>
     <h2>下一季</h2>
     <div class="grid g2" style="margin-top:1rem">
-      <div class="card"><h3>拼兵法：AI 版田忌赛马</h3><p>把打法写成一本兵法交给模型：中等模型能挑战顶尖模型吗？</p>
-        <p class="small" style="margin-top:.45rem"><span class="accent">● 已开跑</span>　试点里 Neon 自己读完了 10 章兵法，连《孙子兵法》都没落下；正式实验：3 个模型 × 有无兵法 × 各跑 2 次</p></div>
-      <div class="card"><h3>测上下文管理</h3><p>3–4 小时的长任务，或者三轮共用一个会话，让压缩真正派上用场</p></div>
-      <div class="card"><h3>多跑几次</h3><p>每个配置至少跑 3 次，结论才可靠</p></div>
+      <div class="card"><h3>让 AI 自己写兵法</h3><p>每轮复盘后自己更新兵法，再传给下一轮、或者传给弱模型</p></div>
+      <div class="card"><h3>兵法拆开测</h3><p>15 条经验、9 章细节，哪一章最值钱？《孙子兵法》那章到底有没有用？</p></div>
+      <div class="card"><h3>测上下文管理</h3><p>3–4 小时的长任务、三轮共用一个会话，再给 Opus 一个大窗口重测</p></div>
       <div class="card"><h3>搬到业务里</h3><p>能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果</p></div>
     </div>
   </div>
-  <aside class="notes">下一季最想做的是“拼兵法”：把这次 AI 自己总结出来的打法写成一本兵法，交给中等模型，看知识能不能弥补模型差距——AI 版田忌赛马。这个实验已经开跑：试点里 Neon 自己把 10 章兵法全读完了，连《孙子兵法》那章都没落下；正式实验是 Astra、Opus、Neon 三个模型，有兵法和没兵法各跑两次，每轮 2 小时。另外会测长任务下的上下文管理、每个配置多跑几次；更重要的是把这套方法搬到业务问题上。</aside>
+  <aside class="notes">下一季想做几件事。第一，让 AI 自己写兵法：每轮复盘后自己更新经验，传给下一轮，或者传给弱模型——看 AI 总结的经验能不能比我们给的更好。第二，把兵法拆开测：这次是整本一起给的，不知道哪一章最值钱，《孙子兵法》那章到底有没有用。第三，测长任务下的上下文管理，也给 Opus 一个大窗口重测。最重要的是把这套方法搬到业务问题上：能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果。</aside>
 </section>
 
 <!-- 13 · end -->
@@ -663,6 +742,15 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     { name: "Pi ①", shots: [15.5, 9.8], hit: [13.7, 40.7] },
     { name: "Pi ②", shots: [11.9, 9.2], hit: [28.3, 43.3] },
     { name: "Pi ③", shots: [11.9, 11.7], hit: [22.3, 30.8] },
+  ];
+  // Playbook experiment: mean official score of each arm's two replicates, per round.
+  const PLAYBOOK = [
+    { name: "Astra + 兵法", skill: true, v: [0.791, 0.866, 0.878] },
+    { name: "Astra", skill: false, v: [0.577, 0.747, 0.859] },
+    { name: "Opus + 兵法", skill: true, v: [0.516, 0.495, 0.565] },
+    { name: "Neon + 兵法", skill: true, v: [0.376, 0.461, 0.503] },
+    { name: "Neon", skill: false, v: [0.094, 0.280, 0.454] },
+    { name: "Opus", skill: false, v: [0.108, 0.174, 0.257] },
   ];
 
   // ---- chart 1: model scores (single series, horizontal bars) ----
@@ -740,6 +828,47 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
   }
   dumbbell("chart-shots", "table-shots", "shots", 30, [0, 10, 20, 30], "", "每局开炮数，第 1 版到第 3 版");
   dumbbell("chart-hits", "table-hits", "hit", 50, [0, 25, 50], "%", "命中率，第 1 版到第 3 版");
+
+  // ---- chart 5: playbook arms by round (solid = with the playbook, dashed = without) ----
+  (function playbook() {
+    const W = 720, H = 372, X = [96, 268, 440], y = (v) => 316 - v * 320;
+    const s = svg("svg", { viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": "三个模型有无兵法的三轮平均得分折线图：有兵法的起步都更高，但带兵法的 Opus、Neon 始终低于 Astra" }, document.getElementById("chart-playbook"));
+    for (const t of [0, 0.2, 0.4, 0.6, 0.8]) {
+      svg("line", { x1: 60, x2: 460, y1: y(t), y2: y(t), class: "grid-line" }, s);
+      text(s, 50, y(t) + 4, t === 0 ? "0" : t.toFixed(1), "tick", "end");
+    }
+    ["第 1 轮", "第 2 轮", "第 3 轮"].forEach((l, i) => text(s, X[i], 342, l, "lbl", "middle"));
+    const col = (h) => (h.skill ? "var(--series-a)" : "var(--series-b)");
+    for (const h of PLAYBOOK) {
+      const attrs = { points: h.v.map((v, i) => `${X[i]},${y(v)}`).join(" "), fill: "none", stroke: col(h), "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" };
+      if (!h.skill) attrs["stroke-dasharray"] = "6 5";
+      svg("polyline", attrs, s);
+    }
+    for (const h of PLAYBOOK) h.v.forEach((v, i) => {
+      const c = svg("circle", { cx: X[i], cy: y(v), r: 5, fill: col(h), stroke: "var(--cp-surface)", "stroke-width": 2 }, s);
+      tipped(c, `${h.name} · 第 ${i + 1} 轮：${v.toFixed(3)}`);
+    });
+    // end labels at their own height, overlapping ones pushed apart around their mean
+    const sorted = [...PLAYBOOK].sort((a, b) => b.v[2] - a.v[2]), gap = 24;
+    let groups = sorted.map((h) => ({ ys: [y(h.v[2])], top: y(h.v[2]) }));
+    for (let i = 1; i < groups.length; i++) {
+      const a = groups[i - 1], b = groups[i];
+      if (a.top + a.ys.length * gap > b.top) {
+        const ys = [...a.ys, ...b.ys], mean = ys.reduce((n, v) => n + v, 0) / ys.length;
+        groups.splice(i - 1, 2, { ys, top: mean - (ys.length - 1) * gap / 2 });
+        i = 0;
+      }
+    }
+    const ly = groups.flatMap((g) => g.ys.map((_, k) => g.top + k * gap));
+    sorted.forEach((h, i) => {
+      const lx = 500;
+      svg("polyline", { points: `${X[2] + 7},${y(h.v[2])} ${lx - 16},${ly[i]} ${lx - 8},${ly[i]}`, fill: "none", stroke: "var(--cp-border-strong)", "stroke-width": 1 }, s);
+      svg("circle", { cx: lx, cy: ly[i], r: 4.5, fill: col(h) }, s);
+      const t = text(s, lx + 10, ly[i] + 4.5, h.name + "  ", "lbl");
+      const v = svg("tspan", { class: "lbl-muted" }, t); v.textContent = h.v[2].toFixed(3);
+    });
+    table(document.getElementById("table-playbook"), ["组", "第 1 轮", "第 2 轮", "第 3 轮"], PLAYBOOK.map((h) => [h.name, ...h.v.map((v) => v.toFixed(3))]));
+  })();
 
   // ---- tooltip (hover and keyboard focus) ----
   const tip = document.getElementById("tip");
