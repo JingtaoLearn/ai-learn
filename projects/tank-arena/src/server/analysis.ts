@@ -356,7 +356,8 @@ export function buildStrategyAnalysis(
       iterationNotes: strategy.iterationNotes,
       description: strategy.description
     },
-    code: db.isBlindEnvironment(envId) && !strategy.isBuiltin ? "" : strategy.code,
+    // Filled in by the route, which knows what the caller may read.
+    code: "",
     scope: {
       tournamentId: tournamentId || null,
       eligibleMatches: games,

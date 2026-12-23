@@ -343,6 +343,26 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     db.getEvalExperimentByEnv(envId)?.executionTarget === "local"
       ? verifyConsoleToken(String(req.headers["x-eval-console-token"] || ""))
       : verifyEvalTriggerAuth(req);
+  /**
+   * The one rule for what of a strategy `req` may read. Code, when asked for: built-ins always; in a blind environment
+   * only a seat's own parent; a protected strategy only to an admin. Provenance: admins only.
+   */
+  const strategyViewer = (req: FastifyRequest, envId: string) => {
+    const blind = db.isBlindEnvironment(envId);
+    let admin: boolean | undefined;
+    const isAdmin = () => (admin ??= !req.seat && canManageEnvironment(req, envId));
+    return (s: StrategyRecord, wantCode: boolean): StrategyRecord => {
+      if (s.isBuiltin) return s;
+      const hidden = s.codeProtected && !isAdmin();
+      let view = s;
+      if (s.sourceEnvId !== undefined && !isAdmin()) {
+        const { sourceStrategyId: _id, sourceEnvId: _env, ...rest } = s;
+        view = rest;
+      }
+      const seatParent = s.id === req.seat?.stamp.parentStrategyId;
+      return wantCode && !hidden && (!blind || seatParent) ? view : { ...view, code: "" };
+    };
+  };
 
   const RUNNER_TTL_MS = 30_000;
   // A Runner keeps its sandboxes through an outage, so a running claim outlives a missed heartbeat by far.
@@ -650,6 +670,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     if (!name || name.length > 48) {
       return reply.code(400).send({ error: "Strategy name is required (1-48 characters)." });
     }
+    // A copy under a benchmark's name would pass for it on the leaderboard.
+    if (db.protectedNameTaken(envId, gameVariant, name) && !canManageEnvironment(req, envId)) {
+      return reply.code(409).send({ error: `'${name}' is the name of a protected benchmark strategy; choose another name.` });
+    }
     if (!model || model.length > 64) {
       return reply
         .code(400)
@@ -727,9 +751,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     });
 
     const baseUrl = resolveBaseUrl(req);
-    const blind = db.isBlindEnvironment(envId);
     return reply.code(duplicate ? 200 : 201).send({
-      strategy: blind ? { ...record, code: "" } : record,
+      strategy: strategyViewer(req, envId)(record, true),
       duplicate,
       report,
       receipt: {
@@ -971,16 +994,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       const envId = getEnv(req, reply);
       if (!envId) return;
       const q = req.query as { promptVersion?: string; model?: string; includeCode?: string };
-      const blind = db.isBlindEnvironment(envId);
-      const includeCode = !blind && (q.includeCode === "1" || q.includeCode === "true");
+      const includeCode = q.includeCode === "1" || q.includeCode === "true";
+      const view = strategyViewer(req, envId);
       const rows = db.listStrategies({
         envId,
         gameVariant: variant,
         promptVersion: q.promptVersion?.trim() || undefined,
         model: q.model?.trim() || undefined
       });
-      const strategies = includeCode ? rows : rows.map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
-      return { strategies };
+      return { strategies: rows.map((s) => view(s, includeCode)) };
     };
 
     app.get(`${prefix}/games/:variant/strategies`, async (req, reply) => {
@@ -1003,12 +1025,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
       if (req.seat && id !== req.seat.stamp.parentStrategyId) return denySeat(reply);
       const strategy = db.getStrategy(id, envId);
       if (!strategy) return reply.code(404).send({ error: "Strategy not found." });
-      const blind = db.isBlindEnvironment(envId);
-      const allowCode = strategy.isBuiltin || Boolean(req.seat) ||
-        (!blind && (q.includeCode === "1" || q.includeCode === "true"));
-      return {
-        strategy: allowCode ? strategy : { ...strategy, code: "" }
-      };
+      const wantCode = Boolean(req.seat) || q.includeCode === "1" || q.includeCode === "true";
+      return { strategy: strategyViewer(req, envId)(strategy, wantCode) };
     });
 
     app.get(`${prefix}/strategies/:id/analysis`, async (req, reply) => {
@@ -1034,9 +1052,10 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         if (err instanceof ServerBusyError) return sendBusy(reply, err);
         throw err;
       }
+      // Identical requests share one result, so each caller gets a copy with the code it may see.
+      analysis = { ...analysis, code: strategyViewer(req, envId)(strategy, true).code };
       if (seat) {
         // The parent's children are this round's submissions, and later tournaments are not the seat's to see.
-        // Identical requests share one result, so the seat gets a filtered copy.
         analysis = {
           ...analysis,
           lineage: analysis.lineage.filter(entry => entry.iterationRound < seat.round),
@@ -1270,10 +1289,15 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     app.patch(`${prefix}/strategies/:id`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      if (db.isBlindEnvironment(envId) && !canManageEnvironment(req, envId)) {
+      const admin = canManageEnvironment(req, envId);
+      if (db.isBlindEnvironment(envId) && !admin) {
         return reply.code(403).send({ error: "Modifying strategies in a blind environment requires admin/console auth." });
       }
       const id = (req.params as { id: string }).id;
+      const existing = db.getStrategy(id, envId);
+      if (!admin && existing?.codeProtected) {
+        return reply.code(403).send({ error: "This is a protected benchmark strategy; only an environment admin may change it." });
+      }
       const body = (req.body || {}) as {
         name?: string;
         model?: string;
@@ -1282,22 +1306,29 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
         description?: string;
         iterationNotes?: string;
       };
+      if (!admin && existing && typeof body.name === "string" &&
+          db.protectedNameTaken(envId, existing.gameVariant, body.name, id)) {
+        return reply.code(409).send({ error: `'${body.name.trim()}' is the name of a protected benchmark strategy; choose another name.` });
+      }
       const res = db.updateStrategyMetadata(id, body, envId);
       if (!res.record) {
         return reply.code(res.error?.includes("not found") ? 404 : 400).send({ error: res.error });
       }
-      const blind = db.isBlindEnvironment(envId);
-      return { strategy: blind ? { ...res.record, code: "" } : res.record };
+      return { strategy: strategyViewer(req, envId)(res.record, true) };
     });
 
     app.delete(`${prefix}/strategies/:id`, async (req, reply) => {
       const envId = getEnv(req, reply);
       if (!envId) return;
-      if (db.isBlindEnvironment(envId) && !canManageEnvironment(req, envId)) {
+      const admin = canManageEnvironment(req, envId);
+      if (db.isBlindEnvironment(envId) && !admin) {
         return reply.code(403).send({ error: "Deleting strategies in a blind environment requires admin/console auth." });
       }
       const id = (req.params as { id: string }).id;
-      const res = db.deleteStrategy(id, envId);
+      if (!admin && db.getStrategy(id, envId)?.codeProtected) {
+        return reply.code(403).send({ error: "This is a protected benchmark strategy; only an environment admin may delete it." });
+      }
+      const res = db.deleteStrategy(id, envId, { allowProtected: admin });
       if (!res.deleted) {
         return reply.code(400).send({ error: res.reason || "Cannot delete strategy." });
       }
@@ -1600,6 +1631,39 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     }
     db.setEvalCpuLimit(experiment, req.body.sandboxCpus);
     return { ok: true, experiment };
+  });
+
+  // Seeds an environment with copies of strategies from any environment, e.g. Auto Eval winners as protected benchmarks.
+  app.post<{
+    Params: { token: string; envId: string };
+    Body: { items?: unknown; protect?: unknown };
+  }>("/api/console/:token/env/:envId/strategies/import", async (req, reply) => {
+    if (!verifyConsoleToken(req.params.token)) return reply.code(404).send({ error: "Not found." });
+    const envId = resolveEnvOr404(req.params.envId, reply);
+    if (!envId) return;
+    const raw = req.body?.items;
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) {
+      return reply.code(400).send({ error: "items must list 1 to 50 strategies to import." });
+    }
+    const optional = (value: unknown, max: number) => value === undefined || (typeof value === "string" && value.trim().length <= max);
+    const items: Array<{ sourceStrategyId: string; name?: string; author?: string; description?: string }> = [];
+    for (const item of raw as Array<Record<string, unknown>>) {
+      if (!item || typeof item.sourceStrategyId !== "string" || !item.sourceStrategyId.trim() ||
+          !optional(item.name, 48) || !optional(item.author, 64) || !optional(item.description, 2000)) {
+        return reply.code(400).send({
+          error: "Each item needs a sourceStrategyId and may set name (1-48), author (up to 64) and description (up to 2,000 characters)."
+        });
+      }
+      items.push({
+        sourceStrategyId: item.sourceStrategyId.trim(),
+        name: item.name as string | undefined,
+        author: item.author as string | undefined,
+        description: item.description as string | undefined
+      });
+    }
+    const res = db.importStrategies(envId, items, req.body.protect !== false);
+    if ("error" in res) return reply.code(res.status).send({ error: res.error });
+    return reply.code(res.items.some((i) => i.created) ? 201 : 200).send(res);
   });
 
   app.post<{
@@ -2133,9 +2197,8 @@ export async function createServer(dbPath = DB_PATH, coordinatorOpts?: Coordinat
     // Every stage's progress, however many tournaments came after it.
     const stageIds = finalStages(experiment).map((s) => s.tournamentId).filter((id) => !latest.some((t) => t.id === id));
     const tournaments = withEvalRoles(envId, [...latest, ...db.listTournamentsById(stageIds, envId)]);
-    const strategies = db
-      .listStrategies({ envId, gameVariant: experiment.gameVariant })
-      .map((s) => (s.isBuiltin ? s : { ...s, code: "" }));
+    const view = strategyViewer(req, envId);
+    const strategies = db.listStrategies({ envId, gameVariant: experiment.gameVariant }).map((s) => view(s, false));
     const runner = experimentRunner(experiment);
     const runnerStatus = {
       online: Boolean(runner),
