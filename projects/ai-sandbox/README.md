@@ -264,7 +264,8 @@ end for Pi only; for the other CLIs it rests on the proxy tests.
 ### Model limits and reasoning effort per harness
 
 The launcher reads each model's context window (`max_input_tokens`) and output limit (`max_output_tokens`)
-from LiteLLM `/model/info` and passes them as `SANDBOX_MODEL_LIMITS`. A harness gets only advertised values;
+from LiteLLM `/model/info` and passes them as `SANDBOX_MODEL_LIMITS`; a native Messages run takes them from
+`messagesLimits` (`{ maxInputTokens, maxOutputTokens }`) instead. A harness gets only advertised values;
 without one it keeps its own default, except Pi and Grok, which use 1,000,000 / 65,536 and log it.
 
 | Harness | Context window | Output limit | `--reasoning-effort max` |

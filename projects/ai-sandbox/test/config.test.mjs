@@ -61,6 +61,18 @@ describe('Sandbox config & Docker hardening', () => {
     assert.throws(() => normalizeRunOptions({ ...input, cli: 'claude', allowedModels: ['*'] }, {}), /native Messages/);
   });
 
+  it('takes advertised limits only from a native Messages client', () => {
+    const input = { cli: 'copilot', model: 'claude-test', workspace: os.tmpdir(), messagesClient: async () => {} };
+    const limits = { maxInputTokens: 1_000_000, maxOutputTokens: 128_000 };
+    assert.deepEqual(normalizeRunOptions({ ...input, messagesLimits: limits }, {}).messagesLimits, limits);
+    assert.equal(normalizeRunOptions(input, {}).messagesLimits, null);
+    for (const bad of [{}, { maxInputTokens: 0 }, { maxInputTokens: 1.5 }, { contextWindow: 1_000_000 }, null]) {
+      assert.throws(() => normalizeRunOptions({ ...input, messagesLimits: bad }, {}), /messagesLimits/);
+    }
+    const litellm = { cli: 'copilot', model: 'gpt-test', workspace: os.tmpdir(), litellmApiKey: 'k', messagesLimits: limits };
+    assert.throws(() => normalizeRunOptions(litellm, {}), /messagesLimits/);
+  });
+
   it('resolves separate per-CLI images consistently', () => {
     assert.equal(resolveImageName('claude', {}, {}), 'ai-sandbox-claude:latest');
     assert.equal(resolveImageName('codex', { imagePrefix: 'registry.jingtao.fun' }, {}), 'registry.jingtao.fun/ai-sandbox-codex:latest');

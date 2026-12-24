@@ -235,6 +235,7 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
       modelPolicy.allowAllModels || modelPolicy.allowedModels.size !== 1)) {
     throw new Error('A native Messages run requires one model, a compatible CLI and no LiteLLM credentials.');
   }
+  const messagesLimits = normalizeMessagesLimits(raw.messagesLimits, native);
   const litellm = native ? null : resolveLiteLLMConfig(raw, env);
   const image = resolveImageName(cli, raw, env);
 
@@ -323,5 +324,17 @@ export function normalizeRunOptions(raw = {}, env = process.env) {
     quiet: Boolean(raw.quiet),
     ...modelPolicy,
     litellm,
+    messagesLimits,
   };
+}
+
+// The Messages client's advertised limits stand in for LiteLLM /model/info on the native route.
+function normalizeMessagesLimits(limits, native) {
+  if (limits === undefined) return null;
+  if (!native || !limits || typeof limits !== 'object' || !Object.keys(limits).length ||
+      Object.entries(limits).some(([key, value]) =>
+        !['maxInputTokens', 'maxOutputTokens'].includes(key) || !Number.isSafeInteger(value) || value <= 0)) {
+    throw new Error('messagesLimits needs a native Messages run and positive whole maxInputTokens or maxOutputTokens.');
+  }
+  return { ...limits };
 }

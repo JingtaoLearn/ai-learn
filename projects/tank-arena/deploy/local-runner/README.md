@@ -157,7 +157,9 @@ trusted, user-controlled ES module outside this checkout. Use the same foregroun
 with `--mixed-catalog` instead of `--litellm-catalog`. The module runs **on the host** and must
 never be selected by the server, the experiment or an agent. It exports:
 
-- `listModels()`: return the available, locally approved Claude IDs without prefixes.
+- `listModels()`: return the available, locally approved Claude IDs without prefixes, each as a
+  string or as `{ id, max_input_tokens, max_tokens }` (the Anthropic Models API fields). Give the
+  limits: without them Copilot falls back to its own catalog, which caps Claude Opus at 128,000.
 - `send({ model, body, version, beta, countTokens, runId, sessionId, signal })`: use the approved
   local Messages interface, with `runId` as the interaction ID for that entire sandbox run.
   Return `{ statusCode, headers, body }` with a readable Node stream, preserving the content

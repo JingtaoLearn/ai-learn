@@ -184,6 +184,23 @@ test("mixed Local catalog pins Claude seats to native Messages even when a sourc
   await assert.rejects(client.runSandbox({ model: "local/claude-demo", cli: "claude" }), /unavailable/i);
 });
 
+test("a native catalog keeps Claude IDs and the limits their Messages client advertises", async () => {
+  const { nativeCatalog } = await import("../scripts/eval-litellm.mjs");
+  const catalog = nativeCatalog([
+    "claude-plain",
+    { id: "claude-big", max_input_tokens: 1_000_000, max_tokens: 128_000 },
+    { id: "claude-half", max_input_tokens: 200_000, max_tokens: -1 },
+    { id: "not-a-claude", max_input_tokens: 1 },
+    null,
+    { max_input_tokens: 5 }
+  ]);
+  assert.deepEqual([...catalog], [
+    ["claude-plain", undefined],
+    ["claude-big", { maxInputTokens: 1_000_000, maxOutputTokens: 128_000 }],
+    ["claude-half", { maxInputTokens: 200_000 }]
+  ]);
+});
+
 test("the game socket attaches the seat key, strips client credentials and hides the environment", async () => {
   const { withSeatApi } = await import("../scripts/eval-seat-api.mjs");
   const envId = "b".repeat(64);

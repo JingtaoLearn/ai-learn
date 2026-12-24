@@ -147,7 +147,8 @@ export async function runSandbox(rawOptions = {}) {
       containerProxyUrl = `http://${binding.containerHost}:${proxy.port}`;
     }
 
-    const modelLimits = resolveModelLimits(proxy.pricingMap, [opts.model, ...opts.allowedList]);
+    const limitSource = opts.messagesLimits ? new Map([[opts.model, opts.messagesLimits]]) : proxy.pricingMap;
+    const modelLimits = resolveModelLimits(limitSource, [opts.model, ...opts.allowedList]);
     for (const [id, { fallback, contextWindow, maxTokens }] of Object.entries(modelLimits)) {
       // Pi and Grok fill a missing limit with the fallback; the other CLIs keep their own default.
       if (fallback.length && (opts.cli === 'pi' || opts.cli === 'grok')) {
