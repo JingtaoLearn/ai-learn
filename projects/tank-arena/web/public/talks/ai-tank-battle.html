@@ -170,6 +170,11 @@ strong { font-weight: 650; }
 .rows { display: grid; grid-template-columns: auto 1fr; gap: .3rem .9rem; margin-top: .55rem; font-size: .95rem; align-items: baseline; }
 .rows span { color: var(--cp-text-muted); }
 .rows em { font-style: normal; font-weight: 700; color: var(--cp-accent); font-size: 1.1rem; }
+.rank { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; gap: .2rem .9rem; margin-top: .5rem; font-size: .88rem; align-items: baseline; font-variant-numeric: tabular-nums; }
+.rank .h { font-size: .7rem; color: var(--cp-text-soft); }
+.rank .n { color: var(--cp-text-soft); }
+.rank .v { text-align: right; color: var(--cp-text-muted); }
+.rank em { font-style: normal; font-weight: 700; color: var(--cp-accent); text-align: right; }
 
 /* cover */
 .cover { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, .95fr); gap: 2.4rem; align-items: center; }
@@ -345,11 +350,11 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       </div>
       <div class="card">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20 12 6l9 14"/><path d="M2 4h20"/><circle cx="12" cy="6" r="1.6" fill="currentColor"/></svg>
-        <h3>跳弹</h3><p>炮弹最多反弹 3 次，反弹后伤害 +1</p>
+        <h3>跳弹</h3><p>撞墙最多反弹 3 次，弹回来也会打中自己</p>
       </div>
       <div class="card">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M12 3 4 6v6c0 4.4 3.4 7.6 8 9 4.6-1.4 8-4.6 8-9V6z"/></svg>
-        <h3>装甲有方向</h3><p>打正面 1 点 · 侧面 2 点 · 背面 3 点</p>
+        <h3>装甲有方向</h3><p>打正面 1 点 · 侧面 2 点 · 背面 3 点<br>跳弹打中再 +1</p>
       </div>
       <div class="card">
         <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12z"/><circle cx="12" cy="12" r="2.6"/></svg>
@@ -365,7 +370,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       </div>
     </div>
   </div>
-  <aside class="notes">规则一句话：2 对 2、迷雾、120 秒。几个关键机制后面会反复出现：炮弹会反弹，打侧面、背面伤害更高，开火会暴露自己的位置。思考时间也算进比赛：每步只有 12 毫秒，算得太慢，坦克就会“发呆”。</aside>
+  <aside class="notes">规则一句话：2 对 2、迷雾、120 秒。伤害只有一套算法：看炮弹从哪面打进来，正面 1、侧面 2、背面 3；反弹过的炮弹不管弹了几次，都再加 1。所以打背面、或者跳弹打侧面，都是一炮带走。弹回来的炮弹也会打中自己。另外，开火会暴露自己的位置。思考时间也算进比赛：每步只有 12 毫秒，算得太慢，坦克就会“发呆”。</aside>
 </section>
 
 <!-- 3 · rules are code -->
@@ -523,13 +528,13 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
   <aside class="notes">第二个实验是 12 月 22 日白天跑的：模型固定用最强的 Astra，只换 Agent。第 1 轮差距巨大，最高是最低的 6 倍；但三轮迭代之后几乎打平，前四名统计上分不出高下。冠军 Copilot 第 1 轮还是倒数第二。Pi 我们用同一配置跑了 3 次，正好量出单跑一次的“运气”有多大：第 1 轮能差 0.29，迭代到第 3 轮只差 0.09。</aside>
 </section>
 
-<!-- 9 · winning pattern -->
-<section class="slide" data-section="04 实验结论" aria-label="胜负手：少开炮、打得准、抢一血">
+<!-- 9 · experiment 2: why the agents converge -->
+<section class="slide" data-section="04 实验结论" aria-label="实验二：第 1 轮的名次就是命中率的名次">
   <div class="inner">
-    <p class="kicker">04 实验结论 · 胜负手</p>
-    <h2>少开炮、打得准、抢一血</h2>
-    <p class="sub">第 1 版到第 3 版，6 个 AI 都学会了同一件事</p>
-    <div class="legend" style="margin-bottom:.4rem"><span><i class="dot" style="background:var(--series-before)"></i>第 1 版</span><span><i class="dot" style="background:var(--series-a)"></i>第 3 版</span></div>
+    <p class="kicker">04 实验结论 · 实验二</p>
+    <h2>第 1 轮的名次，<span style="display:inline-block">就是命中率的名次</span></h2>
+    <p class="sub">没有兵法，6 个选手靠三轮复盘都学会了少开炮、打得准，起点的差距随之消失</p>
+    <div class="legend" style="margin-bottom:.4rem"><span><i class="dot" style="background:var(--series-before)"></i>第 1 版</span><span><i class="dot" style="background:var(--series-a)"></i>第 3 版</span><span>按第 1 轮名次从上到下</span></div>
     <div class="grid g3" style="align-items:stretch">
       <div class="chart-card">
         <p class="chart-title">每局开炮：12–28 → 8–12 发</p>
@@ -543,8 +548,8 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       </div>
       <div style="display:flex;flex-direction:column;justify-content:space-between">
         <div class="card">
-          <div class="hero accent">93–97%</div>
-          <div class="hero-cap">先拿一血的一方，赢下比赛的比例</div>
+          <h3>第 1 轮：得分高低 = 命中率高低</h3>
+          <div class="rank" id="rank-r1"></div>
         </div>
         <div>
           <div class="tag" style="margin-top:.8rem">回放 ② · 同一个 AI 的第 1 版 vs 第 3 版</div>
@@ -555,7 +560,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       </div>
     </div>
   </div>
-  <aside class="notes">赢的关键是什么？我们把所有对局按动作记录重新模拟了一遍：第 1 版普遍乱开炮，命中率只有 5% 到 28%；到第 3 版，大家开炮更少、命中率 31% 到 43%。原因是开火会暴露自己，乱开炮等于告诉对手你在哪。而先拿一血的一方，93% 以上都赢了。回放：同一个 Copilot，第 1 版 18 炮全空，第 3 版 14 炮中 6 发。</aside>
+  <aside class="notes">为什么三轮之后会打平？我们把这 4,896 局按动作记录重新模拟了一遍：第 1 轮的得分名次和命中率名次一模一样，Pi 起步领先，靠的就是第一版打得准。没有兵法，三轮复盘下来，6 个选手都学会了同一件事：每局开炮从 12–28 发降到 8–12 发，命中率从 5–28% 升到 31–43%，差距也就没了。所以 Agent 的差别，主要是多快学会这一课。回放②：同一个 Copilot，第 1 版 18 炮全空，第 3 版 14 炮中 6 发。</aside>
 </section>
 
 <!-- 10 · experiment 3: playbook -->
@@ -624,7 +629,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       </a>
     </div>
   </div>
-  <aside class="notes">但兵法补不了模型差距：带兵法的 Opus 对上没兵法的 Astra，只拿到 24% 的分，Neon 只有 14%。要知道这本兵法主要就是从 Astra 的冠军策略里总结出来的——拿着 Astra 的经验，也打不过 Astra。换个角度算兵法值多少：对 Astra 和 Neon，有兵法的第 1 版就超过了自己摸索出来的第 2 版，相当于省了一到两轮，到第 3 轮它们自己基本追平。Opus 不一样：自己练三轮，还不到有兵法第 1 版的一半——越学不会的模型，兵法越管用。兵法到底教会了什么？我们把一万多局按动作记录重新模拟了一遍。兵法第一条就是“不打没把握的远炮，在 80 到 130 像素交战”。有兵法的第一版，命中率 Astra 47%（没兵法 18%）、Opus 25%（9%）、Neon 25%（5%）；Opus、Neon 在 200 像素外开的炮从两成多降到 0。Astra 没兵法要练到第 3 版，命中率才到 45%——兵法等于把第 3 版的准头直接给了第 1 版。回放④：同一个 Opus，有兵法 6 炮 6 中，没兵法 18 炮全空。回放⑤：带兵法的 Opus 对没兵法的 Astra，15 秒就被 2:0。两点说明：每组只跑了 2 次，误差不小；Opus 在 Copilot 里上下文窗口只有 128k，每轮被压缩 2 到 6 次，对它不利——不过上一季在 Claude Code 里从不压缩的 Opus 也只有 0.46，差距主要不在窗口。</aside>
+  <aside class="notes">但兵法补不了模型差距：带兵法的 Opus 对上没兵法的 Astra，只拿到 24% 的分，Neon 只有 14%。要知道这本兵法主要就是从 Astra 的冠军策略里总结出来的——拿着 Astra 的经验，也打不过 Astra。换个角度算兵法值多少：对 Astra 和 Neon，有兵法的第 1 版就超过了自己摸索出来的第 2 版，相当于省了一到两轮，到第 3 轮它们自己基本追平。Opus 不一样：自己练三轮，还不到有兵法第 1 版的一半——越学不会的模型，兵法越管用。兵法到底教会了什么？我们把一万多局按动作记录重新模拟了一遍。兵法第一条就是“不打没把握的远炮，在 80 到 130 像素交战”。有兵法的第一版，命中率 Astra 47%（没兵法 18%）、Opus 25%（9%）、Neon 25%（5%）；Opus、Neon 在 200 像素外开的炮从两成多降到 0。Astra 没兵法要练到第 3 版，命中率才到 45%——兵法等于把第 3 版的准头直接给了第 1 版。回放④：同一个 Opus，有兵法 6 炮 6 中，没兵法 18 炮全空。回放⑤：带兵法的 Opus 对没兵法的 Astra，15 秒就被 2:0。说明一点：每组只跑了 2 次，误差不小。</aside>
 </section>
 
 <!-- 12 · surprises -->
@@ -633,17 +638,17 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <p class="kicker">04 实验结论 · 彩蛋</p>
     <h2>几个意外发现</h2>
     <div class="grid g2" style="margin-top:1rem">
-      <div class="card"><h3>卷王 vs 提前交卷</h3><p>Astra 每轮平均用掉 94–98% 的时间；Opus、Fable 只用 60–73% 就交卷</p></div>
+      <div class="card"><h3>卷王 vs 提前交卷</h3><p>实验一：Astra 平均用掉每轮 96% 的时间，Opus 73%、Fable 64% 就交卷</p></div>
       <div class="card"><h3>单跑一次不可靠</h3><p>同一配置跑三次，第 1 轮分数能差 0.29——比较 Agent 至少要跑 3 次</p></div>
-      <div class="card"><h3>上下文：有人用不完，有人不够用</h3><p>Astra 一小时最多用到窗口的 30%，从没压缩；Opus 在 Copilot 里窗口只有 128k，两小时一轮要压缩 2–6 次</p></div>
-      <div class="card"><h3>乌龙：自己打死自己</h3><p>被自己的跳弹击毁，实验二的 4,896 局里出现了 86 次</p>
+      <div class="card"><h3>上下文根本用不完</h3><p>Astra 一小时最多用到窗口的 30%，从没触发压缩</p></div>
+      <div class="card"><h3>乌龙：自己打死自己</h3><p>三个实验里被自己的跳弹击毁 522 次；实验一里 Fable 每 13 局一次，Astra 每 200 局一次</p>
         <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-e7efc8a5-082c-4449-b8c6-7f2548350f10">
-          <span class="play">▶</span><span><b>回放 ⑥ · 开局第 6 秒</b><span>一发跳弹打回自己身上，整局只有 8 秒</span></span>
+          <span class="play">▶</span><span><b>回放 ⑥ · 实验二 · 开局第 6 秒</b><span>Astra 也会：一发跳弹打回自己身上，整局只有 8 秒</span></span>
         </a>
       </div>
     </div>
   </div>
-  <aside class="notes">几个彩蛋：Astra 是卷王，总是干到最后一分钟，Opus 和 Fable 会提前交卷。同一配置跑三次差 0.29，说明单次结果要谨慎。上下文方面，Astra 一小时只用了窗口的三成，“上下文压缩”根本没机会发挥；反过来，Opus 在 Copilot 里窗口只有 128k，开工几分钟就开始压缩，两小时一轮要压缩 2 到 6 次。最后放个乌龙：坦克被自己的跳弹打死，第 6 秒就出局。</aside>
+  <aside class="notes">几个彩蛋：Astra 是卷王，总是干到最后一分钟，Opus 和 Fable 会提前交卷。同一配置跑三次差 0.29，说明单次结果要谨慎。上下文方面，Astra 一小时只用了窗口的三成，“上下文压缩”根本没机会发挥。最后放个乌龙：坦克被自己的跳弹打死。三个实验的最终评测里一共出现 522 次，全是跳弹，而且模型越弱越常见：实验一里 Fable 平均每 13 局就打死自己一次，Astra 要 200 局才一次。回放⑥是实验二里 Astra 的第一版，第 6 秒就把自己打死了。</aside>
 </section>
 
 <!-- 11 · summary -->
@@ -669,11 +674,11 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <div class="grid g2" style="margin-top:1rem">
       <div class="card"><h3>让 AI 自己写兵法</h3><p>每轮复盘后自己更新兵法，再传给下一轮、或者传给弱模型</p></div>
       <div class="card"><h3>兵法拆开测</h3><p>15 条经验、9 章细节，哪一章最值钱？《孙子兵法》那章到底有没有用？</p></div>
-      <div class="card"><h3>测上下文管理</h3><p>3–4 小时的长任务、三轮共用一个会话，再给 Opus 一个大窗口重测</p></div>
+      <div class="card"><h3>测上下文管理</h3><p>3–4 小时的长任务、三轮共用一个会话，让上下文真正不够用</p></div>
       <div class="card"><h3>搬到业务里</h3><p>能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果</p></div>
     </div>
   </div>
-  <aside class="notes">下一季想做几件事。第一，让 AI 自己写兵法：每轮复盘后自己更新经验，传给下一轮，或者传给弱模型——看 AI 总结的经验能不能比我们给的更好。第二，把兵法拆开测：这次是整本一起给的，不知道哪一章最值钱，《孙子兵法》那章到底有没有用。第三，测长任务下的上下文管理，也给 Opus 一个大窗口重测。最重要的是把这套方法搬到业务问题上：能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果。</aside>
+  <aside class="notes">下一季想做几件事。第一，让 AI 自己写兵法：每轮复盘后自己更新经验，传给下一轮，或者传给弱模型——看 AI 总结的经验能不能比我们给的更好。第二，把兵法拆开测：这次是整本一起给的，不知道哪一章最值钱，《孙子兵法》那章到底有没有用。第三，测长任务下的上下文管理：一小时的任务上下文根本用不完，要拉长到几个小时、三轮共用一个会话，才看得出谁管得好。最重要的是把这套方法搬到业务问题上：能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果。</aside>
 </section>
 
 <!-- 13 · end -->
@@ -735,13 +740,14 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     { name: "Pi ③", g: "a", v: [0.408, 0.531, 0.606] },
     { name: "Codex", g: "b", v: [0.087, 0.538, 0.590] },
   ];
+  // In round-1 rank order, so the hit-rate chart reads as the standings.
   const SHOOTING = [
-    { name: "Copilot", shots: [28.0, 11.4], hit: [5.9, 37.1] },
-    { name: "Codex", shots: [18.0, 8.2], hit: [5.4, 42.0] },
-    { name: "Claude Code", shots: [17.3, 10.2], hit: [9.9, 37.5] },
-    { name: "Pi ①", shots: [15.5, 9.8], hit: [13.7, 40.7] },
     { name: "Pi ②", shots: [11.9, 9.2], hit: [28.3, 43.3] },
     { name: "Pi ③", shots: [11.9, 11.7], hit: [22.3, 30.8] },
+    { name: "Pi ①", shots: [15.5, 9.8], hit: [13.7, 40.7] },
+    { name: "Claude Code", shots: [17.3, 10.2], hit: [9.9, 37.5] },
+    { name: "Copilot", shots: [28.0, 11.4], hit: [5.9, 37.1] },
+    { name: "Codex", shots: [18.0, 8.2], hit: [5.4, 42.0] },
   ];
   // Playbook experiment: mean official score of each arm's two replicates, per round.
   const PLAYBOOK = [
@@ -828,6 +834,14 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
   }
   dumbbell("chart-shots", "table-shots", "shots", 30, [0, 10, 20, 30], "", "每局开炮数，第 1 版到第 3 版");
   dumbbell("chart-hits", "table-hits", "hit", 50, [0, 25, 50], "%", "命中率，第 1 版到第 3 版");
+
+  // ---- round-1 standings beside round-1 hit rates ----
+  (function rank() {
+    const hit = Object.fromEntries(SHOOTING.map((d) => [d.name, d.hit[0]]));
+    const rows = [...AGENTS].sort((a, b) => b.v[0] - a.v[0]);
+    document.getElementById("rank-r1").innerHTML = '<span class="h">名次</span><span class="h">Agent</span><span class="h v">得分</span><span class="h v">命中率</span>' +
+      rows.map((h, i) => `<span class="n">${i + 1}</span><b>${h.name}</b><span class="v">${h.v[0].toFixed(2)}</span><em>${Math.round(hit[h.name])}%</em>`).join("");
+  })();
 
   // ---- chart 5: playbook arms by round (solid = with the playbook, dashed = without) ----
   (function playbook() {
