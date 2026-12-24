@@ -11,6 +11,20 @@ function readKey(file) {
 
 const localPrefix = "local/";
 
+// Claude IDs from the host Messages client, each a string or an Anthropic Models API entry with its limits.
+export function nativeCatalog(list) {
+  const catalog = new Map();
+  for (const entry of list) {
+    const { id, max_input_tokens: input, max_tokens: output } = typeof entry === "string" ? { id: entry } : entry ?? {};
+    if (typeof id !== "string" || !/^claude-[a-z0-9.-]{1,51}$/.test(id)) continue;
+    const limits = {};
+    if (Number.isSafeInteger(input) && input > 0) limits.maxInputTokens = input;
+    if (Number.isSafeInteger(output) && output > 0) limits.maxOutputTokens = output;
+    catalog.set(id, Object.keys(limits).length ? limits : undefined);
+  }
+  return catalog;
+}
+
 export function createLiteLLMSandbox(config, { catalog = false, messages } = {}) {
   const base = config.LITELLM_BASE_URL;
   if (!base) throw new Error("Set LITELLM_BASE_URL for the Local Runner.");
@@ -30,7 +44,7 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
   }
   const images = { imagePrefix: config.AI_SANDBOX_IMAGE_PREFIX || "", imageTag: config.AI_SANDBOX_IMAGE_TAG || "latest" };
   const options = { litellmBaseUrl: base, litellmApiKey: key };
-  let nativeModels = new Set();
+  let nativeModels = new Map();
   let liteProbeFailed = false;
   let nativeProbeFailed = false;
   const unavailable = () => Object.assign(new Error("Local Messages model or harness unavailable."), {
@@ -49,11 +63,10 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
       if (liteProbeFailed) console.error("[tank-local] LiteLLM catalog unavailable.");
       if (nativeProbeFailed) console.error("[tank-local] Local Messages catalog unavailable.");
       const list = primary.status === "fulfilled" ? primary.value : [];
-      nativeModels = new Set((native.status === "fulfilled" ? native.value : [])
-        .filter(id => typeof id === "string" && /^claude-[a-z0-9.-]{1,51}$/.test(id)));
+      nativeModels = nativeCatalog(native.status === "fulfilled" ? native.value : []);
       const result = list.filter(({ id, clis }) => clis.length && id.trim() === id && id.length <= 64 &&
         !id.startsWith(localPrefix) && !/[,*\x00-\x1f]/.test(id) && (catalog || models.includes(id)));
-      for (const id of nativeModels) result.push({ id: localPrefix + id, clis: [...sandbox.MESSAGES_CLIS] });
+      for (const id of nativeModels.keys()) result.push({ id: localPrefix + id, clis: [...sandbox.MESSAGES_CLIS] });
       return result;
     },
     runDoctor: () => sandbox.runDoctor({ ...images, imagesOnly: true }),
@@ -65,7 +78,7 @@ export function createLiteLLMSandbox(config, { catalog = false, messages } = {})
       if (opts.model.startsWith(localPrefix)) {
         model = opts.model.slice(localPrefix.length);
         if (!messages || !nativeModels.has(model) || !sandbox.MESSAGES_CLIS.includes(opts.cli)) throw unavailable();
-        provider = { messagesClient: messages.send, wireApi: "messages" };
+        provider = { messagesClient: messages.send, wireApi: "messages", messagesLimits: nativeModels.get(model) };
       }
       // The Runner supplies the isolated network, the seat socket and the localized prompt.
       return sandbox.runSandbox({ ...opts, ...images, ...provider, model, allowedModels: [model] });

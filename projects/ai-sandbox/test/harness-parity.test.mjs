@@ -254,7 +254,7 @@ describe('Context window per harness', () => {
     assert.deepEqual(harnessEnv('copilot', ADVERTISED, 'max'), {
       COPILOT_PROVIDER_MAX_PROMPT_TOKENS: '1050000', COPILOT_PROVIDER_MAX_OUTPUT_TOKENS: '128000',
     });
-    // A native Messages model has no advertised limits: Claude Code knows its own window.
+    // Without advertised limits Claude Code keeps its own window.
     assert.deepEqual(harnessEnv('claude', GUESSED, ''), {});
     assert.deepEqual(harnessEnv('claude', { ...ADVERTISED, fallback: ['maxTokens'] }), { CLAUDE_CODE_MAX_CONTEXT_TOKENS: '1050000' });
     for (const cli of ['codex', 'pi', 'grok', 'antigravity']) assert.deepEqual(harnessEnv(cli, ADVERTISED, 'max'), {});
