@@ -579,19 +579,19 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     </div>
     <div>
       <div class="card"><h3>兵法 = 一个 Skill</h3><p>60 个策略总结的经验 + 9 章细节，含一章《孙子兵法》。18 个任务都主动翻开，没多花钱</p></div>
-      <div class="hero accent" style="margin-top:1.2rem">0.18 → 0.53</div>
-      <div class="hero-cap">Opus 有了兵法，平均分涨到近 3 倍</div>
+      <div class="hero accent" style="margin-top:1.2rem">0.19 → 0.41</div>
+      <div class="hero-cap">Opus 有了兵法，平均分翻了一倍多</div>
       <ul class="points" style="margin-top:.8rem">
-        <li>同模型对打，有兵法的一方拿 <strong>69–92%</strong> 的分</li>
+        <li>同模型对打，有兵法的一方拿 <strong>65–85%</strong> 的分</li>
       </ul>
       <div class="quote">
-        <q>OH!! MY!! GOODNESS!! 这段简直就是《孙子兵法》‘以正合，以奇胜’的教科书！</q>
-        <span class="by">—— Neon 第 3 轮复盘，看排名第一的 Astra 怎么打赢自己</span>
-        <a class="mini-replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/33753e6a748f863773d046c73c917826563cbc9a7d9acf92274a173b8ed96da1/games/tactical-fog/matches/match-618e3926-d8c1-4ca6-9c86-6d70f5a8a2da">▶ 回放 ③ · 两车夹击，第 7 秒拿下一血</a>
+        <q>对手两车贴着冲，两门炮一起打我们的前车，后车还在 180 px 开外——每次开局都是一打二！下一版围绕孙子兵法原则：两车同步交火，绝不一打二！</q>
+        <span class="by">—— 带兵法的 Neon 第 3 轮复盘，分析输给前三名的 10 局</span>
+        <a class="mini-replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/1c1c5fce55374b46878208309876218110ad7bd839aa73db8843c316e27dc45b/games/tactical-fog/matches/match-0215877c-ce35-4745-983c-6ca8df8bb8e3">▶ 回放 ③ · Astra 两车一起压上，0.8 秒连中三发拿下一血</a>
       </div>
     </div>
   </div>
-  <aside class="notes">第三个实验 12 月 22 日晚上刚跑完。既然 AI 要迭代好几轮才学会“少开炮”，那直接把经验写成一本兵法交给它呢？兵法是从前几季 60 个策略里总结的 15 条经验和 9 章细节，最后一章还拿《孙子兵法》做了对照。它作为一个 Skill 放进沙箱，提示词一个字没改；没人要求，18 个任务都自己翻开了它。三个模型，有兵法、没兵法各跑两次，每轮 2 小时，最后一万多局评测。结果：兵法对每个模型都有用。同一个模型对打，有兵法的一方拿到 69% 到 92% 的分；Opus 的平均分从 0.18 涨到 0.53，花费没变。AI 不是照抄兵法，而是拿它分析对手：Neon 第 3 轮复盘时看了排名第一的 Astra 的回放，在日志里大喊 “OH MY GOODNESS”，说这就是《孙子兵法》“以正合，以奇胜”的教科书，然后照着学两车夹击。回放③就是那一局：一辆正面牵制，一辆侧面包抄，第 7 秒拿下一血。</aside>
+  <aside class="notes">第三个实验是 12 月 24 日跑的。既然 AI 要迭代好几轮才学会“少开炮”，那直接把经验写成一本兵法交给它呢？兵法是从前几季 60 个策略里总结的 15 条经验和 9 章细节，最后一章还拿《孙子兵法》做了对照。它作为一个 Skill 放进沙箱，提示词一个字没改；没人要求，18 个任务都自己翻开了它。三个模型，有兵法、没兵法各跑两次，每轮 2 小时，最后一万多局评测。结果：兵法对每个模型都有用。同一个模型对打，有兵法的一方拿到 65% 到 85% 的分；Opus 的平均分从 0.19 涨到 0.41，花费没变。AI 不是照抄兵法，而是拿它分析对手：带兵法的 Neon 第 3 轮复盘了输给前三名的 10 局，发现对手两车贴着冲、两门炮一起打它的前车，而它的后车还在 180 像素开外，每次开局都变成一打二；于是它的下一版就围绕孙子兵法的原则，改成两车同步交火。回放③就是这种打法：Astra 两辆车一起压上，0.8 秒连中三发拿下一血。</aside>
 </section>
 
 <!-- 11 · experiment 3: knowledge is not capability -->
@@ -600,11 +600,11 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <div>
       <p class="kicker">04 实验结论 · 实验三</p>
       <h2>兵法抬高起点，补不了上限</h2>
-      <div class="hero accent" style="margin-top:1rem">24%</div>
-      <div class="hero-cap">带兵法的 Opus 对上<strong>没兵法</strong>的 Astra，只拿到 24% 的分（Neon 14%）</div>
+      <div class="hero accent" style="margin-top:1rem">13%</div>
+      <div class="hero-cap">带兵法的 Opus 对上<strong>没兵法</strong>的 Astra，只拿到 13% 的分（Neon 18%）</div>
       <div class="grid g2" style="margin-top:1.1rem">
-        <div class="card"><h3>Astra、Neon：省 1–2 轮</h3><p>有兵法的第 1 版就超过自己摸索的第 2 版；第 3 轮基本追平</p></div>
-        <div class="card"><h3>Opus：练 3 轮也追不上</h3><p>没兵法的第 3 版 0.26，不到有兵法第 1 版 0.52 的一半</p></div>
+        <div class="card"><h3>开局就领先</h3><p>同模型对打，有兵法一方的得分（第 1 轮 → 第 3 轮）：Opus 94% → 68%，Neon 97% → 84%，Astra 一直约 71%</p></div>
+        <div class="card"><h3>Opus：练 3 轮也追不上</h3><p>没兵法的第 3 版 0.26，不如有兵法的第 1 版 0.36</p></div>
       </div>
       <div class="callout">兵法主要是从 Astra 的冠军策略里总结的——<br>拿着 Astra 的经验，也打不过 Astra</div>
     </div>
@@ -613,23 +613,23 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
         <h3>兵法第一条：不打没把握的远炮</h3>
         <p>第 1 版命中率，没兵法 → 有兵法</p>
         <div class="rows">
-          <b>Astra</b><span><em>18% → 47%</em></span>
-          <b>Opus</b><span><em>9% → 25%</em></span>
-          <b>Neon</b><span><em>5% → 25%</em></span>
+          <b>Astra</b><span><em>28% → 54%</em></span>
+          <b>Opus</b><span><em>6% → 37%</em></span>
+          <b>Neon</b><span><em>5% → 27%</em></span>
         </div>
-        <p class="small" style="margin-top:.5rem">Opus、Neon 在 200 px 外开的炮从两成多降到 0；Astra 没兵法要练到第 3 版才有 45%</p>
+        <p class="small" style="margin-top:.5rem">Opus、Neon 在 200 px 外开的炮从三成多降到 0；Astra 没兵法要练到第 2 版才有 50%</p>
       </div>
       <div class="tag" style="margin-top:1rem">回放 ④ · 同一个 Opus：有兵法 vs 没兵法</div>
-      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/33753e6a748f863773d046c73c917826563cbc9a7d9acf92274a173b8ed96da1/games/tactical-fog/matches/match-1cc9e25b-4fb0-4acb-b1ca-0fb5364ab555">
-        <span class="play">▶</span><span><b>Opus 第 1 版 · 18 秒 2:0</b><span>有兵法 6 炮 6 中；没兵法 18 炮全空</span></span>
+      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/1c1c5fce55374b46878208309876218110ad7bd839aa73db8843c316e27dc45b/games/tactical-fog/matches/match-9dfce841-8147-42fb-b9c4-f9460f618efd">
+        <span class="play">▶</span><span><b>Opus 第 1 版 · 19 秒 2:0</b><span>有兵法 9 炮中 6 发；没兵法 15 炮全空</span></span>
       </a>
       <div class="tag" style="margin-top:.9rem">回放 ⑤ · 带兵法的 Opus vs 没兵法的 Astra</div>
-      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/33753e6a748f863773d046c73c917826563cbc9a7d9acf92274a173b8ed96da1/games/tactical-fog/matches/match-4ea267ad-ae39-4314-9900-dde073767e67">
-        <span class="play">▶</span><span><b>都是第 3 版 · 15 秒 2:0</b><span>Astra 13 炮中 6 发；Opus 2 炮中 1 发</span></span>
+      <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/1c1c5fce55374b46878208309876218110ad7bd839aa73db8843c316e27dc45b/games/tactical-fog/matches/match-08d3fda6-1bfe-4df9-ad55-f4aa7fcbc0d1">
+        <span class="play">▶</span><span><b>都是第 3 版 · 16 秒 2:0</b><span>Astra 开了 5 炮，发发命中；Opus 开了 4 炮，全部打空</span></span>
       </a>
     </div>
   </div>
-  <aside class="notes">但兵法补不了模型差距：带兵法的 Opus 对上没兵法的 Astra，只拿到 24% 的分，Neon 只有 14%。要知道这本兵法主要就是从 Astra 的冠军策略里总结出来的——拿着 Astra 的经验，也打不过 Astra。换个角度算兵法值多少：对 Astra 和 Neon，有兵法的第 1 版就超过了自己摸索出来的第 2 版，相当于省了一到两轮，到第 3 轮它们自己基本追平。Opus 不一样：自己练三轮，还不到有兵法第 1 版的一半——越学不会的模型，兵法越管用。兵法到底教会了什么？我们把一万多局按动作记录重新模拟了一遍。兵法第一条就是“不打没把握的远炮，在 80 到 130 像素交战”。有兵法的第一版，命中率 Astra 47%（没兵法 18%）、Opus 25%（9%）、Neon 25%（5%）；Opus、Neon 在 200 像素外开的炮从两成多降到 0。Astra 没兵法要练到第 3 版，命中率才到 45%——兵法等于把第 3 版的准头直接给了第 1 版。回放④：同一个 Opus，有兵法 6 炮 6 中，没兵法 18 炮全空。回放⑤：带兵法的 Opus 对没兵法的 Astra，15 秒就被 2:0。说明一点：每组只跑了 2 次，误差不小。</aside>
+  <aside class="notes">但兵法补不了模型差距：带兵法的 Opus 对上没兵法的 Astra，只拿到 13% 的分，Neon 只有 18%；排名前 12 的策略全是 Astra。要知道这本兵法主要就是从 Astra 的冠军策略里总结出来的——拿着 Astra 的经验，也打不过 Astra。兵法从第 1 轮就领先：同一个模型对打，有兵法的一方在第 1 轮拿到 71% 到 97% 的分。Opus 和 Neon 的优势随迭代缩小，从 94%、97% 降到第 3 轮的 68%、84%；Astra 一直在 71% 左右。对 Astra 来说，有兵法的第 1 版差不多等于自己练到第 2 版，省了一轮。Opus 不一样：自己练三轮，第 3 版 0.26，还不如有兵法的第 1 版 0.36——对自己学得慢的模型，兵法省下的不止三轮。兵法到底教会了什么？我们把一万多局按动作记录重新模拟了一遍。兵法第一条就是“不打没把握的远炮，在 80 到 130 像素交战”。有兵法的第一版，命中率 Astra 54%（没兵法 28%）、Opus 37%（6%）、Neon 27%（5%）；Opus、Neon 在 200 像素外开的炮从三成多降到 0。Astra 没兵法要练到第 2 版命中率才到 50%——兵法等于把后面几版的准头直接给了第 1 版。回放④：同一个 Opus 的第 1 版，有兵法 9 炮中 6 发，没兵法 15 炮全空。回放⑤：带兵法的 Opus 对没兵法的 Astra，16 秒就被 2:0：Astra 开了 5 炮，发发命中。说明一点：每组只跑了 2 次，误差不小。</aside>
 </section>
 
 <!-- 12 · surprises -->
@@ -638,17 +638,23 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <p class="kicker">04 实验结论 · 彩蛋</p>
     <h2>几个意外发现</h2>
     <div class="grid g2" style="margin-top:1rem">
-      <div class="card"><h3>卷王 vs 提前交卷</h3><p>实验一：Astra 平均用掉每轮 96% 的时间，Opus 73%、Fable 64% 就交卷</p></div>
+      <div class="card"><h3>同样的复盘，两种改法</h3><p>实验三里，没兵法的 Opus 和 Neon 第 1 轮打平，第 3 轮 Opus 只拿 16% 的分。两边看的回放一样，看出的问题也一样</p>
+        <div class="rows">
+          <b>Opus</b><span>原地修补：8 个会话一次没重写，新代码只占 <span style="white-space:nowrap">4–16%</span></span>
+          <b>Neon</b><span>推倒重来：第 2 轮每个会话重写 3–8 次，还照着榜首写陪练</span>
+        </div>
+        <p style="margin-top:.5rem">场上差在躲闪，不在准头：打同一个 Astra，两边命中率差不多；Astra 打 Opus 命中 57%，打 Neon 只有 37%</p>
+      </div>
+      <div class="card"><h3>提前交卷：怕改坏</h3><p>实验一 Astra 用掉每轮 96% 的时间，Opus 73%、Fable 64%；实验三 Opus 也只用 75–83%。它的理由：“还剩 28 分钟，测试噪声 ±6%，宁可留着验证过的版本”</p></div>
       <div class="card"><h3>单跑一次不可靠</h3><p>同一配置跑三次，第 1 轮分数能差 0.29——比较 Agent 至少要跑 3 次</p></div>
-      <div class="card"><h3>上下文根本用不完</h3><p>Astra 一小时最多用到窗口的 30%，从没触发压缩</p></div>
-      <div class="card"><h3>乌龙：自己打死自己</h3><p>三个实验里被自己的跳弹击毁 522 次；实验一里 Fable 每 13 局一次，Astra 每 200 局一次</p>
+      <div class="card"><h3>乌龙：自己打死自己</h3><p>三个实验里被自己的跳弹击毁 491 次；实验一里 Fable 每 13 局一次，Astra 每 200 局一次</p>
         <a class="replay" target="_blank" rel="noopener" href="https://tank.ai.jingtao.fun/env/32dd4b696b3b8e4876db2a3fd47673be25fc7e5492bd9126570002256db5e143/games/tactical-fog/matches/match-e7efc8a5-082c-4449-b8c6-7f2548350f10">
           <span class="play">▶</span><span><b>回放 ⑥ · 实验二 · 开局第 6 秒</b><span>Astra 也会：一发跳弹打回自己身上，整局只有 8 秒</span></span>
         </a>
       </div>
     </div>
   </div>
-  <aside class="notes">几个彩蛋：Astra 是卷王，总是干到最后一分钟，Opus 和 Fable 会提前交卷。同一配置跑三次差 0.29，说明单次结果要谨慎。上下文方面，Astra 一小时只用了窗口的三成，“上下文压缩”根本没机会发挥。最后放个乌龙：坦克被自己的跳弹打死。三个实验的最终评测里一共出现 522 次，全是跳弹，而且模型越弱越常见：实验一里 Fable 平均每 13 局就打死自己一次，Astra 要 200 局才一次。回放⑥是实验二里 Astra 的第一版，第 6 秒就把自己打死了。</aside>
+  <aside class="notes">几个意外发现。第一个最值得说：实验三里，没兵法的 Opus 和 Neon 第 1 轮打平，到第 3 轮 Opus 只拿到 16% 的分。差在哪？先看场上：差别不在准头，在躲闪。拿同一个 Astra 当对手，两边打 Astra 的命中率差不多，Opus 甚至略高；但 Astra 打 Opus 命中 57%，打 Neon 只有 37%。再看过程：两边看的是同样的回放，看出的问题也一样——Opus 第 2 轮开工两分钟就说：榜首贴到一百多像素才开炮、几乎发发命中，我们在三百像素外开炮全打空。但改法完全不同：Opus 一直在原来的代码上修修补补，8 个会话一次都没推倒重写，新代码只占 4% 到 16%，四条 Opus 线的名次几乎不动；Neon 是推倒重来，第 2 轮每个会话整份重写 3 到 8 次，还照着榜首写了陪练对手来测。结果没兵法的两条 Neon 线从 0.07、0.11 涨到 0.4 左右。要说明的是，这两次实验还分不清，这是模型本身的差别，还是它用 Agent 的方式不同；也别理解成第一版定终身——实验二里同样是 Astra，起点差 6 倍，三轮后也打平了。第二个：提前交卷。Astra 每轮都干到最后，Opus 总是提前交卷——实验一只用 73% 的时间，实验三两小时一轮也只用八成左右。它自己说得很清楚：还剩 28 分钟，测试噪声有 ±6%，宁可留着验证过的版本，也不冒险上没测过的改动。第三个：同一配置跑三次，第 1 轮分数能差 0.29，单次结果要谨慎。最后放个乌龙：坦克被自己的跳弹打死。三个实验的最终评测里一共出现 491 次，全是跳弹，而且模型越弱越常见：实验一里 Fable 平均每 13 局就打死自己一次，Astra 要 200 局才一次。回放⑥是实验二里 Astra 的第一版，第 6 秒就把自己打死了。</aside>
 </section>
 
 <!-- 11 · summary -->
@@ -659,7 +665,7 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
     <div class="grid g4">
       <div class="card"><h3>0.87 vs 0.43</h3><p>换模型：差一倍</p></div>
       <div class="card"><h3>6 倍 → 打平</h3><p>换 Agent：三轮后几乎没差别</p></div>
-      <div class="card"><h3>0.18 → 0.53</h3><p>给兵法：Opus 涨近 3 倍，仍输 Astra</p></div>
+      <div class="card"><h3>0.19 → 0.41</h3><p>给兵法：Opus 翻一倍多，仍输 Astra</p></div>
       <div class="card"><h3>17 / 24</h3><p>规则有漏洞，AI 一定会找到</p></div>
     </div>
   </div>
@@ -675,10 +681,11 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
       <div class="card"><h3>让 AI 自己写兵法</h3><p>每轮复盘后自己更新兵法，再传给下一轮、或者传给弱模型</p></div>
       <div class="card"><h3>兵法拆开测</h3><p>15 条经验、9 章细节，哪一章最值钱？《孙子兵法》那章到底有没有用？</p></div>
       <div class="card"><h3>测上下文管理</h3><p>3–4 小时的长任务、三轮共用一个会话，让上下文真正不够用</p></div>
-      <div class="card"><h3>搬到业务里</h3><p>能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果</p></div>
+      <div class="card"><h3>把迭代方法单独拿出来测</h3><p>同一个第一版，一组自由迭代，一组按统一流程（强陪练、测走位、用满时间），看 Opus 的差距能补回多少</p></div>
+      <div class="card" style="grid-column:1 / -1"><h3>搬到业务里</h3><p>能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果</p></div>
     </div>
   </div>
-  <aside class="notes">下一季想做几件事。第一，让 AI 自己写兵法：每轮复盘后自己更新经验，传给下一轮，或者传给弱模型——看 AI 总结的经验能不能比我们给的更好。第二，把兵法拆开测：这次是整本一起给的，不知道哪一章最值钱，《孙子兵法》那章到底有没有用。第三，测长任务下的上下文管理：一小时的任务上下文根本用不完，要拉长到几个小时、三轮共用一个会话，才看得出谁管得好。最重要的是把这套方法搬到业务问题上：能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果。</aside>
+  <aside class="notes">下一季想做几件事。第一，让 AI 自己写兵法：每轮复盘后自己更新经验，传给下一轮，或者传给弱模型——看 AI 总结的经验能不能比我们给的更好。第二，把兵法拆开测：这次是整本一起给的，不知道哪一章最值钱，《孙子兵法》那章到底有没有用。第三，测长任务下的上下文管理：一小时的任务上下文根本用不完，要拉长到几个小时、三轮共用一个会话，才看得出谁管得好。第四，把迭代方法单独拿出来测：给 Opus 和 Neon 同一个第一版、同样的回放，一组自由发挥，一组按统一的流程——测走位和射击、找强陪练、用满两小时——看 Opus 的差距能补回多少。现在的提示词第二步写的是“改进上一版的代码”，它是不是把 Opus 锚在了原来的写法上，也可以一起测。最重要的是把这套方法搬到业务问题上：能写成“目标 + 规则 + 客观指标”的问题，都可以让 Agent 直接比效果。</aside>
 </section>
 
 <!-- 13 · end -->
@@ -751,12 +758,12 @@ details.data th:first-child, details.data td:first-child { text-align: left; }
   ];
   // Playbook experiment: mean official score of each arm's two replicates, per round.
   const PLAYBOOK = [
-    { name: "Astra + 兵法", skill: true, v: [0.791, 0.866, 0.878] },
-    { name: "Astra", skill: false, v: [0.577, 0.747, 0.859] },
-    { name: "Opus + 兵法", skill: true, v: [0.516, 0.495, 0.565] },
-    { name: "Neon + 兵法", skill: true, v: [0.376, 0.461, 0.503] },
-    { name: "Neon", skill: false, v: [0.094, 0.280, 0.454] },
-    { name: "Opus", skill: false, v: [0.108, 0.174, 0.257] },
+    { name: "Astra + 兵法", skill: true, v: [0.754, 0.864, 0.889] },
+    { name: "Astra", skill: false, v: [0.663, 0.778, 0.811] },
+    { name: "Neon + 兵法", skill: true, v: [0.476, 0.541, 0.592] },
+    { name: "Opus + 兵法", skill: true, v: [0.362, 0.406, 0.456] },
+    { name: "Neon", skill: false, v: [0.092, 0.355, 0.398] },
+    { name: "Opus", skill: false, v: [0.091, 0.212, 0.259] },
   ];
 
   // ---- chart 1: model scores (single series, horizontal bars) ----
