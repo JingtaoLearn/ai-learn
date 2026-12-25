@@ -7,8 +7,8 @@ Each run of [`backup-db.sh`](backup-db.sh):
 1. Waits up to 5 minutes for the `tank-arena-app` container, since a run caught up at boot can start before Docker brings it up.
 2. Inside the container, copies `/data/tank-arena.db` with `VACUUM INTO` (`node:sqlite`, reading the live database read-only while the server keeps running) to a unique temporary file under `/data`. It fails unless `PRAGMA integrity_check` on the copy returns `ok`.
 3. Copies the file out with `docker cp`, removes the temporary file in the container and compresses the copy with gzip to `~/backups/tank-arena/daily/tank-arena-YYYYMMDD-HHMMSS.db.gz` (UTC).
-4. Applies the retention in [`prune-backups.sh`](prune-backups.sh). `daily/` keeps its newest 7 backups. The first backup of each ISO week is hard-linked into `weekly/` (no extra space), which keeps its newest 4. Only files named like a backup, directly in those two directories, are ever deleted.
-5. Logs one line: `Backed up /data/tank-arena.db (<size>) to <file> (<size>), integrity ok; 7 daily and 4 weekly kept, 1 promoted, 1 removed`.
+4. Applies the retention in [`prune-backups.sh`](prune-backups.sh): `daily/` keeps only its newest backup, and any backup left in `weekly/` by the old policy is removed. Only files named like a backup, directly in those two directories, are ever deleted.
+5. Logs one line: `Backed up /data/tank-arena.db (<size>) to <file> (<size>), integrity ok; 1 kept, 1 removed`.
 
 Any failure exits non-zero, so the unit shows `failed`. A failed run removes only its own partial files and applies no retention. Backups hold the whole database, private environments included, so the script writes them with umask 077.
 
@@ -42,7 +42,7 @@ Stop the app, move the current database files aside inside the volume, unpack th
 
 ```bash
 cd ~/ai-learn/projects/tank-arena
-backup=~/backups/tank-arena/daily/tank-arena-YYYYMMDD-HHMMSS.db.gz   # or one from weekly/
+backup=~/backups/tank-arena/daily/tank-arena-YYYYMMDD-HHMMSS.db.gz
 docker compose stop tank-arena
 docker run --rm --volumes-from tank-arena-app -v "$backup:/restore.db.gz:ro" node:24-slim sh -c '
   set -e
