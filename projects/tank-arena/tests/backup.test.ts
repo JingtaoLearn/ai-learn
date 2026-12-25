@@ -26,7 +26,7 @@ const files = (root: string) => (fs.readdirSync(root, { recursive: true }) as st
   .filter((entry) => fs.statSync(path.join(root, entry)).isFile())
   .sort();
 
-it("keeps the newest 7 daily backups and the first backup of each ISO week, newest 4, and touches nothing else", () => {
+it("keeps only the newest daily backup, removes weekly backups and touches nothing else", () => {
   const others = [
     "daily/notes.txt",
     "daily/tank-arena-20261101-063000.db",
@@ -38,31 +38,31 @@ it("keeps the newest 7 daily backups and the first backup of each ISO week, newe
   ];
   const root = backupRoot([
     ...["20261130", "20261207", "20261214", "20261221"].map((date) => `weekly/${backup(date)}`),
-    // 11-26 falls in the week before the oldest weekly backup; 2027-01-01 to 01-03 still belong to ISO week 2026-W53.
     ...["20261126", "20261227", "20261228", "20261229", "20261230", "20261231", "20270101", "20270102", "20270103", "20270104"]
       .map((date) => `daily/${backup(date)}`),
     `daily/${backup("20261102")}/`,
     ...others
   ]);
-  const kept = [
-    ...others,
-    ...["20261229", "20261230", "20261231", "20270101", "20270102", "20270103", "20270104"].map((date) => `daily/${backup(date)}`),
-    ...["20261214", "20261221", "20261228", "20270104"].map((date) => `weekly/${backup(date)}`)
-  ].sort();
+  const kept = [...others, `daily/${backup("20270104")}`].sort();
 
   const first = spawnSync("bash", [PRUNE, root], { encoding: "utf8" });
   expect(first.stderr).toBe("");
   expect(first.status).toBe(0);
-  // Week 2026-W53 starts on 12-28 and 2027-W01 on 01-04; 11-26 is not brought back.
-  expect(first.stdout).toBe("7 daily and 4 weekly kept, 2 promoted, 5 removed\n");
+  expect(first.stdout).toBe("1 kept, 13 removed\n");
   expect(files(root)).toEqual(kept);
   expect(fs.statSync(path.join(root, "daily", backup("20261102"))).isDirectory()).toBe(true);
-  // The weekly backup outlives the daily one it came from.
-  expect(fs.readFileSync(path.join(root, "weekly", backup("20261228")), "utf8")).toBe(`daily/${backup("20261228")}`);
 
   const again = spawnSync("bash", [PRUNE, root], { encoding: "utf8" });
-  expect(again.stdout).toBe("7 daily and 4 weekly kept, 0 promoted, 0 removed\n");
+  expect(again.stdout).toBe("1 kept, 0 removed\n");
   expect(files(root)).toEqual(kept);
+});
+
+it("keeps the only backup of a fresh root without a weekly directory", () => {
+  const root = backupRoot([`daily/${backup("20261225")}`]);
+  const run = spawnSync("bash", [PRUNE, root], { encoding: "utf8" });
+  expect(run.stderr).toBe("");
+  expect(run.stdout).toBe("1 kept, 0 removed\n");
+  expect(files(root)).toEqual([`daily/${backup("20261225")}`]);
 });
 
 it("deletes nothing without a backup root", () => {
