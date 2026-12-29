@@ -24,13 +24,13 @@ export interface ReplayClockOptions {
   onAdvance: (from: number, to: number, rate: number) => void;
 }
 
-/** Real-time replay playback on requestAnimationFrame; restarts when `resetKey` changes. */
+/** Real-time replay playback on requestAnimationFrame; resets paused when `resetKey` changes. */
 export function useReplayClock(resetKey: unknown, options: ReplayClockOptions): ReplayClock {
   const { frameCount, dt, epilogue } = options;
   const lastFrame = Math.max(0, frameCount - 1);
   const end = frameCount > 1 ? lastFrame + epilogue : 0;
   const [time, setTime] = useState(0);
-  const [playing, setPlaying] = useState(frameCount > 1);
+  const [playing, setPlaying] = useState(false);
   const [speed, setSpeed] = useState(1);
   const timeRef = useRef(0);
   const speedRef = useRef(speed);
@@ -41,7 +41,7 @@ export function useReplayClock(resetKey: unknown, options: ReplayClockOptions): 
   useEffect(() => {
     timeRef.current = 0;
     setTime(0);
-    setPlaying(frameCount > 1);
+    setPlaying(false);
   }, [resetKey, frameCount]);
 
   useEffect(() => {

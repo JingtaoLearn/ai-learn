@@ -615,6 +615,25 @@ it("requires operator action and available models for a provider resume, without
   await api.resumeConsoleExperiment("b".repeat(64), { envId, maxTotalCostUsd: 5 }, { expectedUpdatedAt: "pause-1" });
 });
 
+it("opens Classic and Tactical replays paused at the start with a manual Play button", () => {
+  const replay = {
+    seed: 7, totalTicks: 10, participants: [], rules: { dt: 0.05 },
+    arena: { width: 800, height: 600 }, outcome: "draw",
+    frames: [0, 10].map((tick) => ({ tick, tanks: [], shells: [], events: [] })),
+    tacticalArena: { cols: 2, rows: 2 }, tacticalRules: { dt: 0.05 },
+    tacticalFrames: [0, 10].map((tick) => ({
+      tick, exploredCells: [[], []], tanks: [], shells: [], events: []
+    }))
+  } as unknown as MatchReplay;
+  for (const component of [ArenaCanvas, TacticalCanvas]) {
+    const html = renderToStaticMarkup(createElement(component, { replay }));
+    expect(html).toMatch(/<button[^>]*>Play<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*>Pause<\/button>/);
+    expect(html).toMatch(/aria-label="Replay position"[^>]*value="0"/);
+    expect(html).toContain("0.0s / 0.5s");
+  }
+});
+
 it("shows English replay controls and attributes a zone elimination to the zone, not a player", () => {
   const replay = {
     seed: 7, totalTicks: 1600, participants: [{ seat: 0, name: "A" }], rules: { dt: 0.05 },
