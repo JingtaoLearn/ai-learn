@@ -186,6 +186,51 @@ def test_history_drops_copied_bars(monkeypatch):
     assert len(out) == 69 and "2026-01-10b" not in [b["date"] for b in out]
 
 
+def test_get_retries_transient_errors_and_fails_fast_on_client_error(monkeypatch):
+    import httpx
+
+    sleeps, calls = [], []
+    monkeypatch.setattr(data._time, "sleep", sleeps.append)
+    req = httpx.Request("GET", "https://example.test/kline")
+
+    # Recovers after a stalled TLS handshake and a transient 503.
+    outcomes = [
+        httpx.ConnectTimeout("_ssl.c:994: The handshake operation timed out"),
+        httpx.Response(503, request=req),
+        httpx.Response(200, request=req, text="ok"),
+    ]
+
+    def fake_get(url, **kwargs):
+        calls.append(kwargs["timeout"])
+        out = outcomes.pop(0)
+        if isinstance(out, Exception):
+            raise out
+        return out
+
+    monkeypatch.setattr(httpx, "get", fake_get)
+    r = data._get("https://example.test/kline")
+    assert r.text == "ok" and sleeps == [1, 2] and len(calls) == 3
+    assert calls[0].connect == 10.0 and calls[0].read == 30.0
+
+    # Non-transient 404 is not retried.
+    sleeps.clear()
+    monkeypatch.setattr(httpx, "get", lambda url, **kwargs: httpx.Response(404, request=req))
+    with pytest.raises(httpx.HTTPStatusError):
+        data._get("https://example.test/missing")
+    assert sleeps == []
+
+    # Persistent ConnectTimeout raises after RETRIES attempts.
+    attempts = []
+    def always_timeout(url, **kwargs):
+        attempts.append(url)
+        raise httpx.ConnectTimeout("The handshake operation timed out")
+
+    monkeypatch.setattr(httpx, "get", always_timeout)
+    with pytest.raises(httpx.ConnectTimeout):
+        data._get("https://example.test/hang")
+    assert len(attempts) == data.RETRIES and sleeps == [1, 2]
+
+
 def test_missing_close_is_reported_not_silently_dropped(tmp_path, monkeypatch):
     svc, _, _ = setup(tmp_path, monkeypatch)
     monkeypatch.setattr(svc, "update_vehicle_prices", lambda force=False: None)
