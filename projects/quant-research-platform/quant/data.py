@@ -4,24 +4,39 @@ from __future__ import annotations
 import csv
 import io
 import json
+import logging
+import time as _time
 from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 
+log = logging.getLogger("quant")
 UA = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) quant-signal/1"}
 SINA_HQ = {"Referer": "https://finance.sina.com.cn", **UA}
 CN = ZoneInfo("Asia/Shanghai")
 NY = ZoneInfo("America/New_York")
+TIMEOUT = httpx.Timeout(30.0, connect=10.0)
+RETRIES = 3
 
 # provider -> (history fetcher, live quote code builder)
 PROVIDERS = ("yahoo", "sina_index", "sina_gold")
 
 
 def _get(url: str, headers: dict | None = None) -> httpx.Response:
-    r = httpx.get(url, headers=headers or UA, timeout=30, follow_redirects=True)
-    r.raise_for_status()
-    return r
+    # Overseas -> Sina TLS handshakes occasionally stall; bound connect at 10s and retry transient failures.
+    for attempt in range(1, RETRIES + 1):
+        try:
+            r = httpx.get(url, headers=headers or UA, timeout=TIMEOUT, follow_redirects=True)
+            r.raise_for_status()
+            return r
+        except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+            transient = isinstance(exc, httpx.TransportError) or exc.response.status_code in (429, 500, 502, 503, 504)
+            if attempt >= RETRIES or not transient:
+                raise
+            log.warning("fetch retry %d/%d (%s): %s", attempt, RETRIES, exc.__class__.__name__, url)
+            _time.sleep(attempt)
+    raise AssertionError("unreachable")
 
 
 def _yahoo(code: str) -> list[dict]:
